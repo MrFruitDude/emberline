@@ -45,9 +45,14 @@ priv fn greeting(f: link.noise.Family, me: link.noise.Identity, version: u64) ->
 
 /// Takes a new session through the encrypted greeting.
 priv fn connect(by: link.noise.Family) -> (Session, Fake) needs { link.noise.Curve } fails { Ended, link.noise.Broken, std.json.Bad, std.Malformed } {
+    connect_with(by, [], open_key(by))?
+}
+
+/// The same, when the server knows `secrets` and the speaker answers with `answer_key`.
+priv fn connect_with(by: link.noise.Family, secrets: Vec<Secret>, answer_key: [u8; 32]) -> (Session, Fake) needs { link.noise.Curve } fails { Ended, link.noise.Broken, std.json.Bad, std.Malformed } {
     let server = keys(1)?
     let f = Fake { me: keys(2)?, channel: .None }
-    let s = Session.new(server, "Home", group_bytes())
+    let s = Session.new(server, keys(6)?, secrets, "Home", group_bytes())
     let hi = greeting(by, f.me, 1)
     let out = s.on_text(hi, keys(3)?)?
     let .Text(init) = out[0] else { fail Ended.Broken }
@@ -57,8 +62,8 @@ priv fn connect(by: link.noise.Family) -> (Session, Fake) needs { link.noise.Cur
     let (reading, hint) = link.noise.ClientHandshake.read(.ChaChaPoly, prologue, f.me.keys(by), server.keys(by).public, read_handshake(first)?)?
     // The published name of the open key, for each generation.
     let name = match by { .X25519Sha256 => "GFsV9tLaSQm9HcFWpKsgYQOr7wFTvNUtkmFwuVz3zoo", .X448Sha512 => "-g99wSc8bSlEopzxEuZf1K10INOmWOn9Dh-znVRnyak" }
-    assert (std.bytes.to_str(hint) ?? "").contains(name)
-    let (channel, second) = reading.answer(keys(4)?.keys(by), open_key(by), b"{}")?
+    assert (std.bytes.to_str(hint) ?? "").contains(name) == secrets.is_empty()
+    let (channel, second) = reading.answer(keys(4)?.keys(by), answer_key, b"{}")?
     f.channel = .Some(channel)
     let hello = s.on_text("{\"type\":\"noise/handshake\",\"payload\":{\"data\":\"${b64(second)}\"}}", keys(5)?)?
     assert text_of(f.hear(hello[0])?).contains("server/hello")
@@ -125,7 +130,7 @@ test "a speaker is never sent more than it can hold" {
 
 test "strangers and rule breakers are turned away" {
     provide { link.noise.Curve } {
-        let s = Session.new(keys(1)?, "Home", group_bytes())
+        let s = Session.new(keys(1)?, keys(6)?, [], "Home", group_bytes())
         assert (try s.on_text(greeting(.X448Sha512, keys(2)?, 2), keys(3)?)) is .Err(.Unsupported)
         assert (try s.on_text("hello", keys(3)?)) is .Err(.Broken)
         let (joined, f) = connect(.X25519Sha256)?
@@ -133,5 +138,55 @@ test "strangers and rule breakers are turned away" {
         assert (try joined.on_binary(f.say(STATE)?, 0, 0)) is .Err(.Broken)
         let (other, _) = connect(.X25519Sha256)?
         assert (try other.on_binary(b"not encrypted at all, sorry", 0, 0)) is .Err(.Broken)
+    }
+}
+
+// The specification's own example token.
+test "a pairing token is read, in any case, and nonsense is not" {
+    let token = "SP:0AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYP6BYPC4PSOLZXH5DU6V97M5XXO74HR6LZ7J5PW674PT6X37T6757Y"
+    let found = read_token(token) ?? fail std.NotFound {}
+    let public: Vec<u8> = []
+    for i in 0..32u8 { public.push(i) }
+    assert found.id == id_of(.X25519Sha256, public) && found.proof == .Token
+    for i in 0..32u64 { assert found.key[i] == 0xe0 + i.to_u8() }
+    assert (read_token(" ${std.text.ascii_lower_str(token)} ") ?? fail std.NotFound {}).id == found.id
+    assert read_token("SP:1AAAQ").is_none() && read_token("SP:0AAAQ").is_none() && read_token("SP:0!").is_none()
+}
+
+test "a speaker that needs pairing is paired once, then trusted by its lasting key" {
+    provide { link.noise.Curve } {
+        let by = link.noise.Family.X25519Sha256
+        let id = id_of(by, keys(2)?.keys(by).public)
+        let token: [u8; 32] = [5; 32]
+        let lasting: [u8; 32] = [6; 32]
+        let closed = HELLO.replace("\"enabled\":true", "\"enabled\":false")
+
+        let (stranger, f0) = connect(by)?
+        assert (try stranger.on_binary(f0.say(closed)?, 0, 0)) is .Err(.NeedsPairing)
+
+        let (s, f) = connect_with(by, [Secret { id: id.clone(), key: token, proof: .Token }], token)?
+        let (out, _) = s.on_binary(f.say(closed)?, 0, 0)?
+        assert text_of(f.hear(out[0])?).contains("pairing_psk")
+        let (_, event) = s.on_binary(f.say("{\"type\":\"client/pair-finalize\",\"payload\":{\"long_term_psk\":\"${b64(lasting)}\"}}")?, 0, 0)?
+        assert event == .Some(.Paired) && s.new_key == .Some(lasting)
+
+        // The change of keys, from the speaker's side.
+        let .Some(old) = f.channel.clone() else { fail Ended.Broken }
+        let change = s.confirm_pairing()?
+        assert text_of(f.hear(change[0])?).contains("server/pair-finalize")
+        let first = read_handshake(text_of(f.hear(change[1])?))?
+        let (reading, hint) = link.noise.ClientHandshake.read(.ChaChaPoly, old.handshake_hash(), f.me.keys(by), keys(1)?.keys(by).public, first)?
+        assert (std.bytes.to_str(hint) ?? "").contains("\"lt\"")
+        let (channel, second) = reading.answer(keys(7)?.keys(by), lasting, b"{}")?
+        let (active, _) = s.on_binary(f.say("{\"type\":\"noise/handshake\",\"payload\":{\"data\":\"${b64(second)}\"}}")?, 0, 0)?
+        f.channel = .Some(channel)
+        assert text_of(f.hear(active[0])?).contains("\"playback\"")
+        let (_, ready) = s.on_binary(f.say(STATE)?, 0, 0)?
+        assert ready == .Some(.Ready)
+
+        // Next time the lasting key is enough.
+        let (again, f2) = connect_with(by, [Secret { id, key: lasting, proof: .Lasting }], lasting)?
+        let (next, _) = again.on_binary(f2.say(closed)?, 0, 0)?
+        assert text_of(f2.hear(next[0])?).contains("\"playback\"")
     }
 }

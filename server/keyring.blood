@@ -1,0 +1,83 @@
+/// Emberline's own identity and the keys its speakers gave it. Losing the file means pairing every
+/// speaker again, and anyone who reads it could pose as Emberline, so only this user may.
+namespace server
+
+@derive(std.Json)
+priv struct SavedKey { id: str, key: str }
+
+@derive(std.Json)
+priv struct SavedKeys { identity: str, speakers: Vec<SavedKey> }
+
+pub shareable service Keyring {
+    /// 88 secret bytes that make up our identity.
+    fn identity() -> Vec<u8>
+    fn secrets() -> Vec<link.speaker.Secret>
+    /// Remembers a pairing token until the speaker has used it. Tokens are never written to disk.
+    fn expect(s: link.speaker.Secret)
+    /// Stores a speaker's lasting key. Returns false if it could not be saved.
+    fn keep(id: str, key: [u8; 32]) -> bool
+}
+
+pub struct Keys { priv identity: Vec<u8>, priv known: Vec<link.speaker.Secret> }
+
+priv fn save_keys(k: Keys, dir: str) -> bool needs { std.sys.Fs } {
+    let speakers: Vec<SavedKey> = []
+    for s in k.known {
+        if s.proof == .Lasting { speakers.push(SavedKey { id: s.id.clone(), key: std.enc.hex_32(s.key) }) }
+    }
+    let all = SavedKeys { identity: std.enc.hex_str(k.identity), speakers }
+    (try save_private_in(dir, "speakers.json", std.json.encode(all))).is_ok()
+}
+
+priv fn read_keys(text: str) -> Keys fails { std.json.Bad, std.Malformed } {
+    let saved = std.json.decode<SavedKeys>(text)?
+    let known: Vec<link.speaker.Secret> = []
+    for s in saved.speakers {
+        let bytes = std.enc.hex_decode_vec(s.key)?
+        if bytes.len() != 32 { fail std.Malformed { at: 0 } }
+        let key: [u8; 32] = [0; 32]
+        for i in 0..32u64 { key[i] = bytes[i] }
+        known.push(link.speaker.Secret { id: s.id.clone(), key, proof: .Lasting })
+    }
+    let identity = std.enc.hex_decode_vec(saved.identity)?
+    if identity.len() != link.noise.IDENTITY_LEN { fail std.Malformed { at: 0 } }
+    Keys { identity, known }
+}
+
+/// Opens the stored keys, or makes a new identity the first time. A damaged file is an error, so
+/// that a mistake never silently replaces the identity every speaker trusts.
+pub fn open_keys(dir: str) -> Keys needs { std.sys.Fs, std.sys.Random } fails { BadConfig, std.sys.IoError } {
+    let path = std.path.join(dir, "speakers.json")
+    if std.sys.Fs.exists(path)? {
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+            std.Malformed { .. } => fail BadConfig { why: "speakers.json is damaged" }
+        }
+        return read_keys(text) catch { _ => fail BadConfig { why: "speakers.json is damaged" } }
+    }
+    let identity = std.sys.Random.bytes(link.noise.IDENTITY_LEN) catch { _ => fail BadConfig { why: "no secure random numbers" } }
+    let k = Keys { identity, known: [] }
+    if !save_keys(k, dir) { fail BadConfig { why: "speakers.json could not be saved" } }
+    k
+}
+
+pub layer Keyring.File(move keys: Keys, move dir: str): Keyring needs { std.sys.Fs } {
+    let held: Shared<Mutex<Keys>> = Shared.new_mutex(move keys)
+
+    fn identity() -> Vec<u8> { Shared.with_mutex(held, { k => k.identity.clone() }) }
+    fn secrets() -> Vec<link.speaker.Secret> { Shared.with_mutex(held, { k => k.known.clone() }) }
+    fn expect(s: link.speaker.Secret) {
+        Shared.with_mutex(held, { mut k =>
+            k.known.retain { x => x.id != s.id || x.proof != .Token }
+            k.known.push(s.clone())
+        })
+    }
+    fn keep(id: str, key: [u8; 32]) -> bool {
+        Shared.with_mutex(held, { mut k =>
+            // The token has done its work, and an older key for this speaker is void.
+            k.known.retain { x => x.id != id }
+            k.known.push(link.speaker.Secret { id: id.clone(), key, proof: .Lasting })
+            save_keys(k, dir)
+        })
+    }
+}

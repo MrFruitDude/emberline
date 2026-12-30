@@ -1,30 +1,78 @@
-/// Plays a test pattern to one speaker on this machine: `speaker_check PORT`. Each chunk holds its
-/// own number in every sample, so the far end can prove what arrived and when it is due.
+/// Plays a test to one speaker. `speaker_check PORT` serves this machine only, and each chunk
+/// holds its own number in every sample, so the far end can prove what arrived and when it is due.
+/// `speaker_check PORT chime [HOW_MANY]` plays a few soft notes to speakers on the home network,
+/// all together. It reads their pairing tokens from standard input, one to a line. Speakers that
+/// are already paired need none.
 namespace server.speaker_check
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, link.speaker.Ended, link.noise.Broken, std.os.Errno } {
+const RATE: f64 = 48000.0
+
+/// Two gentle notes that fade out, repeated every two seconds. About 5% of full volume.
+priv fn chime(sample: u64) -> i64 {
+    let t = (sample % 96_000).to_f64() / RATE
+    let out: f64 = 0.0
+    let notes: Vec<(f64, f64)> = [(0.0, 523.25), (0.35, 659.25)]
+    for note in notes {
+        let since = t - note.0
+        if since < 0.0 || since > 1.2 { continue }
+        let rise = std.num.min(since / 0.01, 1.0)
+        let fade = (1.0 - since / 1.2) * (1.0 - since / 1.2)
+        out += std.f64.sin(since * note.1 * 6.283185307179586) * rise * fade
+    }
+    (out * 1_600.0).to_i64()
+}
+
+priv fn sound(n: u64, is_chime: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(server.CHUNK_BYTES)
+    let frames = server.CHUNK_BYTES / 4
+    for i in 0..frames {
+        let v = if is_chime { chime(n * frames + i) } else { n.to_i64() }
+        let bits = (if v < 0 { v + 65_536 } else { v }).to_u16()
+        out.push_u16_le(bits)
+        out.push_u16_le(bits)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Waits for one speaker and plays to it until it leaves.
+priv fn serve_next(listener: std.os.Fd)
+    needs { server.Programme, server.Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let fd = std.sys.Net.accept(listener) catch { _ => return }
+    defer { std.sys.Net.close(move fd) ?? () }
+    let who = server.run_speaker(fd, "Emberline") catch {
+        link.speaker.Ended.Broken => "ended: broken"
+        link.speaker.Ended.Unsupported => "ended: unsupported"
+        link.speaker.Ended.Goodbye => "a speaker said goodbye"
+        link.speaker.Ended.NeedsPairing => "a speaker needs pairing"
+        std.sys.IoError { .. } => "ended: connection lost"
+    }
+    std.sys.Stdio.eprintln("finished: $who")
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, server.BadConfig } {
     provide { std.sys.Host, std.tasks.PoolTasks, link.noise.Curve, server.Programme.Memory } {
-        let args = std.os.args()
-        if args.len() != 1 { return 2 }
-        let me = link.noise.Identity.from_secret(std.sys.Random.bytes(link.noise.IDENTITY_LEN)?)?
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(std.num.parse_u64(args[0])?.to_u16()), .{})?
-        defer { std.sys.Net.close(move listener) ?? () }
-        std.sys.Stdio.eprintln("waiting for a speaker")
-        let fd = std.sys.Net.accept(listener)?
-        defer { std.sys.Net.close(move fd) ?? () }
-        let _ = server.Programme.begin(server.steady_us() + 2_000_000)
-        for n in 0..400u64 {
-            let sound = std.bytes.Bytes.with_capacity(server.CHUNK_BYTES)
-            for _ in 0..server.CHUNK_BYTES / 2 { sound.push_u16_le(n.to_u16()) }
-            server.Programme.add(std.bytes.Bytes.into_vec(move sound))
+        let dir = server.config_dir()?
+        let keys = server.open_keys(dir)?
+        provide { server.Keyring.File(move keys, move dir) } {
+            let args = std.os.args()
+            if args.is_empty() || args.len() > 3 { return 2 }
+            let is_chime = args.len() > 1 && args[1] == "chime"
+            let port = std.num.parse_u64(args[0])?.to_u16()
+            let speakers = if args.len() == 3 { std.num.clamp(std.num.parse_u64(args[2])?, 1, 8) } else { 1 }
+            if is_chime {
+                for line in std.sys.Stdio.read_all_bytes(16_384)?.to_str()?.lines() {
+                    if link.speaker.read_token(line) is .Some(t) { server.Keyring.expect(t) }
+                }
+            }
+            let place = if is_chime { std.sys.SocketAddr.unspecified(port) } else { std.sys.SocketAddr.localhost(port) }
+            let listener = std.sys.Net.listen(place, .{})?
+            defer { std.sys.Net.close(move listener) ?? () }
+            std.sys.Stdio.eprintln("waiting for $speakers")
+            // Real speakers need a moment to start and set their clocks.
+            let _ = server.Programme.begin(server.steady_us() + if is_chime { 8_000_000 } else { 2_000_000 })
+            for n in 0..450u64 { server.Programme.add(sound(n, is_chime)) }
+            std.tasks.for_n_bounded(speakers, 8, { _ => serve_next(listener) })
+            0
         }
-        let who = server.run_speaker(fd, me, "Emberline") catch {
-            link.speaker.Ended.Broken => "ended: broken"
-            link.speaker.Ended.Unsupported => "ended: unsupported"
-            link.speaker.Ended.Goodbye => "the speaker said goodbye"
-            e => fail e
-        }
-        std.sys.Stdio.eprintln("finished: $who")
-        0
     }
 }

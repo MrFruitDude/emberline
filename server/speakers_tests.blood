@@ -1,0 +1,29 @@
+namespace server
+
+priv fn opening(path: str, extra: str) -> str {
+    "GET $path HTTP/1.1\r\nHost: home:8929\r\nUpgrade: websocket\r\n${extra}Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+}
+
+// The key and answer are the example in RFC 6455.
+test "speakers and the one known receiver page may join, other websites may not" {
+    let plain = upgrade(opening("/sendspin", "")) ?? ""
+    assert plain.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert upgrade(opening("/sendspin", "Origin: https://sendspin.github.io\r\n")).is_some()
+    assert upgrade(opening("/sendspin", "origin: https://evil.example\r\n")).is_none()
+    assert upgrade(opening("/sendspin", "Origin: https://sendspin.github.io.evil.example\r\n")).is_none()
+    assert upgrade(opening("/elsewhere", "")).is_none()
+}
+
+test "a programme hands out chunks in order and skips what is too old" {
+    provide { Programme.Memory } {
+        assert Programme.current() == 0
+        let run = Programme.begin(1_000)
+        assert Programme.current() == run
+        assert Programme.chunk(0).is_none()
+        for n in 0..KEPT + 3 { Programme.add([(n % 256).to_u8()]) }
+        let late = Programme.chunk(0) ?? fail std.NotFound {}
+        assert late.number == 3 && late.at == 1_000 + 3 * CHUNK_US && late.sound == [3]
+        Programme.end()
+        assert Programme.current() == 0
+    }
+}

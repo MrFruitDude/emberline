@@ -84,16 +84,22 @@ priv fn queue(mut tx: std.bytes.Bytes, out: Vec<link.speaker.Out>) {
     }
 }
 
+/// The page that Google speakers load to play synchronised sound.
+priv const CAST_RECEIVER: str = "https://sendspin.github.io"
+
 /// Answers the request that opens a WebSocket, or `None` if it is something else.
-priv fn upgrade(head: str) -> Option<str> {
+fn upgrade(head: str) -> Option<str> {
     let lines = head.split("\r\n")
     if !lines[0].starts_with("GET /sendspin ") { return .None }
     let key = ""
     for l in lines {
         let colon = l.find(":") catch { _ => continue }
         let name: str = "${l[0..colon]}"
-        // A browser page sends its origin. Speakers do not, and no website may join.
-        if std.text.eq_ignore_ascii_case(name, "origin") { return .None }
+        // Web pages send their origin. Only the receiver page that Google speakers run may join.
+        if std.text.eq_ignore_ascii_case(name, "origin") {
+            let origin: str = "${l[colon + 1..l.len()].trim()}"
+            if origin != CAST_RECEIVER { return .None }
+        }
         if std.text.eq_ignore_ascii_case(name, "sec-websocket-key") { key = "${l[colon + 1..l.len()].trim()}" }
     }
     let accept = http.websocket_accept_key(key)
@@ -109,17 +115,18 @@ priv const JOIN_US: i64 = 30_000_000
 priv const SILENT_US: i64 = 40_000_000
 
 /// Runs one speaker's connection until it ends. The caller closes the socket.
-pub fn run_speaker(fd: std.os.Fd, me: link.noise.Identity, name: str) -> str
-    needs { Programme, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+pub fn run_speaker(fd: std.os.Fd, name: str) -> str
+    needs { Programme, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { link.speaker.Ended, std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
     let raw = fd.borrow().raw_fd()
     std.sys.Poll.register(mut poller, raw, TOKEN, std.sys.Interest.of(.Readable))?
+    let me = link.noise.Identity.from_secret(Keyring.identity()) catch { _ => fail link.speaker.Ended.Broken }
     let once = fresh_keys()?
     let group = std.sys.Random.bytes(32) catch { _ => fail link.speaker.Ended.Broken }
-    let s = link.speaker.Session.new(me, name, group)
+    let s = link.speaker.Session.new(me, fresh_keys()?, Keyring.secrets(), name, group)
     let rx = std.bytes.Bytes.new()
     let tx = std.bytes.Bytes.new()
     let joined = false
@@ -168,6 +175,13 @@ pub fn run_speaker(fd: std.os.Fd, me: link.noise.Identity, name: str) -> str
                 http.WS_OPCODE_BINARY => {
                     let (out, event) = s.on_binary(frame.payload, arrived, steady_us())?
                     queue(mut tx, out)
+                    if event == .Some(.Paired) {
+                        let .Some(key) = s.new_key else { fail link.speaker.Ended.Broken }
+                        // Only confirm what is really stored, or the speaker would trust a key we lost.
+                        if !Keyring.keep(s.speaker.id, key) { fail link.speaker.Ended.Broken }
+                        std.sys.Stdio.eprintln("Paired with ${s.speaker.name}")
+                        queue(mut tx, s.confirm_pairing()?)
+                    }
                     if event == .Some(.Ready) {
                         std.sys.Stdio.eprintln("Speaker joined: ${s.speaker.name}, free: ${s.speaker.available}, holds ${s.speaker.capacity} bytes")
                     }

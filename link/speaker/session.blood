@@ -34,6 +34,8 @@ pub enum Ended {
     Unsupported
     /// It said goodbye.
     Goodbye
+    /// It only plays for servers it is paired with, and we have no valid key for it.
+    NeedsPairing
 }
 
 pub enum Out {
@@ -50,11 +52,19 @@ pub enum Event {
     Ready
     /// Its volume, availability or timing changed.
     Changed
+    /// It gave us a lasting key, in `new_key`. Store it, then call `confirm_pairing`.
+    Paired
 }
 
 priv enum Stage {
     Greeting
     Securing { shake: link.noise.ServerHandshake }
+    /// Encrypted with the pairing token, waiting for the speaker's lasting key.
+    Pairing
+    /// Has the lasting key, waiting for the caller to store it.
+    Storing
+    /// Changing over to the lasting key.
+    Rekeying { shake: link.noise.ServerHandshake }
     /// Encrypted, waiting for the speaker to describe itself.
     Meeting
     /// Active, waiting for its first state.
@@ -62,7 +72,29 @@ priv enum Stage {
     Ready
 }
 
+/// How we may prove ourselves to a speaker.
+@derive(Copy, Eq, Show)
+pub enum Proof {
+    /// The published key, for speakers that play for anyone.
+    Open
+    /// The speaker's own pairing token.
+    Token
+    /// The key it gave us when pairing.
+    Lasting
+}
+
+/// What we know about one speaker, by its `id`.
+pub struct Secret { pub id: str, pub key: [u8; 32], pub proof: Proof }
+
 pub struct Session {
+    priv secrets: Vec<Secret>
+    priv proof: Proof
+    /// Used once, for the change to the lasting key.
+    priv again: link.noise.Identity
+    priv client_key: Vec<u8>
+    priv cipher: link.noise.Cipher
+    /// The lasting key from a pairing that just happened.
+    pub new_key: Option<[u8; 32]>
     priv me: link.noise.Identity
     priv family: link.noise.Family
     priv server_name: str
@@ -103,9 +135,11 @@ pub fn id_of(f: link.noise.Family, public: [u8]) -> str {
 fn open_key(f: link.noise.Family) -> [u8; 32] { labelled(f, OPEN_KEY_NAME, []) }
 fn key_id(f: link.noise.Family, key: [u8; 32]) -> str { b64(labelled(f, "sendspin-psk-id-v1", key)) }
 
-/// `group` is 32 random bytes that name the group this speaker starts in.
-pub fn Session.new(me: link.noise.Identity, server_name: str, group: [u8]) -> Session {
+/// `group` is 32 random bytes that name the group this speaker starts in. `again` must be a fresh
+/// identity, used by nothing else.
+pub fn Session.new(me: link.noise.Identity, again: link.noise.Identity, secrets: Vec<Secret>, server_name: str, group: [u8]) -> Session {
     Session {
+        secrets: secrets.clone(), proof: .Open, again: again.clone(), client_key: [], cipher: .ChaChaPoly, new_key: .None,
         me: me.clone(), family: .X25519Sha256, server_name: server_name.clone(), stage: .Greeting, channel: .None, roles: [], group: b64(group), sent: [],
         speaker: Speaker {
             id: "", name: "", formats: [], capacity: 0, available: false, volume: .None, muted: false,
@@ -125,7 +159,14 @@ pub fn Session.on_text(mut s: Session, text: str, once: link.noise.Identity) -> 
         .Greeting => s.greet(text, once)?
         .Securing(shake) => {
             let data = read_handshake(text) catch { _ => fail .Broken }
-            let (channel, payload) = shake.finish(data, open_key(s.family)) catch { _ => fail .Broken }
+            let (channel, payload) = shake.finish(data, s.key()) catch {
+                _ => {
+                    // A speaker that lost its key answers with the published one instead. That is
+                    // a sign to pair again, never a reason to go on without proof.
+                    if s.proof != .Open && (try shake.finish(data, open_key(s.family))).is_ok() { fail .NeedsPairing }
+                    fail .Broken
+                }
+            }
             if payload != b"{}".to_vec() { fail .Broken }
             s.channel = .Some(channel)
             s.stage = .Meeting
@@ -134,6 +175,17 @@ pub fn Session.on_text(mut s: Session, text: str, once: link.noise.Identity) -> 
         }
         _ => fail .Broken
     }
+}
+
+/// The key this connection is proved with.
+priv fn Session.key(s: Session) -> [u8; 32] {
+    for x in s.secrets { if x.id == s.speaker.id && x.proof == s.proof { return x.key } }
+    open_key(s.family)
+}
+
+priv fn Session.hint(s: Session) -> str {
+    let kind = match s.proof { .Open => "sn", .Token => "pr", .Lasting => "lt" }
+    "{\"psk_id\":\"${key_id(s.family, s.key())}\",\"psk_category\":\"$kind\"}"
 }
 
 priv fn read_handshake(text: str) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
@@ -182,9 +234,14 @@ priv fn Session.greet(mut s: Session, text: str, once: link.noise.Identity) -> V
     // Both sides sign the exact bytes of the two greetings, so nobody can change them on the way.
     let prologue = std.bytes.of_str(text)
     prologue.append_move(std.bytes.of_str(reply))
-    let hint = "{\"psk_id\":\"${key_id(s.family, open_key(s.family))}\",\"psk_category\":\"sn\"}"
-    let (shake, first) = link.noise.ServerHandshake.start(cipher, prologue, mine, once.keys(s.family), hello.key, std.bytes.of_str(hint)) catch { _ => fail .Broken }
     s.speaker.id = id_of(s.family, hello.key)
+    s.client_key = hello.key.clone()
+    s.cipher = cipher
+    // The strongest proof we have for this speaker.
+    for want in [Proof.Token, Proof.Lasting] {
+        if s.secrets.any({ x => x.id == s.speaker.id && x.proof == want }) { s.proof = want }
+    }
+    let (shake, first) = link.noise.ServerHandshake.start(cipher, prologue, mine, once.keys(s.family), hello.key, std.bytes.of_str(s.hint())) catch { _ => fail .Broken }
     s.stage = .Securing(shake)
     [.Text(reply), .Text("{\"type\":\"noise/handshake\",\"payload\":{\"data\":\"${b64(first)}\"}}")]
 }
@@ -204,7 +261,8 @@ priv fn Session.seal_json(mut s: Session, kind: str, payload: str) -> Out fails 
 
 /// An encrypted message. `arrived` is when its last byte came in, and `now` is the clock to
 /// stamp on an answer, read as late as possible.
-pub fn Session.on_binary(mut s: Session, sealed: [u8], arrived: i64, now: i64) -> (Vec<Out>, Option<Event>) fails { Ended } {
+pub fn Session.on_binary(mut s: Session, sealed: [u8], arrived: i64, now: i64) -> (Vec<Out>, Option<Event>)
+    needs { link.noise.Curve } fails { Ended } {
     let .Some(channel) = s.channel.clone() else { fail .Broken }
     let plain = channel.open(sealed) catch { _ => fail .Broken }
     s.channel = .Some(channel)
@@ -218,7 +276,7 @@ pub fn Session.on_binary(mut s: Session, sealed: [u8], arrived: i64, now: i64) -
 }
 
 priv fn Session.on_json(mut s: Session, body: [u8], arrived: i64, now: i64) -> (Vec<Out>, Option<Event>)
-    fails { Ended, std.json.Bad } {
+    needs { link.noise.Curve } fails { Ended, std.json.Bad } {
     let m = std.json.Cursor.new(body)
     let kind = m.field("type")?.as_str()?
     let p = m.field("payload")?
@@ -226,12 +284,35 @@ priv fn Session.on_json(mut s: Session, body: [u8], arrived: i64, now: i64) -> (
         "client/hello" => {
             if !(s.stage is .Meeting) { fail .Broken }
             s.meet(p)?
-            s.stage = .Settling
-            ([
-                s.seal_json("server/activate", "{\"activities\":[\"playback\"],\"active_roles\":${std.json.encode(s.roles)}}")?,
-                s.group_update(false)?,
-            ], .None)
+            if s.proof == .Token {
+                s.stage = .Pairing
+                return ([s.seal_json("server/activate", "{\"activities\":[\"pairing\"],\"active_roles\":[],\"pairing\":{\"method\":\"pairing_psk\"}}")?], .None)
+            }
+            if s.proof == .Open && !p.field("unpaired_access")?.field("enabled")?.as_bool()? { fail .NeedsPairing }
+            (s.activate()?, .None)
         }
+        "client/pair-finalize" if s.stage is .Pairing => {
+            let text = p.field("long_term_psk")?.as_str()?
+            let key = std.enc.base64_decode_vec(std.bytes.of_str(text), .UrlNoPad) catch { _ => fail .Broken }
+            if key.len() != 32 { fail .Broken }
+            let fixed: [u8; 32] = [0; 32]
+            for i in 0..32u64 { fixed[i] = key[i] }
+            s.new_key = .Some(fixed)
+            s.stage = .Storing
+            ([], .Some(.Paired))
+        }
+        "pair/abort" => fail .NeedsPairing
+        "noise/handshake" => {
+            let .Rekeying(shake) = s.stage.clone() else { fail .Broken }
+            let text = p.field("data")?.as_str()?
+            let data = std.enc.base64_decode_vec(std.bytes.of_str(text), .UrlNoPad) catch { _ => fail .Broken }
+            let (channel, payload) = shake.finish(data, s.key()) catch { _ => fail .Broken }
+            if payload != b"{}".to_vec() { fail .Broken }
+            s.channel = .Some(channel)
+            (s.activate()?, .None)
+        }
+        // Harmless leftovers while pairing.
+        _ if s.stage is .Pairing | .Storing | .Rekeying => ([], .None)
         "client/goodbye" => fail .Goodbye
         _ if !(s.stage is .Settling | .Ready) => fail .Broken
         "client/time" => {
@@ -246,6 +327,54 @@ priv fn Session.on_json(mut s: Session, body: [u8], arrived: i64, now: i64) -> (
         }
         _ => ([], .None)
     }
+}
+
+priv fn Session.activate(mut s: Session) -> Vec<Out> fails { Ended } {
+    s.stage = .Settling
+    [
+        s.seal_json("server/activate", "{\"activities\":[\"playback\"],\"active_roles\":${std.json.encode(s.roles)}}")?,
+        s.group_update(false)?,
+    ]
+}
+
+/// Tells the speaker that its lasting key is stored, and changes over to it.
+pub fn Session.confirm_pairing(mut s: Session) -> Vec<Out> needs { link.noise.Curve } fails { Ended } {
+    let .Some(key) = s.new_key else { fail .Broken }
+    let .Some(channel) = s.channel.clone() else { fail .Broken }
+    if !(s.stage is .Storing) { fail .Broken }
+    let done = s.seal_json("server/pair-finalize", "{}")?
+    s.secrets.push(Secret { id: s.speaker.id.clone(), key, proof: .Lasting })
+    s.proof = .Lasting
+    // The new handshake is tied to the one that is already protected.
+    let (shake, first) = link.noise.ServerHandshake.start(
+        s.cipher, channel.handshake_hash(), s.me.keys(s.family), s.again.keys(s.family), s.client_key, std.bytes.of_str(s.hint()),
+    ) catch { _ => fail .Broken }
+    let change = s.seal_json("noise/handshake", "{\"data\":\"${b64(first)}\"}")?
+    s.stage = .Rekeying(shake)
+    [done, change]
+}
+
+/// Reads a pairing token: the speaker's public key and its pairing key, for the older family.
+pub fn read_token(token: str) -> Option<Secret> {
+    let text = std.text.ascii_upper_str("${token.trim()}")
+    if !text.starts_with("SP:0") { return .None }
+    let bits: u64 = 0
+    let held: u64 = 0
+    let out: Vec<u8> = []
+    for i in 4..text.len() {
+        let c = text.byte(i)
+        let v: u64 = if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() } else if c == '9' { 26 } else if c >= '3' && c <= '7' { (c - '2').to_u64() + 26 } else { return .None }
+        bits = ((bits << 5) | v) & 0xfff
+        held += 5
+        if held >= 8 {
+            held -= 8
+            out.push(((bits >> held) & 0xff).to_u8())
+        }
+    }
+    if out.len() < 64 { return .None }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32u64 { key[i] = out[32 + i] }
+    .Some(Secret { id: id_of(.X25519Sha256, out.view_of()[0..32]), key, proof: .Token })
 }
 
 /// Reads a speaker's description of itself, and picks the roles we use.

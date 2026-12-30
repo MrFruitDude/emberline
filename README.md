@@ -22,8 +22,10 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
   between 5 and 30 °C.
 - **Sun and weather:** sun times are calculated locally. Forecasts come from MET Norway.
 - **The page:** the front of a house, where each lamp is a window glowing in its real colour.
-- **Music building blocks:** finding beats, matching loudness, blending songs, and sending sound to
-  synchronised speakers. There is no music player yet.
+- **Synchronised sound:** a test chime has played on two Google Home speakers together, within a few
+  milliseconds of each other by their own reports.
+- **Music building blocks:** finding beats, matching loudness and blending songs. There is no music
+  player yet.
 
 Room and scene buttons are in the page but have not been tried on real lights yet.
 
