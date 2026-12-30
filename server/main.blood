@@ -1,0 +1,36 @@
+namespace server
+
+/// This machine only, until the web interface has a sign-in.
+pub const PORT: u16 = 8140
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.Memory(http.SseHubConfig {}), http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+        let bridge = load_bridge()?
+        let hilo_login = load_hilo()?
+        let dir = config_dir()?
+        let tv = load_tv()?
+        let place = load_place()?
+        let access = load_access()?
+        let page = load_page(std.sys.Env.var("EMBERLINE_PAGE") ?? "page")?
+        let hook = if tv is .Some(c) { c.hook.clone() } else { "" }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        scope {
+            // Cancelled on every way out. The scope then waits for it to finish.
+            let hue = fork { keep_paired_hue(bridge) }
+            defer std.tasks.Task.cancel(move hue)
+            let orders = fork { run_commands(bridge) }
+            defer std.tasks.Task.cancel(move orders)
+            let hilo = fork { keep_hilo(hilo_login, dir) }
+            defer std.tasks.Task.cancel(move hilo)
+            let heavens = fork { keep_sky(place) }
+            defer std.tasks.Task.cancel(move heavens)
+            let shows = fork { run_tv(tv) }
+            defer std.tasks.Task.cancel(move shows)
+            let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: PORT, max_conns: 64 })?
+            defer http.ServerHandle.release(move handle)
+            std.sys.Stdio.eprintln("Emberline is on http://localhost:$PORT")
+            provide { Web(hook, access, page) } { bound.run_on_signals(signals)? }
+        }
+    }
+}

@@ -1,0 +1,9 @@
+/// `link.web`: one HTTPS request at a time over `link.tls`, with replies that may stream for hours.
+Package {
+    name: "link.web"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "link.tls", allow_ffi: true, caps: [.Net] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,151 @@
+/// One request on one connection. Every device and cloud service goes through here, so timeouts,
+/// size limits and shutdown behave the same for all of them.
+namespace link.web
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No connection, or no answer in time. Worth trying again.
+    Unreachable
+    /// The other side failed its trust check.
+    Untrusted
+    /// The answer was not valid HTTP, or was too large.
+    Garbled
+    /// The program is shutting down.
+    Stopped
+}
+
+/// How long the other side may take to start answering.
+priv const REPLY_MS: u64 = 10_000
+priv const MAX_HEAD: u64 = 65_536
+/// The most decoded bytes held at once. Callers limit what they keep.
+priv const MAX_WAITING: u64 = 8_388_608
+/// How often a waiting link checks whether the program is stopping.
+priv const STOP_CHECK_NS: u64 = 2_000_000_000
+priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+priv fn from_tls(e: link.tls.Error) -> Error {
+    if e == .Untrusted { .Untrusted } else { .Unreachable }
+}
+
+/// Waits until the socket is ready for `step`.
+priv fn wait(mut p: std.sys.Poller, fd: i32, step: link.tls.Step, deadline: u64)
+    needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let flag = if step == .WantWrite { std.sys.InterestFlag.Writable } else { std.sys.InterestFlag.Readable }
+    std.sys.Poll.modify(mut p, fd, TOKEN, std.sys.Interest.of(flag)) catch { _ => fail .Unreachable }
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        if std.tasks.scope_cancelled() { fail .Stopped }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .Unreachable }
+        let slice = std.num.min(deadline - now, STOP_CHECK_NS)
+        events.clear()
+        let ready = std.sys.Poll.wait(mut p, mut events, .Some(slice)) catch { _ => fail .Unreachable }
+        if ready > 0 { return }
+    }
+}
+
+/// Sends one request on a new connection. Calls `on_part` with the status and no bytes as soon as
+/// the bridge answers, then with each decoded piece of the body, until it returns false or the
+/// body ends. Returns the bridge's key.
+pub fn exchange(
+    addr: std.sys.SocketAddr,
+    trust: link.tls.Trust,
+    request: str,
+    idle_ms: u64,
+    on_part: (u16, [u8]) -> bool,
+) -> Vec<u8> needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { _ => fail .Unreachable }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let conn = link.tls.Conn.start(move fd, trust) catch { e => fail from_tls(e) }
+    defer link.tls.Conn.close(move conn)
+    let raw = conn.raw_fd()
+    let poller = std.sys.Poll.open() catch { _ => fail .Unreachable }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, raw, TOKEN, std.sys.Interest.of(.Readable)) catch { _ => fail .Unreachable }
+
+    let deadline = std.sys.Clock.now() + REPLY_MS * 1_000_000
+    while true {
+        let step = conn.handshake() catch { e => fail from_tls(e) }
+        if step is .Done(_) { break }
+        if step == .Closed { fail .Unreachable }
+        wait(mut poller, raw, step, deadline)?
+    }
+    let key = conn.peer_key() ?? fail .Untrusted
+
+    let out = std.bytes.of_str(request)
+    let sent: u64 = 0
+    while sent < out.len() {
+        let step = conn.write(out.view_of()[sent..out.len()]) catch { e => fail from_tls(e) }
+        match step {
+            .Done(n) => { sent += n }
+            .Closed => fail .Unreachable
+            _ => wait(mut poller, raw, step, deadline)?
+        }
+    }
+
+    let rx = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(8192, 0)
+    let head: Option<http.ReplyHead> = .None
+    let chunks = http.ChunkedDecoder.new()
+    let taken: u64 = 0
+    let last_seen = std.sys.Clock.now()
+    while true {
+        let ended = false
+        let step = conn.read(mut chunk.slice_mut(0, 8192)) catch { e => fail from_tls(e) }
+        match step {
+            .Done(n) => {
+                rx.push_bytes(chunk.view_of()[0..n])
+                last_seen = std.sys.Clock.now()
+            }
+            .Closed => { ended = true }
+            _ => {
+                let limit = if head.is_none() { deadline } else { last_seen + idle_ms * 1_000_000 }
+                wait(mut poller, raw, step, limit)?
+                continue
+            }
+        }
+        if head.is_none() {
+            let seen: u64 = 0
+            if (try http.scan_head(rx.view_of(), mut seen)).is_err() {
+                if ended { fail .Unreachable }
+                if rx.len() > MAX_HEAD { fail .Garbled }
+                continue
+            }
+            let parsed = http.parse_reply_head(rx.view_of(), false) catch { _ => fail .Garbled }
+            rx.consume(parsed.body_start)
+            let nothing: Vec<u8> = []
+            if !on_part(parsed.status, nothing) { return key }
+            head = .Some(parsed)
+        }
+        let .Some(h) = head else { continue }
+        let done = match h.framing {
+            .Empty => true
+            .Chunked => {
+                let used = chunks.feed_bounded(rx.view_of(), mut body, MAX_WAITING) catch { _ => fail .Garbled }
+                rx.consume(used)
+                chunks.is_done()
+            }
+            .Sized(len) => {
+                let take = std.num.min(len - taken, rx.len())
+                body.push_bytes(rx.view_of()[0..take])
+                rx.consume(take)
+                taken += take
+                taken == len
+            }
+            .UntilClose => {
+                body.push_bytes(rx.view_of())
+                rx.clear()
+                ended
+            }
+        }
+        if body.len() > 0 {
+            if !on_part(h.status, body.view_of()) { return key }
+            body.clear()
+        }
+        if done { return key }
+        // Closed in the middle of the body.
+        if ended { fail .Unreachable }
+    }
+    key
+}

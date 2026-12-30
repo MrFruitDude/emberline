@@ -1,0 +1,10 @@
+/// `link.hilo`: Hilo thermostats, meter and gateway through Hilo's cloud service.
+Package {
+    name: "link.hilo"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "core", caps: [] }
+        Dep { name: "link.tls", allow_ffi: true, caps: [.Net] }
+        Dep { name: "link.web", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

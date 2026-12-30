@@ -1,0 +1,84 @@
+/// Perceived loudness after ITU-R BS.1770-4, so a quiet station plays as loud as the music.
+/// Works on power instead of LUFS: every step is then a plain multiplication, without logarithms.
+namespace music.mix
+
+pub const SAMPLE_RATE: u64 = music.beat.SAMPLE_RATE
+/// -14 LUFS, the level Spotify plays at.
+pub const SPOTIFY_POWER: f64 = 0.04667668449794024
+/// -70 LUFS. Anything quieter is silence and does not count.
+const FLOOR_POWER: f64 = 0.00000011724653045822981
+/// Blocks last 400 ms and overlap by three quarters, so they are built from 100 ms parts.
+const PART: u64 = 4_410
+
+@derive(Copy)
+struct Biquad { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64, z1: f64 = 0.0, z2: f64 = 0.0 }
+
+@inline
+fn Biquad.step(mut q: Biquad, x: f64) -> f64 {
+    let y = q.b0 * x + q.z1
+    q.z1 = q.b1 * x - q.a1 * y + q.z2
+    q.z2 = q.b2 * x - q.a2 * y
+    y
+}
+
+/// The two filters that imitate the ear, for 44.1 kHz.
+priv fn shelf() -> Biquad { Biquad { b0: 1.5308412300503478, b1: -2.6509799951547297, b2: 1.169079079921587, a1: -1.6636551132560204, a2: 0.7125954280732254 } }
+priv fn high_pass() -> Biquad { Biquad { b0: 1.0, b1: -2.0, b2: 1.0, a1: -1.989169673629796, a2: 0.9891990357870393 } }
+
+/// Measures 44.1 kHz stereo while it streams past.
+pub struct Loudness {
+    priv left: (Biquad, Biquad)
+    priv right: (Biquad, Biquad)
+    priv sum: f64
+    priv frames: u64
+    priv parts: Vec<f64>
+    priv peak: f32
+}
+
+pub fn Loudness.new() -> Loudness {
+    Loudness { left: (shelf(), high_pass()), right: (shelf(), high_pass()), sum: 0.0, frames: 0, parts: [], peak: 0.0 }
+}
+
+pub fn Loudness.push(mut m: Loudness, stereo: [f32]) requires stereo.len() % 2 == 0 {
+    for s in stereo { m.peak = std.f32.max(m.peak, std.f32.abs(s)) }
+    for i in 0..stereo.len() / 2 {
+        let l = m.left.1.step(m.left.0.step(stereo[i * 2].to_f64()))
+        let r = m.right.1.step(m.right.0.step(stereo[i * 2 + 1].to_f64()))
+        m.sum += l * l + r * r
+        m.frames += 1
+        if m.frames == PART {
+            m.parts.push(m.sum / PART.to_f64())
+            m.sum = 0.0
+            m.frames = 0
+        }
+    }
+}
+
+/// The loudness of everything so far, or `None` for silence and for clips under 400 ms.
+pub fn Loudness.power(m: Loudness) -> Option<f64> {
+    let .Some(rough) = m.mean_above(FLOOR_POWER) else { return .None }
+    // The standard then ignores pauses: blocks more than 10 LU below that first answer.
+    m.mean_above(std.num.max(rough * 0.1, FLOOR_POWER))
+}
+
+priv fn Loudness.mean_above(m: Loudness, gate: f64) -> Option<f64> {
+    let sum = 0.0f64
+    let count: u64 = 0
+    for i in 3..m.parts.len() {
+        let block = (m.parts[i - 3] + m.parts[i - 2] + m.parts[i - 1] + m.parts[i]) / 4.0
+        if block > gate {
+            sum += block
+            count += 1
+        }
+    }
+    if count == 0 { .None } else { .Some(sum / count.to_f64()) }
+}
+
+/// What to multiply samples by to play at `target`. Never so loud that peaks are cut off, and at
+/// most 4 times (12 dB) louder, so that a nearly silent clip does not turn into noise.
+pub fn Loudness.gain(m: Loudness, target: f64) -> f32 {
+    let .Some(power) = m.power() else { return 1.0 }
+    let wanted = std.f64.sqrt(target / power).to_f32()
+    let room = std.f32.max(1.0 / std.f32.max(m.peak, 0.000001), 1.0)
+    std.f32.min(std.f32.min(wanted, room), 4.0)
+}

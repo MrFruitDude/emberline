@@ -1,0 +1,5 @@
+/// `core`: what every device in the home is doing now, and what changed. No I/O.
+Package {
+    name: "core"
+    caps: []
+}

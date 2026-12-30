@@ -1,0 +1,17 @@
+namespace server
+
+test "only the owner gets in from outside" {
+    let owner: Option<str> = .Some("me@example.com")
+    assert is_allowed(.Some("home.tail1.ts.net"), .Some("Me@Example.com"), owner)
+    assert !is_allowed(.Some("home.tail1.ts.net"), .Some("guest@example.com"), owner)
+    assert !is_allowed(.Some("home.tail1.ts.net"), .None, owner)
+    assert !is_allowed(.Some("home.tail1.ts.net"), .Some("me@example.com"), .None)
+    assert !is_allowed(.Some("home.tail1.ts.net"), .Some(""), .Some(""))
+}
+
+test "a website cannot borrow a visitor's browser" {
+    assert is_allowed(.Some("localhost:8140"), .None, .None)
+    assert !is_allowed(.Some("evil.example"), .None, .None)
+    assert !is_allowed(.Some("localhost.evil.example"), .None, .None)
+    assert !is_allowed(.None, .None, .None)
+}

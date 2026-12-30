@@ -1,0 +1,69 @@
+/// Decides which gaps of a queue get a station break.
+namespace music.breaks
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Song
+    Break
+    /// A podcast, a live stream: nothing goes next to it.
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub enum Slot {
+    /// The item at this position of the old queue.
+    Keep { index: u64 }
+    /// A new break. The caller picks the clip.
+    New
+}
+
+@derive(Copy)
+pub struct Rules {
+    /// Songs between two breaks.
+    pub every_songs: u64 = 1
+    /// Upcoming breaks to keep ready. 0 takes them all out.
+    pub lookahead: u64 = 3
+}
+
+/// The queue with its breaks in the right gaps. The answer depends only on the queue, so planning
+/// twice changes nothing, and a shuffle or a restart needs no special case.
+///
+/// `held` is how many items from the front the player already has. The one after those may be
+/// handed over at any moment, so it stays as well.
+pub fn plan(kinds: [Kind], held: u64, rules: Rules) -> Vec<Slot> requires rules.every_songs > 0 {
+    let fixed = held + 1
+    let slots: Vec<Slot> = []
+    let songs: u64 = 0
+    let ready: u64 = 0
+    for i in 0..kinds.len() {
+        let due = songs >= rules.every_songs && ready < rules.lookahead
+        match kinds[i] {
+            .Break => {
+                let before_song = i + 1 < kinds.len() && kinds[i + 1] == .Song
+                if i < fixed {
+                    slots.push(.Keep(i))
+                    songs = 0
+                } else if due && before_song {
+                    slots.push(.Keep(i))
+                    songs = 0
+                    ready += 1
+                }
+                // Anything else was left in the wrong place by a shuffle or a removal: drop it.
+            }
+            .Song => {
+                if i >= fixed && due {
+                    slots.push(.New)
+                    songs = 0
+                    ready += 1
+                }
+                slots.push(.Keep(i))
+                songs += 1
+            }
+            .Other => {
+                slots.push(.Keep(i))
+                songs = 0
+            }
+        }
+    }
+    slots
+}

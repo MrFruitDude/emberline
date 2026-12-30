@@ -1,0 +1,19 @@
+namespace link.hue
+
+test "pairing answers are read" {
+    let ok = read_pairing(std.bytes.of_str(r#"[{"success":{"username":"abc-DEF_1"}}]"#))?
+    assert ok == "abc-DEF_1"
+    let early = try read_pairing(std.bytes.of_str(r#"[{"error":{"type":101,"address":"","description":"link button not pressed"}}]"#))
+    assert early is .Err(.ButtonNotPressed)
+    let other = try read_pairing(std.bytes.of_str(r#"[{"error":{"type":7}}]"#))
+    assert other is .Err(.Garbled)
+    let cut_off = try read_pairing(std.bytes.of_str("[{"))
+    assert cut_off is .Err(.Garbled)
+}
+
+test "a key or id cannot smuggle in another header" {
+    assert is_plain("abc-DEF_1")
+    assert !is_plain("abc\r\nHost: elsewhere")
+    assert !is_plain("a/../b")
+    assert !is_plain("")
+}

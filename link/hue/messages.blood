@@ -1,0 +1,192 @@
+/// Turns the bridge's messages into reports for `core`, and builds the commands we send back.
+/// No I/O. One bridge resource can carry several values, so an entity id is the resource's id plus
+/// what it measures, such as `hue.<id>.on` and `hue.<id>.brightness`.
+namespace link.hue
+
+priv fn add(mut out: Vec<core.Report>, rid: str, what: str, name: Option<str>, move value: core.Value) {
+    out.push(core.Report { id: "hue.$rid.$what", name: name.clone(), value: move value })
+}
+
+/// Reads the number at `outer.inner`, if both are present and not null.
+priv fn number_in(r: std.json.Cursor, outer: str, inner: str) -> Option<f64> fails { std.json.Bad } {
+    match r.opt_field(outer)? {
+        .Some(o) => o.opt_f64(inner)?
+        .None => .None
+    }
+}
+
+/// Adds what one resource says. Kinds and fields we do not use are skipped, so a bridge update
+/// that adds new ones does no harm.
+priv fn read_resource(r: std.json.Cursor, mut out: Vec<core.Report>) fails { std.json.Bad } {
+    let rid = r.field("id")?.as_str()?
+    let kind = r.str_or("type", "")?
+    let first = out.len()
+    let name: Option<str> = match r.opt_field("metadata")? {
+        .Some(m) => m.opt_str("name")?
+        .None => .None
+    }
+    match kind {
+        "grouped_light" => {
+            if r.opt_field("on")? is .Some(on) {
+                add(mut out, rid, "group_on", name, .Switch(on.field("on")?.as_bool()?))
+            }
+            if number_in(r, "dimming", "brightness")? is .Some(n) {
+                add(mut out, rid, "group_brightness", name, .Number(n))
+            }
+        }
+        "light" => {
+            if r.opt_field("on")? is .Some(on) {
+                add(mut out, rid, "on", name, .Switch(on.field("on")?.as_bool()?))
+            }
+            if number_in(r, "dimming", "brightness")? is .Some(n) {
+                add(mut out, rid, "brightness", name, .Number(n))
+            }
+            if number_in(r, "color_temperature", "mirek")? is .Some(n) {
+                add(mut out, rid, "mirek", name, .Number(n))
+            }
+            if r.opt_field("color")? is .Some(c) {
+                if number_in(c, "xy", "x")? is .Some(n) { add(mut out, rid, "color_x", name, .Number(n)) }
+                if number_in(c, "xy", "y")? is .Some(n) { add(mut out, rid, "color_y", name, .Number(n)) }
+            }
+        }
+        "scene" => {
+            if r.opt_field("status")? is .Some(st) {
+                if st.opt_str("active")? is .Some(a) { add(mut out, rid, "scene", name, .Switch(a != "inactive")) }
+            }
+        }
+        "behavior_instance" => {
+            if r.opt_bool("enabled")? is .Some(on) { add(mut out, rid, "enabled", name, .Switch(on)) }
+        }
+        "button" => {
+            if r.opt_field("button")? is .Some(b) {
+                if b.opt_field("button_report")? is .Some(report) {
+                    // The time makes two equal presses in a row count as two.
+                    let event = report.str_or("event", "")?
+                    let at = report.str_or("updated", "")?
+                    add(mut out, rid, "button", name, .Text("$event $at"))
+                }
+            }
+        }
+        "motion" => {
+            if r.opt_field("motion")? is .Some(m) {
+                if m.opt_field("motion_report")? is .Some(report) {
+                    add(mut out, rid, "motion", name, .Switch(report.field("motion")?.as_bool()?))
+                }
+            }
+        }
+        "temperature" => {
+            if r.opt_field("temperature")? is .Some(t) {
+                if number_in(t, "temperature_report", "temperature")? is .Some(n) {
+                    add(mut out, rid, "temperature", name, .Number(n))
+                }
+            }
+        }
+        "device_power" => {
+            if number_in(r, "power_state", "battery_level")? is .Some(n) {
+                add(mut out, rid, "battery", name, .Number(n))
+            }
+        }
+        "zigbee_connectivity" => {
+            if r.opt_str("status")? is .Some(s) {
+                add(mut out, rid, "connected", name, .Switch(s != "disconnected" && s != "connectivity_issue"))
+            }
+        }
+        _ => {}
+    }
+    if r.opt_field("owner")? is .Some(o) {
+        let owner = o.opt_str("rid")?
+        for i in first..out.len() { out[i].owner = owner.clone() }
+    }
+}
+
+/// Reads the reply that lists every resource, `{"errors": [], "data": [...]}`.
+pub fn read_all(body: [u8]) -> Vec<core.Report> fails { std.json.Bad } {
+    let out: Vec<core.Report> = []
+    let names: Map<str, str> = Map.new()
+    let items = std.json.Cursor.new(body).field("data")?
+    while items.next_elem()? is .Some(r) {
+        read_resource(r, mut out)?
+        if r.opt_field("metadata")? is .Some(m) {
+            if m.opt_str("name")? is .Some(name) { names.insert(r.field("id")?.as_str()?, name) }
+        }
+    }
+    // Room lights, sensors and buttons have no name of their own, so they take their owner's.
+    for i in 0..out.len() {
+        if out[i].name.is_some() { continue }
+        if out[i].owner.clone() is .Some(owner) { out[i].name = names.lookup(owner) }
+    }
+    out
+}
+
+/// Reads the data of one pushed event, `[{"type": "update", "data": [...]}]`.
+pub fn read_event(data: [u8]) -> Vec<core.Report> fails { std.json.Bad } {
+    let out: Vec<core.Report> = []
+    let batches = std.json.Cursor.new(data)
+    while batches.next_elem()? is .Some(batch) {
+        let kind = batch.str_or("type", "")?
+        if kind != "update" && kind != "add" { continue }
+        let items = batch.field("data")?
+        while items.next_elem()? is .Some(r) { read_resource(r, mut out)? }
+    }
+    out
+}
+
+/// What a person can ask for. Fields left out stay as they are.
+@derive(std.Json, Eq, Show)
+pub struct Want {
+    pub on: Option<bool>
+    /// Brightness from 1 to 100.
+    pub percent: Option<f64>
+    /// Colour temperature, from 153 (cold) to 500 (warm).
+    pub mirek: Option<u64>
+    /// A colour as CIE x and y. Both are needed.
+    pub x: Option<f64>
+    pub y: Option<f64>
+}
+
+@derive(Eq, Show)
+pub enum Command {
+    Light { rid: str, want: Want }
+    Group { rid: str, want: Want }
+    Scene { rid: str }
+    /// Turns one of the bridge's own automations on or off.
+    Automation { rid: str, enabled: bool }
+}
+
+pub struct BadCommand { pub why: str }
+
+priv fn want_body(w: Want) -> str fails { BadCommand } {
+    let parts: Vec<str> = []
+    if w.on is .Some(on) { parts.push("\"on\":{\"on\":$on}") }
+    if w.percent is .Some(p) {
+        if !(p >= 1.0 && p <= 100.0) { fail BadCommand { why: "percent must be from 1 to 100" } }
+        parts.push("\"dimming\":{\"brightness\":$p}")
+    }
+    if w.mirek is .Some(m) {
+        if m < 153 || m > 500 { fail BadCommand { why: "mirek must be from 153 to 500" } }
+        parts.push("\"color_temperature\":{\"mirek\":$m}")
+    }
+    match (w.x, w.y) {
+        (.Some(x), .Some(y)) => {
+            if !(x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0) { fail BadCommand { why: "x and y must be from 0 to 1" } }
+            parts.push("\"color\":{\"xy\":{\"x\":$x,\"y\":$y}}")
+        }
+        (.None, .None) => {}
+        _ => fail BadCommand { why: "a colour needs both x and y" }
+    }
+    if parts.is_empty() { fail BadCommand { why: "nothing to change" } }
+    let all = std.text.join(parts, ",")
+    "{$all}"
+}
+
+/// The bridge's resource kind, its id, and the message to send.
+pub fn Command.message(c: Command) -> (str, str, str) fails { BadCommand } {
+    let (kind, rid, body) = match c {
+        .Light { rid, want } => ("light", rid.clone(), want_body(want)?)
+        .Group { rid, want } => ("grouped_light", rid.clone(), want_body(want)?)
+        .Scene(rid) => ("scene", rid.clone(), "{\"recall\":{\"action\":\"active\"}}")
+        .Automation { rid, enabled } => ("behavior_instance", rid.clone(), "{\"enabled\":$enabled}")
+    }
+    if !is_plain(rid) { fail BadCommand { why: "that id is not valid" } }
+    (kind, rid, body)
+}

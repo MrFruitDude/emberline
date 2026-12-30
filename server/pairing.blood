@@ -1,0 +1,64 @@
+/// Remembers the paired bridge. The file holds a key that controls the lights, so only this user
+/// may read it.
+namespace server
+
+@derive(std.Json)
+priv struct SavedBridge { addr: str, pin: str, app_key: str }
+
+pub struct BadConfig { pub why: str }
+
+pub fn config_dir() -> str needs { std.sys.Env } fails { BadConfig } {
+    if std.sys.Env.var("EMBERLINE_CONFIG") is .Some(dir) { return dir }
+    let home = std.sys.Env.var("HOME") ?? fail BadConfig { why: "HOME is not set" }
+    std.path.join(home, ".config/emberline")
+}
+
+pub fn save_bridge(b: link.hue.Bridge) needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let saved = SavedBridge { addr: b.addr.text(), pin: std.enc.hex_str(b.pin), app_key: b.app_key.expose().to_owned() }
+    save_private("hue.json", std.json.encode(saved))?
+}
+
+/// Writes a file that only this user may read, from its first byte, and moves it into place whole.
+pub fn save_private(name: str, text: str) needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    save_private_in(config_dir()?, name, text)?
+}
+
+/// The same for a known folder. Background tasks use this one, because reading environment
+/// variables is only safe on the main thread.
+pub fn save_private_in(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, name)
+    let fresh = "$path.new"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh), .Truncate, 0x180)?
+    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close(move fd)?
+    if wrote is .Err(e) { fail e }
+    std.sys.Fs.rename(fresh, path)?
+}
+
+/// Reads a file written by `save_private`, or `None` if there is none yet.
+pub fn load_private(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let path = std.path.join(config_dir()?, name)
+    if !std.sys.Fs.exists(path)? { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        std.Malformed { .. } => fail BadConfig { why: "$name is damaged" }
+    }
+    .Some(text)
+}
+
+/// The paired bridge, or `None` before pairing.
+pub fn load_bridge() -> Option<link.hue.Bridge> needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let path = std.path.join(config_dir()?, "hue.json")
+    if !std.sys.Fs.exists(path)? { return .None }
+    let bad = "hue.json is damaged. Pair the bridge again"
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        std.Malformed { .. } => fail BadConfig { why: bad }
+    }
+    let saved = std.json.decode<SavedBridge>(text) catch { _ => fail BadConfig { why: bad } }
+    let addr = std.sys.SocketAddr.parse(saved.addr) catch { _ => fail BadConfig { why: bad } }
+    let pin = std.enc.hex_decode_vec(saved.pin) catch { _ => fail BadConfig { why: bad } }
+    if pin.len() != 32 || !link.hue.is_plain(saved.app_key) { fail BadConfig { why: bad } }
+    .Some(link.hue.Bridge { addr, pin, app_key: std.Redacted.new(saved.app_key.clone()) })
+}

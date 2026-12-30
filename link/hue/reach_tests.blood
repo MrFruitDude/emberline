@@ -1,0 +1,35 @@
+namespace link.hue
+
+priv fn value_of(reports: Vec<core.Report>, id: str) -> Option<core.Value> {
+    for r in reports { if r.id == id { return .Some(r.value.clone()) } }
+    .None
+}
+
+priv fn lamp(status: str) -> str {
+    let on = r#"{"id":"l1","type":"light","owner":{"rid":"d1","rtype":"device"},"on":{"on":true}}"#
+    "{\"data\":[$on,{\"id\":\"z1\",\"type\":\"zigbee_connectivity\",\"owner\":{\"rid\":\"d1\"},\"status\":\"$status\"}]}"
+}
+
+priv fn link_event(status: str) -> str {
+    "[{\"type\":\"update\",\"data\":[{\"id\":\"z1\",\"type\":\"zigbee_connectivity\",\"owner\":{\"rid\":\"d1\"},\"status\":\"$status\"}]}]"
+}
+
+test "a lamp the bridge has lost is not shown as on" {
+    let reach = Reach.new()
+    let shown = reach.pass(read_all(std.bytes.of_str(lamp("connectivity_issue")))?)
+    assert value_of(shown, "hue.l1.on") == .Some(.Unknown)
+}
+
+test "losing and regaining a lamp hides and restores its newest state" {
+    let reach = Reach.new()
+    let shown = reach.pass(read_all(std.bytes.of_str(lamp("connected")))?)
+    assert value_of(shown, "hue.l1.on") == .Some(.Switch(true))
+    let lost = reach.pass(read_event(std.bytes.of_str(link_event("connectivity_issue")))?)
+    assert value_of(lost, "hue.l1.on") == .Some(.Unknown)
+    // The update names no owner, so the one from the listing must still count.
+    let off = r#"[{"type":"update","data":[{"id":"l1","type":"light","on":{"on":false}}]}]"#
+    let hidden = reach.pass(read_event(std.bytes.of_str(off))?)
+    assert value_of(hidden, "hue.l1.on") == .Some(.Unknown)
+    let back = reach.pass(read_event(std.bytes.of_str(link_event("connected")))?)
+    assert value_of(back, "hue.l1.on") == .Some(.Switch(false))
+}

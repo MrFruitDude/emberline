@@ -1,0 +1,64 @@
+/// Decides whether two songs can share a beat, and where.
+namespace music.mix
+
+/// Tempos may differ by this much. Both songs meet on the way, so neither is far from its own
+/// tempo while it is the louder one.
+const MOST_STRETCH: f64 = 1.09
+/// Seconds. Longer blends of slow songs drag.
+const LONGEST: f64 = 24.0
+/// Beats that a grid is trusted beyond the stretch it was found in.
+const BEYOND: f64 = 8.0
+
+/// Two songs with their beats on top of each other. The blend starts and ends on a bar line of
+/// the old song. Times are in seconds from the first sample of each song.
+@derive(Copy, Eq, Show)
+pub struct Match {
+    /// Length of the blend, in beats of the old song.
+    pub beats: f64
+    pub old_from: f64
+    /// Before 0 when the new song starts with less than a full bar.
+    pub new_from: f64
+    /// Seconds per beat. For the new song it is per beat of the old one: a song at 70 BPM can
+    /// run along with one at 140.
+    pub old_period: f64
+    pub new_period: f64
+}
+
+/// How long the blend lasts, in seconds.
+pub fn Match.length(m: Match) -> f64 { 2.0 * m.beats / (1.0 / m.old_period + 1.0 / m.new_period) }
+
+/// The beat that is reached `t` seconds into the blend. The tempo moves evenly from the old song
+/// to the new one.
+fn Match.beat_at(m: Match, t: f64) -> f64 {
+    let from = 1.0 / m.old_period
+    let to = 1.0 / m.new_period
+    from * t + (to - from) * t * t / (2.0 * m.length())
+}
+
+/// `None` when either song has no steady beat there, or their tempos are too far apart.
+pub fn match_beats(old: music.beat.Ends, new: music.beat.Ends) -> Option<Match> {
+    let .Some(a) = old.outro else { return .None }
+    let .Some(b) = new.intro else { return .None }
+    let period = b.period
+    while period > a.period * std.f64.sqrt(2.0) { period /= 2.0 }
+    while period < a.period / std.f64.sqrt(2.0) { period *= 2.0 }
+    if std.f64.max(period / a.period, a.period / period) > MOST_STRETCH { return .None }
+
+    // The old song ends on its last bar line, the new one starts on the bar line before its first sound.
+    let old_to = bar_line(a, old.end + a.period * 0.5)
+    let new_from = bar_line(b, new.start + b.period * 0.1)
+    if old_to > a.to + a.period * BEYOND || new_from < b.from - b.period * BEYOND { return .None }
+
+    for bars in [8.0f64, 4.0, 2.0] {
+        let beats = bars * 4.0
+        let m = Match { beats, old_from: old_to - beats * a.period, new_from, old_period: a.period, new_period: period }
+        if m.length() <= LONGEST && m.old_from >= a.from - a.period { return .Some(m) }
+    }
+    .None
+}
+
+/// The last bar line that is not after `at`.
+priv fn bar_line(g: music.beat.Grid, at: f64) -> f64 {
+    let bar = g.period * 4.0
+    g.bar + std.f64.floor((at - g.bar) / bar) * bar
+}

@@ -1,0 +1,286 @@
+/// Finds a steady beat in a stretch of steps, and where its bars start.
+namespace music.beat
+
+/// An even beat. It holds between `from` and `to`, and can be continued a little beyond.
+/// All times are in seconds from the first sample of the song.
+@derive(Copy, Eq, Show)
+pub struct Grid {
+    /// Seconds from one beat to the next.
+    pub period: f64
+    /// The first beat of some bar, between `from` and `to`. Bars have 4 beats.
+    pub bar: f64
+    pub from: f64
+    pub to: f64
+}
+
+pub fn Grid.bpm(g: Grid) -> f64 { 60.0 / g.period }
+
+/// Which end of the stretch matters.
+@derive(Copy)
+enum Side { Start, End }
+
+const SHORTEST: u64 = 25
+const LONGEST: u64 = 150
+/// Attacks below this are not heard as attacks. Quiet songs reach 2.5, the ripple of a held note 0.02.
+const FAINT: f64 = 0.5
+/// How strictly beats keep their distance while they are followed.
+const TIGHT: f64 = 100.0
+/// Beats that have to be even before they count as a grid.
+const STEADY: u64 = 16
+/// Seconds a beat may be off.
+const LOOSE: f64 = 0.030
+/// How much stronger attacks have to be on the beat than elsewhere. Of 144 stretches of noise the
+/// clearest reached 1.6. Songs with a drum beat reach 2.3 to 6.
+const CLEAR: f64 = 2.0
+/// The most one attack counts, in units of the usual attack.
+const LOUDEST: f64 = 4.0
+
+priv fn find_grid(steps: [Step], tones: [f32], side: Side, offset: f64) -> Option<Grid> {
+    if steps.len() < LONGEST * 4 { return .None }
+    let attacks = sharpen(steps)
+    let .Some(lag) = usual_lag(attacks) else { return .None }
+    let beats = follow(attacks, lag)
+    let .Some(line) = steady_part(beats, side) else { return .None }
+    if clearness(attacks, line) < CLEAR { return .None }
+    line = on_the_kick(steps, line)
+    let first = line.first + first_of_bar(steps, tones, line).to_f64() * line.period
+    let zero = offset + HALF_STEP
+    .Some(Grid {
+        period: line.period / STEPS_PER_SECOND,
+        bar: zero + first / STEPS_PER_SECOND,
+        from: zero + line.first / STEPS_PER_SECOND,
+        to: zero + (line.first + (line.beats - 1).to_f64() * line.period) / STEPS_PER_SECOND,
+    })
+}
+
+/// Attacks relative to the second around them, so quiet and loud passages count the same.
+priv fn sharpen(steps: [Step]) -> Vec<f64> {
+    let n = steps.len()
+    let sums: Vec<f64> = [0.0]
+    for s in steps { sums.push(sums[sums.len() - 1] + s.attack.to_f64()) }
+    let out: Vec<f64> = []
+    for i in 0..n {
+        let a = if i > 50 { i - 50 } else { 0 }
+        let b = std.num.min(i + 51, n)
+        out.push(std.f64.max(steps[i].attack.to_f64() - (sums[b] - sums[a]) / (b - a).to_f64(), 0.0))
+    }
+    let square = 0.0f64
+    for x in out { square += x * x }
+    let scale = std.f64.sqrt(square / n.to_f64())
+    for x in mut out { x = if scale > FAINT { x / scale } else { 0.0 } }
+    out
+}
+
+/// The distance after which the attacks repeat best. People feel a beat near 120 BPM most easily,
+/// so that breaks the tie between a tempo, its half and its double.
+priv fn usual_lag(attacks: [f64]) -> Option<u64> {
+    let alike: Vec<f64> = []
+    for lag in 0..=LONGEST * 2 {
+        let sum = 0.0f64
+        for i in lag..attacks.len() { sum += attacks[i] * attacks[i - lag] }
+        alike.push(sum / (attacks.len() - lag).to_f64())
+    }
+    let best: Option<u64> = .None
+    let best_score = 0.0f64
+    for lag in SHORTEST..=LONGEST {
+        let octaves = std.f64.log2(6_000.0 / lag.to_f64() / 120.0)
+        let score = (alike[lag] + alike[lag * 2] * 0.5) * std.f64.exp(-0.5 * octaves * octaves)
+        if score > best_score {
+            best = .Some(lag)
+            best_score = score
+        }
+    }
+    best
+}
+
+/// The chain of beats that hits the most attacks while keeping its distances close to `lag`.
+priv fn follow(attacks: [f64], lag: u64) -> Vec<u64> {
+    let near = lag / 2
+    let far = lag * 2
+    let cost = [
+        if d < near { 0.0 } else { let r = std.f64.ln(d.to_f64() / lag.to_f64()); r * r * TIGHT }
+        for d in 0..=far
+    ]
+    let score: Vec<f64> = []
+    let from: Vec<u64> = []
+    for i in 0..attacks.len() {
+        let best = 0.0f64
+        let best_from = i
+        for d in near..=std.num.min(far, i) {
+            let s = score[i - d] - cost[d]
+            if s > best {
+                best = s
+                best_from = i - d
+            }
+        }
+        score.push(attacks[i] + best)
+        from.push(best_from)
+    }
+    let at = attacks.len() - std.num.min(far, attacks.len())
+    for i in at..attacks.len() { if score[i] > score[at] { at = i } }
+    let beats: Vec<u64> = [at]
+    while from[at] != at {
+        at = from[at]
+        beats.push(at)
+    }
+    [beats[beats.len() - 1 - i] for i in 0..beats.len()]
+}
+
+/// Evenly spaced beats, in steps.
+@derive(Copy)
+struct Line { first: f64, period: f64, beats: u64 }
+
+/// The straight line through beats that carry a number, and how far off the worst one is.
+priv fn fit(beats: [(f64, f64)]) -> (Line, f64) {
+    let n = beats.len().to_f64()
+    let x = 0.0f64
+    let y = 0.0f64
+    for b in beats {
+        x += b.0 / n
+        y += b.1 / n
+    }
+    let up = 0.0f64
+    let down = 0.0f64
+    for b in beats {
+        up += (b.0 - x) * (b.1 - y)
+        down += (b.0 - x) * (b.0 - x)
+    }
+    let period = up / down
+    let worst = 0.0f64
+    let low = std.f64.INFINITY
+    let high = std.f64.NEG_INFINITY
+    for b in beats {
+        worst = std.f64.max(worst, std.f64.abs(b.1 - y - (b.0 - x) * period))
+        low = std.f64.min(low, b.0)
+        high = std.f64.max(high, b.0)
+    }
+    (Line { first: y + (low - x) * period, period, beats: (high - low).to_u64() + 1 }, worst / STEPS_PER_SECOND)
+}
+
+/// The longest steady run at the wanted side. It starts with beats that are all even. After that a
+/// loose or missing one now and then does not end it. Up to 64 beats: more would only average away
+/// what the tempo does at that side.
+priv fn steady_part(beats: [u64], side: Side) -> Option<Line> {
+    let n = beats.len()
+    if n < STEADY { return .None }
+    // Counted from the wanted side inwards.
+    let time = [if side is .Start { beats[i].to_f64() } else { beats[n - 1 - i].to_f64() } for i in 0..n]
+    for skip in 0..=n - STEADY {
+        let good = [(i.to_f64(), time[skip + i]) for i in 0..STEADY]
+        let (line, off) = fit(good)
+        if off > LOOSE { continue }
+        let slope = line.period
+        let loose: u64 = 0
+        for i in skip + STEADY..n {
+            // The number comes from the time, since beats may have been missed or added.
+            let last = good[good.len() - 1]
+            let number = last.0 + std.f64.round((time[i] - last.1) / slope)
+            if number >= 64.0 || loose == 4 { break }
+            good.push((number, time[i]))
+            let (longer, off) = fit(good)
+            if number > last.0 && off <= LOOSE {
+                line = longer
+                slope = longer.period
+                loose = 0
+            } else {
+                good.truncate(good.len() - 1)
+                loose += 1
+            }
+        }
+        // Counted backwards, the period is negative and the first beat is the last one.
+        return .Some(if side is .Start { line } else {
+            Line { first: line.first + (line.beats - 1).to_f64() * line.period, period: -line.period, beats: line.beats }
+        })
+    }
+    .None
+}
+
+/// Average attack on the beat, compared with the average over all places in between. 0 if the beats
+/// are weaker than attacks usually are here.
+priv fn clearness(attacks: [f64], line: Line) -> f64 {
+    let on = 0.0f64
+    let all = 0.0f64
+    for shift in 0..16 {
+        let sum = 0.0f64
+        for k in 0..line.beats {
+            let at = std.f64.round(line.first + (k.to_f64() + shift.to_f64() / 16.0) * line.period).to_u64()
+            let peak = 0.0f64
+            for i in std.num.max(at, 2) - 2..std.num.min(at + 3, attacks.len()) { peak = std.f64.max(peak, attacks[i]) }
+            // One cymbal crash is no beat, however loud.
+            sum += std.f64.min(peak, LOUDEST)
+        }
+        if shift == 0 { on = sum }
+        all += sum / 16.0
+    }
+    if on > line.beats.to_f64() * 0.5 { on / all } else { 0.0 }
+}
+
+/// Moves the line by half a beat when the bass drum is clearly in between. Hi-hats and guitars
+/// often are, and a blend that is half a beat off is worse than one without a beat.
+priv fn on_the_kick(steps: [Step], line: Line) -> Line {
+    let on = 0.0f64
+    let between = 0.0f64
+    for k in 0..line.beats - 1 {
+        let at = line.first + k.to_f64() * line.period
+        on += kick(steps, at)
+        between += kick(steps, at + line.period / 2.0)
+    }
+    if between > on * 1.3 { Line { first: line.first + line.period / 2.0, beats: line.beats - 1, ..line } } else { line }
+}
+
+/// How much bass energy arrives at a beat.
+priv fn kick(steps: [Step], at: f64) -> f64 {
+    let i = std.f64.round(at).to_u64()
+    let sum = 0.0f64
+    for k in std.num.max(i, 2) - 2..std.num.min(i + 5, steps.len()) { sum += steps[k].bass.to_f64() }
+    sum
+}
+
+/// Which of the first four beats starts a bar: where the bass drum hits and the harmony changes.
+priv fn first_of_bar(steps: [Step], tones: [f32], line: Line) -> u64 {
+    let hits: Vec<f64> = []
+    let changes: Vec<f64> = []
+    let before: Vec<f64> = Vec.filled(TONES, 0.0)
+    for k in 0..line.beats {
+        let from = std.f64.round(line.first + k.to_f64() * line.period).to_u64()
+        let to = std.num.min(from + line.period.to_u64(), steps.len())
+        hits.push(kick(steps, line.first + k.to_f64() * line.period))
+        let now: Vec<f64> = Vec.filled(TONES, 0.0)
+        for i in from..std.num.max(from, to) { for t in 0..TONES { now[t] += tones[i * TONES + t].to_f64() } }
+        changes.push(if k == 0 { 0.0 } else { 1.0 - likeness(before, now) })
+        before = move now
+    }
+    let best: u64 = 0
+    let best_score = std.f64.NEG_INFINITY
+    for phase in 0..4 {
+        let score = share(hits, phase) + share(changes, phase)
+        if score > best_score {
+            best = phase
+            best_score = score
+        }
+    }
+    best
+}
+
+priv fn likeness(a: [f64], b: [f64]) -> f64 {
+    let ab = 0.0f64
+    let aa = 0.0f64
+    let bb = 0.0f64
+    for i in 0..a.len() {
+        ab += a[i] * b[i]
+        aa += a[i] * a[i]
+        bb += b[i] * b[i]
+    }
+    if aa > 0.0 && bb > 0.0 { ab / std.f64.sqrt(aa * bb) } else { 1.0 }
+}
+
+/// The part of the total that falls on every fourth value, starting at `phase`.
+priv fn share(values: [f64], phase: u64) -> f64 {
+    let mine = 0.0f64
+    let all = 0.0f64
+    for i in 0..values.len() {
+        all += values[i]
+        if i % 4 == phase { mine += values[i] }
+    }
+    if all > 0.0 { mine / all } else { 0.0 }
+}

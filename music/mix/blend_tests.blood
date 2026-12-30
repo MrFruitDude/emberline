@@ -1,0 +1,86 @@
+namespace music.mix
+
+/// A square wave: easy to reason about, since every sample has the same size.
+priv fn tone(ms: u64, level: f32) -> Vec<f32> {
+    [if i / 100 % 2 == 0 { level } else { -level } for i in 0..ms * 441 / 10 * 2]
+}
+
+/// Plays items one after another in uneven chunks, like a network would deliver them.
+priv fn play(items: Vec<Vec<f32>>, overlap_ms: u64, chunk: u64) -> Vec<f32> {
+    let b = Blender.new(overlap_ms)
+    let out: Vec<f32> = []
+    for item in items {
+        let _ = b.next(.Overlap(overlap_ms), 1.0, mut out)
+        let at: u64 = 0
+        while at < item.len() {
+            let to = std.num.min(at + chunk, item.len())
+            b.push(item.view_of()[at..to], mut out)
+            at = to
+        }
+    }
+    b.finish(mut out)
+    out
+}
+
+priv fn seconds(out: Vec<f32>) -> f64 { out.len().to_f64() / 88_200.0 }
+priv fn near(a: f64, b: f64, by: f64) -> bool { a - b < by && b - a < by }
+
+test "each pair overlaps once" {
+    let out = play([tone(20_000, 0.5), tone(10_000, 0.5), tone(20_000, 0.5)], 3_000, 4_410)
+    assert near(seconds(out), 44.0, 0.001)
+}
+
+test "the size of the chunks does not matter" {
+    let items: Vec<Vec<f32>> = [tone(9_000, 0.4), tone(5_000, 0.3), tone(9_000, 0.2)]
+    let whole = play(items, 2_000, 1_000_000)
+    assert play(items, 2_000, 882) == whole
+    assert play(items, 2_000, 30_002) == whole
+}
+
+test "silence at the edges is cut before blending" {
+    let quiet_start = tone(1_000, 0.0)
+    quiet_start.append_copy(tone(8_000, 0.5))
+    let quiet_end = tone(8_000, 0.5)
+    quiet_end.append_copy(tone(2_000, 0.0))
+    let out = play([move quiet_end, move quiet_start], 2_000, 4_410)
+    assert near(seconds(out), 14.0, 0.001)
+    // Loud all the way through: nothing below the level of a plain blend of two equal tones.
+    for at in 0..out.len() / 8_820 {
+        let sum = 0.0f64
+        for s in out.view_of()[at * 8_820..(at + 1) * 8_820] { sum += (s * s).to_f64() }
+        assert sum / 8_820.0 > 0.2
+    }
+}
+
+test "a clip shorter than the blend, and an empty one, lose nothing of the song" {
+    let short = play([tone(10_000, 0.5), tone(1_000, 0.5), tone(10_000, 0.5)], 3_000, 4_410)
+    assert seconds(short) > 16.9
+    let empty = play([tone(10_000, 0.5), tone(4_000, 0.0), tone(10_000, 0.5)], 3_000, 4_410)
+    assert near(seconds(empty), 17.0, 0.001)
+}
+
+test "silence and tiny clips have no loudness" {
+    let m = Loudness.new()
+    m.push(tone(5_000, 0.0))
+    assert m.power() == .None
+    let tiny = Loudness.new()
+    tiny.push(tone(300, 0.5))
+    assert tiny.power() == .None
+}
+
+test "songs are made equally loud, but never distorted" {
+    let loud = Loudness.new()
+    loud.push(tone(5_000, 0.8))
+    let soft = Loudness.new()
+    soft.push(tone(5_000, 0.1))
+    let a = loud.gain(SPOTIFY_POWER) * 0.8
+    let b = soft.gain(SPOTIFY_POWER) * 0.1
+    assert loud.gain(SPOTIFY_POWER) < 1.0
+    assert std.f32.abs(a - b) < 0.001
+    // Quiet, except for one peak that leaves no room.
+    let spiky = tone(5_000, 0.05)
+    spiky[1_000] = 0.9
+    let m = Loudness.new()
+    m.push(spiky)
+    assert m.gain(SPOTIFY_POWER) * 0.9 <= 1.0001
+}

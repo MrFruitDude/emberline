@@ -1,0 +1,57 @@
+/// Runs the displays for the TV launcher.
+namespace server
+
+@derive(std.Json)
+pub struct TvDisplay { pub addr: str, pub token: str }
+
+/// The secret part of the launcher's address, and the displays it controls.
+@derive(std.Json)
+pub struct TvConfig { pub hook: str, pub displays: Vec<TvDisplay> }
+
+pub shareable service TvInbox {
+    fn give(move m: tvhome.Message) -> bool
+    fn take() -> Option<tvhome.Message>
+}
+
+priv fn new_tv_queue() -> std.sync.Channel<tvhome.Message> { std.sync.Channel.new(16) }
+priv fn drop_tv_queue(move q: std.sync.Channel<tvhome.Message>) { std.sync.Channel.release(move q) }
+
+pub layer TvInbox.Queue: TvInbox {
+    let waiting: std.sync.Channel<tvhome.Message> = new_tv_queue()
+    defer drop_tv_queue(move waiting)
+
+    fn give(move m: tvhome.Message) -> bool { waiting.try_send(move m).is_ok() }
+    fn take() -> Option<tvhome.Message> { waiting.recv_timeout(1_000_000_000).ok() }
+}
+
+pub fn load_tv() -> Option<TvConfig> needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let .Some(text) = load_private("tv.json")? else { return .None }
+    let c = std.json.decode<TvConfig>(text) catch { _ => fail BadConfig { why: "tv.json is damaged" } }
+    for d in c.displays {
+        if !link.hue.is_plain(d.token) { fail BadConfig { why: "a display's key in tv.json is not valid" } }
+    }
+    .Some(c)
+}
+
+/// Sends one action to every display. One that fails does not hold up the others.
+priv fn tell_displays(c: TvConfig, a: tvhome.Action) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    for i in 0..c.displays.len() {
+        let addr = std.sys.SocketAddr.parse(c.displays[i].addr) catch { _ => continue }
+        let sent = try link.web.post_home(addr, "/action", "Authorization: Bearer ${c.displays[i].token}\r\n", a.body(), 5_000)
+        match sent {
+            .Ok(status) => std.sys.Stdio.eprintln("TV display ${i + 1}: $status")
+            .Err(e) => std.sys.Stdio.eprintln("TV display ${i + 1}: $e")
+        }
+    }
+}
+
+pub fn run_tv(config: Option<TvConfig>) needs { TvInbox, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let .Some(c) = config else { return }
+    let displays = tvhome.Displays.new()
+    while !std.tasks.scope_cancelled() {
+        if TvInbox.take() is .Some(m) {
+            if displays.hear(m, unix_ms()) is .Some(a) { tell_displays(c, a) }
+        }
+        if displays.tick(unix_ms()) is .Some(a) { tell_displays(c, a) }
+    }
+}

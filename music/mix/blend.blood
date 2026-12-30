@@ -1,0 +1,201 @@
+/// Joins songs and clips into one stream of 44.1 kHz stereo.
+namespace music.mix
+
+/// -60 dB. Quieter than this at the edge of an item is silence, and is cut off.
+const SILENT: f32 = 0.001
+/// Samples of silence at the end of an item that can be cut: 3 seconds.
+const SLACK: u64 = SAMPLE_RATE * 2 * 3
+/// The plain overlap when a beat-matched one turns out to be impossible.
+const FALLBACK_MS: u64 = 8_000
+
+/// How an item starts below the end of the previous one.
+@derive(Copy)
+pub enum Join {
+    Overlap { ms: u64 }
+    /// With the beats on top of each other. See `match_beats`.
+    Beats { at: Match }
+}
+
+pub struct Blender {
+    /// The end of the previous item, fading out below the current one.
+    priv fading: Vec<f32>
+    priv faded: u64
+    /// The same for a beat-matched blend.
+    priv together: Option<Together>
+    /// Audio of the current item that may still have to blend with the next one.
+    priv held: Vec<f32>
+    /// Samples of `held` that were already sent.
+    priv sent: u64
+    /// Frames of the current item so far, and the first one that `held` has unchanged.
+    priv seen: u64
+    priv clean: u64
+    /// Nothing audible of the current item has arrived yet.
+    priv waiting: bool
+    priv gain: f32
+    priv longest: u64
+    /// Frame of the current item from which everything is held back.
+    priv stop: Option<u64>
+}
+
+/// `longest_ms` is the longest plain overlap, and how much is always held back for it. Beat-matched
+/// blends are longer: announce those with `expect`.
+pub fn Blender.new(longest_ms: u64) -> Blender {
+    Blender {
+        fading: [], faded: 0, together: .None, held: Blender.room(samples(longest_ms)), sent: 0, seen: 0, clean: 0,
+        waiting: true, gain: 1.0, longest: samples(longest_ms), stop: .None,
+    }
+}
+
+/// A buffer that only has to grow for a beat-matched blend: see `release`.
+priv fn Blender.room(longest: u64) -> Vec<f32> { Vec.with_capacity((longest + SLACK) / 4 * 5 + SAMPLE_RATE * 2) }
+
+priv fn samples(ms: u64) -> u64 { ms * SAMPLE_RATE / 1000 * 2 }
+
+/// Holds back everything from the start of this blend, until `next`. Call it any time before that
+/// part is reached, as soon as the next song is known. The last call counts.
+pub fn Blender.expect(mut b: Blender, at: Match) {
+    b.stop = .Some(std.num.max(frame_at(at.old_from), 0).to_u64())
+}
+
+/// Forgets what was expected, for when the queue changes.
+pub fn Blender.expect_nothing(mut b: Blender) { b.stop = .None }
+
+/// Ends the current item and starts the next one. Appends what is final to `out`. Returns whether
+/// the beats are matched: that needs the whole blend to be still held back.
+pub fn Blender.next(mut b: Blender, join: Join, gain: f32, mut out: Vec<f32>) -> bool {
+    b.play_together(true)
+    let matched = match join {
+        .Beats(m) => b.start_together(m, mut out)
+        .Overlap { .. } => false
+    }
+    if !matched { b.start_overlap(if join is .Overlap(ms) { ms } else { FALLBACK_MS }, mut out) }
+    b.held.clear()
+    b.sent = 0
+    b.seen = 0
+    b.clean = 0
+    b.waiting = !matched
+    b.stop = .None
+    b.gain = gain
+    matched
+}
+
+priv fn Blender.start_overlap(mut b: Blender, ms: u64, mut out: Vec<f32>) {
+    b.drop_silent_end()
+    let overlap = std.num.min(samples(ms), std.num.min(b.longest, b.held.len() - b.sent))
+    b.release(overlap, mut out)
+    b.fading.clear()
+    for s in b.held.view_of()[b.sent..b.held.len()] { b.fading.push(s) }
+    b.faded = 0
+}
+
+priv fn Blender.start_together(mut b: Blender, m: Match, mut out: Vec<f32>) -> bool {
+    let from = frame_at(m.old_from)
+    if from < b.clean.to_i64() || from >= b.seen.to_i64() || b.faded < b.fading.len() { return false }
+    let keep = (b.seen - from.to_u64()) * 2
+    if keep > b.held.len() - b.sent { return false }
+    b.release(keep, mut out)
+    // What was already sent stays in front of it, so nothing has to be copied.
+    let old = std.mem.replace(mut b.held, Blender.room(b.longest))
+    b.together = .Some(Together.new(m, Sound { base: from - (b.sent / 2).to_i64(), stereo: old }))
+    b.fading.clear()
+    b.faded = 0
+    true
+}
+
+/// Adds audio of the current item. Appends what can no longer change to `out`.
+pub fn Blender.push(mut b: Blender, stereo: [f32], mut out: Vec<f32>) requires stereo.len() % 2 == 0 {
+    b.seen += stereo.len() / 2
+    if b.together is .Some(_) {
+        let louder = [s * b.gain for s in stereo]
+        b.add_to_together(louder)
+        b.play_together(false)
+    } else {
+        b.overlap(stereo)
+    }
+    let keep = b.longest + SLACK
+    if b.stop is .Some(from) && b.seen > from { keep = std.num.max(keep, (b.seen - from) * 2) }
+    b.release(keep, mut out)
+}
+
+priv fn Blender.overlap(mut b: Blender, stereo: [f32]) {
+    let from: u64 = 0
+    if b.waiting {
+        while from < stereo.len() && quiet(stereo[from]) && quiet(stereo[from + 1]) { from += 2 }
+        if from == stereo.len() { return }
+        b.waiting = false
+    }
+    let mixed = std.num.min(b.fading.len() - b.faded, stereo.len() - from)
+    for i in 0..mixed {
+        let at = b.faded + i
+        let old = b.fading[at] * b.fade_out(at)
+        b.held.push(old + stereo[from + i] * b.gain * std.f32.sqrt(b.progress(at)))
+    }
+    b.faded += mixed
+    if mixed > 0 { b.clean = b.seen - (stereo.len() - from - mixed) / 2 }
+    for s in stereo[from + mixed..stereo.len()] { b.held.push(s * b.gain) }
+}
+
+priv fn Blender.add_to_together(mut b: Blender, stereo: [f32]) {
+    let .Some(t) = std.mem.replace(mut b.together, .None) else { return }
+    for s in stereo { t.new.stereo.push(s) }
+    b.together = .Some(move t)
+}
+
+/// Moves the beat-matched blend on. Once it is over, the new song goes on by itself, from exactly
+/// where the last piece left it.
+priv fn Blender.play_together(mut b: Blender, all: bool) {
+    let .Some(t) = std.mem.replace(mut b.together, .None) else { return }
+    t.play(all, mut b.held)
+    if !t.finished() {
+        b.together = .Some(move t)
+        return
+    }
+    for frame in t.new_way.next..std.num.max(t.new.end(), t.new_way.next) {
+        b.held.push(t.new.at(frame, 0))
+        b.held.push(t.new.at(frame, 1))
+    }
+    b.clean = std.num.max(t.new_way.next, 0).to_u64()
+}
+
+/// Ends the programme.
+pub fn Blender.finish(mut b: Blender, mut out: Vec<f32>) {
+    let _ = b.next(.Overlap(0), 1.0, mut out)
+}
+
+/// How far the blend is at this sample, 0 to 1. Both channels of a frame get the same answer.
+@inline
+priv fn Blender.progress(b: Blender, at: u64) -> f32 { (at / 2 * 2).to_f32() / b.fading.len().to_f32() }
+
+/// Square roots keep the total power level through the blend.
+@inline
+priv fn Blender.fade_out(b: Blender, at: u64) -> f32 { std.f32.sqrt(1.0 - b.progress(at)) }
+
+@inline
+priv fn quiet(s: f32) -> bool { s < SILENT && s > -SILENT }
+
+priv fn Blender.drop_silent_end(mut b: Blender) {
+    let end = b.held.len()
+    while end > b.sent && quiet(b.held[end - 1]) && quiet(b.held[end - 2]) { end -= 2 }
+    b.held.truncate(end)
+    // An item shorter than the overlap, or silent: the rest of the previous one must still be heard.
+    // It keeps fading if a fade had begun, so its level never jumps.
+    for i in b.faded..b.fading.len() {
+        b.held.push(if b.faded == 0 { b.fading[i] } else { b.fading[i] * b.fade_out(i) })
+    }
+}
+
+/// Sends everything except the newest `keep` samples.
+priv fn Blender.release(mut b: Blender, keep: u64, mut out: Vec<f32>) {
+    if b.held.len() - b.sent <= keep { return }
+    let to = b.held.len() - keep
+    for s in b.held.view_of()[b.sent..to] { out.push(s) }
+    b.sent = to
+    // Move the rest to the front once a fifth is sent. Each sample moves about 4 times, and the buffer
+    // stays a quarter larger than what is held back, not twice as large.
+    if b.sent * 5 > b.held.len() {
+        let left = b.held.len() - b.sent
+        for i in 0..left { b.held[i] = b.held[b.sent + i] }
+        b.held.truncate(left)
+        b.sent = 0
+    }
+}

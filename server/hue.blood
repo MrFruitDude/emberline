@@ -1,0 +1,46 @@
+/// Keeps the bridge connection open for as long as the server runs.
+namespace server
+
+priv const FIRST_WAIT_S: i64 = 1
+priv const LONGEST_WAIT_S: i64 = 60
+
+/// Follows the bridge until the program stops. After a dropped connection it tries again, waiting
+/// longer each time. If the first retry fails too, the bridge's devices show as unreachable.
+pub fn keep_hue(b: link.hue.Bridge)
+    needs { State, http.SseHub, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let known: Set<str> = Set.new()
+    let wait_s = FIRST_WAIT_S
+    let failures: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let connected = false
+        let end = try b.follow { reports =>
+            connected = true
+            for r in reports { let _ = known.insert(r.id.clone()) }
+            publish(reports, unix_ms())
+        }
+        if end is .Err(.Stopped) { return }
+        if connected {
+            wait_s = FIRST_WAIT_S
+            failures = 0
+        } else {
+            failures += 1
+        }
+        if failures == 1 {
+            if end is .Err(e) { std.sys.Stdio.eprintln("Hue bridge: $e. Trying again.") }
+            let lost: Vec<core.Report> = []
+            for id in known.items_view() { lost.push(core.Report { id: id.clone(), name: .None, value: .Unknown }) }
+            publish(lost, unix_ms())
+        }
+        std.tasks.sleep(std.time.seconds(wait_s)) catch { std.tasks.Cancelled { .. } => return }
+        wait_s = std.num.min(wait_s * 2, LONGEST_WAIT_S)
+    }
+}
+
+/// The same, or nothing at all before a bridge is paired.
+pub fn keep_paired_hue(bridge: Option<link.hue.Bridge>)
+    needs { State, http.SseHub, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    match bridge {
+        .Some(b) => keep_hue(b)
+        .None => std.sys.Stdio.eprintln("No Hue bridge is paired yet. Run the pair program.")
+    }
+}

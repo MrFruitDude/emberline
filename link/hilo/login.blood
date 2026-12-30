@@ -1,0 +1,110 @@
+/// Signing in to Hilo with a one-time code (OAuth with PKCE). The password is only ever typed
+/// into Hilo's own page.
+namespace link.hilo
+
+priv const HOST: str = "connexion.hiloenergie.com"
+priv const PATH: str = "/HiloDirectoryB2C.onmicrosoft.com/B2C_1A_SIGN_IN/oauth2/v2.0/"
+/// Hilo's public client id for third-party home systems. It is not a secret.
+priv const CLIENT: str = "1ca9f585-4a55-4085-8e30-9746a65fa561"
+priv const SCOPE: str = "openid https://HiloDirectoryB2C.onmicrosoft.com/hiloapis/user_impersonation offline_access"
+/// The only return address Hilo accepts for this client that a person can reach.
+priv const RETURN_TO: str = "https://my.home-assistant.io/redirect/oauth"
+
+/// One sign-in attempt. `verifier` proves that whoever redeems the code also started the attempt.
+pub struct Attempt { pub url: str, pub verifier: str, pub state: str }
+
+@derive(std.Json)
+pub struct Tokens {
+    pub access_token: str
+    pub refresh_token: str
+    /// Seconds until the access token ends.
+    pub expires_in: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoginError {
+    /// The pasted address has no code, or belongs to another attempt.
+    WrongAddress
+    /// Hilo refused the code or the stored login. Sign in again.
+    Refused { status: u16 }
+    Offline
+    Garbled
+}
+
+priv fn form(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for p in pairs {
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_form(mut out, p.0)
+        out.push("=")
+        std.url.encode_form(mut out, p.1)
+    }
+    out
+}
+
+/// Starts an attempt from 64 random bytes.
+pub fn Attempt.from_random(random: Vec<u8>) -> Attempt requires random.len() == 64 {
+    let all = random.view_of()
+    let verifier = std.enc.base64_str(all[0..48], .UrlNoPad)
+    let state = std.enc.base64_str(all[48..64], .UrlNoPad)
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier))
+    let query = form([
+        ("response_type", "code"),
+        ("client_id", CLIENT),
+        ("redirect_uri", RETURN_TO),
+        ("scope", SCOPE),
+        ("state", state.clone()),
+        ("code_challenge", std.enc.base64_str(digest, .UrlNoPad)),
+        ("code_challenge_method", "S256"),
+    ])
+    Attempt { url: "https://$HOST${PATH}authorize?$query", verifier, state }
+}
+
+/// Finds the code in the address the browser ended on. The landing page may tuck the real address
+/// inside its own, as `?redirect=`, so that is looked through too.
+pub fn Attempt.code(a: Attempt, address: str) -> str fails { LoginError } {
+    let query = query_of(address)?
+    let inner = std.url.query_param(query, "redirect") catch { _ => "" }
+    if !inner.is_empty() { query = query_of(inner)? }
+    let state = std.url.query_param(query, "state") catch { _ => fail .WrongAddress }
+    if state != a.state { fail .WrongAddress }
+    std.url.query_param(query, "code") catch { _ => fail .WrongAddress }
+}
+
+priv fn query_of(address: str) -> str fails { LoginError } {
+    let at = address.find("?") catch { _ => fail .WrongAddress }
+    address[at + 1..address.len()].trim()
+}
+
+priv fn ask_tokens(pairs: Vec<(str, str)>) -> Tokens
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LoginError } {
+    let answer = link.web.fetch(link.web.Ask {
+        method: "POST", host: HOST, path: "${PATH}token", kind: "application/x-www-form-urlencoded", body: form(pairs),
+    }) catch { _ => fail .Offline }
+    if answer.status >= 500 { fail .Offline }
+    if answer.status != 200 { fail .Refused(answer.status) }
+    std.json.decode_bytes<Tokens>(answer.body) catch { _ => fail .Garbled }
+}
+
+/// Exchanges the code for a login.
+pub fn Attempt.redeem(a: Attempt, address: str) -> Tokens
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LoginError } {
+    ask_tokens([
+        ("grant_type", "authorization_code"),
+        ("client_id", CLIENT),
+        ("redirect_uri", RETURN_TO),
+        ("code", a.code(address)?),
+        ("code_verifier", a.verifier.clone()),
+    ])?
+}
+
+/// Renews a login. Hilo gives a new refresh token each time, so the result must be stored.
+pub fn renew(refresh_token: str) -> Tokens
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LoginError } {
+    ask_tokens([
+        ("grant_type", "refresh_token"),
+        ("client_id", CLIENT),
+        ("scope", SCOPE),
+        ("refresh_token", refresh_token.clone()),
+    ])?
+}

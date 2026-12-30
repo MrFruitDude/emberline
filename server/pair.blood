@@ -1,0 +1,43 @@
+/// Pairs with a Hue bridge: `pair 192.0.2.10:443`, then press the button on the bridge.
+namespace server.pair
+
+const TRIES: u64 = 60
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, link.tls.Native } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: pair ADDRESS:443")
+            return 2
+        }
+        let addr = std.sys.SocketAddr.parse(args[0]) catch {
+            _ => {
+                std.sys.Stdio.eprintln("That is not an address such as 192.0.2.10:443")
+                return 2
+            }
+        }
+        std.sys.Stdio.eprintln("Press the round button on the Hue bridge now. Waiting up to 2 minutes.")
+        for _ in 0..TRIES {
+            match (try link.hue.pair(addr)) {
+                .Ok(bridge) => {
+                    server.save_bridge(bridge) catch {
+                        server.BadConfig { why } => {
+                            std.sys.Stdio.eprintln("Paired, but could not save it: $why")
+                            return 1
+                        }
+                        e => fail e
+                    }
+                    std.sys.Stdio.eprintln("Paired and saved.")
+                    return 0
+                }
+                .Err(.ButtonNotPressed) => std.sys.Clock.sleep(std.time.seconds(2))
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("Pairing failed: $e")
+                    return 1
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("The button was not pressed in time. Nothing was saved.")
+        1
+    }
+}

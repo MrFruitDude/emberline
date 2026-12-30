@@ -1,0 +1,116 @@
+/// The state of the home. Device links write to it, and the web interface reads from it.
+/// Time is passed in, so nothing here needs a clock.
+namespace core
+
+@derive(Eq, Show)
+pub enum Value {
+    /// The device cannot be reached, or has not reported yet.
+    Unknown
+    Switch { on: bool }
+    Number { n: f64 }
+    Text { s: str }
+}
+
+@derive(Eq, Show)
+pub struct Entity {
+    pub id: str
+    pub name: str
+    pub value: Value
+    /// When the value last became different, in Unix milliseconds.
+    pub changed_ms: i64
+}
+
+/// What a device link learned about one entity.
+@derive(Eq, Show)
+pub struct Report {
+    pub id: str
+    /// The name a person gave it. Updates may leave it out.
+    pub name: Option<str>
+    pub value: Value
+    /// The physical device it belongs to, when known.
+    pub owner: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Change {
+    pub seq: u64
+    pub id: str
+    pub value: Value
+    pub at_ms: i64
+}
+
+/// What a reader missed since the last change it saw.
+@derive(Eq, Show)
+pub enum Missed {
+    Changes { list: Vec<Change> }
+    /// The reader is too far behind. It must read every entity again.
+    Resync
+}
+
+pub struct Home {
+    priv entities: std.OrderedMap<str, Entity>
+    /// The newest changes, as a ring: change `seq` sits at `seq % keep`.
+    priv recent: Vec<Change>
+    priv keep: u64
+    priv last_seq: u64
+}
+
+/// Remembers the newest `keep` changes for readers that reconnect.
+pub fn Home.new(keep: u64) -> Home requires keep > 0 {
+    Home { entities: std.OrderedMap.new<str, Entity>(), recent: [], keep, last_seq: 0 }
+}
+
+pub fn Home.len(h: Home) -> u64 { h.entities.len() }
+pub fn Home.last_seq(h: Home) -> u64 { h.last_seq }
+pub fn Home.get(h: Home, id: str) -> Option<Entity> { h.entities.get_cloned(id) }
+
+/// Every entity, in the order they were declared.
+pub fn Home.all(h: Home) -> Vec<Entity> { h.entities.values() }
+
+/// Adds an entity, or renames one that exists. Its value stays as it was.
+pub fn Home.declare(mut h: Home, id: str, name: str) {
+    let entity = match h.entities.get_cloned(id) {
+        .Some(old) => Entity { name: name.clone(), ..old }
+        .None => Entity { id: id.clone(), name: name.clone(), value: .Unknown, changed_ms: 0 }
+    }
+    h.entities.insert(id.clone(), move entity)
+}
+
+/// Records a report from a device. Returns whether anything changed: repeats and entities that
+/// were never declared are ignored, so they wake no reader and write no history.
+pub fn Home.report(mut h: Home, id: str, value: Value, at_ms: i64) -> bool {
+    let .Some(old) = h.entities.get_cloned(id) else { return false }
+    if old.value == value { return false }
+    h.entities.insert(id.clone(), Entity { value: value.clone(), changed_ms: at_ms, ..old })
+    h.last_seq += 1
+    let change = Change { seq: h.last_seq, id: id.clone(), value: value.clone(), at_ms }
+    // The first change is 1, so slots fill in order before the ring wraps.
+    let slot = (h.last_seq - 1) % h.keep
+    if slot < h.recent.len() { h.recent[slot] = move change } else { h.recent.push(move change) }
+    true
+}
+
+/// Takes in reports, adding entities it has not seen. Returns how many values really changed.
+pub fn Home.apply(mut h: Home, reports: Vec<Report>, now_ms: i64) -> u64 {
+    let changed: u64 = 0
+    for r in reports {
+        if r.name is .Some(name) {
+            h.declare(r.id, name)
+        } else if h.get(r.id).is_none() {
+            h.declare(r.id, r.id)
+        }
+        if h.report(r.id, r.value, now_ms) { changed += 1 }
+    }
+    changed
+}
+
+/// Everything after change `seq`, oldest first. Start with 0 or with `last_seq`.
+pub fn Home.since(h: Home, seq: u64) -> Missed {
+    // A reader ahead of us remembers a server that has since restarted.
+    if seq > h.last_seq { return .Resync }
+    let missed = h.last_seq - seq
+    if missed > h.recent.len() { return .Resync }
+    let list: Vec<Change> = []
+    for i in 0..missed { list.push(h.recent[(seq + i) % h.keep].clone()) }
+    .Changes(list)
+}

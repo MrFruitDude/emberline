@@ -1,0 +1,33 @@
+namespace music.breaks
+
+test "a long recording is cut in its pauses" {
+    let l = Levels.new(1_000)
+    let pauses: Vec<u64> = [25, 58, 90, 121, 150, 185, 215, 250, 280]
+    let sound: Vec<f32> = [0.5 for _ in 0..300_000]
+    for p in pauses { for i in p * 1_000 - 400..p * 1_000 + 400 { sound[i] = 0.0 } }
+    l.push(sound)
+    assert l.duration_ms() == 300_000
+    let list = l.excerpts(12_000, 40_000)
+    for e in list {
+        assert e.end_ms - e.start_ms >= 12_000 && e.end_ms - e.start_ms <= 40_000
+        if e.end_ms < 300_000 {
+            assert pauses.filter { p => p * 1_000 < e.end_ms + 500 && e.end_ms < p * 1_000 + 500 }.len() == 1
+        }
+    }
+    assert list[list.len() - 1].end_ms == 300_000
+}
+
+test "any recording is covered without gaps" (seed: u64, mut random: std.Tape) {
+    let l = Levels.new(100)
+    let sound: Vec<f32> = [random.pick(1_000).to_f32() / 1_000.0 for _ in 0..random.pick(40_000) + 100]
+    l.push(sound)
+    let list = l.excerpts(12_000, 40_000)
+    let at: u64 = 0
+    for e in list {
+        assert e.start_ms == at
+        assert e.end_ms - e.start_ms <= 40_000
+        assert list.len() == 1 || e.end_ms - e.start_ms >= 12_000
+        at = e.end_ms
+    }
+    assert at == l.duration_ms()
+}

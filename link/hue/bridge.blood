@@ -1,0 +1,168 @@
+/// The live connection to one bridge: pairing, reading everything, following changes and sending
+/// commands. Changes are pushed to us over one open connection, so nothing here polls the bridge.
+namespace link.hue
+
+pub struct Bridge {
+    pub addr: std.sys.SocketAddr
+    /// SHA-256 of the bridge's public key, stored when pairing.
+    pub pin: Vec<u8>
+    pub app_key: std.Redacted<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinkError {
+    /// No connection, or no answer in time. Worth trying again.
+    Unreachable
+    /// The bridge's key is not the one we paired with. Pair again only if the bridge was replaced.
+    Untrusted
+    /// The bridge answered with an error. 401 and 403 mean our app key is no longer valid.
+    Refused { status: u16 }
+    /// The answer was not what the bridge's API promises.
+    Garbled
+    /// The button on the bridge has not been pressed.
+    ButtonNotPressed
+    /// The program is shutting down.
+    Stopped
+}
+
+priv const REPLY_MS: u64 = 10_000
+/// A silent stream is reopened after this long, in case the bridge vanished without closing it.
+priv const STREAM_IDLE_MS: u64 = 600_000
+priv const MAX_LISTING: u64 = 8_388_608
+priv const MAX_ANSWER: u64 = 16_384
+/// Keys and ids go into request lines and headers, so only plain characters are allowed.
+pub fn is_plain(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// `link.web.exchange`, with its failures in this package's terms. Any status but success is
+/// `Refused`, and `on_part` never sees it.
+priv fn exchange(addr: std.sys.SocketAddr, trust: link.tls.Trust, request: str, idle_ms: u64, on_part: [u8] -> bool)
+    -> Vec<u8> needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
+    let refused: Option<u16> = .None
+    let key = link.web.exchange(addr, trust, request, idle_ms, { status, part =>
+        if status < 200 || status > 299 {
+            refused = .Some(status)
+            false
+        } else {
+            on_part(part)
+        }
+    }) catch {
+        link.web.Error.Unreachable => fail .Unreachable
+        link.web.Error.Untrusted => fail .Untrusted
+        link.web.Error.Garbled => fail .Garbled
+        link.web.Error.Stopped => fail .Stopped
+    }
+    if refused is .Some(status) { fail .Refused(status) }
+    key
+}
+
+priv fn head_text(method: str, path: str, b: Bridge, accept: str) -> str {
+    "$method $path HTTP/1.1\r\nHost: ${b.addr.text()}\r\nhue-application-key: ${b.app_key.expose()}\r\nAccept: $accept\r\nConnection: close\r\n"
+}
+
+/// Reads the current state of everything on the bridge.
+pub fn Bridge.read_all(b: Bridge) -> Vec<core.Report>
+    needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
+    if !is_plain(b.app_key.expose()) { fail .Refused(401) }
+    let all = std.bytes.Bytes.new()
+    let head = head_text("GET", "/clip/v2/resource", b, "application/json")
+    let request = "${head}\r\n"
+    let too_long = false
+    let _ = exchange(b.addr, .Pinned(b.pin.clone()), request, REPLY_MS, { part =>
+        too_long = all.len() + part.len() > MAX_LISTING
+        if !too_long { all.push_bytes(part) }
+        !too_long
+    })?
+    if too_long { fail .Garbled }
+    read_all(all.view_of()) catch { _ => fail .Garbled }
+}
+
+/// What one piece of the stream means. The first piece is empty: the stream is open, so it is now
+/// safe to read everything.
+priv fn Bridge.stream_part(b: Bridge, part: [u8], mut parser: http.SseParser, mut reach: Reach) -> Vec<core.Report>
+    needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
+    if part.len() == 0 { return reach.pass(b.read_all()?) }
+    let out: Vec<core.Report> = []
+    let at: u64 = 0
+    while (parser.step(part, mut at) catch { _ => fail .Garbled }) is .Some(event) {
+        out.append_move(read_event(std.bytes.of_str(event.data)) catch { _ => fail .Garbled })
+    }
+    if out.is_empty() { out } else { reach.pass(out) }
+}
+
+/// Reads everything, then reports each change until the connection ends. The stream opens first,
+/// so a change made while the list is being read waits in the stream and is not lost.
+pub fn Bridge.follow(b: Bridge, on_reports: Vec<core.Report> -> ())
+    needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
+    if !is_plain(b.app_key.expose()) { fail .Refused(401) }
+    let parser = http.SseParser.new()
+    let reach = Reach.new()
+    let head = head_text("GET", "/eventstream/clip/v2", b, "text/event-stream")
+    let request = "${head}\r\n"
+    let trouble: Option<LinkError> = .None
+    let _ = exchange(b.addr, .Pinned(b.pin.clone()), request, STREAM_IDLE_MS, { part =>
+        match (try b.stream_part(part, mut parser, mut reach)) {
+            .Ok(reports) => {
+                if !reports.is_empty() { on_reports(reports) }
+                true
+            }
+            .Err(e) => {
+                trouble = .Some(e)
+                false
+            }
+        }
+    })?
+    if trouble is .Some(e) { fail e }
+}
+
+priv fn Bridge.send(b: Bridge, kind: str, rid: str, body: str)
+    needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
+    if !is_plain(kind) || !is_plain(rid) || !is_plain(b.app_key.expose()) { fail .Garbled }
+    let head = head_text("PUT", "/clip/v2/resource/$kind/$rid", b, "application/json")
+    let request = "${head}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    let _ = exchange(b.addr, .Pinned(b.pin.clone()), request, REPLY_MS, { _ => true })?
+}
+
+pub fn Bridge.run(b: Bridge, c: Command)
+    needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError, BadCommand } {
+    let (kind, rid, body) = c.message()?
+    b.send(kind, rid, body)?
+}
+
+/// Reads the bridge's answer to a pairing request and returns our new app key.
+pub fn read_pairing(body: [u8]) -> str fails { LinkError } {
+    try {
+        let first = std.json.Cursor.new(body).index(0)?
+        if first.opt_field("success")? is .Some(ok) { return ok.field("username")?.as_str()? }
+        let code = first.field("error")?.field("type")?.as_u64()?
+        // 101 is the bridge's code for "link button not pressed".
+        if code == 101 { fail LinkError.ButtonNotPressed }
+        fail LinkError.Garbled
+    } catch {
+        std.json.Bad { .. } => fail LinkError.Garbled
+        LinkError.ButtonNotPressed => fail LinkError.ButtonNotPressed
+        _ => fail LinkError.Garbled
+    }
+}
+
+/// Asks for an app key. Works for about 30 seconds after the button on the bridge is pressed.
+pub fn pair(addr: std.sys.SocketAddr) -> Bridge
+    needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
+    let body = r#"{"devicetype":"emberline#server"}"#
+    let request = "POST /api HTTP/1.1\r\nHost: ${addr.text()}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let answer = std.bytes.Bytes.new()
+    let pin = exchange(addr, .Pair, request, REPLY_MS, { part =>
+        answer.push_bytes(part)
+        answer.len() < MAX_ANSWER
+    })?
+    let app_key = read_pairing(answer.view_of())?
+    if !is_plain(app_key) { fail .Garbled }
+    Bridge { addr, pin, app_key: std.Redacted.new(app_key) }
+}

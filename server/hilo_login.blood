@@ -1,0 +1,36 @@
+/// Signs in to Hilo. `hilo_login start` prints a link. After signing in there,
+/// `hilo_login finish` reads the address the browser ended on from standard input.
+namespace server.hilo_login
+
+@derive(std.Json)
+struct Pending { url: str, verifier: str, state: str }
+
+priv fn quit(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig, std.os.Errno, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host, link.tls.Native } {
+        let args = std.os.args()
+        if args.len() != 1 { return quit("usage: hilo_login start | finish") }
+        if args[0] == "start" {
+            let a = link.hilo.Attempt.from_random(std.sys.Random.bytes(64)?)
+            server.save_private("hilo-pending.json", std.json.encode(Pending { url: a.url.clone(), verifier: a.verifier.clone(), state: a.state.clone() }))?
+            std.sys.Stdio.write_out("${a.url}\n")?
+            return 0
+        }
+        let .Some(text) = server.load_private("hilo-pending.json")? else { return quit("Run start first.") }
+        let p = std.json.decode<Pending>(text)?
+        let a = link.hilo.Attempt { url: p.url.clone(), verifier: p.verifier.clone(), state: p.state.clone() }
+        let address = std.sys.Stdio.read_all_bytes(65_536)?.to_str()?
+        match (try a.redeem(address)) {
+            .Ok(tokens) => {
+                server.save_private("hilo.json", std.json.encode(tokens))?
+                std.sys.Stdio.eprintln("Signed in to Hilo and saved.")
+                0
+            }
+            .Err(e) => quit("Hilo sign-in failed: $e")
+        }
+    }
+}

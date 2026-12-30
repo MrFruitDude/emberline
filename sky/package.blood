@@ -1,0 +1,6 @@
+/// `sky`: sunrise and sunset, worked out here, and reading a weather forecast. No I/O.
+Package {
+    name: "sky"
+    caps: []
+    deps: [Dep { name: "core", caps: [] }]
+}

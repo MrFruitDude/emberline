@@ -1,0 +1,57 @@
+/// Whole requests to cloud services, by name.
+namespace link.web
+
+pub struct Answer { pub status: u16, pub body: Vec<u8> }
+
+pub struct Ask {
+    pub method: str = "GET"
+    pub host: str
+    pub path: str
+    /// Complete header lines, each ending in CR LF. Never put unchecked text in them.
+    pub headers: str = ""
+    pub kind: str = ""
+    pub accept: str = "application/json"
+    pub body: str = ""
+}
+
+priv const MAX_ANSWER: u64 = 8_388_608
+
+/// Looks up `host`, checks its certificate against the system's authorities, and hands each piece
+/// of the answer to `on_part`, as `exchange` does. Tries each address until one answers.
+pub fn stream(ask: Ask, idle_ms: u64, on_part: (u16, [u8]) -> bool)
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let names = std.sys.Dns.resolve(ask.host) catch { _ => fail .Unreachable }
+    let addrs = std.sys.SocketAddr.from_dns(names, 443) catch { _ => fail .Unreachable }
+    let kind = if ask.kind.is_empty() { "" } else { "Content-Type: ${ask.kind}\r\n" }
+    let size = if ask.method == "GET" { "" } else { "Content-Length: ${ask.body.len()}\r\n" }
+    let request = "${ask.method} ${ask.path} HTTP/1.1\r\nHost: ${ask.host}\r\nUser-Agent: Emberline\r\nAccept: ${ask.accept}\r\nConnection: close\r\n${ask.headers}$kind$size\r\n${ask.body}"
+    for addr in addrs {
+        let answered = false
+        let sent = try exchange(addr, .Cloud(ask.host.clone()), request, idle_ms, { status, part =>
+            answered = true
+            on_part(status, part)
+        })
+        match sent {
+            .Ok(_) => return
+            // Try the next address only if this one never answered: a request may have run.
+            .Err(.Unreachable) if !answered => continue
+            .Err(e) => fail e
+        }
+    }
+    fail .Unreachable
+}
+
+/// Reads a whole answer.
+pub fn fetch(ask: Ask) -> Answer
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let answer = Answer { status: 0, body: [] }
+    let too_long = false
+    stream(ask, 30_000, { status, part =>
+        answer.status = status
+        too_long = answer.body.len() + part.len() > MAX_ANSWER
+        if !too_long { answer.body.append_move(part.to_vec()) }
+        !too_long
+    })?
+    if too_long { fail .Garbled }
+    answer
+}

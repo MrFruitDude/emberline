@@ -1,0 +1,40 @@
+namespace link.tls
+
+/// A connected socket whose other end never answers.
+priv fn silent_peer(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let port = std.sys.Net.local_port(listener)?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    move fd
+}
+
+test "a connection waits for the peer and refuses data before the handshake" {
+    provide { std.sys.Net.Live, Native } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let c = Conn.start(silent_peer(listener)?, .Cloud("example.com"))?
+        defer Conn.close(move c)
+        assert c.handshake()? == .WantRead
+        let early = try c.write(std.bytes.of_str("hello"))
+        assert early is .Err(.NotReady)
+        assert c.peer_key().is_none()
+    }
+}
+
+test "a stored key of the wrong size is refused" {
+    provide { std.sys.Net.Live, Native } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let short: Vec<u8> = [1, 2, 3]
+        let peer = silent_peer(listener)?
+        let refused = try {
+            let c = Conn.start(move peer, .Pinned(short))?
+            Conn.close(move c)
+            false
+        } catch {
+            Error.Setup => true
+            e => fail e
+        }
+        assert refused
+    }
+}

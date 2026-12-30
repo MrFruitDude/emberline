@@ -1,0 +1,6 @@
+/// `music.breaks`: station clips between songs. Where they go, and how long recordings are cut.
+/// No I/O.
+Package {
+    name: "music.breaks"
+    caps: []
+}

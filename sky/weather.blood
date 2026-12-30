@@ -1,0 +1,47 @@
+/// Reads a forecast from the Norwegian Meteorological Institute (MET Norway, CC BY 4.0).
+namespace sky
+
+@derive(std.Json, Eq, Show)
+pub struct Hour {
+    pub time: str
+    /// Degrees Celsius.
+    pub temperature: f64
+    pub humidity: Option<f64>
+    /// Kilometres per hour.
+    pub wind: Option<f64>
+    pub cloud: Option<f64>
+    /// Millimetres in the hour that follows. Missing in the later days, which come in larger steps.
+    pub rain: Option<f64>
+    /// The service's name for the weather, such as `partlycloudy_night`.
+    pub symbol: str
+}
+
+pub fn read_forecast(body: [u8]) -> Vec<Hour> fails { std.json.Bad } {
+    let out: Vec<Hour> = []
+    let steps = std.json.Cursor.new(body).field("properties")?.field("timeseries")?
+    while steps.next_elem()? is .Some(step) {
+        let data = step.field("data")?
+        let now = data.field("instant")?.field("details")?
+        let symbol = ""
+        let rain: Option<f64> = .None
+        // Prefer the next hour. Later days only describe the next six.
+        for span in ["next_1_hours", "next_6_hours", "next_12_hours"] {
+            if !symbol.is_empty() { break }
+            let .Some(next) = data.opt_field(span)? else { continue }
+            symbol = next.field("summary")?.str_or("symbol_code", "")?
+            if span == "next_1_hours" {
+                if next.opt_field("details")? is .Some(d) { rain = d.opt_f64("precipitation_amount")? }
+            }
+        }
+        out.push(Hour {
+            time: step.field("time")?.as_str()?,
+            temperature: now.field("air_temperature")?.as_f64()?,
+            humidity: now.opt_f64("relative_humidity")?,
+            wind: now.opt_f64("wind_speed")?.map { move w => w * 3.6 },
+            cloud: now.opt_f64("cloud_area_fraction")?,
+            rain,
+            symbol,
+        })
+    }
+    out
+}

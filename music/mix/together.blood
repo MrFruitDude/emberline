@@ -1,0 +1,86 @@
+/// Plays the end of one song and the start of the next with their beats on top of each other.
+namespace music.mix
+
+/// Low-pass at 180 Hz, for 44.1 kHz.
+priv fn bass_filter() -> Biquad {
+    Biquad {
+        b0: 0.00016148775187091802, b1: 0.00032297550374183604, b2: 0.00016148775187091802,
+        a1: -1.9637354371385563, a2: 0.9643813881460398,
+    }
+}
+
+struct Together {
+    plan: Match
+    old: Sound
+    new: Sound
+    old_way: Stretch
+    new_way: Stretch
+    /// Low-pass for the left and right side of each song.
+    old_bass: (Biquad, Biquad)
+    new_bass: (Biquad, Biquad)
+    pieces: u64
+    done: u64
+    priv old_piece: Vec<f32>
+    priv new_piece: Vec<f32>
+}
+
+priv fn frame_at(seconds: f64) -> i64 { std.f64.round(seconds * SAMPLE_RATE.to_f64()).to_i64() }
+
+fn Together.new(m: Match, move old: Sound) -> Together {
+    let pieces = std.f64.round(m.length() * SAMPLE_RATE.to_f64() / PIECE.to_f64()).to_u64()
+    Together {
+        plan: m, old_way: Stretch.new(frame_at(m.old_from)), new_way: Stretch.new(frame_at(m.new_from)),
+        old, new: Sound { base: 0, stereo: [] },
+        old_bass: (bass_filter(), bass_filter()), new_bass: (bass_filter(), bass_filter()),
+        pieces: std.num.max(pieces, 1), done: 0, old_piece: [], new_piece: [],
+    }
+}
+
+fn Together.finished(t: Together) -> bool { t.done == t.pieces }
+
+/// Appends as much of the blend as the new song has arrived for. With `all`, silence stands in
+/// for what is missing.
+fn Together.play(mut t: Together, all: bool, mut out: Vec<f32>) {
+    while t.done < t.pieces {
+        let from = t.beat(t.done)
+        let old_target = frame_at(t.plan.old_from + from * t.plan.old_period)
+        let new_target = frame_at(t.plan.new_from + from * t.plan.new_period)
+        let needed = std.num.max(new_target + REACH + 8, t.new_way.next) + PIECE.to_i64()
+        if !all && t.new.end() < needed { return }
+
+        t.old_piece.clear()
+        t.new_piece.clear()
+        t.old_way.piece(t.old, old_target, mut t.old_piece)
+        t.new_way.piece(t.new, new_target, mut t.new_piece)
+        t.mix(from, t.beat(t.done + 1), mut out)
+        t.done += 1
+        t.old.forget(std.num.min(t.old_way.next, old_target - REACH))
+        t.new.forget(std.num.min(t.new_way.next, new_target - REACH))
+    }
+}
+
+/// The beat at the start of a piece. The last piece ends exactly on the last beat.
+priv fn Together.beat(t: Together, piece: u64) -> f64 {
+    t.plan.beat_at(t.plan.length() * piece.to_f64() / t.pieces.to_f64())
+}
+
+/// Everything above the bass crosses over slowly. The bass changes hands within half a beat, right
+/// before the bar line in the middle, because two basslines at once turn to mud.
+priv fn Together.mix(mut t: Together, from: f64, to: f64, mut out: Vec<f32>) {
+    let middle = std.f64.floor(t.plan.beats / 8.0) * 4.0
+    for i in 0..PIECE {
+        let part = i.to_f64() / PIECE.to_f64()
+        let far = ((t.done.to_f64() + part) / t.pieces.to_f64()).to_f32()
+        let handover = std.f64.smoothstep(middle - 0.5, middle, from + (to - from) * part).to_f32()
+        let (old_high, new_high) = (std.f32.sqrt(1.0 - far), std.f32.sqrt(far))
+        let (old_low, new_low) = (std.f32.sqrt(1.0 - handover), std.f32.sqrt(handover))
+        let (a, b) = (t.old_piece[i * 2], t.old_piece[i * 2 + 1])
+        let (c, d) = (t.new_piece[i * 2], t.new_piece[i * 2 + 1])
+        let a_low = t.old_bass.0.step(a.to_f64()).to_f32()
+        let b_low = t.old_bass.1.step(b.to_f64()).to_f32()
+        let c_low = t.new_bass.0.step(c.to_f64()).to_f32()
+        let d_low = t.new_bass.1.step(d.to_f64()).to_f32()
+        out.push((a - a_low) * old_high + a_low * old_low + (c - c_low) * new_high + c_low * new_low)
+        out.push((b - b_low) * old_high + b_low * old_low + (d - d_low) * new_high + d_low * new_low)
+    }
+}

@@ -1,0 +1,21 @@
+/// `link.tls`: TLS 1.2 and 1.3 client connections over the system's OpenSSL.
+Package {
+    name: "link.tls"
+    caps: [.Net]
+    ffi: Ffi {
+        symbols: [
+            "ember_tls_new",
+            "ember_tls_handshake",
+            "ember_tls_read",
+            "ember_tls_write",
+            "ember_tls_pending",
+            "ember_tls_peer_key",
+            "ember_tls_free",
+        ]
+        common: Link {
+            c_sources: ["ember_tls.c"]
+            c_flags: ["-std=c17", "-Wall", "-Wextra", "-O2"]
+            libs: ["ssl", "crypto"]
+        }
+    }
+}

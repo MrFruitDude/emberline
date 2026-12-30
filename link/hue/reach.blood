@@ -1,0 +1,51 @@
+/// The bridge keeps repeating the last state of a device it has lost, so a lamp switched off at
+/// the wall still reads as on. This hides such values until the device is back.
+namespace link.hue
+
+pub struct Reach {
+    priv owner_of: Map<str, str>
+    priv up: Map<str, bool>
+    /// The newest value the bridge gave for each id, hidden or not.
+    priv last: Map<str, core.Value>
+}
+
+pub fn Reach.new() -> Reach { Reach { owner_of: Map.new(), up: Map.new(), last: Map.new() } }
+
+priv fn Reach.shown(s: Reach, id: str, value: core.Value) -> core.Value {
+    let .Some(owner) = s.owner_of.lookup(id) else { return value.clone() }
+    if s.up.lookup(owner) == .Some(false) { .Unknown } else { value.clone() }
+}
+
+/// Returns what to show for `reports`, plus every value that a device takes along when it is lost
+/// or comes back.
+pub fn Reach.pass(mut s: Reach, reports: Vec<core.Report>) -> Vec<core.Report> {
+    let out: Vec<core.Report> = []
+    let moved: Set<str> = Set.new()
+    // Connections first: a listing may name a lamp before it says the lamp is lost.
+    for r in reports {
+        if !r.id.ends_with(".connected") { continue }
+        out.push(r.clone())
+        let .Some(owner) = r.owner.clone() else { continue }
+        let .Switch(now) = r.value else { continue }
+        if s.up.lookup(owner) != .Some(now) {
+            s.up.insert(owner.clone(), now)
+            let _ = moved.insert(owner)
+        }
+    }
+    let fresh: Set<str> = Set.new()
+    for r in reports {
+        if r.id.ends_with(".connected") { continue }
+        if r.owner.clone() is .Some(owner) { s.owner_of.insert(r.id.clone(), owner) }
+        s.last.insert(r.id.clone(), r.value.clone())
+        let _ = fresh.insert(r.id.clone())
+        out.push(core.Report { value: s.shown(r.id, r.value), ..r.clone() })
+    }
+    for id in s.last.keys_view() {
+        if fresh.contains(id) { continue }
+        let .Some(owner) = s.owner_of.lookup(id) else { continue }
+        if !moved.contains(owner) { continue }
+        let .Some(value) = s.last.lookup(id) else { continue }
+        out.push(core.Report { id: id.clone(), name: .None, value: s.shown(id, value) })
+    }
+    out
+}

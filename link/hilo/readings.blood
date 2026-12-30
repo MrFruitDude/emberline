@@ -1,0 +1,110 @@
+/// Turns Hilo's answers into reports, and checks what we send. No I/O.
+namespace link.hilo
+
+/// A device as Hilo's device connection lists it.
+@derive(std.Json, Eq, Show)
+pub struct Device {
+    /// The number used to change a setting.
+    pub id: u64
+    /// The name used in readings.
+    pub hiloId: str
+    pub name: str
+    @std.Json(rename: "type")
+    pub kind: str
+}
+
+/// Our own query, asking only for what the home shows.
+pub const READING_QUERY: str = r"query($id:String!){getLocation(id:$id){devices{__typename hiloId connectionStatus ...on BasicSmartMeter{power{value kind}} ...on BasicThermostat{power{value kind} ambientTemperature{value kind} ambientTempSetpoint{value kind}}}}}"
+
+priv struct Amount { value: f64, kind: str }
+
+priv fn amount(d: std.json.Cursor, field: str) -> Option<Amount> fails { std.json.Bad } {
+    let .Some(a) = d.opt_field(field)? else { return .None }
+    let .Some(value) = a.opt_f64("value")? else { return .None }
+    .Some(Amount { value, kind: a.str_or("kind", "")? })
+}
+
+/// Watts, or `None` for a unit we do not know. A wrong number would be worse than none.
+priv fn watts(a: Amount) -> Option<f64> {
+    match a.kind {
+        "WATT" => .Some(a.value)
+        "KILOWATT" => .Some(a.value * 1000.0)
+        _ => .None
+    }
+}
+
+priv fn celsius(a: Amount) -> Option<f64> {
+    match a.kind {
+        "DEGREE_CELSIUS" => .Some(a.value)
+        "DEGREE_FAHRENHEIT" => .Some((a.value - 32.0) * 5.0 / 9.0)
+        _ => .None
+    }
+}
+
+priv fn watts_in(d: std.json.Cursor, field: str) -> Option<f64> fails { std.json.Bad } {
+    let .Some(a) = amount(d, field)? else { return .None }
+    watts(a)
+}
+
+priv fn celsius_in(d: std.json.Cursor, field: str) -> Option<f64> fails { std.json.Bad } {
+    let .Some(a) = amount(d, field)? else { return .None }
+    celsius(a)
+}
+
+priv fn number(n: Option<f64>, up: bool) -> core.Value {
+    if !up { return .Unknown }
+    match n {
+        .Some(v) => .Number(v)
+        .None => .Unknown
+    }
+}
+
+/// Reads the answer to `READING_QUERY`. Devices missing from `known` are skipped until the list
+/// is read again, because they have no name or number yet.
+pub fn read_devices(body: [u8], known: Vec<Device>) -> Vec<core.Report> fails { std.json.Bad } {
+    let out: Vec<core.Report> = []
+    let items = std.json.Cursor.new(body).field("data")?.field("getLocation")?.field("devices")?
+    while items.next_elem()? is .Some(d) {
+        let hilo_id = d.str_or("hiloId", "")?
+        let .Some(i) = known.find_index({ k => k.hiloId == hilo_id }) else { continue }
+        let name = known[i].name.clone()
+        let up = d.str_or("connectionStatus", "")? == "CONNECTED"
+        let id = "hilo.${known[i].id}"
+        let power = watts_in(d, "power")?
+        match d.str_or("__typename", "")? {
+            "BasicSmartMeter" => out.push(core.Report { id: "$id.power", name: .Some(name), value: number(power, up) })
+            "BasicThermostat" | "HeatingFloorThermostat" | "LowVoltageThermostat" => {
+                let now = celsius_in(d, "ambientTemperature")?
+                let target = celsius_in(d, "ambientTempSetpoint")?
+                out.push(core.Report { id: "$id.temperature", name: .Some(name.clone()), value: number(now, up) })
+                out.push(core.Report { id: "$id.target", name: .Some(name.clone()), value: number(target, up) })
+                out.push(core.Report { id: "$id.power", name: .Some(name), value: number(power, up) })
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The coldest and warmest settings we send. Hilo allows 5 to 30 on these thermostats.
+pub const COLDEST: f64 = 5.0
+pub const WARMEST: f64 = 30.0
+
+/// The message that sets a thermostat, or `None` if the temperature is outside the safe range.
+pub fn target_body(celsius: f64) -> Option<str> {
+    if !(celsius >= COLDEST && celsius <= WARMEST) { return .None }
+    .Some("{\"TargetTemperature\":$celsius}")
+}
+
+/// Splits the messages of Hilo's device connection, which each end in byte 0x1e, and returns the
+/// device list if it is among them.
+pub fn read_list(text: str) -> Option<Vec<Device>> fails { std.json.Bad } {
+    for part in text.split("\u{1e}") {
+        if part.trim().is_empty() { continue }
+        let m = std.json.Cursor.new(std.bytes.of_str(part))
+        if m.str_or("target", "")? == "DeviceListInitialValuesReceived" {
+            return .Some(m.field("arguments")?.index(0)?.decode<Vec<Device>>()?)
+        }
+    }
+    .None
+}

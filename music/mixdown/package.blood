@@ -1,0 +1,12 @@
+/// `music.mixdown`: mixes songs and station clips into one recording, to judge the breaks by ear
+/// and by measurement. Decoding is done by ffmpeg.
+Package {
+    name: "music.mixdown"
+    entry: "music.mixdown.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "music.beat", caps: [] }
+        Dep { name: "music.breaks", caps: [] }
+        Dep { name: "music.mix", caps: [] }
+    ]
+}

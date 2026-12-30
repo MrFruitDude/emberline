@@ -1,0 +1,93 @@
+/// Plays stereo sound faster or slower without changing its pitch. It copies short pieces that
+/// overlap by half, and picks each piece where it continues the previous one most smoothly.
+namespace music.mix
+
+/// Frames per piece: 23 ms.
+const PIECE: u64 = 1_024
+/// Frames a piece may move to fit better: 9 ms. Less than the ear needs to hear two beats apart.
+const REACH: i64 = 400
+
+/// Sound with a position. Outside of it there is silence.
+struct Sound {
+    /// Position of the first frame.
+    base: i64
+    stereo: Vec<f32>
+}
+
+@inline
+fn Sound.at(s: Sound, frame: i64, side: u64) -> f32 {
+    let i = frame - s.base
+    if i < 0 || i.to_u64() * 2 >= s.stereo.len() { 0.0 } else { s.stereo[i.to_u64() * 2 + side] }
+}
+
+/// One past the last frame.
+fn Sound.end(s: Sound) -> i64 { s.base + (s.stereo.len() / 2).to_i64() }
+
+/// Forgets everything before `frame`, once that is worth moving the rest for.
+fn Sound.forget(mut s: Sound, frame: i64) {
+    let gone = std.num.min(std.num.max(frame - s.base, 0).to_u64(), s.stereo.len() / 2)
+    if gone * 4 < s.stereo.len() { return }
+    let left = s.stereo.len() - gone * 2
+    for i in 0..left { s.stereo[i] = s.stereo[gone * 2 + i] }
+    s.stereo.truncate(left)
+    s.base += gone.to_i64()
+}
+
+struct Stretch {
+    /// Where the sound continues if nothing is stretched.
+    next: i64
+    /// Rising half of the window. It and its mirror image add up to 1.
+    rise: Vec<f32>
+}
+
+fn Stretch.new(from: i64) -> Stretch {
+    let window = audio.hann_window(PIECE * 2)
+    Stretch { next: from, rise: window.view_of()[0..PIECE].to_vec() }
+}
+
+/// Appends the next `PIECE` frames to `out`. They come from around `target`.
+fn Stretch.piece(mut s: Stretch, sound: Sound, target: i64, mut out: Vec<f32>) {
+    let at = s.best_fit(sound, target)
+    for i in 0..PIECE {
+        let up = s.rise[i]
+        for side in 0..2 {
+            out.push(sound.at(s.next + i.to_i64(), side) * (1.0 - up) + sound.at(at + i.to_i64(), side) * up)
+        }
+    }
+    s.next = at + PIECE.to_i64()
+}
+
+/// The place near `target` that sounds most like what would come next.
+priv fn Stretch.best_fit(s: Stretch, sound: Sound, target: i64) -> i64 {
+    // Exactly on time and unstretched: nothing can fit better.
+    if s.next == target { return target }
+    // Coarse steps first, then every frame around the best one.
+    let near = s.search(sound, target, target, REACH, 8, 8)
+    s.search(sound, target, near, 7, 1, 4)
+}
+
+priv fn Stretch.search(s: Stretch, sound: Sound, target: i64, middle: i64, reach: i64, step: u64, thin: u64) -> i64 {
+    let wanted = [sound.at(s.next + (i * thin).to_i64(), 0) + sound.at(s.next + (i * thin).to_i64(), 1) for i in 0..PIECE / thin]
+    let best = middle
+    let best_fit = std.f32.NEG_INFINITY
+    let at = middle - reach
+    while at <= middle + reach {
+        let same = 0.0f32
+        let power = 0.000001f32
+        for i in 0..wanted.len() {
+            let frame = at + (i * thin).to_i64()
+            let x = sound.at(frame, 0) + sound.at(frame, 1)
+            same += x * wanted[i]
+            power += x * x
+        }
+        // Being on time counts a little, so silence and noise do not wander.
+        let late = (at - target).to_f32() / REACH.to_f32()
+        let fit = same / std.f32.sqrt(power) * (1.0 - 0.1 * late * late) - 0.0001 * std.f32.abs(late)
+        if fit > best_fit {
+            best = at
+            best_fit = fit
+        }
+        at += step.to_i64()
+    }
+    best
+}

@@ -1,0 +1,84 @@
+/// The one copy of the home, shared by device links and the web interface.
+namespace server
+
+/// The JSON form of an entity or change. Only the field that fits the value is present, and none
+/// is while the device is unreachable.
+@derive(std.Json, Eq, Show)
+pub struct Item {
+    pub id: str
+    @std.Json(omit_empty)
+    pub name: Option<str>
+    @std.Json(omit_empty)
+    pub on: Option<bool>
+    @std.Json(omit_empty)
+    pub number: Option<f64>
+    @std.Json(omit_empty)
+    pub text: Option<str>
+    pub changed_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Snapshot {
+    /// Pass this to `/api/changes?since=` to continue from here.
+    pub seq: u64
+    pub items: Vec<Item>
+}
+
+priv fn item(id: str, name: Option<str>, value: core.Value, changed_ms: i64) -> Item {
+    let out = Item { id: id.clone(), name: name.clone(), on: .None, number: .None, text: .None, changed_ms }
+    match value {
+        .Unknown => {}
+        .Switch(on) => { out.on = .Some(on) }
+        .Number(n) => { out.number = .Some(n) }
+        .Text(s) => { out.text = .Some(s.clone()) }
+    }
+    out
+}
+
+priv fn change_items(list: Vec<core.Change>) -> Vec<Item> {
+    list.map { c => item(c.id, .None, c.value, c.at_ms) }
+}
+
+pub shareable service State {
+    fn apply(reports: Vec<core.Report>, now_ms: i64) -> Option<Snapshot>
+    fn snapshot() -> Snapshot
+    /// What changed after `seq`, or `None` if the reader must load a new snapshot.
+    fn since(seq: u64) -> Option<Snapshot>
+}
+
+/// Changes kept for browsers that reconnect.
+priv const KEEP: u64 = 512
+
+pub layer State.Memory: State {
+    let home: Shared<Mutex<core.Home>> = Shared.new_mutex(core.Home.new(KEEP))
+
+    fn apply(reports: Vec<core.Report>, now_ms: i64) -> Option<Snapshot> {
+        Shared.with_mutex(home, { mut h =>
+            let before = h.last_seq()
+            if h.apply(reports, now_ms) == 0 {
+                Option<Snapshot>.None
+            } else {
+                match h.since(before) {
+                    .Changes(list) => .Some(Snapshot { seq: h.last_seq(), items: change_items(list) })
+                    .Resync => .Some(Snapshot { seq: h.last_seq(), items: [] })
+                }
+            }
+        })
+    }
+
+    fn snapshot() -> Snapshot {
+        Shared.with_mutex(home, { h =>
+            let items = h.all().map { e => item(e.id, .Some(e.name.clone()), e.value, e.changed_ms) }
+            Snapshot { seq: h.last_seq(), items: move items }
+        })
+    }
+
+    fn since(seq: u64) -> Option<Snapshot> {
+        Shared.with_mutex(home, { h =>
+            match h.since(seq) {
+                .Changes(list) => .Some(Snapshot { seq: h.last_seq(), items: change_items(list) })
+                .Resync => Option<Snapshot>.None
+            }
+        })
+    }
+}

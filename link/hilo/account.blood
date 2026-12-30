@@ -1,0 +1,167 @@
+/// A signed-in Hilo account: the home's devices, their readings, and changing a thermostat.
+namespace link.hilo
+
+priv const API: str = "api.hiloenergie.com"
+priv const TWIN: str = "platform.hiloenergie.com"
+/// Identifies the kind of app to Hilo's gateway. It is public and the same for everyone.
+priv const APP_KEY: str = "20eeaedcb86945afa3fe792cea89b8bf"
+/// Renew this long before the access token ends.
+priv const EARLY_S: u64 = 300
+/// How many answers to read while waiting for the device list. It normally comes in the first two.
+priv const LIST_TRIES: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No connection, or Hilo has trouble. Worth trying again.
+    Offline
+    /// The stored login no longer works. A person has to sign in again.
+    SignInAgain
+    Refused { status: u16 }
+    Garbled
+    /// The temperature is outside the range we allow.
+    OutOfRange
+    Stopped
+}
+
+pub struct Account {
+    priv tokens: Tokens
+    priv renew_at_ns: u64
+    priv location: u64
+    priv location_urn: str
+    pub devices: Vec<Device>
+}
+
+/// Starts from a stored login. It is renewed on first use, since we cannot know its age.
+pub fn Account.from_tokens(tokens: Tokens) -> Account {
+    Account { tokens: tokens.clone(), renew_at_ns: 0, location: 0, location_urn: "", devices: [] }
+}
+
+priv fn from_web(e: link.web.Error) -> Error {
+    match e {
+        .Stopped => .Stopped
+        .Garbled => .Garbled
+        _ => .Offline
+    }
+}
+
+/// Tokens go into a header line, so anything unusual in them is refused.
+priv fn bearer(token: str) -> str fails { Error } {
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b <= ' ' || b > '~' { fail .Garbled }
+    }
+    "Authorization: Bearer $token\r\n"
+}
+
+/// Renews the login when it is about to end. Returns the new tokens, which must be stored at
+/// once: Hilo's old refresh token may stop working.
+pub fn Account.renew_if_due(mut a: Account) -> Option<Tokens>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if std.sys.Clock.now() < a.renew_at_ns { return .None }
+    let fresh = renew(a.tokens.refresh_token) catch {
+        LoginError.Refused { .. } => fail .SignInAgain
+        LoginError.Offline => fail .Offline
+        _ => fail .Garbled
+    }
+    let lasts = if fresh.expires_in > EARLY_S { fresh.expires_in - EARLY_S } else { 60 }
+    a.renew_at_ns = std.sys.Clock.now() + lasts * 1_000_000_000
+    a.tokens = fresh.clone()
+    .Some(fresh)
+}
+
+priv fn ask(move q: link.web.Ask) -> Vec<u8>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let answer = link.web.fetch(q) catch { e => fail from_web(e) }
+    if answer.status == 401 { fail .SignInAgain }
+    if answer.status >= 500 || answer.status == 429 { fail .Offline }
+    if answer.status < 200 || answer.status > 299 { fail .Refused(answer.status) }
+    answer.body
+}
+
+priv fn Account.api(a: Account, method: str, path: str, body: str) -> Vec<u8>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let headers = "${bearer(a.tokens.access_token)?}Ocp-Apim-Subscription-Key: $APP_KEY\r\n"
+    let kind = if body.is_empty() { "" } else { "application/json" }
+    ask(link.web.Ask { method: method.clone(), host: API, path: path.clone(), headers, kind, body: body.clone() })?
+}
+
+@derive(std.Json)
+priv struct Location { id: u64, locationHiloId: str }
+
+@derive(std.Json)
+priv struct Hub { url: str, accessToken: str }
+
+@derive(std.Json)
+priv struct Joined { connectionId: str, connectionToken: Option<str> }
+
+/// Finds the home and lists its devices.
+pub fn Account.load(mut a: Account)
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let found_homes = a.api("GET", "/Automation/v1/api/Locations", "")?
+    let homes = std.json.decode_bytes<Vec<Location>>(found_homes) catch { _ => fail .Garbled }
+    if homes.is_empty() { fail .Garbled }
+    a.location = homes[0].id
+    a.location_urn = homes[0].locationHiloId.clone()
+
+    // Hilo lists devices only over its device connection: ask where it is, join it, listen, and
+    // subscribe once it is open.
+    let where_to = a.api("POST", "/DeviceHub/negotiate", "")?
+    let hub = std.json.decode_bytes<Hub>(where_to) catch { _ => fail .Garbled }
+    let url = std.url.parse(hub.url) catch { _ => fail .Garbled }
+    let host = url.host.clone()
+    // Our login only ever goes to Hilo itself.
+    if !host.ends_with(".hiloenergie.com") { fail .Garbled }
+    let base = url.path.clone()
+    let slash = if base.ends_with("/") { "" } else { "/" }
+    let query = url.query.clone() ?? ""
+    let headers = bearer(hub.accessToken)?
+    let reply = ask(link.web.Ask { method: "POST", host: host.clone(), path: "$base${slash}negotiate?$query", headers: headers.clone() })?
+    let joined = std.json.decode_bytes<Joined>(reply) catch { _ => fail .Garbled }
+    let id = ""
+    std.url.encode_component(mut id, joined.connectionToken ?? joined.connectionId)
+    let path = "$base?$query&id=$id"
+    let poll = link.web.Ask { host: host.clone(), path: path.clone(), headers: headers.clone() }
+
+    // Long polling: each request is answered as soon as Hilo has something to say. The first one
+    // only opens the connection. Hilo's event stream never opens for plain clients.
+    let _ = ask(poll.clone())?
+    let hello = "{\"protocol\":\"json\",\"version\":1}\u{1e}"
+    let subscribe = "{\"type\":1,\"target\":\"SubscribeToLocation\",\"arguments\":[${a.location}],\"invocationId\":\"1\"}\u{1e}"
+    for text in [hello, subscribe] {
+        let _ = ask(link.web.Ask { method: "POST", host: host.clone(), path: path.clone(), headers: headers.clone(), kind: "text/plain;charset=UTF-8", body: text.clone() })?
+    }
+    let found: Option<Vec<Device>> = .None
+    for _ in 0..LIST_TRIES {
+        let body = ask(poll.clone())?
+        let text = std.bytes.to_str(body) catch { _ => fail .Garbled }
+        found = read_list(text) catch { _ => fail .Garbled }
+        if found.is_some() { break }
+    }
+    // Closing is a courtesy, and Hilo drops the connection by itself if this fails.
+    if (try ask(link.web.Ask { method: "DELETE", ..poll.clone() })).is_err() {}
+    let .Some(list) = found else { fail .Offline }
+    a.devices = list
+}
+
+/// Whether the home itself was found, which is the first step of `load`.
+pub fn Account.has_home(a: Account) -> bool { a.location != 0 }
+
+/// Reads every thermostat and the meter.
+pub fn Account.read(a: Account) -> Vec<core.Report>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let q = std.json.encode(READING_QUERY.clone())
+    let id = std.json.encode(a.location_urn)
+    let body = ask(link.web.Ask {
+        method: "POST", host: TWIN, path: "/api/digital-twin/v3/graphql", headers: bearer(a.tokens.access_token)?,
+        kind: "application/json", body: "{\"query\":$q,\"variables\":{\"id\":$id}}",
+    })?
+    read_devices(body, a.devices) catch { _ => fail .Garbled }
+}
+
+/// Sets a thermostat. Only thermostats of this home, and only 5 to 30 degrees.
+pub fn Account.set_target(a: Account, device: u64, celsius: f64)
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let .Some(body) = target_body(celsius) else { fail .OutOfRange }
+    if !a.devices.any({ d => d.id == device && d.kind == "Thermostat" }) { fail .Refused(404) }
+    let _ = a.api("PUT", "/Automation/v1/api/Locations/${a.location}/Devices/$device/Attributes", body)?
+}

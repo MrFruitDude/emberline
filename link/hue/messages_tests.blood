@@ -1,0 +1,55 @@
+namespace link.hue
+
+const LISTING: str = r#"{"errors":[],"data":[
+  {"id":"l1","type":"light","metadata":{"name":"Desk"},"on":{"on":true},"dimming":{"brightness":42.5},"color_temperature":{"mirek":null}},
+  {"id":"t1","type":"temperature","temperature":{"temperature_report":{"changed":"x","temperature":20.25}}},
+  {"id":"m1","type":"motion","motion":{"motion_report":{"motion":false}}},
+  {"id":"x1","type":"something_new","surprise":[1,2,{"on":3}]}
+]}"#
+
+test "a listing and a pushed update end up in the home" {
+    let home = core.Home.new(16)
+    assert home.apply(read_all(std.bytes.of_str(LISTING))?, 10) == 4
+    let desk = home.get("hue.l1.on") ?? fail std.NotFound {}
+    assert desk.name == "Desk"
+    assert desk.value == .Switch(true)
+    assert home.get("hue.l1.mirek").is_none()
+
+    let pushed = r#"[{"type":"update","data":[{"id":"l1","type":"light","on":{"on":false}}]}]"#
+    assert home.apply(read_event(std.bytes.of_str(pushed))?, 20) == 1
+    let after = home.get("hue.l1.on") ?? fail std.NotFound {}
+    assert after.value == .Switch(false)
+    assert after.name == "Desk"
+    assert after.changed_ms == 20
+    let level = home.get("hue.l1.brightness") ?? fail std.NotFound {}
+    assert level.value == .Number(42.5)
+}
+
+test "deleted resources and broken messages do not change the home" {
+    let gone = r#"[{"type":"delete","data":[{"id":"l1","type":"light"}]}]"#
+    assert read_event(std.bytes.of_str(gone))?.is_empty()
+    let cut_off = try read_event(std.bytes.of_str(r#"[{"type":"update","data":[{"id":"#))
+    assert cut_off.is_err()
+}
+
+priv fn want() -> Want { Want { on: .None, percent: .None, mirek: .None, x: .None, y: .None } }
+
+test "commands say only what was asked" {
+    let (kind, rid, body) = Command.Light { rid: "l1", want: Want { on: .Some(true), mirek: .Some(300), ..want() } }.message()?
+    assert kind == "light" && rid == "l1"
+    assert body == r#"{"on":{"on":true},"color_temperature":{"mirek":300}}"#
+    let (_, _, off) = Command.Automation { rid: "a1", enabled: false }.message()?
+    assert off == r#"{"enabled":false}"#
+}
+
+test "impossible commands are refused" {
+    assert (try Command.Light { rid: "l1", want: want() }.message()).is_err()
+    assert (try Command.Light { rid: "l1", want: Want { percent: .Some(0.0), ..want() } }.message()).is_err()
+    assert (try Command.Light { rid: "l1", want: Want { x: .Some(0.3), ..want() } }.message()).is_err()
+    assert (try Command.Scene("../other").message()).is_err()
+}
+
+test "a room's light takes the name of its room" {
+    let body = r#"{"data":[{"id":"g1","type":"grouped_light","owner":{"rid":"r1"},"on":{"on":true}},{"id":"r1","type":"room","metadata":{"name":"Kitchen"}}]}"#
+    assert read_all(std.bytes.of_str(body))?[0].name == .Some("Kitchen")
+}

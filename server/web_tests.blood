@@ -1,0 +1,79 @@
+namespace server
+
+priv fn lamp(on: bool) -> Vec<core.Report> {
+    [core.Report { id: "hue.l1.on", name: .Some("Desk"), value: .Switch(on) }]
+}
+
+test "a reader who is too far behind or ahead is given the server's position" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    let zeros: [u8; 16] = [0; 16]
+    provide { State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes(zeros), http.SseHubConfig {}), Web("secret-name", access, page_files) } {
+        publish(lamp(true), 1)
+        let page = http.TestServer.new()?
+        let _ = page.call(http.TestReq.get("/api/changes/999999").host("localhost"))
+        let sent = http.SseHub.drain_pending()
+        assert sent.len() == 1
+        assert sent[0].frame.event == "reload"
+        assert sent[0].frame.id == "1"
+    }
+}
+
+test "the snapshot shows names and values, and repeats are not sent" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    provide { State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, Web("secret-name", access, page_files) } {
+        publish(lamp(true), 5)
+        publish(lamp(true), 9)
+        let home = std.json.decode<Snapshot>(http.TestServer.new()?.call(http.TestReq.get("/api/home").host("localhost")).body_text()?)?
+        assert home.seq == 1
+        assert home.items.len() == 1
+        assert home.items[0].name == .Some("Desk")
+        assert home.items[0].on == .Some(true)
+        assert home.items[0].changed_ms == 5
+        assert State.apply(lamp(true), 12).is_none()
+    }
+}
+
+test "commands need our header and a sensible value, then wait for the worker" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    provide { State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, Web("secret-name", access, page_files) } {
+        let page = http.TestServer.new()?
+        let on = r#"{"on":true}"#
+        assert page.call(http.TestReq.post("/api/hue/light/l1").host("localhost").body_text(on)).status == 403
+        let post = http.TestReq.post("/api/hue/light/l1").host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json")
+        assert page.call(post.clone().body_text(r#"{"percent":500}"#)).status == 400
+        assert page.call(post.body_text(on)).status == 202
+        let .Some(.Light { rid, want }) = Commands.take() else { assert false; return }
+        assert rid == "l1" && want.on == .Some(true)
+    }
+}
+
+test "a thermostat only takes a safe temperature" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    provide { State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, Web("secret-name", access, page_files) } {
+        let page = http.TestServer.new()?
+        let post = http.TestReq.post("/api/hilo/target/7").host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json")
+        assert page.call(post.clone().body_text(r#"{"celsius":45}"#)).status == 400
+        assert page.call(post.body_text(r#"{"celsius":19.5}"#)).status == 202
+        assert HeatOrders.take() == .Some(HeatOrder { device: 7, celsius: 19.5 })
+    }
+}
+
+test "only the launcher's own address is heard, and strangers cannot tell" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    provide { State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, Web("secret-name", access, page_files) } {
+        let page = http.TestServer.new()?
+        let start = r#"{"event":"start"}"#
+        let wrong = page.call(http.TestReq.post("/api/webhook/guess").host("localhost").header("Content-Type", "application/json").body_text(start))
+        assert wrong.status == 200
+        assert TvInbox.take().is_none()
+        let right = page.call(http.TestReq.post("/api/webhook/secret-name").host("localhost").header("Content-Type", "application/json").body_text(start))
+        assert right.status == 200
+        let .Some(m) = TvInbox.take() else { assert false; return }
+        assert m.event == .Some("start")
+    }
+}

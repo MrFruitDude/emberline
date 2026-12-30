@@ -1,0 +1,55 @@
+/// Who may use Emberline. It listens on this machine only. Phones reach it through Tailscale
+/// Serve, which encrypts the connection and names the signed-in account.
+namespace server
+
+/// `owner` is the only Tailscale account let in. Without one, nobody gets in from outside.
+@derive(std.Json)
+pub struct Access { pub owner: Option<str> }
+
+pub fn load_access() -> Access needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let .Some(text) = load_private("access.json")? else { return Access { owner: .None } }
+    std.json.decode<Access>(text) catch { _ => fail BadConfig { why: "access.json is damaged" } }
+}
+
+/// The host name without its port.
+priv fn bare_host(host: str) -> str {
+    let end = host.find(":") catch { _ => host.len() }
+    let name = ""
+    for i in 0..end {
+        let b = host.byte(i)
+        // Host names are plain ASCII. Anything else can never match.
+        if b <= ' ' || b > '~' { return "" }
+        name.push(host[i..i + 1])
+    }
+    std.text.ascii_lower_str(name)
+}
+
+/// Checking the host name stops a hostile website from pointing its own name at this machine and
+/// using the visitor's browser to reach us.
+pub fn is_allowed(host: Option<str>, login: Option<str>, owner: Option<str>) -> bool {
+    let .Some(h) = host else { return false }
+    let name = bare_host(h)
+    if name == "localhost" || name == "127.0.0.1" {
+        // Tailscale names an account only for requests from outside.
+        return login.is_none()
+    }
+    if !name.ends_with(".ts.net") { return false }
+    match (login, owner) {
+        (.Some(l), .Some(o)) => !o.is_empty() && std.text.ascii_lower_str(l) == std.text.ascii_lower_str(o)
+        _ => false
+    }
+}
+
+/// The files of the web page, read once at startup.
+pub struct Page { pub html: Vec<u8>, pub css: Vec<u8>, pub js: Vec<u8>, pub font: Vec<u8> }
+
+pub fn load_page(dir: str) -> Page needs { std.sys.Fs } fails { std.sys.IoError } {
+    Page {
+        html: std.sys.Fs.read(std.path.join(dir, "index.html"))?,
+        css: std.sys.Fs.read(std.path.join(dir, "page.css"))?,
+        js: std.sys.Fs.read(std.path.join(dir, "page.js"))?,
+        font: std.sys.Fs.read(std.path.join(dir, "familjen.woff2"))?,
+    }
+}
+
+pub fn Page.empty() -> Page { Page { html: [], css: [], js: [], font: [] } }

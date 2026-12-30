@@ -1,0 +1,5 @@
+/// `tvhome`: what the displays do while the TV launcher runs. Pure decisions, no I/O.
+Package {
+    name: "tvhome"
+    caps: []
+}

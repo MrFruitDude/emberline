@@ -1,0 +1,127 @@
+/// The HTTP interface: a snapshot of the home, and a live stream of what changes after it.
+namespace server
+
+priv const TOPIC: str = "home"
+
+priv fn frame(s: Snapshot) -> http.SseFrame {
+    // An empty list means more changed at once than we keep, so the browser loads a new snapshot.
+    let event = if s.items.is_empty() { "reload" } else { "change" }
+    http.SseFrame { event, id: "${s.seq}", data: std.json.encode(s) }
+}
+
+/// The time to stamp on reports. The server's tick counts from boot, so it is not usable here.
+pub fn unix_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Stores what a device reported and tells every open browser about real changes.
+pub fn publish(reports: Vec<core.Report>, now_ms: i64) needs { State, http.SseHub } {
+    if State.apply(reports, now_ms) is .Some(changed) {
+        let _ = http.SseHub.publish(TOPIC, frame(changed))
+    }
+}
+
+@derive(std.Json, Copy)
+priv struct Enabled { enabled: bool }
+
+/// Reads a command from its address and body. `None` means there is no such command.
+priv fn command(route: u32, mut req: http.Request) -> Option<link.hue.Command> fails { http.Answered } {
+    let rid = req.param(0) ?? ""
+    match route {
+        3 => .Some(.Light { rid, want: req.json<link.hue.Want>()? })
+        4 => .Some(.Group { rid, want: req.json<link.hue.Want>()? })
+        5 => .Some(.Scene(rid))
+        6 => .Some(.Automation { rid, enabled: req.json<Enabled>()?.enabled })
+        _ => .None
+    }
+}
+
+@derive(std.Json, Copy)
+priv struct Target { celsius: f64 }
+
+/// Everything comes from this server, and no other site may frame the page.
+priv const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+priv fn page_file(route: u32, page: Page) -> http.Response {
+    let (kind, body) = match route {
+        10 => ("text/html; charset=utf-8", page.html.clone())
+        11 => ("text/css; charset=utf-8", page.css.clone())
+        12 => ("text/javascript; charset=utf-8", page.js.clone())
+        _ => ("font/woff2", page.font.clone())
+    }
+    http.Response.bytes(200, move body)
+        .with_content_type(kind)
+        .with_header("Content-Security-Policy", POLICY)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", if route == 13 { "max-age=31536000" } else { "no-cache" })
+}
+
+/// `hook` is the secret name the TV launcher posts to. It is empty when there is no launcher.
+/// `access` says who may use everything else.
+pub layer Web(hook: str, access: view Access, page: view Page): http.Exchange needs { State, Forecast, Commands, HeatOrders, TvInbox, http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/home", 1)?
+        b.add(.Get, "/api/changes/{since}", 2)?
+        b.add(.Post, "/api/hue/light/{id}", 3)?
+        b.add(.Post, "/api/hue/group/{id}", 4)?
+        b.add(.Post, "/api/hue/scene/{id}", 5)?
+        b.add(.Post, "/api/hue/automation/{id}", 6)?
+        b.add(.Post, "/api/hilo/target/{id}", 7)?
+        // The address the launcher already uses, so it needs no change.
+        b.add(.Post, "/api/webhook/{id}", 8)?
+        b.add(.Get, "/api/forecast", 9)?
+        b.add(.Get, "/", 10)?
+        b.add(.Get, "/page.css", 11)?
+        b.add(.Get, "/page.js", 12)?
+        b.add(.Get, "/familjen.woff2", 13)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(answer) }
+        // The launcher proves itself with its secret address, checked below.
+        if meta.route_id != 8 && !is_allowed(req.header("host"), req.header("tailscale-user-login"), access.owner) {
+            return .Reply(http.Response.text(403, "this account may not use this home\n"))
+        }
+        if meta.route_id >= 10 { return .Reply(page_file(meta.route_id, page)) }
+        if meta.route_id == 1 { return .Reply(http.Response.json(200, State.snapshot())) }
+        if meta.route_id == 9 { return .Reply(http.Response.json(200, Forecast.get())) }
+        if meta.route_id == 8 {
+            // The name is the launcher's key. Anyone else learns nothing from the answer.
+            let given = std.bytes.of_str(req.param(0) ?? "")
+            if hook.is_empty() || !std.crypto.ct_eq(given, std.bytes.of_str(hook)) { return .Reply(http.Response.empty(200)) }
+            if (try req.json<tvhome.Message>()) is .Ok(m) { let _ = TvInbox.give(m) }
+            return .Reply(http.Response.empty(200))
+        }
+        if meta.route_id >= 3 {
+            // Other websites cannot add this header, so they cannot make a visitor's browser
+            // switch the lights.
+            if req.header("x-emberline").is_none() { return .Reply(http.Response.text(403, "missing X-Emberline header\n")) }
+            if meta.route_id == 7 {
+                let device = std.num.parse_u64(req.param(0) ?? "") catch { _ => return .Reply(http.Response.text(404, "no such thermostat\n")) }
+                let t = req.json<Target>() catch { http.Answered { answer } => return .Reply(answer) }
+                if link.hilo.target_body(t.celsius).is_none() { return .Reply(http.Response.text(400, "the temperature must be from 5 to 30\n")) }
+                if !HeatOrders.give(HeatOrder { device, celsius: t.celsius }) { return .Reply(http.Response.text(503, "too many commands are waiting\n")) }
+                return .Reply(http.Response.empty(202))
+            }
+            let c = command(meta.route_id, mut req) catch { http.Answered { answer } => return .Reply(answer) }
+            let .Some(cmd) = c else { return .Reply(http.Response.text(404, "no such command\n")) }
+            cmd.message() catch { link.hue.BadCommand { why } => return .Reply(http.Response.text(400, "$why\n")) }
+            if !Commands.give(cmd) { return .Reply(http.Response.text(503, "too many commands are waiting\n")) }
+            return .Reply(http.Response.empty(202))
+        }
+        // A browser that reconnects by itself sends the last id it saw.
+        let from = req.header("last-event-id") ?? req.param(0) ?? ""
+        let seq = std.num.parse_u64(from) ?? return .Reply(http.Response.text(400, "since must be a number\n"))
+        // Subscribe before reading what was missed. A change in between may arrive twice, which is
+        // harmless, but can never be lost.
+        if !http.SseHub.subscribe(meta.conn_id, TOPIC) {
+            return .Reply(http.Response.text(503, "too many live connections\n"))
+        }
+        match State.since(seq) {
+            .Some(missed) => {
+                if !missed.items.is_empty() { let _ = http.SseHub.push_to(meta.conn_id, frame(missed)) }
+            }
+            // Send our own position. Echoing theirs would make every reconnect ask for a reload.
+            .None => { let _ = http.SseHub.push_to(meta.conn_id, frame(Snapshot { seq: State.snapshot().seq, items: [] })) }
+        }
+        .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 30_000 } }
+    }
+}

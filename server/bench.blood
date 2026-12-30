@@ -1,0 +1,32 @@
+/// The same server with made-up devices, for measuring memory and CPU. It has as many entities as
+/// this home and changes one every second, about 20 times as often as the home does.
+namespace server.bench
+
+const ENTITIES: u64 = 131
+
+priv fn reading(i: u64, now_ms: u64) -> core.Report {
+    core.Report { id: "sample.$i", name: .Some("Sample $i"), value: .Number((now_ms % 100_000).to_f64()) }
+}
+
+layer Ticks: http.Ticker needs { server.State, http.SseHub, std.sys.Clock } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let one: Vec<core.Report> = [reading(now_ms / 1000 % ENTITIES, now_ms)]
+        server.publish(one, server.unix_ms())
+        .Continue
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    let access = server.Access { owner: .None }
+    let page = server.Page.empty()
+    provide { std.sys.Host, server.State.Memory, server.Forecast.Memory, server.Commands.Queue, server.HeatOrders.Queue, server.TvInbox.Queue, http.SseHub.Memory(http.SseHubConfig {}), server.Web("", access, page), Ticks, http.WorkerLane.None, http.PipeLane.None } {
+        let all: Vec<core.Report> = []
+        for i in 0..ENTITIES { all.push(reading(i, i + 1)) }
+        server.publish(all, server.unix_ms())
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: 8141, max_conns: 64, tick_ms: .Some(1000) })?
+        defer http.ServerHandle.release(move handle)
+        bound.run_on_signals(signals)?
+    }
+}

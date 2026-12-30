@@ -1,0 +1,39 @@
+namespace sky
+
+priv fn near(got: Option<i64>, want: i64) -> bool {
+    match got { .Some(g) => { let d = g - want; d > -120_000 && d < 120_000 }, .None => false }
+}
+
+// Published times for Greenwich on 20 March 2026: sunrise 06:03, sunset 18:13 UTC.
+test "sunrise and sunset match published times" {
+    let greenwich = Place { latitude: 51.48, longitude: 0.0 }
+    let midnight: i64 = 1_773_964_800_000
+    assert near(next_crossing(greenwich, midnight, RISE_SET, true), midnight + 363 * 60_000)
+    assert near(next_crossing(greenwich, midnight, RISE_SET, false), midnight + 1093 * 60_000)
+    assert !is_day(greenwich, midnight)
+    assert is_day(greenwich, midnight + 43_200_000)
+}
+
+test "polar night has no sunrise until it ends" {
+    let far_north = Place { latitude: 78.2, longitude: 15.6 }
+    let december: i64 = 1_766_275_200_000
+    let rise = next_crossing(far_north, december, RISE_SET, true) ?? 0
+    assert rise > december + 40 * 86_400_000
+}
+
+test "the next sunrise is always ahead and within a day and a half" (seed: u64, mut random: std.Tape) {
+    let p = Place { latitude: random.pick(100).to_f64() - 50.0, longitude: random.pick(360).to_f64() - 180.0 }
+    let now = 1_767_225_600_000 + random.pick(31_536_000).to_i64() * 1000
+    let rise = next_crossing(p, now, RISE_SET, true) ?? 0
+    assert rise > now && rise - now < 129_600_000
+}
+
+test "a forecast is read, with later days in larger steps" {
+    let body = r#"{"properties":{"timeseries":[
+      {"time":"2026-12-30T22:00:00Z","data":{"instant":{"details":{"air_temperature":-3.7,"relative_humidity":68.0,"wind_speed":5.0}},"next_12_hours":{"summary":{"symbol_code":"cloudy"}},"next_1_hours":{"summary":{"symbol_code":"snow"},"details":{"precipitation_amount":0.4}}}},
+      {"time":"2027-01-05T00:00:00Z","data":{"instant":{"details":{"air_temperature":1}},"next_6_hours":{"summary":{"symbol_code":"rain"}}}}]}}"#
+    let f = read_forecast(std.bytes.of_str(body))?
+    assert f.len() == 2
+    assert f[0].symbol == "snow" && f[0].rain == .Some(0.4) && f[0].wind == .Some(18.0)
+    assert f[1].symbol == "rain" && f[1].rain.is_none() && f[1].humidity.is_none()
+}

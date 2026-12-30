@@ -1,0 +1,72 @@
+/// Sun times from the usual low-precision solar equations, good to about a minute at this latitude.
+namespace sky
+
+@derive(Copy, Eq, Show)
+pub struct Place { pub latitude: f64, pub longitude: f64 }
+
+/// The sun's height at the edge of the disc on the horizon, with normal refraction.
+pub const RISE_SET: f64 = -0.833
+/// Civil dawn and dusk: light enough to see without lamps.
+pub const DAWN_DUSK: f64 = -6.0
+
+priv const DAY_MS: i64 = 86_400_000
+priv const RAD: f64 = 0.017453292519943295
+
+priv fn sind(d: f64) -> f64 { std.f64.sin(d * RAD) }
+priv fn cosd(d: f64) -> f64 { std.f64.cos(d * RAD) }
+priv fn wrap(d: f64) -> f64 { d - std.f64.floor(d / 360.0) * 360.0 }
+
+/// The sun's declination in degrees, and how far a sundial runs ahead of a clock, in minutes.
+priv fn sun_at(ms: i64) -> (f64, f64) {
+    // Days since noon on 1 January 2000, UTC.
+    let n = (ms - 946_728_000_000).to_f64() / 86_400_000.0
+    let mean_long = wrap(280.460 + 0.9856474 * n)
+    let anomaly = wrap(357.528 + 0.9856003 * n)
+    let long = mean_long + 1.915 * sind(anomaly) + 0.020 * sind(2.0 * anomaly)
+    let tilt = 23.439 - 0.0000004 * n
+    let declination = std.f64.asin(sind(tilt) * sind(long)) / RAD
+    let ascension = std.f64.atan2(cosd(tilt) * sind(long), cosd(long)) / RAD
+    let ahead = wrap(mean_long - ascension + 180.0) - 180.0
+    (declination, ahead * 4.0)
+}
+
+/// When the sun is highest on the day whose UTC noon is `noon_utc_ms`.
+priv fn transit(p: Place, noon_utc_ms: i64) -> i64 {
+    let guess = noon_utc_ms - (p.longitude * 240_000.0).to_i64()
+    let (_, ahead) = sun_at(guess)
+    guess - (ahead * 60_000.0).to_i64()
+}
+
+/// When the sun passes `height` degrees on that day, or `None` if it never does.
+priv fn crossing(p: Place, noon_utc_ms: i64, height: f64, rising: bool) -> Option<i64> {
+    let at = transit(p, noon_utc_ms)
+    // The sun moves a little during the day, so refine the time twice.
+    for _ in 0..3u64 {
+        let (declination, ahead) = sun_at(at)
+        let c = (sind(height) - sind(p.latitude) * sind(declination)) / (cosd(p.latitude) * cosd(declination))
+        if !(c >= -1.0 && c <= 1.0) { return .None }
+        let half = (std.f64.acos(c) / RAD * 240_000.0).to_i64()
+        let top = noon_utc_ms - (p.longitude * 240_000.0).to_i64() - (ahead * 60_000.0).to_i64()
+        at = if rising { top - half } else { top + half }
+    }
+    .Some(at)
+}
+
+/// The next time after `now_ms` that the sun passes `height`, looking up to a year ahead.
+pub fn next_crossing(p: Place, now_ms: i64, height: f64, rising: bool) -> Option<i64> {
+    let noon = now_ms - now_ms % DAY_MS - DAY_MS / 2
+    for d in 0..368i64 {
+        if crossing(p, noon + d * DAY_MS, height, rising) is .Some(t) {
+            if t > now_ms { return .Some(t) }
+        }
+    }
+    .None
+}
+
+/// Whether the sun is up.
+pub fn is_day(p: Place, now_ms: i64) -> bool {
+    match (next_crossing(p, now_ms, RISE_SET, true), next_crossing(p, now_ms, RISE_SET, false)) {
+        (.Some(rise), .Some(set)) => set < rise
+        _ => false
+    }
+}

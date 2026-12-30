@@ -1,0 +1,11 @@
+/// `link.hue`: reads and controls a Hue bridge through its local API.
+Package {
+    name: "link.hue"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "core", caps: [] }
+        Dep { name: "link.tls", allow_ffi: true, caps: [.Net] }
+        Dep { name: "link.web", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

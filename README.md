@@ -1,5 +1,71 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# home-server
+# Emberline
 
-Created in [T3 Code](https://t3.codes).
+A small home server written in [Blood](https://github.com/anomalyco/blood). It runs lights, heating
+and weather from one process and serves a web page made for phones.
+
+> [!WARNING]
+> This is early work built around one home. Blood itself is pre-alpha, and its cryptography is
+> unaudited. Do not expose Emberline to the internet.
+
+## What works
+
+- **Philips Hue:** pairing, live changes, and switching, dimming and colouring lights. Lamps the
+  bridge has lost show as out of reach, even though the bridge still calls them on.
+- **Hilo** (Hydro-Québec's home service): thermostats and the power meter, and setting temperatures
+  between 5 and 30 °C.
+- **Sun and weather:** sun times are calculated locally. Forecasts come from MET Norway.
+- **The page:** the front of a house, where each lamp is a window glowing in its real colour.
+- **Music building blocks:** finding beats, matching loudness and blending songs. There is no music
+  player yet.
+
+Room and scene buttons are in the page but have not been tried on real lights yet.
+
+## How it is built
+
+| Folder | What it does |
+|---|---|
+| `core` | The state of the home and a feed of changes. No I/O |
+| `link/tls` | TLS 1.2 and 1.3 through the system's OpenSSL. Blood's own TLS is 1.3 only, and some devices need 1.2 |
+| `link/web` | One HTTPS request at a time, including replies that stream for hours |
+| `link/hue`, `link/hilo` | One package per device family |
+| `sky` | Sun times and forecasts |
+| `tvhome` | Shows a clock on displays while a TV launcher runs |
+| `music` | Audio analysis and mixing |
+| `server`, `page` | The program, its HTTP API and the web page |
+
+## Build
+
+You need Linux, Blood 0.0.28, OpenSSL 4 and Clang 16 or newer. Avoid Clang 23 before 23.1.8, which
+Blood warns can miscompile optimised loops.
+
+```sh
+blood test
+blood build server.pair.main -o pair
+blood build server.main -o emberline
+```
+
+Pair a Hue bridge with `./pair ADDRESS:443`, then press its button. Start `./emberline` from this
+folder and open <http://localhost:8140>.
+
+Settings and keys are kept in `~/.config/emberline`, readable only by you. Set `EMBERLINE_CONFIG` to
+use another folder.
+
+## Access
+
+Emberline listens on the local machine only. To reach it from a phone, put
+[Tailscale Serve](https://tailscale.com/kb/1312/serve) in front of it and write the one account that
+may use it to `access.json`:
+
+```json
+{"owner": "you@example.com"}
+```
+
+## Credits
+
+- The typeface is Familjen Grotesk, under the [SIL Open Font License](page/familjen-LICENSE.txt).
+- Weather data is from [MET Norway](https://api.met.no), under CC BY 4.0.
+
+Emberline is an independent project. It is not affiliated with or endorsed by Philips Hue, Signify,
+Hilo, Hydro-Québec or Tailscale.

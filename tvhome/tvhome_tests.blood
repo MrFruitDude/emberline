@@ -1,0 +1,34 @@
+namespace tvhome
+
+priv fn say(event: str) -> Message { Message { event: .Some(event.clone()), url: .None, volume: .None } }
+
+test "the clock follows start and stop, and ignores repeats" {
+    let s = Displays.new()
+    assert s.hear(say("stop"), 0).is_none()
+    assert s.hear(say("start"), 1) == .Some(.Clock(true))
+    assert s.hear(say("start"), 2).is_none()
+    assert s.hear(say("stop"), 3) == .Some(.Clock(false))
+    assert s.hear(say("start"), 4) == .Some(.Clock(true))
+    assert s.hear(say("something else"), 5).is_none()
+}
+
+test "a forgotten clock goes off after four hours" {
+    let s = Displays.new()
+    let _ = s.hear(say("start"), 1000)
+    assert s.tick(1000 + LONGEST_MS - 1).is_none()
+    assert s.tick(1000 + LONGEST_MS) == .Some(.Clock(false))
+    assert s.tick(1000 + LONGEST_MS * 2).is_none()
+}
+
+test "sound only comes from this home" {
+    assert is_home_stream("http://10.0.0.12:8080/live")
+    for bad in ["https://10.0.0.12:8080/x", "http://10.0.0.12/x", "http://10.0.0.12:8080", "http://10.0.0.1234:80/x", "http://evil.example/10.0.0.1:80/", "http://10.0.0.:80/x", "http://10.0.0.5:80/a\"b"] {
+        assert !is_home_stream(bad)
+    }
+    let s = Displays.new()
+    let m = Message { event: .Some("audio_start"), url: .Some("http://10.0.0.12:8080/live"), volume: .Some(0.5) }
+    let a = s.hear(m, 0) ?? .AudioOff
+    assert a.body() == r#"{"action":"tvaudio","on":true,"url":"http://10.0.0.12:8080/live","volume":0.5}"#
+    // Sound does not count as the clock being on.
+    assert !s.is_on()
+}

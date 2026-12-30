@@ -1,0 +1,36 @@
+/// Reads the real Hilo home once: `hilo_check`. With `keep`, it also sets each thermostat to the
+/// target it already has, which proves that commands work without changing the heating.
+namespace server.hilo_check
+
+pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig, std.json.Bad, link.hilo.Error } {
+    provide { std.sys.Host, link.tls.Native } {
+        let .Some(text) = server.load_private("hilo.json")? else {
+            std.sys.Stdio.eprintln("Not signed in to Hilo.")
+            return 1
+        }
+        let a = link.hilo.Account.from_tokens(std.json.decode<link.hilo.Tokens>(text)?)
+        if a.renew_if_due()? is .Some(fresh) {
+            server.save_private("hilo.json", std.json.encode(fresh))?
+            std.sys.Stdio.eprintln("login renewed and saved")
+        }
+        if (try a.load()) is .Err(e) {
+            std.sys.Stdio.eprintln("could not list the devices: $e, home found: ${a.has_home()}")
+            return 1
+        }
+        std.sys.Stdio.eprintln("devices: ${a.devices.len()}")
+        let reports = a.read()?
+        for r in reports { std.sys.Stdio.eprintln("${r.name ?? "?"} ${r.id} ${r.value}") }
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "keep" {
+            for d in a.devices {
+                for r in reports {
+                    if r.id != "hilo.${d.id}.target" { continue }
+                    let .Number(now) = r.value else { continue }
+                    a.set_target(d.id, now)?
+                    std.sys.Stdio.eprintln("${d.name}: Hilo accepted $now again")
+                }
+            }
+        }
+        0
+    }
+}

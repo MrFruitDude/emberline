@@ -1,0 +1,15 @@
+/// `server`: the Emberline program. It joins the device links, the home state and the web interface.
+Package {
+    name: "server"
+    entry: "server.main"
+    deps: [
+        Dep { name: "core", caps: [] }
+        Dep { name: "tvhome", caps: [] }
+        Dep { name: "sky", caps: [] }
+        Dep { name: "link.web", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "link.tls", allow_ffi: true, caps: [.Net] }
+        Dep { name: "link.hue", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "link.hilo", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

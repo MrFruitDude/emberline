@@ -1,0 +1,16 @@
+namespace link.hilo
+
+test "only the address of this attempt is accepted" {
+    let a = Attempt.from_random(Vec.filled(64, 7))
+    assert a.url.starts_with("https://connexion.hiloenergie.com/")
+    assert !a.url.contains(a.verifier)
+    assert a.code("https://my.home-assistant.io/redirect/oauth?code=ab%2Bc&state=${a.state}")? == "ab+c"
+    assert a.code("https://my.home-assistant.io/redirect/_change/?redirect=oauth%2F%3Fcode%3Dabc%26state%3D${a.state}")? == "abc"
+    assert (try a.code("https://my.home-assistant.io/redirect/oauth?code=abc&state=other")) is .Err(.WrongAddress)
+    assert (try a.code("hello")) is .Err(.WrongAddress)
+}
+
+test "the challenge matches the published PKCE example" {
+    let digest = std.crypto.sha256(std.bytes.of_str("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"))
+    assert std.enc.base64_str(digest, .UrlNoPad) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}

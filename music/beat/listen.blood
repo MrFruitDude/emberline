@@ -1,0 +1,191 @@
+/// Listens to a whole song while it streams past, and remembers what is needed to find the beat
+/// at both ends: the first and the last 45 seconds, in steps of 10 ms. Memory does not grow.
+namespace music.beat
+
+pub const SAMPLE_RATE: u64 = 44_100
+/// Every third sample is enough to hear beats, and makes one step a whole number of samples.
+const THIN: u64 = 3
+const STEP: u64 = 147
+const STEPS_PER_SECOND: f64 = 100.0
+/// Samples per spectrum: 35 ms.
+const SIZE: u64 = 512
+const KEEP: u64 = 4_500
+/// An attack is noticed in the step it falls in, so on average it is half a step after its start.
+const HALF_STEP: f64 = 0.005
+/// Per step: 12 notes of the scale and 6 bands of bass, to hear chords and basslines change.
+const TONES: u64 = 18
+
+@derive(Copy)
+struct Step {
+    /// How much louder the spectrum became.
+    attack: f32
+    /// Bass energy that was added, mostly by the kick drum. Not on the scale of the ear, because
+    /// the weight of a kick is what sets it apart from a bass note.
+    bass: f32
+    power: f32
+}
+
+/// Steps with their tones, either the first ones or, as a ring, the last ones.
+struct Memory { steps: Vec<Step>, tones: Vec<f32> }
+
+pub struct Listener {
+    priv sum: f32
+    priv summed: u64
+    /// The newest `SIZE` thinned samples, as a ring.
+    priv recent: Vec<f32>
+    priv at: u64
+    priv fresh: u64
+    priv window: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv before: Vec<f32>
+    priv low: f32
+    priv note: Vec<u64>
+    priv first: Memory
+    priv last: Memory
+    priv count: u64
+}
+
+pub fn Listener.new() -> Listener {
+    Listener {
+        sum: 0.0, summed: 0, recent: Vec.filled(SIZE, 0.0), at: 0, fresh: 0,
+        window: audio.hann_window(SIZE), re: Vec.filled(SIZE, 0.0), im: Vec.filled(SIZE, 0.0),
+        before: Vec.filled(SIZE / 2, 0.0), low: 0.0, note: [note_of(bin) for bin in 0..SIZE / 2],
+        first: Memory { steps: [], tones: [] }, last: Memory { steps: [], tones: [] }, count: 0,
+    }
+}
+
+priv fn hertz(bin: u64) -> f64 { bin.to_f64() * SAMPLE_RATE.to_f64() / (THIN * SIZE).to_f64() }
+
+/// The tone slot of a spectrum bin, or `TONES` for none.
+priv fn note_of(bin: u64) -> u64 {
+    if bin >= 1 && bin <= 6 { return 11 + bin }
+    let f = hertz(bin)
+    if f < 400.0 || f > 2_500.0 { return TONES }
+    (std.f64.round(std.f64.log2(f / 440.0) * 12.0) + 120.0).to_u64() % 12
+}
+
+pub fn Listener.push(mut l: Listener, stereo: [f32]) requires stereo.len() % 2 == 0 {
+    for i in 0..stereo.len() / 2 {
+        l.sum += stereo[i * 2] + stereo[i * 2 + 1]
+        l.summed += 1
+        if l.summed == THIN {
+            l.recent[l.at] = l.sum / (THIN * 2).to_f32()
+            l.at = (l.at + 1) % SIZE
+            l.sum = 0.0
+            l.summed = 0
+            l.fresh += 1
+            if l.fresh == STEP {
+                l.fresh = 0
+                l.step()
+            }
+        }
+    }
+}
+
+priv fn Listener.step(mut l: Listener) {
+    let power = 0.0f32
+    for i in 0..SIZE {
+        let s = l.recent[(l.at + i) % SIZE]
+        power += s * s
+        l.re[i] = s * l.window[i]
+        l.im[i] = 0.0
+    }
+    audio.fft_radix2_inplace(mut l.re, mut l.im, SIZE)
+
+    let slot = l.count % KEEP
+    let early = l.count < KEEP
+    if early {
+        for _ in 0..TONES {
+            l.first.tones.push(0.0)
+            l.last.tones.push(0.0)
+        }
+    } else {
+        for k in 0..TONES { l.last.tones[slot * TONES + k] = 0.0 }
+    }
+    let attack = 0.0f32
+    let low = 0.0f32
+    for bin in 1..SIZE / 2 {
+        let size = std.f32.sqrt(l.re[bin] * l.re[bin] + l.im[bin] * l.im[bin])
+        // The logarithm lets a quiet hi-hat count next to a loud bass, like it does for the ear.
+        let heard = std.f32.log1p(size * 20.0)
+        let rise = std.f32.max(heard - l.before[bin], 0.0)
+        l.before[bin] = heard
+        attack += rise
+        if bin <= 4 { low += size * size }
+        let tone = l.note[bin]
+        if tone < TONES {
+            l.last.tones[slot * TONES + tone] += heard
+            if early { l.first.tones[slot * TONES + tone] += heard }
+        }
+    }
+    let bass = std.f32.max(low - l.low, 0.0)
+    l.low = low
+    let now = Step { attack, bass, power: power / SIZE.to_f32() }
+    if early {
+        l.first.steps.push(now)
+        l.last.steps.push(now)
+    } else {
+        l.last.steps[slot] = now
+    }
+    l.count += 1
+}
+
+/// What a blend needs to know about a song. Small enough to store, so a song is analysed once.
+/// All times are in seconds from the first sample.
+@derive(Eq, Show)
+pub struct Ends {
+    /// Where the first sound is.
+    pub start: f64
+    /// Where the song stops being at its normal level: its last note, or the start of a fade-out.
+    pub end: f64
+    /// The beat near the start and near the end. `None` when there is no steady one.
+    pub intro: Option<Grid>
+    pub outro: Option<Grid>
+}
+
+pub fn Listener.ends(l: Listener) -> Ends {
+    let n = l.first.steps.len()
+    // The ring starts at its oldest step.
+    let turn = if l.count > KEEP { l.count % KEEP } else { 0 }
+    let steps = [l.last.steps[(turn + i) % n] for i in 0..n]
+    let tones = [l.last.tones[(turn * TONES + i) % (n * TONES)] for i in 0..n * TONES]
+    let offset = (l.count - n).to_f64() / STEPS_PER_SECOND
+    Ends {
+        start: first_sound(l.first.steps),
+        end: offset + last_sound(steps),
+        intro: find_grid(l.first.steps, l.first.tones, .Start, 0.0),
+        outro: find_grid(steps, tones, .End, offset),
+    }
+}
+
+priv fn first_sound(steps: [Step]) -> f64 {
+    for i in 0..steps.len() {
+        // -60 dB
+        if steps[i].power > 0.000001 { return i.to_f64() / STEPS_PER_SECOND }
+    }
+    steps.len().to_f64() / STEPS_PER_SECOND
+}
+
+/// The end of the last second that is at most 9 dB below the average of this stretch.
+priv fn last_sound(steps: [Step]) -> f64 {
+    let total = 0.0f64
+    for s in steps { total += s.power.to_f64() }
+    let enough = total / std.num.max(steps.len(), 1).to_f64() * 0.125
+    let around = 0.0f64
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        around += steps[i].power.to_f64()
+        if i + 100 < steps.len() { around -= steps[i + 100].power.to_f64() }
+        // Half a second of sound out of a full second is enough, so a last hard hit is kept.
+        if around / 100.0 > enough {
+            let last = i
+            for k in i..std.num.min(i + 100, steps.len()) {
+                if steps[k].power.to_f64() > enough { last = k }
+            }
+            return (last + 1).to_f64() / STEPS_PER_SECOND
+        }
+    }
+    0.0
+}

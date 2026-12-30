@@ -1,0 +1,79 @@
+/// Cuts long station recordings into excerpts that start and end at quiet moments.
+namespace music.breaks
+
+/// Loudness steps per second used to look for a pause.
+pub const STEPS_PER_SECOND: u64 = 10
+/// Half a second of smoothing prefers a real pause over the gap inside a word.
+const SMOOTH: u64 = 5
+
+@derive(Copy, Eq, Show)
+pub struct Excerpt {
+    pub start_ms: u64
+    pub end_ms: u64
+}
+
+/// The loudness of a recording over time, built while it is being decoded.
+pub struct Levels {
+    priv step: u64
+    priv sum: f64
+    priv filled: u64
+    priv total: u64
+    priv steps: Vec<f64>
+}
+
+/// `rate` counts samples of all channels together.
+pub fn Levels.new(rate: u64) -> Levels requires rate >= STEPS_PER_SECOND {
+    Levels { step: rate / STEPS_PER_SECOND, sum: 0.0, filled: 0, total: 0, steps: [] }
+}
+
+pub fn Levels.push(mut l: Levels, samples: [f32]) {
+    for s in samples {
+        let x = s.to_f64()
+        l.sum += x * x
+        l.filled += 1
+        if l.filled == l.step {
+            l.steps.push(l.sum)
+            l.sum = 0.0
+            l.filled = 0
+        }
+    }
+    l.total += samples.len()
+}
+
+pub fn Levels.duration_ms(l: Levels) -> u64 { l.total * 1000 / (l.step * STEPS_PER_SECOND) }
+
+/// The excerpts of the recording, in order and without gaps. One no longer than `max_ms` stays whole.
+pub fn Levels.excerpts(l: Levels, min_ms: u64, max_ms: u64) -> Vec<Excerpt>
+    requires min_ms > 0 && max_ms >= min_ms * 2 {
+    let step_ms = 1000 / STEPS_PER_SECOND
+    let end_ms = l.duration_ms()
+    let list: Vec<Excerpt> = []
+    let start: u64 = 0
+    while end_ms - start > max_ms {
+        // Never leave a rest that is too short to be an excerpt of its own.
+        let latest = std.num.min(start + max_ms, end_ms - min_ms)
+        let cut = l.quietest((start + min_ms) / step_ms, latest / step_ms) * step_ms
+        list.push(Excerpt { start_ms: start, end_ms: cut })
+        start = cut
+    }
+    list.push(Excerpt { start_ms: start, end_ms })
+    list
+}
+
+/// The quietest step in `from..=to`, the earliest one on a tie.
+priv fn Levels.quietest(l: Levels, from: u64, to: u64) -> u64 {
+    let best = from
+    let best_level = std.f64.INFINITY
+    for at in from..=to {
+        let sum = 0.0f64
+        for k in 0..SMOOTH {
+            let i = at + k
+            if i >= SMOOTH / 2 && i - SMOOTH / 2 < l.steps.len() { sum += l.steps[i - SMOOTH / 2] }
+        }
+        if sum < best_level {
+            best = at
+            best_level = sum
+        }
+    }
+    best
+}

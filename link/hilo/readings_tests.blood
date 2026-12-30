@@ -1,0 +1,42 @@
+namespace link.hilo
+
+priv fn known() -> Vec<Device> {
+    [Device { id: 7, hiloId: "urn:a", name: "Kitchen", kind: "Thermostat" }, Device { id: 1, hiloId: "urn:m", name: "Meter", kind: "Meter" }]
+}
+
+const READING: str = r#"{"data":{"getLocation":{"devices":[
+  {"__typename":"BasicSmartMeter","hiloId":"urn:m","connectionStatus":"CONNECTED","power":{"value":3.5,"kind":"KILOWATT"}},
+  {"__typename":"BasicThermostat","hiloId":"urn:a","connectionStatus":"STATUS","power":{"value":173,"kind":"WATT"},"ambientTemperature":{"value":20.5,"kind":"DEGREE_CELSIUS"},"ambientTempSetpoint":null},
+  {"__typename":"BasicThermostat","hiloId":"urn:new","connectionStatus":"CONNECTED"}]}}}"#
+
+priv fn value_of(reports: Vec<core.Report>, id: str) -> Option<core.Value> {
+    for r in reports { if r.id == id { return .Some(r.value.clone()) } }
+    .None
+}
+
+test "readings come out in watts and degrees Celsius" {
+    let r = read_devices(std.bytes.of_str(READING.replace("STATUS", "CONNECTED")), known())?
+    assert value_of(r, "hilo.1.power") == .Some(.Number(3500.0))
+    assert value_of(r, "hilo.7.temperature") == .Some(.Number(20.5))
+    assert value_of(r, "hilo.7.target") == .Some(.Unknown)
+    assert r.len() == 4
+}
+
+test "a thermostat that lost contact shows no old temperature" {
+    let r = read_devices(std.bytes.of_str(READING.replace("STATUS", "DISCONNECTED")), known())?
+    assert value_of(r, "hilo.7.temperature") == .Some(.Unknown)
+}
+
+test "a dangerous temperature is never sent" {
+    assert target_body(20.5) == .Some(r#"{"TargetTemperature":20.5}"#)
+    assert target_body(4.9).is_none()
+    assert target_body(31.0).is_none()
+    assert target_body(0.0 / 0.0).is_none()
+}
+
+test "the device list is found among other messages" {
+    let list = r#"{"type":1,"target":"DeviceListInitialValuesReceived","arguments":[[{"id":7,"hiloId":"urn:a","name":"Kitchen","type":"Thermostat","extra":1}]]}"#
+    let found = read_list("{}\u{1e}{\"type\":6}\u{1e}$list\u{1e}")? ?? []
+    assert found.len() == 1 && found[0].name == "Kitchen"
+    assert read_list("{}\u{1e}")?.is_none()
+}

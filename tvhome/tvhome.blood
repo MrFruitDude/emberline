@@ -1,0 +1,87 @@
+/// The TV launcher reports what it is doing. The displays show a clock while it runs, and can
+/// play the TV's sound.
+namespace tvhome
+
+/// What the launcher sends. Only `event` is always there.
+@derive(std.Json, Eq, Show)
+pub struct Message {
+    pub event: Option<str>
+    pub url: Option<str>
+    pub volume: Option<f64>
+}
+
+/// What every display should do now.
+@derive(Eq, Show)
+pub enum Action {
+    Clock { on: bool }
+    AudioOn { url: str, volume: f64 }
+    AudioOff
+}
+
+/// The clock goes off by itself after this long, in case "stop" never arrives.
+pub const LONGEST_MS: i64 = 14_400_000
+
+pub struct Displays { priv since_ms: Option<i64> }
+
+pub fn Displays.new() -> Displays { Displays { since_ms: .None } }
+pub fn Displays.is_on(s: Displays) -> bool { s.since_ms.is_some() }
+
+/// Sound may only come from a plain address inside this home, `http://10.0.0.N:PORT/...`.
+pub fn is_home_stream(url: str) -> bool {
+    let start = "http://10.0.0."
+    if !url.starts_with(start) || url.len() > 2048 { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= ' ' || b > '~' || b == '"' || b == '\\' { return false }
+    }
+    let i = start.len()
+    let from = i
+    while i < url.len() && url.byte(i) >= '0' && url.byte(i) <= '9' { i += 1 }
+    if i == from || i - from > 3 || i >= url.len() || url.byte(i) != ':' { return false }
+    i += 1
+    let port = i
+    while i < url.len() && url.byte(i) >= '0' && url.byte(i) <= '9' { i += 1 }
+    i > port && i - port <= 5 && i < url.len() && url.byte(i) == '/'
+}
+
+/// Decides what a message means. A second "start" while the clock is on changes nothing.
+pub fn Displays.hear(mut s: Displays, m: Message, now_ms: i64) -> Option<Action> {
+    match m.event.clone() ?? "" {
+        "start" => {
+            if s.is_on() { return .None }
+            s.since_ms = .Some(now_ms)
+            .Some(.Clock(true))
+        }
+        "stop" => {
+            if !s.is_on() { return .None }
+            s.since_ms = .None
+            .Some(.Clock(false))
+        }
+        "audio_start" => {
+            let url = m.url.clone() ?? ""
+            if !is_home_stream(url) { return .None }
+            let asked = m.volume ?? 1.0
+            let volume = if asked >= 0.0 && asked <= 4.0 { asked } else { 1.0 }
+            .Some(.AudioOn { url, volume })
+        }
+        "audio_stop" => .Some(.AudioOff)
+        _ => .None
+    }
+}
+
+/// Call now and then. Turns the clock off once it has been on for too long.
+pub fn Displays.tick(mut s: Displays, now_ms: i64) -> Option<Action> {
+    let .Some(since) = s.since_ms else { return .None }
+    if now_ms - since < LONGEST_MS { return .None }
+    s.since_ms = .None
+    .Some(.Clock(false))
+}
+
+/// The message for one display.
+pub fn Action.body(a: Action) -> str {
+    match a {
+        .Clock(on) => "{\"action\":\"tvclock\",\"on\":$on}"
+        .AudioOn { url, volume } => "{\"action\":\"tvaudio\",\"on\":true,\"url\":${std.json.encode(url)},\"volume\":$volume}"
+        .AudioOff => "{\"action\":\"tvaudio\",\"on\":false,\"url\":\"\",\"volume\":1.0}"
+    }
+}

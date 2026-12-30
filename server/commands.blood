@@ -1,0 +1,35 @@
+/// Commands wait here for the worker that talks to the bridge, so a slow device never holds up
+/// the web interface.
+namespace server
+
+pub shareable service Commands {
+    /// Returns false when too many commands are already waiting.
+    fn give(move c: link.hue.Command) -> bool
+    /// Waits for the next command, or returns `None` after a second so the caller can check
+    /// whether the program is stopping.
+    fn take() -> Option<link.hue.Command>
+}
+
+priv fn new_queue() -> std.sync.Channel<link.hue.Command> { std.sync.Channel.new(32) }
+priv fn drop_queue(move q: std.sync.Channel<link.hue.Command>) { std.sync.Channel.release(move q) }
+
+pub layer Commands.Queue: Commands {
+    let waiting: std.sync.Channel<link.hue.Command> = new_queue()
+    defer drop_queue(move waiting)
+
+    fn give(move c: link.hue.Command) -> bool { waiting.try_send(move c).is_ok() }
+    fn take() -> Option<link.hue.Command> { waiting.recv_timeout(1_000_000_000).ok() }
+}
+
+/// Sends waiting commands to the bridge, in order, until the program stops.
+pub fn run_commands(bridge: Option<link.hue.Bridge>)
+    needs { Commands, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    while !std.tasks.scope_cancelled() {
+        let .Some(c) = Commands.take() else { continue }
+        let .Some(b) = bridge else { continue }
+        b.run(c) catch {
+            link.hue.BadCommand { why } => std.sys.Stdio.eprintln("Hue command refused: $why")
+            e => std.sys.Stdio.eprintln("Hue command failed: $e")
+        }
+    }
+}

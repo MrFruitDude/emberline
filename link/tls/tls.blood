@@ -1,0 +1,121 @@
+/// Client connections that never block. Each step says what the socket must be ready for next, so
+/// one event loop can drive every device. No data moves until the peer has passed its trust check.
+namespace link.tls
+
+@derive(Copy)
+@repr(transparent)
+pub struct Handle { priv raw: u64 }
+
+pub shareable extern service Native {
+    priv fn open(fd: i32, trust: i32, host: [u8], pin: [u8]) -> Option<Handle> = "ember_tls_new"
+    priv fn handshake(t: Handle) -> i32 = "ember_tls_handshake"
+    priv fn read(t: Handle, mut buf: [u8]) -> i64 = "ember_tls_read"
+    priv fn write(t: Handle, buf: [u8]) -> i64 = "ember_tls_write"
+    priv fn pending(t: Handle) -> u64 = "ember_tls_pending"
+    priv fn peer_key(t: Handle, mut out: [u8]) -> i32 = "ember_tls_peer_key"
+    priv fn free(t: Handle) = "ember_tls_free"
+}
+
+/// How to decide that the peer is who we meant to reach.
+pub enum Trust {
+    /// A public service: system certificate authorities and this DNS name.
+    Cloud { host: str }
+    /// First contact with a device. Store `Conn.peer_key` and use `Pinned` from then on.
+    Pair
+    /// A device whose public key we stored when pairing.
+    Pinned { key: Vec<u8> }
+    /// A LAN device whose certificate proves nothing. Never send it account credentials.
+    Lan
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// This many bytes moved. A finished handshake reports 0.
+    Done { bytes: u64 }
+    WantRead
+    WantWrite
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// OpenSSL could not start, or the host name or stored key is malformed.
+    Setup
+    /// The peer failed its trust check. Do not retry with weaker trust.
+    Untrusted
+    /// Data was sent or requested before the handshake finished.
+    NotReady
+    /// The connection failed and must be closed.
+    Broken
+}
+
+pub linear struct Conn {
+    priv fd: std.os.Fd
+    priv native: Handle
+}
+
+/// Takes over a connected socket, which should be non-blocking. On failure the socket is closed.
+pub fn Conn.start(move fd: std.os.Fd, trust: Trust) -> Conn needs { Native, std.sys.Net } fails { Error } {
+    let raw = fd.borrow().raw_fd()
+    let none: Vec<u8> = []
+    let made = match trust {
+        .Cloud(host) => Native.open(raw, 0, std.bytes.of_str(host), none)
+        .Pair => Native.open(raw, 1, none, none)
+        .Pinned(key) => if key.len() == 32 { Native.open(raw, 1, none, key) } else { Option<Handle>.None }
+        .Lan => Native.open(raw, 2, none, none)
+    }
+    match made {
+        .Some(native) => Conn { fd: move fd, native }
+        .None => {
+            std.sys.Net.close(move fd) ?? ()
+            fail .Setup
+        }
+    }
+}
+
+priv fn step_of(code: i64) -> Step fails { Error } {
+    match code {
+        -1 => .WantRead
+        -2 => .WantWrite
+        -4 => fail .Untrusted
+        -5 => fail .NotReady
+        n if n >= 0 => .Done(n.to_u64())
+        _ => fail .Broken
+    }
+}
+
+/// Call again once the socket is ready, until it returns `Done`.
+pub fn Conn.handshake(c: Conn) -> Step needs { Native } fails { Error } {
+    step_of(Native.handshake(c.native).to_i64())?
+}
+
+/// Reads at most `into.len()` bytes. `Closed` means the peer ended the connection properly.
+pub fn Conn.read(c: Conn, mut into: [u8]) -> Step needs { Native } fails { Error } {
+    let step = step_of(Native.read(c.native, mut into))?
+    if step == .Done(0) { .Closed } else { step }
+}
+
+/// May send only part of `bytes`. Send the rest in another call.
+pub fn Conn.write(c: Conn, bytes: [u8]) -> Step needs { Native } fails { Error } {
+    if bytes.len() == 0 { return .Done(0) }
+    let step = step_of(Native.write(c.native, bytes))?
+    if step == .Done(0) { .Closed } else { step }
+}
+
+/// Bytes that are already decrypted. The socket will not signal for these, so read them first.
+pub fn Conn.pending(c: Conn) -> u64 needs { Native } { Native.pending(c.native) }
+
+/// The SHA-256 of the peer's public key, once the handshake has finished.
+pub fn Conn.peer_key(c: Conn) -> Option<Vec<u8>> needs { Native } {
+    let key: Vec<u8> = Vec.filled(32, 0)
+    if Native.peer_key(c.native, mut key.slice_mut(0, 32)) == 1 { .Some(key) } else { .None }
+}
+
+/// The socket number, for registering with a poller.
+pub fn Conn.raw_fd(c: Conn) -> i32 { c.fd.borrow().raw_fd() }
+
+pub fn Conn.close(move c: Conn) needs { Native, std.sys.Net } {
+    let Conn { fd, native } = move c
+    Native.free(native)
+    std.sys.Net.close(move fd) ?? ()
+}

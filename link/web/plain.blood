@@ -1,0 +1,41 @@
+/// Short unencrypted requests to devices inside the home. Never use this for the internet.
+namespace link.web
+
+/// Whether an address can only be inside the home or on this machine.
+pub fn is_home_addr(a: std.sys.SocketAddr) -> bool {
+    let t = a.text()
+    if t.starts_with("10.") || t.starts_with("127.") || t.starts_with("192.168.") { return true }
+    for n in 16..=31u64 { if t.starts_with("172.$n.") { return true } }
+    false
+}
+
+/// Posts JSON and returns the status. `headers` are complete lines, each ending in CR LF.
+pub fn post_home(addr: std.sys.SocketAddr, path: str, headers: str, body: str, limit_ms: u64) -> u16
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !is_home_addr(addr) { fail .Untrusted }
+    let deadline = std.sys.Clock.now() + limit_ms * 1_000_000
+    let limit = std.os.Timespec { sec: (limit_ms / 1000).to_i64(), nsec: ((limit_ms % 1000) * 1_000_000).to_i64() }
+    let fd = std.sys.Net.connect(addr, .Some(limit)) catch { _ => fail .Unreachable }
+    defer { std.sys.Net.close(move fd) ?? () }
+    let request = "POST $path HTTP/1.1\r\nHost: ${addr.text()}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n$headers\r\n$body"
+    // A request this small fits the socket's buffer, so it is sent whole before we stop blocking.
+    std.sys.Net.send(fd, std.bytes.of_str(request)) catch { _ => fail .Unreachable }
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => fail .Unreachable }
+    let raw = fd.borrow().raw_fd()
+    let poller = std.sys.Poll.open() catch { _ => fail .Unreachable }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, raw, TOKEN, std.sys.Interest.of(.Readable)) catch { _ => fail .Unreachable }
+    let rx = std.bytes.Bytes.new()
+    while true {
+        wait(mut poller, raw, .WantRead, deadline)?
+        let got = std.sys.Net.recv_upto(fd, mut rx, 8192) catch { _ => fail .Unreachable }
+        let seen: u64 = 0
+        if (try http.scan_head(rx.view_of(), mut seen)).is_ok() {
+            let head = http.parse_reply_head(rx.view_of(), true) catch { _ => fail .Garbled }
+            return head.status
+        }
+        if got == 0 { fail .Unreachable }
+        if rx.len() > MAX_HEAD { fail .Garbled }
+    }
+    fail .Unreachable
+}

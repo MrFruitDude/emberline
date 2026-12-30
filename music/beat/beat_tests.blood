@@ -1,0 +1,109 @@
+namespace music.beat
+
+/// Drums in 4/4: a low kick on every beat, the strongest on the first, and a chord per bar.
+/// The first beat of a bar is at `start` seconds. `loose` moves every beat by up to that many seconds.
+priv fn drums(bpm: f64, start: f64, seconds: f64, loose: f64) -> Vec<f32> {
+    let period = 60.0 / bpm
+    let out: Vec<f32> = []
+    for i in 0..(seconds * 44_100.0).to_u64() {
+        let t = i.to_f64() / 44_100.0 - start
+        let beat = std.f64.floor(t / period)
+        let n = if beat < 0.0 { 0 } else { beat.to_u64() }
+        let into = t - beat * period - loose * (n * 7919 % 17).to_f64() / 16.0
+        let x = 0.0f64
+        if beat >= 0.0 && into >= 0.0 {
+            let kick = if n % 4 == 0 { 0.6 } else { 0.4 }
+            x += wave(into * 55.0) * kick * std.f64.exp(-into * 18.0)
+            x += wave(into * 3_100.0) * 0.1 * std.f64.exp(-into * 60.0)
+            x += wave(t * (440.0 + (n / 4 % 3).to_f64() * 110.0)) * 0.05
+        }
+        out.push(x.to_f32())
+        out.push(x.to_f32())
+    }
+    out
+}
+
+/// Like a sine, from -1 to 1 once per turn.
+priv fn wave(turns: f64) -> f64 {
+    let p = std.f64.fract(turns)
+    if p < 0.5 { 16.0 * p * (0.5 - p) } else { -16.0 * (p - 0.5) * (1.0 - p) }
+}
+
+priv fn noise(seconds: u64, seed: u64) -> Vec<f32> {
+    let x = seed * 2 + 1
+    let out: Vec<f32> = []
+    for _ in 0..seconds * 88_200 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push((x >> 40).to_f32() / 33_554_432.0 - 0.25)
+    }
+    out
+}
+
+priv fn hear(stereo: Vec<f32>) -> Ends {
+    let l = Listener.new()
+    let at: u64 = 0
+    while at < stereo.len() {
+        let to = std.num.min(at + 9_998, stereo.len())
+        l.push(stereo.view_of()[at..to])
+        at = to
+    }
+    l.ends()
+}
+
+/// Distance from `at` to the nearest of the moments `start`, `start + every`, and so on.
+priv fn off(at: f64, start: f64, every: f64) -> f64 {
+    let turns = (at - start) / every
+    std.f64.abs(turns - std.f64.round(turns)) * every
+}
+
+test "tempo, beat and bar of drums are found at both ends" {
+    for bpm in [74.0f64, 92.5, 100.0, 118.3, 128.0, 140.0, 174.0] {
+        let ends = hear(drums(bpm, 0.73, 70.0, 0.0))
+        for grid in [ends.intro, ends.outro] {
+            let .Some(g) = grid else { fail std.NotFound {} }
+            // Half and double tempo describe the same beat.
+            let speed = g.bpm() / bpm
+            let times = if speed > 1.5 { 2.0 } else if speed < 0.7 { 0.5 } else { 1.0 }
+            assert std.f64.abs(speed / times - 1.0) < 0.001
+            assert off(g.bar, 0.73, 60.0 / bpm) < 0.010
+            if times == 1.0 { assert off(g.bar, 0.73, 240.0 / bpm) < 0.010 }
+        }
+    }
+}
+
+test "a drummer who is a little loose still has a beat" {
+    let .Some(g) = hear(drums(110.0, 0.2, 60.0, 0.020)).intro else { fail std.NotFound {} }
+    assert std.f64.abs(g.bpm() - 110.0) < 0.5
+}
+
+test "noise, silence and a single tone have no beat" {
+    for seed in 1..=6 {
+        let ends = hear(noise(50, seed))
+        assert ends.intro == .None && ends.outro == .None
+    }
+    let silent = hear(Vec.filled(88_200 * 50, 0.0))
+    assert silent.intro == .None && silent.outro == .None
+    let tone = hear([wave((i / 2).to_f64() * 0.01).to_f32() * 0.3 for i in 0..88_200 * 50])
+    assert tone.intro == .None && tone.outro == .None
+}
+
+test "very short songs are no problem" {
+    for ms in [0u64, 5, 11, 900, 5_000] {
+        let ends = hear(Vec.filled(ms * 441 / 10 * 2, 0.1))
+        assert ends.intro == .None
+    }
+}
+
+test "the end is the last note or the start of the fade-out" {
+    let song = drums(120.0, 0.0, 60.0, 0.0)
+    song.append_copy(Vec.filled(88_200 * 4, 0.0))
+    let plain = hear(song)
+    assert plain.end > 59.0 && plain.end < 60.3
+    let fading = drums(120.0, 0.0, 60.0, 0.0)
+    for i in 88_200 * 45..fading.len() {
+        let left = (fading.len() - i).to_f32() / (88_200.0 * 15.0)
+        fading[i] = fading[i] * left * left
+    }
+    let end = hear(fading).end
+    assert end > 47.0 && end < 56.0
+}

@@ -1,0 +1,10 @@
+/// `music.mix`: joins songs and clips into one stream: even loudness, plain blends, and blends
+/// that keep the beat going. No I/O.
+Package {
+    name: "music.mix"
+    caps: []
+    deps: [
+        Dep { name: "audio", source: .Blood }
+        Dep { name: "music.beat", caps: [] }
+    ]
+}

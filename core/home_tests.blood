@@ -1,0 +1,46 @@
+namespace core
+
+test "only real changes count" {
+    let h = Home.new(8)
+    h.declare("light.desk", "Desk")
+    assert h.report("light.desk", .Switch(true), 100)
+    assert !h.report("light.desk", .Switch(true), 200)
+    assert !h.report("light.unheard_of", .Switch(true), 200)
+    assert h.last_seq() == 1
+    let desk = h.get("light.desk") ?? fail std.NotFound {}
+    assert desk.value == .Switch(true)
+    assert desk.changed_ms == 100
+}
+
+test "renaming keeps the value" {
+    let h = Home.new(8)
+    h.declare("sensor.hall", "Hall")
+    let _ = h.report("sensor.hall", .Number(21.5), 5)
+    h.declare("sensor.hall", "Hallway")
+    let hall = h.get("sensor.hall") ?? fail std.NotFound {}
+    assert hall.name == "Hallway"
+    assert hall.value == .Number(21.5)
+    assert h.len() == 1
+}
+
+test "a reader from before a restart is told to start over" {
+    let h = Home.new(8)
+    assert h.since(5) == .Resync
+}
+
+/// Whatever the ring size and number of changes, a reader gets exactly what it missed or `Resync`.
+test "a reader never silently misses a change" (seed: u64, mut random: std.Tape) {
+    let keep = 1 + random.pick(6)
+    let total = random.pick(30)
+    let h = Home.new(keep)
+    h.declare("s", "S")
+    for i in 0..total { let _ = h.report("s", .Number((i + 1).to_f64()), i.to_i64()) }
+    let from = random.pick(total + 1)
+    match h.since(from) {
+        .Changes(list) => {
+            assert list.len() == total - from
+            for i in 0..list.len() { assert list[i].seq == from + i + 1 }
+        }
+        .Resync => assert total - from > keep
+    }
+}

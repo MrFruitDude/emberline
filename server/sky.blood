@@ -1,0 +1,96 @@
+/// Keeps the sun times and the weather forecast current.
+namespace server
+
+@derive(std.Json, Copy)
+pub struct HomePlace { pub latitude: f64, pub longitude: f64 }
+
+pub shareable service Forecast {
+    fn set(move hours: Vec<sky.Hour>)
+    fn get() -> Vec<sky.Hour>
+}
+
+pub layer Forecast.Memory: Forecast {
+    let kept: Shared<Mutex<Vec<sky.Hour>>> = Shared.new_mutex<Vec<sky.Hour>>([])
+
+    fn set(move hours: Vec<sky.Hour>) {
+        let fresh = move hours
+        Shared.with_mutex(kept, { mut k => std.mem.swap(mut k, mut fresh) })
+    }
+    fn get() -> Vec<sky.Hour> { Shared.with_mutex(kept, { k => k.clone() }) }
+}
+
+priv const FORECAST_EVERY_MS: i64 = 2_700_000
+priv const RETRY_MS: i64 = 300_000
+
+pub fn load_place() -> Option<HomePlace> needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let .Some(text) = load_private("place.json")? else { return .None }
+    .Some(std.json.decode<HomePlace>(text) catch { _ => fail BadConfig { why: "place.json is damaged" } })
+}
+
+priv fn moment(id: str, name: str, at: Option<i64>) -> core.Report {
+    let value: core.Value = match at {
+        .Some(ms) => .Text(std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1_000_000_000 }))
+        .None => .Unknown
+    }
+    core.Report { id: id.clone(), name: .Some(name.clone()), value: move value }
+}
+
+priv fn sun_reports(p: sky.Place, now: i64) -> Vec<core.Report> {
+    [
+        core.Report { id: "sun.up", name: .Some("Sun is up"), value: .Switch(sky.is_day(p, now)) },
+        moment("sun.dawn", "Next dawn", sky.next_crossing(p, now, sky.DAWN_DUSK, true)),
+        moment("sun.rise", "Next sunrise", sky.next_crossing(p, now, sky.RISE_SET, true)),
+        moment("sun.set", "Next sunset", sky.next_crossing(p, now, sky.RISE_SET, false)),
+        moment("sun.dusk", "Next dusk", sky.next_crossing(p, now, sky.DAWN_DUSK, false)),
+    ]
+}
+
+priv fn measured(id: str, name: str, n: Option<f64>) -> core.Report {
+    let value: core.Value = match n { .Some(v) => .Number(v), .None => .Unknown }
+    core.Report { id: id.clone(), name: .Some(name.clone()), value: move value }
+}
+
+/// Fetches a forecast. The location is rounded to about a kilometre, which is all the service needs.
+priv fn fetch_forecast(p: sky.Place) -> Vec<sky.Hour>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { link.web.Error } {
+    let lat = std.f64.floor(p.latitude * 100.0 + 0.5) / 100.0
+    let lon = std.f64.floor(p.longitude * 100.0 + 0.5) / 100.0
+    let answer = link.web.fetch(link.web.Ask { host: "api.met.no", path: "/weatherapi/locationforecast/2.0/compact?lat=$lat&lon=$lon" })?
+    if answer.status != 200 { fail .Unreachable }
+    sky.read_forecast(answer.body) catch { _ => fail .Garbled }
+}
+
+pub fn keep_sky(place: Option<HomePlace>)
+    needs { State, Forecast, http.SseHub, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(home) = place else { return }
+    let p = sky.Place { latitude: home.latitude, longitude: home.longitude }
+    let next_fetch: i64 = 0
+    while !std.tasks.scope_cancelled() {
+        let now = unix_ms()
+        publish(sun_reports(p, now), now)
+        if now >= next_fetch {
+            match (try fetch_forecast(p)) {
+                .Ok(hours) => {
+                    next_fetch = now + FORECAST_EVERY_MS
+                    if hours.len() > 0 {
+                        let h = hours[0].clone()
+                        publish([
+                            measured("weather.temperature", "Outside", .Some(h.temperature)),
+                            measured("weather.humidity", "Outside humidity", h.humidity),
+                            measured("weather.wind", "Wind", h.wind),
+                            measured("weather.cloud", "Cloud cover", h.cloud),
+                            core.Report { id: "weather.symbol", name: .Some("Weather"), value: .Text(h.symbol.clone()) },
+                        ], now)
+                    }
+                    Forecast.set(hours.clone())
+                }
+                .Err(.Stopped) => return
+                .Err(e) => {
+                    next_fetch = now + RETRY_MS
+                    std.sys.Stdio.eprintln("Weather: $e. Trying again in 5 minutes.")
+                }
+            }
+        }
+        std.tasks.sleep(std.time.seconds(60)) catch { std.tasks.Cancelled { .. } => return }
+    }
+}

@@ -1,0 +1,6 @@
+/// `music.beat`: finds the tempo, the beats and the bars at both ends of a song. No I/O.
+Package {
+    name: "music.beat"
+    caps: []
+    deps: [Dep { name: "audio", source: .Blood }]
+}

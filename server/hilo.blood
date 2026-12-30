@@ -1,0 +1,91 @@
+/// Keeps the Hilo account signed in, reads the home every half minute, and sets thermostats.
+/// Hilo offers to push changes but never did in testing, so this asks.
+namespace server
+
+priv const READ_EVERY_S: u64 = 30
+/// Failed readings in a row before the thermostats show as unreachable.
+priv const GIVE_UP_AFTER: u64 = 4
+/// Read the device list again this often, in case one was added or renamed.
+priv const RELIST_EVERY: u64 = 720
+
+@derive(Copy, Eq, Show)
+pub struct HeatOrder { pub device: u64, pub celsius: f64 }
+
+pub shareable service HeatOrders {
+    /// Returns false when too many are already waiting.
+    fn give(o: HeatOrder) -> bool
+    /// Waits up to a second for the next one.
+    fn take() -> Option<HeatOrder>
+}
+
+priv fn new_heat_queue() -> std.sync.Channel<HeatOrder> { std.sync.Channel.new(16) }
+priv fn drop_heat_queue(move q: std.sync.Channel<HeatOrder>) { std.sync.Channel.release(move q) }
+
+pub layer HeatOrders.Queue: HeatOrders {
+    let waiting: std.sync.Channel<HeatOrder> = new_heat_queue()
+    defer drop_heat_queue(move waiting)
+
+    fn give(o: HeatOrder) -> bool { waiting.try_send(o).is_ok() }
+    fn take() -> Option<HeatOrder> { waiting.recv_timeout(1_000_000_000).ok() }
+}
+
+/// One round: stay signed in, know the devices, read them.
+priv fn hilo_round(mut a: link.hilo.Account, relist: bool, dir: str)
+    needs { State, http.SseHub, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { link.hilo.Error } {
+    if a.renew_if_due()? is .Some(fresh) {
+        if (try save_private_in(dir, "hilo.json", std.json.encode(fresh))).is_err() {
+            std.sys.Stdio.eprintln("Hilo: the renewed login could not be saved. It works until Emberline restarts.")
+        }
+    }
+    if relist || a.devices.is_empty() { a.load()? }
+    publish(a.read()?, unix_ms())
+}
+
+/// `dir` is where a renewed login is stored.
+pub fn keep_hilo(saved: Option<link.hilo.Tokens>, dir: str)
+    needs { State, HeatOrders, http.SseHub, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(tokens) = saved else {
+        std.sys.Stdio.eprintln("Hilo is not signed in yet. Run hilo_login.")
+        return
+    }
+    let a = link.hilo.Account.from_tokens(tokens)
+    let failures: u64 = 0
+    let rounds: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let round = try hilo_round(mut a, rounds % RELIST_EVERY == 0, dir)
+        rounds += 1
+        match round {
+            .Ok(_) => { failures = 0 }
+            .Err(.Stopped) => return
+            .Err(e) => {
+                failures += 1
+                if failures == 1 { std.sys.Stdio.eprintln("Hilo: $e. Trying again.") }
+                if failures == GIVE_UP_AFTER {
+                    let lost: Vec<core.Report> = []
+                    for d in a.devices {
+                        for what in ["temperature", "target", "power"] {
+                            if d.kind != "Thermostat" && what != "power" { continue }
+                            lost.push(core.Report { id: "hilo.${d.id}.$what", name: .None, value: .Unknown })
+                        }
+                    }
+                    publish(lost, unix_ms())
+                }
+            }
+        }
+        // Wait for the next reading, but act on an order at once.
+        for _ in 0..READ_EVERY_S {
+            if std.tasks.scope_cancelled() { return }
+            let .Some(o) = HeatOrders.take() else { continue }
+            match (try a.set_target(o.device, o.celsius)) {
+                .Ok(_) => publish([core.Report { id: "hilo.${o.device}.target", name: .None, value: .Number(o.celsius) }], unix_ms())
+                .Err(e) => std.sys.Stdio.eprintln("Hilo refused a temperature: $e")
+            }
+        }
+    }
+}
+
+/// The stored Hilo login, or `None` before signing in.
+pub fn load_hilo() -> Option<link.hilo.Tokens> needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let .Some(text) = load_private("hilo.json")? else { return .None }
+    .Some(std.json.decode<link.hilo.Tokens>(text) catch { _ => fail BadConfig { why: "hilo.json is damaged. Sign in again" } })
+}

@@ -1,0 +1,12 @@
+# Notes about one particular home
+docs/design.md
+docs/parity.md
+
+# Settings and keys never belong here
+*.json
+!package.json
+
+.blood/
+__pycache__/
+/emberline
+/pair
