@@ -1,0 +1,137 @@
+namespace link.speaker
+
+/// A speaker, played by the test.
+struct Fake { me: link.noise.Identity, channel: Option<link.noise.Channel> }
+
+const FAMILIES: [link.noise.Family; 2] = [link.noise.Family.X25519Sha256, link.noise.Family.X448Sha512]
+
+priv fn keys(b: u8) -> link.noise.Identity needs { link.noise.Curve } fails { link.noise.Broken } {
+    link.noise.Identity.from_secret(Vec.filled(link.noise.IDENTITY_LEN, b))?
+}
+
+priv fn group_bytes() -> Vec<u8> { Vec.filled<u8>(32, 9) }
+
+priv fn Fake.say(mut f: Fake, json: str) -> Vec<u8> fails { link.noise.Broken } {
+    let .Some(c) = f.channel.clone() else { fail link.noise.Broken {} }
+    let plain: Vec<u8> = [0]
+    plain.append_move(std.bytes.of_str(json))
+    let sealed = c.seal(plain)?
+    f.channel = .Some(c)
+    sealed
+}
+
+priv fn Fake.hear(mut f: Fake, o: Out) -> Vec<u8> fails { link.noise.Broken } {
+    let .Some(c) = f.channel.clone() else { fail link.noise.Broken {} }
+    let .Binary(sealed) = o else { fail link.noise.Broken {} }
+    let plain = c.open(sealed)?
+    f.channel = .Some(c)
+    plain
+}
+
+priv fn text_of(plain: Vec<u8>) -> str { std.bytes.to_str(plain.view_of()[1..plain.len()]) ?? "" }
+
+const PCM: Format = Format { codec: .Pcm, rate: 48000, channels: 2, bits: 16 }
+const HELLO: str = r#"{"type":"client/hello","payload":{"name":"Shelf","supported_roles":["player@v1"],"player@v1_support":{"supported_formats":[{"codec":"new","channels":2,"sample_rate":1,"bit_depth":1},{"codec":"pcm","channels":2,"sample_rate":48000,"bit_depth":16}],"buffer_capacity":1000},"supported_pair_methods":{},"unpaired_access":{"enabled":true}}}"#
+const STATE: str = r#"{"type":"client/state","payload":{"available":true,"player":{"volume":40,"muted":false,"output_delay_ms":20,"required_lead_time_ms":300,"min_buffer_ms":500,"supported_commands":["volume"]}}}"#
+
+priv fn greeting(f: link.noise.Family, me: link.noise.Identity, version: u64) -> str {
+    let key = b64(me.keys(f).public)
+    let body = match f {
+        .X25519Sha256 => "\"client_id\":\"$key\",\"version\":$version,\"suite\":\"25519_ChaChaPoly_SHA256\""
+        .X448Sha512 => "\"keys\":{\"x448\":\"$key\"},\"versions\":[$version],\"cipher\":\"ChaChaPoly\""
+    }
+    "{\"type\":\"client/init\",\"payload\":{$body}}"
+}
+
+/// Takes a new session through the encrypted greeting.
+priv fn connect(by: link.noise.Family) -> (Session, Fake) needs { link.noise.Curve } fails { Ended, link.noise.Broken, std.json.Bad, std.Malformed } {
+    let server = keys(1)?
+    let f = Fake { me: keys(2)?, channel: .None }
+    let s = Session.new(server, "Home", group_bytes())
+    let hi = greeting(by, f.me, 1)
+    let out = s.on_text(hi, keys(3)?)?
+    let .Text(init) = out[0] else { fail Ended.Broken }
+    let .Text(first) = out[1] else { fail Ended.Broken }
+    let prologue = std.bytes.of_str(hi)
+    prologue.append_move(std.bytes.of_str(init))
+    let (reading, hint) = link.noise.ClientHandshake.read(.ChaChaPoly, prologue, f.me.keys(by), server.keys(by).public, read_handshake(first)?)?
+    // The published name of the open key, for each generation.
+    let name = match by { .X25519Sha256 => "GFsV9tLaSQm9HcFWpKsgYQOr7wFTvNUtkmFwuVz3zoo", .X448Sha512 => "-g99wSc8bSlEopzxEuZf1K10INOmWOn9Dh-znVRnyak" }
+    assert (std.bytes.to_str(hint) ?? "").contains(name)
+    let (channel, second) = reading.answer(keys(4)?.keys(by), open_key(by), b"{}")?
+    f.channel = .Some(channel)
+    let hello = s.on_text("{\"type\":\"noise/handshake\",\"payload\":{\"data\":\"${b64(second)}\"}}", keys(5)?)?
+    assert text_of(f.hear(hello[0])?).contains("server/hello")
+    (s, f)
+}
+
+// The specification's own example key.
+test "names and the open key match the specification" {
+    let public: Vec<u8> = []
+    for i in 0..56u8 { public.push(i) }
+    assert id_of(.X448Sha512, public) == "CLTM8BaDh2mi1zihL_3bjYFuyzluZ2FOclPwMpgxGoY"
+    assert std.enc.hex_32(open_key(.X25519Sha256)) == "1b5e24dbc1aed95fc2a5a338a90c05df44bd10f5ec1f4cd66cbf86272767b9d3"
+    assert std.enc.hex_32(open_key(.X448Sha512)) == "3b1b81aee69a2764a065136aa50042004f8a7b2a8f9ae95b9ada32ebbd285e61"
+}
+
+test "a speaker joins, keeps time, plays and stops" {
+    provide { link.noise.Curve } { for by in FAMILIES {
+        let (s, f) = connect(by)?
+        let (out, _) = s.on_binary(f.say(HELLO)?, 0, 0)?
+        let active = text_of(f.hear(out[0])?)
+        assert active.contains("server/activate") && active.contains("player@v1")
+        assert text_of(f.hear(out[1])?).contains("\"stopped\"")
+        assert s.speaker.name == "Shelf" && s.speaker.formats == [PCM]
+
+        let (time, _) = s.on_binary(f.say(r#"{"type":"client/time","payload":{"client_transmitted":5}}"#)?, 100, 130)?
+        assert text_of(f.hear(time[0])?).contains(r#""client_transmitted":5,"server_received":100,"server_transmitted":130"#)
+
+        assert !s.is_ready()
+        let (_, ready) = s.on_binary(f.say(STATE)?, 0, 0)?
+        assert ready == .Some(.Ready) && s.is_ready()
+        assert s.speaker.lead() == 520_000
+
+        let started = s.start(PCM, 1000)?
+        assert text_of(f.hear(started[0])?).contains("\"playing\"")
+        assert text_of(f.hear(started[1])?).contains("\"sample_rate\":48000")
+        let chunk = f.hear(s.audio(0x0102030405, 20_000, b"abcd", 0x0102030400)?)?
+        assert chunk == [4, 0, 0, 0, 1, 2, 3, 4, 5, 0, 0, 0, 5, 'a', 'b', 'c', 'd']
+
+        assert text_of(f.hear(s.set_volume(250)?[0])?).contains("\"volume\":100")
+        let ended = s.stop()?
+        assert text_of(f.hear(ended[0])?).contains("stream/end")
+        assert s.stop()?.is_empty()
+    } }
+}
+
+test "a speaker is never sent more than it can hold" {
+    provide { link.noise.Curve } {
+        let (s, f) = connect(.X25519Sha256)?
+        let _ = s.on_binary(f.say(HELLO)?, 0, 0)?
+        let _ = s.on_binary(f.say(STATE)?, 0, 0)?
+        let _ = s.start(PCM, 0)?
+        let sound: Vec<u8> = Vec.filled(480, 0)
+        assert s.has_room(480, 0)
+        let _ = s.audio(1_000_000, 100_000, sound, 0)?
+        let _ = s.audio(1_100_000, 100_000, sound, 0)?
+        assert !s.has_room(480, 0)
+        // The first chunk has played once its end, less the speaker's own delay, has passed.
+        assert !s.has_room(480, 1_079_999)
+        assert s.has_room(480, 1_080_000)
+        let _ = s.clear(0)?
+        assert s.has_room(480, 0)
+    }
+}
+
+test "strangers and rule breakers are turned away" {
+    provide { link.noise.Curve } {
+        let s = Session.new(keys(1)?, "Home", group_bytes())
+        assert (try s.on_text(greeting(.X448Sha512, keys(2)?, 2), keys(3)?)) is .Err(.Unsupported)
+        assert (try s.on_text("hello", keys(3)?)) is .Err(.Broken)
+        let (joined, f) = connect(.X25519Sha256)?
+        // State before the introduction, then nonsense where an encrypted message belongs.
+        assert (try joined.on_binary(f.say(STATE)?, 0, 0)) is .Err(.Broken)
+        let (other, _) = connect(.X25519Sha256)?
+        assert (try other.on_binary(b"not encrypted at all, sorry", 0, 0)) is .Err(.Broken)
+    }
+}

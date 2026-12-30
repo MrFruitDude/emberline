@@ -10,6 +10,8 @@ Package {
         Dep { name: "link.tls", allow_ffi: true, caps: [.Net] }
         Dep { name: "link.hue", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "link.hilo", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "link.noise", allow_ffi: true, caps: [] }
+        Dep { name: "link.speaker", allow_ffi: true, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

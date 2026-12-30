@@ -22,8 +22,8 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
   between 5 and 30 °C.
 - **Sun and weather:** sun times are calculated locally. Forecasts come from MET Norway.
 - **The page:** the front of a house, where each lamp is a window glowing in its real colour.
-- **Music building blocks:** finding beats, matching loudness and blending songs. There is no music
-  player yet.
+- **Music building blocks:** finding beats, matching loudness, blending songs, and sending sound to
+  synchronised speakers. There is no music player yet.
 
 Room and scene buttons are in the page but have not been tried on real lights yet.
 
@@ -35,6 +35,7 @@ Room and scene buttons are in the page but have not been tried on real lights ye
 | `link/tls` | TLS 1.2 and 1.3 through the system's OpenSSL. Blood's own TLS is 1.3 only, and some devices need 1.2 |
 | `link/web` | One HTTPS request at a time, including replies that stream for hours |
 | `link/hue`, `link/hilo` | One package per device family |
+| `link/noise`, `link/speaker` | The encrypted connection to synchronised speakers |
 | `sky` | Sun times and forecasts |
 | `tvhome` | Shows a clock on displays while a TV launcher runs |
 | `music` | Audio analysis and mixing |
@@ -69,6 +70,9 @@ may use it to `access.json`:
 
 ## Credits
 
+- Synchronised playback is compatible with the Sendspin protocol. It is written from the
+  [Sendspin specification](https://github.com/Sendspin/spec), 1.0.0-rc2 and 1.0.0-rc3, by the Sendspin
+  Working Group, under the Community Specification License 1.0. It is not certified or endorsed by them.
 - The typeface is Familjen Grotesk, under the [SIL Open Font License](page/familjen-LICENSE.txt).
 - Weather data is from [MET Norway](https://api.met.no), under CC BY 4.0.
 

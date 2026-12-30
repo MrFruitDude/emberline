@@ -1,0 +1,10 @@
+/// `link.speaker`: the conversation with one synchronised speaker. No sockets and no clock.
+///
+/// Compatible with the Sendspin protocol, core version 1. Written from the Sendspin specification,
+/// https://github.com/Sendspin/spec, by the Sendspin Working Group (Community Specification
+/// License 1.0). Emberline is not certified or endorsed by its authors.
+Package {
+    name: "link.speaker"
+    caps: []
+    deps: [Dep { name: "link.noise", allow_ffi: true, caps: [] }]
+}

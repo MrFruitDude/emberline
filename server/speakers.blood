@@ -1,0 +1,218 @@
+/// Plays one programme on every connected speaker at the same moment.
+///
+/// The producer stamps each chunk of sound with the time it must be heard. Every speaker has its
+/// own task, which sends the same chunks as fast as that speaker can store them. Speakers hold
+/// their clocks to ours, so they stay together however fast or slow their connections are.
+namespace server
+
+/// 20 ms of 48 kHz, 16-bit stereo.
+pub const CHUNK_US: i64 = 20_000
+pub const CHUNK_BYTES: u64 = 3_840
+priv const PLAY: link.speaker.Format = link.speaker.Format { codec: .Pcm, rate: 48000, channels: 2, bits: 16 }
+
+@derive(Eq, Show)
+pub struct Chunk { pub number: u64, pub at: i64, pub sound: Vec<u8> }
+
+pub shareable service Programme {
+    fn add(move sound: Vec<u8>)
+    /// Chunk `number`, or the oldest one still useful if that is gone.
+    fn chunk(number: u64) -> Option<Chunk>
+    /// Starts a new programme whose first chunk is heard at `at`. Returns its number.
+    fn begin(at: i64) -> u64
+    fn end()
+    /// The current programme's number, or 0 when nothing plays.
+    fn current() -> u64
+}
+
+/// Ten seconds, which is more than speakers usually hold.
+priv const KEPT: u64 = 500
+
+struct Reel { run: u64, on: bool, start: i64, chunks: Vec<Vec<u8>>, made: u64 }
+
+pub layer Programme.Memory: Programme {
+    let reel: Shared<Mutex<Reel>> = Shared.new_mutex(Reel { run: 0, on: false, start: 0, chunks: [], made: 0 })
+
+    fn begin(at: i64) -> u64 {
+        Shared.with_mutex(reel, { mut r =>
+            r.run += 1
+            r.on = true
+            r.start = at
+            r.chunks = []
+            r.made = 0
+            r.run
+        })
+    }
+    fn end() { Shared.with_mutex(reel, { mut r => r.on = false }) }
+    fn current() -> u64 { Shared.with_mutex(reel, { r => if r.on { r.run } else { 0 } }) }
+    fn add(move sound: Vec<u8>) {
+        let fresh = move sound
+        Shared.with_mutex(reel, { mut r =>
+            let slot = r.made % KEPT
+            let mine: Vec<u8> = []
+            std.mem.swap(mut mine, mut fresh)
+            if slot < r.chunks.len() { r.chunks[slot] = move mine } else { r.chunks.push(move mine) }
+            r.made += 1
+        })
+    }
+    fn chunk(number: u64) -> Option<Chunk> {
+        Shared.with_mutex(reel, { r =>
+            let oldest = if r.made > KEPT { r.made - KEPT } else { 0 }
+            let n = std.num.max(number, oldest)
+            if n >= r.made {
+                Option<Chunk>.None
+            } else {
+                .Some(Chunk { number: n, at: r.start + n.to_i64() * CHUNK_US, sound: r.chunks[n % KEPT].clone() })
+            }
+        })
+    }
+}
+
+/// Microseconds on the steady clock that all speakers follow.
+pub fn steady_us() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1000).to_i64() }
+
+priv fn fresh_keys() -> link.noise.Identity needs { link.noise.Curve, std.sys.Random } fails { link.speaker.Ended } {
+    let secret = std.sys.Random.bytes(link.noise.IDENTITY_LEN) catch { _ => fail .Broken }
+    link.noise.Identity.from_secret(secret) catch { _ => fail .Broken }
+}
+
+priv fn queue(mut tx: std.bytes.Bytes, out: Vec<link.speaker.Out>) {
+    for o in out {
+        match o {
+            .Text(t) => http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(t), .None)
+            .Binary(b) => http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_BINARY, b, .None)
+        }
+    }
+}
+
+/// Answers the request that opens a WebSocket, or `None` if it is something else.
+priv fn upgrade(head: str) -> Option<str> {
+    let lines = head.split("\r\n")
+    if !lines[0].starts_with("GET /sendspin ") { return .None }
+    let key = ""
+    for l in lines {
+        let colon = l.find(":") catch { _ => continue }
+        let name: str = "${l[0..colon]}"
+        // A browser page sends its origin. Speakers do not, and no website may join.
+        if std.text.eq_ignore_ascii_case(name, "origin") { return .None }
+        if std.text.eq_ignore_ascii_case(name, "sec-websocket-key") { key = "${l[colon + 1..l.len()].trim()}" }
+    }
+    let accept = http.websocket_accept_key(key)
+    if accept.is_empty() { return .None }
+    .Some("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+}
+
+priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+priv const MAX_FRAME: u64 = 131_072
+/// A speaker that has not introduced itself by then is dropped.
+priv const JOIN_US: i64 = 30_000_000
+/// Speakers check their clocks at least every ten seconds, so silence means the speaker is gone.
+priv const SILENT_US: i64 = 40_000_000
+
+/// Runs one speaker's connection until it ends. The caller closes the socket.
+pub fn run_speaker(fd: std.os.Fd, me: link.noise.Identity, name: str) -> str
+    needs { Programme, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { link.speaker.Ended, std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let raw = fd.borrow().raw_fd()
+    std.sys.Poll.register(mut poller, raw, TOKEN, std.sys.Interest.of(.Readable))?
+    let once = fresh_keys()?
+    let group = std.sys.Random.bytes(32) catch { _ => fail link.speaker.Ended.Broken }
+    let s = link.speaker.Session.new(me, name, group)
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let joined = false
+    let run: u64 = 0
+    let next: u64 = 0
+    let opened = steady_us()
+    let heard = opened
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000))?
+        let arrived = steady_us()
+        if !events.is_empty() {
+            let got = std.sys.Net.recv_upto(fd, mut rx, 65_536) catch {
+                std.sys.IoError { kind, .. } if kind is .WouldBlock => 1
+                e => fail e
+            }
+            if got == 0 { return s.speaker.name.clone() }
+            heard = arrived
+        }
+        if !joined {
+            let seen: u64 = 0
+            if (try http.scan_head(rx.view_of(), mut seen)) is .Ok(end) {
+                let head = std.bytes.to_str(rx.view_of()[0..end]) catch { _ => fail link.speaker.Ended.Broken }
+                let .Some(reply) = upgrade(head) else { fail link.speaker.Ended.Unsupported }
+                rx.consume(end)
+                tx.push_str(reply)
+                joined = true
+            } else if rx.len() > 8192 {
+                fail link.speaker.Ended.Broken
+            }
+        }
+        while joined {
+            let decoded = http.ws_decode_frame(rx.view_of(), MAX_FRAME)
+            let .Frame { frame, consumed } = decoded else {
+                if decoded is .Incomplete { break }
+                fail link.speaker.Ended.Broken
+            }
+            rx.consume(consumed)
+            if !frame.fin { fail link.speaker.Ended.Broken }
+            match frame.opcode {
+                http.WS_OPCODE_TEXT => {
+                    let text = std.bytes.to_str(frame.payload) catch { _ => fail link.speaker.Ended.Broken }
+                    queue(mut tx, s.on_text(text, once)?)
+                }
+                http.WS_OPCODE_BINARY => {
+                    let (out, event) = s.on_binary(frame.payload, arrived, steady_us())?
+                    queue(mut tx, out)
+                    if event == .Some(.Ready) {
+                        std.sys.Stdio.eprintln("Speaker joined: ${s.speaker.name}, free: ${s.speaker.available}, holds ${s.speaker.capacity} bytes")
+                    }
+                }
+                http.WS_OPCODE_PING => http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_PONG, frame.payload, .None)
+                http.WS_OPCODE_CLOSE => return s.speaker.name.clone()
+                _ => {}
+            }
+        }
+        let now = steady_us()
+        if now - heard > SILENT_US || (!s.is_ready() && now - opened > JOIN_US) { return s.speaker.name.clone() }
+        if s.is_ready() {
+            let wanted = Programme.current()
+            // A new programme, or a speaker that is busy with something else, ends the old stream.
+            if wanted != run || !s.speaker.available {
+                queue(mut tx, s.stop()?)
+                run = wanted
+                next = 0
+            }
+            // Checked every time round, because a speaker may only become free later.
+            if run != 0 && s.speaker.playing.is_none() && s.speaker.available && s.speaker.formats.contains(PLAY) {
+                queue(mut tx, s.start(PLAY, steady_us())?)
+                std.sys.Stdio.eprintln("Playing on ${s.speaker.name}")
+            }
+            // Wait for the socket to take what is queued, so stamps are not stale when sent.
+            while s.speaker.playing.is_some() && tx.len() == 0 && s.has_room(CHUNK_BYTES, steady_us()) {
+                let .Some(c) = Programme.chunk(next) else { break }
+                next = c.number + 1
+                // A speaker that joins late skips what it can no longer play in time.
+                if c.at - steady_us() < s.speaker.lead() && c.at - steady_us() < 100_000 { continue }
+                queue(mut tx, [s.audio(c.at, CHUNK_US, c.sound, steady_us())?])
+                flush(fd, mut tx)?
+            }
+        }
+        flush(fd, mut tx)?
+    }
+    s.speaker.name.clone()
+}
+
+priv fn flush(fd: std.os.Fd, mut tx: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    while tx.len() > 0 {
+        let sent = std.sys.Net.send_from(fd, tx, 0) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => return
+            e => fail e
+        }
+        tx.consume(sent)
+    }
+}

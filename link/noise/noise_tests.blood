@@ -1,0 +1,56 @@
+namespace link.noise
+
+priv fn pair_in(f: Family, b: u8) -> KeyPair needs { Curve } fails { Broken } { KeyPair.from_secret(f, Vec.filled(f.key_len(), b))? }
+priv fn pair_of(b: u8) -> KeyPair needs { Curve } fails { Broken } { pair_in(.X25519Sha256, b)? }
+
+// RFC 7748, section 6.2.
+test "X448 matches the published example" {
+    provide { Curve } {
+        let a = KeyPair.from_secret(.X448Sha512, std.enc.hex_decode_vec("9a8f4925d1519f5775cf46b04b5800d4ee9ee8bae8bc5565d498c28dd9c9baf574a9419744897391006382a6f127ab1d9ac2d8c0a598726b")?)?
+        assert std.enc.hex_str(a.public) == "9b08f7cc31b7e3e67d22d5aea121074a273bd2b83de09c63faa73d2c22c5d9bbc836647241d953d40c5b12da88120d53177f80e532c41fa0"
+        let b = std.enc.hex_decode_vec("3eb7a829b0cd20f5bcfc0b599b6feccf6da4627107bdb0d4f345b43027d8b972fc3e34fb4232a13ca706dcb57aec3dae07bdc1c67bf33609")?
+        assert std.enc.hex_str(a.with(b)?) == "07fff4181ac6cc95ec1c16a94a0f74d12da232ce40a77552281d282bb60c0b56fd2464c335543936521c24403085d59a449a5037514a879d"
+    }
+}
+
+test "both sides reach the same channel, with every family and cipher" {
+    provide { Curve } {
+        for f in [Family.X25519Sha256, Family.X448Sha512] { for cipher in [Cipher.ChaChaPoly, Cipher.AesGcm] {
+            let psk: [u8; 32] = [7; 32]
+            let server = pair_in(f, 1)?
+            let client = pair_in(f, 2)?
+            let (waiting, first) = ServerHandshake.start(cipher, b"hello", server, pair_in(f, 3)?, client.public, b"which key")?
+            let (reading, hint) = ClientHandshake.read(cipher, b"hello", client, server.public, first)?
+            assert hint == b"which key".to_vec()
+            let (c, second) = reading.answer(pair_in(f, 4)?, psk, b"{}")?
+            let (s, empty) = waiting.finish(second, psk)?
+            assert empty == b"{}".to_vec()
+            assert s.handshake_hash() == c.handshake_hash()
+            for n in 0..3u8 {
+                assert c.open(s.seal([n, 1])?)? == [n, 1]
+                assert s.open(c.seal([n, 2])?)? == [n, 2]
+            }
+        } }
+    }
+}
+
+test "a wrong key, another greeting, a replay and a changed byte are all refused" {
+    provide { Curve } {
+        let psk: [u8; 32] = [7; 32]
+        let other: [u8; 32] = [8; 32]
+        let server = pair_of(1)?
+        let client = pair_of(2)?
+        let (waiting, first) = ServerHandshake.start(.ChaChaPoly, b"hello", server, pair_of(3)?, client.public, b"x")?
+        assert (try ClientHandshake.read(.ChaChaPoly, b"hullo", client, server.public, first)).is_err()
+        let (reading, _) = ClientHandshake.read(.ChaChaPoly, b"hello", client, server.public, first)?
+        let (c, second) = reading.answer(pair_of(4)?, psk, b"{}")?
+        assert (try waiting.finish(second, other)).is_err()
+        let (s, _) = waiting.finish(second, psk)?
+        let sealed = s.seal(b"music")?
+        assert c.open(sealed)? == b"music".to_vec()
+        assert (try c.open(sealed)).is_err()
+        let next = s.seal(b"music")?
+        next[0] = next[0] ^ 1
+        assert (try c.open(next)).is_err()
+    }
+}

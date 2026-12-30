@@ -1,0 +1,360 @@
+/// The server's side of one speaker's connection. Feed it what arrives, send what it returns.
+/// All times are microseconds on the server's own steady clock.
+namespace link.speaker
+
+@derive(Copy, Eq, Show)
+pub enum Codec { Pcm, Flac, Opus }
+
+@derive(Copy, Eq, Show)
+pub struct Format { pub codec: Codec, pub rate: u32, pub channels: u32, pub bits: u32 }
+
+/// What a speaker has told us about itself.
+pub struct Speaker {
+    pub id: str
+    pub name: str
+    pub formats: Vec<Format>
+    /// The most unplayed audio it can hold, in bytes.
+    pub capacity: u64
+    pub available: bool
+    pub volume: Option<u64>
+    pub muted: bool
+    pub can_set_volume: bool
+    pub delay_ms: u64
+    pub lead_ms: u64
+    pub buffer_ms: u64
+    pub playing: Option<Format>
+}
+
+/// Why a connection ended. The peer is told nothing beyond what the protocol asks for.
+@derive(Copy, Eq, Show)
+pub enum Ended {
+    /// It broke the protocol or failed the encryption.
+    Broken
+    /// It speaks a version or cipher we do not.
+    Unsupported
+    /// It said goodbye.
+    Goodbye
+}
+
+pub enum Out {
+    /// Send as a WebSocket text message.
+    Text { text: str }
+    /// Send as a WebSocket binary message.
+    Binary { bytes: Vec<u8> }
+}
+
+/// What changed, for the player that owns this session.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// The speaker is ready for audio.
+    Ready
+    /// Its volume, availability or timing changed.
+    Changed
+}
+
+priv enum Stage {
+    Greeting
+    Securing { shake: link.noise.ServerHandshake }
+    /// Encrypted, waiting for the speaker to describe itself.
+    Meeting
+    /// Active, waiting for its first state.
+    Settling
+    Ready
+}
+
+pub struct Session {
+    priv me: link.noise.Identity
+    priv family: link.noise.Family
+    priv server_name: str
+    priv stage: Stage
+    priv channel: Option<link.noise.Channel>
+    priv roles: Vec<str>
+    priv group: str
+    pub speaker: Speaker
+    /// Audio sent and not yet played: when each chunk finishes, and its size.
+    priv sent: Vec<(i64, u64)>
+}
+
+priv const JSON_LIMIT: u64 = 16_384
+/// The published key for speakers that are not paired. It hides the traffic from bystanders but
+/// proves nothing about who is talking.
+priv const OPEN_KEY_NAME: str = "sendspin-sentinel-psk-v1"
+
+priv fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// The first 32 bytes of the family's hash over a label and some bytes.
+priv fn labelled(f: link.noise.Family, label: str, bytes: [u8]) -> [u8; 32] {
+    let all = std.bytes.of_str(label)
+    all.append_move(bytes.to_vec())
+    let digest = f.hash(all)
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = digest[i] }
+    out
+}
+
+/// The lasting name of whoever holds this public key. The older family uses the key itself.
+pub fn id_of(f: link.noise.Family, public: [u8]) -> str {
+    match f {
+        .X25519Sha256 => b64(public)
+        .X448Sha512 => b64(labelled(f, "sendspin-id-v1", public))
+    }
+}
+
+fn open_key(f: link.noise.Family) -> [u8; 32] { labelled(f, OPEN_KEY_NAME, []) }
+fn key_id(f: link.noise.Family, key: [u8; 32]) -> str { b64(labelled(f, "sendspin-psk-id-v1", key)) }
+
+/// `group` is 32 random bytes that name the group this speaker starts in.
+pub fn Session.new(me: link.noise.Identity, server_name: str, group: [u8]) -> Session {
+    Session {
+        me: me.clone(), family: .X25519Sha256, server_name: server_name.clone(), stage: .Greeting, channel: .None, roles: [], group: b64(group), sent: [],
+        speaker: Speaker {
+            id: "", name: "", formats: [], capacity: 0, available: false, volume: .None, muted: false,
+            can_set_volume: false, delay_ms: 0, lead_ms: 0, buffer_ms: 0, playing: .None,
+        },
+    }
+}
+
+pub fn Session.is_ready(s: Session) -> bool { s.stage is .Ready }
+
+/// A cleartext message. Only the two handshake messages are ever sent this way. `once` must be a
+/// fresh identity for this connection.
+pub fn Session.on_text(mut s: Session, text: str, once: link.noise.Identity) -> Vec<Out>
+    needs { link.noise.Curve } fails { Ended } {
+    if text.len() > JSON_LIMIT { fail .Broken }
+    match s.stage.clone() {
+        .Greeting => s.greet(text, once)?
+        .Securing(shake) => {
+            let data = read_handshake(text) catch { _ => fail .Broken }
+            let (channel, payload) = shake.finish(data, open_key(s.family)) catch { _ => fail .Broken }
+            if payload != b"{}".to_vec() { fail .Broken }
+            s.channel = .Some(channel)
+            s.stage = .Meeting
+            let name = std.json.encode(s.server_name)
+            [s.seal_json("server/hello", "{\"name\":$name}")?]
+        }
+        _ => fail .Broken
+    }
+}
+
+priv fn read_handshake(text: str) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
+    let m = std.json.Cursor.new(std.bytes.of_str(text))
+    if m.field("type")?.as_str()? != "noise/handshake" { fail std.Malformed { at: 0 } }
+    let data = m.field("payload")?.field("data")?.as_str()?
+    std.enc.base64_decode_vec(std.bytes.of_str(data), .UrlNoPad)?
+}
+
+priv struct Greeting { family: link.noise.Family, key: Vec<u8>, cipher: str, version_ok: bool }
+
+/// Reads either generation's greeting. The newer one carries `keys`, the older one `client_id`.
+priv fn read_greeting(text: str) -> Greeting fails { std.json.Bad, std.Malformed } {
+    let m = std.json.Cursor.new(std.bytes.of_str(text))
+    if m.field("type")?.as_str()? != "client/init" { fail std.Malformed { at: 0 } }
+    let p = m.field("payload")?
+    if p.opt_field("keys")? is .Some(keys) {
+        let ok = false
+        let versions = p.field("versions")?
+        while versions.next_elem()? is .Some(v) { if v.as_i64()? == 1 { ok = true } }
+        let key = std.enc.base64_decode_vec(std.bytes.of_str(keys.field("x448")?.as_str()?), .UrlNoPad)?
+        return Greeting { family: .X448Sha512, key, cipher: p.field("cipher")?.as_str()?, version_ok: ok }
+    }
+    let key = std.enc.base64_decode_vec(std.bytes.of_str(p.field("client_id")?.as_str()?), .UrlNoPad)?
+    Greeting { family: .X25519Sha256, key, cipher: p.field("suite")?.as_str()?, version_ok: p.field("version")?.as_i64()? == 1 }
+}
+
+priv fn Session.greet(mut s: Session, text: str, once: link.noise.Identity) -> Vec<Out>
+    needs { link.noise.Curve } fails { Ended } {
+    let hello = read_greeting(text) catch { _ => fail .Broken }
+    if !hello.version_ok { fail .Unsupported }
+    let cipher: link.noise.Cipher = match hello.cipher {
+        "ChaChaPoly" | "25519_ChaChaPoly_SHA256" => .ChaChaPoly
+        "AESGCM" | "25519_AESGCM_SHA256" => .AesGcm
+        _ => fail .Unsupported
+    }
+    if hello.key.len() != hello.family.key_len() { fail .Broken }
+    s.family = hello.family
+    let mine = s.me.keys(s.family)
+    let public = b64(mine.public)
+    let who = match s.family {
+        .X25519Sha256 => "\"server_id\":\"$public\""
+        .X448Sha512 => "\"keys\":{\"x448\":\"$public\"}"
+    }
+    let reply = "{\"type\":\"server/init\",\"payload\":{$who,\"version\":1}}"
+    // Both sides sign the exact bytes of the two greetings, so nobody can change them on the way.
+    let prologue = std.bytes.of_str(text)
+    prologue.append_move(std.bytes.of_str(reply))
+    let hint = "{\"psk_id\":\"${key_id(s.family, open_key(s.family))}\",\"psk_category\":\"sn\"}"
+    let (shake, first) = link.noise.ServerHandshake.start(cipher, prologue, mine, once.keys(s.family), hello.key, std.bytes.of_str(hint)) catch { _ => fail .Broken }
+    s.speaker.id = id_of(s.family, hello.key)
+    s.stage = .Securing(shake)
+    [.Text(reply), .Text("{\"type\":\"noise/handshake\",\"payload\":{\"data\":\"${b64(first)}\"}}")]
+}
+
+priv fn Session.seal(mut s: Session, kind: u8, body: [u8]) -> Out fails { Ended } {
+    let .Some(channel) = s.channel.clone() else { fail .Broken }
+    let plain: Vec<u8> = [kind]
+    plain.append_move(body.to_vec())
+    let sealed = channel.seal(plain) catch { _ => fail .Broken }
+    s.channel = .Some(channel)
+    .Binary(sealed)
+}
+
+priv fn Session.seal_json(mut s: Session, kind: str, payload: str) -> Out fails { Ended } {
+    s.seal(0, std.bytes.of_str("{\"type\":\"$kind\",\"payload\":$payload}"))?
+}
+
+/// An encrypted message. `arrived` is when its last byte came in, and `now` is the clock to
+/// stamp on an answer, read as late as possible.
+pub fn Session.on_binary(mut s: Session, sealed: [u8], arrived: i64, now: i64) -> (Vec<Out>, Option<Event>) fails { Ended } {
+    let .Some(channel) = s.channel.clone() else { fail .Broken }
+    let plain = channel.open(sealed) catch { _ => fail .Broken }
+    s.channel = .Some(channel)
+    if plain.is_empty() { fail .Broken }
+    // Only JSON matters from a speaker. Other kinds are for features we do not switch on.
+    if plain[0] != 0 { return ([], .None) }
+    s.on_json(plain.view_of()[1..plain.len()], arrived, now) catch {
+        std.json.Bad { .. } => fail .Broken
+        e => fail e
+    }
+}
+
+priv fn Session.on_json(mut s: Session, body: [u8], arrived: i64, now: i64) -> (Vec<Out>, Option<Event>)
+    fails { Ended, std.json.Bad } {
+    let m = std.json.Cursor.new(body)
+    let kind = m.field("type")?.as_str()?
+    let p = m.field("payload")?
+    match kind {
+        "client/hello" => {
+            if !(s.stage is .Meeting) { fail .Broken }
+            s.meet(p)?
+            s.stage = .Settling
+            ([
+                s.seal_json("server/activate", "{\"activities\":[\"playback\"],\"active_roles\":${std.json.encode(s.roles)}}")?,
+                s.group_update(false)?,
+            ], .None)
+        }
+        "client/goodbye" => fail .Goodbye
+        _ if !(s.stage is .Settling | .Ready) => fail .Broken
+        "client/time" => {
+            let sent = p.field("client_transmitted")?.as_i64()?
+            ([s.seal_json("server/time", "{\"client_transmitted\":$sent,\"server_received\":$arrived,\"server_transmitted\":$now}")?], .None)
+        }
+        "client/state" => {
+            s.settle(p)?
+            let first = s.stage is .Settling
+            s.stage = .Ready
+            ([], .Some(if first { Event.Ready } else { Event.Changed }))
+        }
+        _ => ([], .None)
+    }
+}
+
+/// Reads a speaker's description of itself, and picks the roles we use.
+priv fn Session.meet(mut s: Session, p: std.json.Cursor) fails { Ended, std.json.Bad } {
+    s.speaker.name = p.field("name")?.as_str()?
+    if s.speaker.name.len() > 64 { fail .Broken }
+    let roles = p.field("supported_roles")?
+    let plays = false
+    while roles.next_elem()? is .Some(r) { if r.as_str()? == "player@v1" { plays = true } }
+    let .Some(support) = p.opt_field("player@v1_support")? else { fail .Unsupported }
+    if !plays { fail .Unsupported }
+    s.roles = ["player@v1"]
+    s.speaker.capacity = support.field("buffer_capacity")?.as_u64()?
+    let formats = support.field("supported_formats")?
+    while formats.next_elem()? is .Some(f) {
+        let codec: Codec = match f.field("codec")?.as_str()? {
+            "pcm" => .Pcm
+            "flac" => .Flac
+            "opus" => .Opus
+            _ => continue
+        }
+        let rate = f.field("sample_rate")?.as_u64()?
+        let channels = f.field("channels")?.as_u64()?
+        let bits = f.field("bit_depth")?.as_u64()?
+        if rate > 768_000 || channels == 0 || channels > 8 || bits > 32 { fail .Broken }
+        s.speaker.formats.push(Format { codec, rate: rate.to_u32(), channels: channels.to_u32(), bits: bits.to_u32() })
+    }
+}
+
+priv fn Session.settle(mut s: Session, p: std.json.Cursor) fails { Ended, std.json.Bad } {
+    s.speaker.available = p.field("available")?.as_bool()?
+    let .Some(pl) = p.opt_field("player")? else { return }
+    let volume = pl.opt_u64("volume")?
+    if (volume ?? 0) > 100 { fail .Broken }
+    s.speaker.volume = volume
+    s.speaker.muted = pl.bool_or("muted", false)?
+    s.speaker.delay_ms = pl.u64_or("output_delay_ms", 0)?
+    s.speaker.lead_ms = pl.u64_or("required_lead_time_ms", 0)?
+    s.speaker.buffer_ms = pl.u64_or("min_buffer_ms", 0)?
+    if s.speaker.delay_ms > 5000 || s.speaker.buffer_ms > 5000 || s.speaker.lead_ms > 60_000 { fail .Broken }
+    s.speaker.can_set_volume = false
+    if pl.opt_field("supported_commands")? is .Some(found) {
+        let commands = found
+        while commands.next_elem()? is .Some(x) { if x.as_str()? == "volume" { s.speaker.can_set_volume = true } }
+    }
+}
+
+priv fn Session.group_update(mut s: Session, playing: bool) -> Out fails { Ended } {
+    let state = if playing { "playing" } else { "stopped" }
+    s.seal_json("group/update", "{\"playback_state\":\"$state\",\"group_id\":\"${s.group}\",\"group_name\":${std.json.encode(s.server_name)}}")?
+}
+
+/// How long before the first sound this speaker needs its audio, in microseconds.
+pub fn Speaker.lead(s: Speaker) -> i64 {
+    (std.num.max(s.lead_ms, s.buffer_ms) + s.delay_ms).to_i64() * 1000
+}
+
+/// Starts a stream. Fails if the speaker did not offer this format.
+pub fn Session.start(mut s: Session, f: Format, now: i64) -> Vec<Out> fails { Ended } {
+    if !s.is_ready() || !s.speaker.available || !s.speaker.formats.contains(f) { fail .Unsupported }
+    let codec = match f.codec { .Pcm => "pcm", .Flac => "flac", .Opus => "opus" }
+    s.speaker.playing = .Some(f)
+    s.sent = []
+    [
+        s.group_update(true)?,
+        s.seal_json("stream/start", "{\"server_transmitted\":$now,\"player\":{\"codec\":\"$codec\",\"sample_rate\":${f.rate},\"channels\":${f.channels},\"bit_depth\":${f.bits}}}")?,
+    ]
+}
+
+/// Whether a chunk of this size fits in the speaker's memory now.
+pub fn Session.has_room(mut s: Session, bytes: u64, now: i64) -> bool {
+    let delay = s.speaker.delay_ms.to_i64() * 1000
+    s.sent.retain { c => c.0 - delay > now }
+    let held: u64 = 0
+    for c in s.sent { held += c.1 }
+    held + bytes + HEADER <= s.speaker.capacity
+}
+
+priv const HEADER: u64 = 13
+
+/// Sends sound whose first sample plays at `at` and which lasts `length` microseconds.
+pub fn Session.audio(mut s: Session, at: i64, length: i64, sound: [u8], now: i64) -> Out fails { Ended } {
+    if s.speaker.playing.is_none() { fail .Unsupported }
+    let body = std.bytes.Bytes.with_capacity(sound.len() + 12)
+    body.push_u64_be(at.to_u64())
+    let ahead = at - now
+    body.push_u32_be(if ahead <= 0 { 0 } else if ahead >= 4_294_967_295 { 4_294_967_295 } else { ahead.to_u32() })
+    body.push_bytes(sound)
+    s.sent.push((at + length, sound.len() + HEADER))
+    s.seal(4, body.view_of())?
+}
+
+/// Drops everything not yet played, for a jump to another place or song.
+pub fn Session.clear(mut s: Session, now: i64) -> Vec<Out> fails { Ended } {
+    if s.speaker.playing.is_none() { return [] }
+    s.sent = []
+    [s.seal_json("stream/clear", "{\"server_transmitted\":$now,\"roles\":[\"player\"]}")?]
+}
+
+pub fn Session.stop(mut s: Session) -> Vec<Out> fails { Ended } {
+    if s.speaker.playing.is_none() { return [] }
+    s.speaker.playing = .None
+    s.sent = []
+    [s.seal_json("stream/end", "{\"roles\":[\"player\"]}")?, s.group_update(false)?]
+}
+
+/// Sets the volume from 0 to 100, if the speaker allows it.
+pub fn Session.set_volume(mut s: Session, volume: u64) -> Vec<Out> fails { Ended } {
+    if !s.is_ready() || !s.speaker.can_set_volume { return [] }
+    let v = std.num.min(volume, 100)
+    [s.seal_json("server/command", "{\"player\":{\"command\":\"volume\",\"volume\":$v}}")?]
+}

@@ -1,0 +1,13 @@
+/// `link.noise`: the encrypted channel between Emberline and its players.
+Package {
+    name: "link.noise"
+    caps: []
+    ffi: Ffi {
+        symbols: ["ember_x448_public", "ember_x448_shared"]
+        common: Link {
+            c_sources: ["x448.c"]
+            c_flags: ["-std=c17", "-Wall", "-Wextra", "-O2"]
+            libs: ["crypto"]
+        }
+    }
+}

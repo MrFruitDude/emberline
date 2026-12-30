@@ -1,0 +1,296 @@
+/// The Noise handshake `KKpsk2` (noiseprotocol.org, revision 34) and the encrypted channel that
+/// follows it, over X25519 with SHA-256 or X448 with SHA-512. The server starts, whichever side opened the connection.
+namespace link.noise
+
+pub shareable extern service Curve {
+    priv fn public_of(private_key: [u8], mut out: [u8]) -> i32 = "ember_x448_public"
+    priv fn shared(private_key: [u8], peer: [u8], mut out: [u8]) -> i32 = "ember_x448_shared"
+}
+
+/// Which key exchange and hash a connection uses. Speakers released before 2027 use the first.
+@derive(Copy, Eq, Show)
+pub enum Family { X25519Sha256, X448Sha512 }
+
+/// The size of private and public keys.
+pub fn Family.key_len(f: Family) -> u64 { match f { .X25519Sha256 => 32, .X448Sha512 => 56 } }
+priv fn Family.hash_len(f: Family) -> u64 { match f { .X25519Sha256 => 32, .X448Sha512 => 64 } }
+
+pub fn Family.hash(f: Family, data: [u8]) -> Vec<u8> {
+    match f {
+        .X25519Sha256 => std.crypto.sha256(data)[0..32].to_vec()
+        .X448Sha512 => std.crypto.sha512(data)[0..64].to_vec()
+    }
+}
+
+priv const TAG_LEN: u64 = 16
+/// The largest message Noise allows, tag included.
+pub const MAX_MESSAGE: u64 = 65_535
+
+/// The channel is broken and must be closed. Nothing more is said on purpose.
+@derive(Copy, Eq, Show)
+pub struct Broken {}
+
+@derive(Copy, Eq, Show)
+pub enum Cipher { ChaChaPoly, AesGcm }
+
+pub struct KeyPair { pub family: Family, priv secret: Vec<u8>, pub public: Vec<u8> }
+
+/// Makes a key pair from `key_len` bytes that must come from a secure random source.
+pub fn KeyPair.from_secret(family: Family, secret: Vec<u8>) -> KeyPair needs { Curve } fails { Broken } {
+    if secret.len() != family.key_len() { fail Broken {} }
+    let public: Vec<u8> = match family {
+        .X25519Sha256 => std.crypto.x25519_public(key_at(secret, 0))[0..32].to_vec()
+        .X448Sha512 => {
+            let out: Vec<u8> = Vec.filled(56, 0)
+            if Curve.public_of(secret, mut out.slice_mut(0, 56)) != 1 { fail Broken {} }
+            out
+        }
+    }
+    KeyPair { family, secret: secret.clone(), public }
+}
+
+fn KeyPair.with(k: KeyPair, peer: Vec<u8>) -> Vec<u8> needs { Curve } fails { Broken } {
+    if peer.len() != k.family.key_len() { fail Broken {} }
+    match k.family {
+        .X25519Sha256 => {
+            let shared = std.crypto.x25519_shared(key_at(k.secret, 0), key_at(peer, 0)) catch { _ => fail Broken {} }
+            shared[0..32].to_vec()
+        }
+        .X448Sha512 => {
+            let out: Vec<u8> = Vec.filled(56, 0)
+            if Curve.shared(k.secret, peer, mut out.slice_mut(0, 56)) != 1 { fail Broken {} }
+            out
+        }
+    }
+}
+
+/// One key pair for each family, so the same server can meet speakers of either generation.
+pub struct Identity { priv x25519: KeyPair, priv x448: KeyPair }
+
+pub const IDENTITY_LEN: u64 = 88
+
+/// Makes an identity from `IDENTITY_LEN` bytes that must come from a secure random source.
+pub fn Identity.from_secret(secret: Vec<u8>) -> Identity needs { Curve } fails { Broken } {
+    if secret.len() != IDENTITY_LEN { fail Broken {} }
+    let all = secret.view_of()
+    Identity {
+        x25519: KeyPair.from_secret(.X25519Sha256, all[0..32].to_vec())?,
+        x448: KeyPair.from_secret(.X448Sha512, all[32..88].to_vec())?,
+    }
+}
+
+pub fn Identity.keys(i: Identity, f: Family) -> KeyPair {
+    match f { .X25519Sha256 => i.x25519.clone(), .X448Sha512 => i.x448.clone() }
+}
+
+/// One direction of an encrypted channel. The counter makes a repeated or reordered message fail.
+@derive(Copy)
+struct Lane { cipher: Cipher, key: [u8; 32], count: u64 }
+
+priv fn Lane.nonce(l: Lane) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    for i in 0..8u64 {
+        let b = ((l.count >> (8 * i)) & 0xff).to_u8()
+        match l.cipher {
+            .ChaChaPoly => { n[4 + i] = b }
+            .AesGcm => { n[11 - i] = b }
+        }
+    }
+    n
+}
+
+fn Lane.seal(mut l: Lane, ad: [u8], plain: [u8]) -> Vec<u8> fails { Broken } {
+    // The last counter value is reserved by Noise.
+    if l.count == std.u64.MAX { fail Broken {} }
+    let out = std.bytes.Bytes.new()
+    let nonce = l.nonce()
+    match l.cipher {
+        .ChaChaPoly => std.crypto.chacha20_poly1305_seal(l.key, nonce, ad, plain, mut out) catch { _ => fail Broken {} }
+        .AesGcm => std.crypto.aes_gcm_seal(l.key, nonce, ad, plain, mut out) catch { _ => fail Broken {} }
+    }
+    l.count += 1
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn Lane.open(mut l: Lane, ad: [u8], sealed: [u8]) -> Vec<u8> fails { Broken } {
+    if l.count == std.u64.MAX || sealed.len() < TAG_LEN { fail Broken {} }
+    let out = std.bytes.Bytes.new()
+    let nonce = l.nonce()
+    match l.cipher {
+        .ChaChaPoly => std.crypto.chacha20_poly1305_open(l.key, nonce, ad, sealed, mut out) catch { _ => fail Broken {} }
+        .AesGcm => std.crypto.aes_gcm_open(l.key, nonce, ad, sealed, mut out) catch { _ => fail Broken {} }
+    }
+    l.count += 1
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The finished channel.
+pub struct Channel { priv sending: Lane, priv receiving: Lane, priv hash: Vec<u8> }
+
+pub fn Channel.seal(mut c: Channel, plain: [u8]) -> Vec<u8> fails { Broken } {
+    if plain.len() + TAG_LEN > MAX_MESSAGE { fail Broken {} }
+    c.sending.seal([], plain)?
+}
+
+pub fn Channel.open(mut c: Channel, sealed: [u8]) -> Vec<u8> fails { Broken } {
+    if sealed.len() > MAX_MESSAGE { fail Broken {} }
+    c.receiving.open([], sealed)?
+}
+
+/// Names this exact handshake. A new handshake inside the channel uses it as its prologue.
+pub fn Channel.handshake_hash(c: Channel) -> Vec<u8> { c.hash.clone() }
+
+/// Everything both sides must agree on so far.
+struct Agreed { family: Family, cipher: Cipher, chain: Vec<u8>, hash: Vec<u8>, lane: Option<Lane> }
+
+priv fn Agreed.mix_hash(mut a: Agreed, data: [u8]) {
+    let all = a.hash.clone()
+    all.append_move(data.to_vec())
+    a.hash = a.family.hash(all)
+}
+
+/// Noise's key derivation: `count` blocks, each as long as the hash. It equals HKDF with the
+/// chaining key as salt and no info.
+priv fn Agreed.derive(a: Agreed, input: [u8], count: u64) -> Vec<Vec<u8>> fails { Broken } {
+    let n = a.family.hash_len()
+    let all: Vec<u8> = match a.family {
+        .X25519Sha256 => {
+            let prk = std.crypto.hkdf_sha256_extract(a.chain, input)
+            std.crypto.hkdf_sha256_expand(prk, [], n * count) catch { _ => fail Broken {} }
+        }
+        .X448Sha512 => {
+            let prk = std.crypto.hkdf_sha512_extract(a.chain, input)
+            std.crypto.hkdf_sha512_expand(prk, [], n * count) catch { _ => fail Broken {} }
+        }
+    }
+    let out: Vec<Vec<u8>> = []
+    for i in 0..count { out.push(all.view_of()[i * n..(i + 1) * n].to_vec()) }
+    out
+}
+
+priv fn key_at(from: Vec<u8>, at: u64) -> [u8; 32] {
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32u64 { k[i] = from[at + i] }
+    k
+}
+
+priv fn Agreed.mix_key(mut a: Agreed, input: [u8]) fails { Broken } {
+    let out = a.derive(input, 2)?
+    a.chain = out[0].clone()
+    a.lane = .Some(Lane { cipher: a.cipher, key: key_at(out[1], 0), count: 0 })
+}
+
+priv fn Agreed.mix_psk(mut a: Agreed, psk: [u8]) fails { Broken } {
+    let out = a.derive(psk, 3)?
+    a.chain = out[0].clone()
+    a.mix_hash(out[1])
+    a.lane = .Some(Lane { cipher: a.cipher, key: key_at(out[2], 0), count: 0 })
+}
+
+priv fn Agreed.seal(mut a: Agreed, plain: [u8]) -> Vec<u8> fails { Broken } {
+    let .Some(lane) = a.lane else { fail Broken {} }
+    let sealed = lane.seal(a.hash, plain)?
+    a.lane = .Some(lane)
+    a.mix_hash(sealed)
+    sealed
+}
+
+priv fn Agreed.open(mut a: Agreed, sealed: [u8]) -> Vec<u8> fails { Broken } {
+    let .Some(lane) = a.lane else { fail Broken {} }
+    let plain = lane.open(a.hash, sealed)?
+    a.lane = .Some(lane)
+    a.mix_hash(sealed)
+    plain
+}
+
+priv fn Agreed.start(family: Family, cipher: Cipher, prologue: [u8], server: Vec<u8>, client: Vec<u8>) -> Agreed {
+    let curve = match family { .X25519Sha256 => "25519", .X448Sha512 => "448" }
+    let seal = match cipher { .ChaChaPoly => "ChaChaPoly", .AesGcm => "AESGCM" }
+    let hash = match family { .X25519Sha256 => "SHA256", .X448Sha512 => "SHA512" }
+    // A name longer than the hash is hashed, and a shorter one is padded with zeros.
+    let first = std.bytes.of_str("Noise_KKpsk2_${curve}_${seal}_$hash")
+    if first.len() > family.hash_len() { first = family.hash(first) }
+    while first.len() < family.hash_len() { first.push(0) }
+    let a = Agreed { family, cipher, chain: first.clone(), hash: first, lane: .None }
+    a.mix_hash(prologue)
+    a.mix_hash(server)
+    a.mix_hash(client)
+    a
+}
+
+priv fn Agreed.finish(a: Agreed, is_server: bool) -> Channel fails { Broken } {
+    let out = a.derive([], 2)?
+    let from_server = Lane { cipher: a.cipher, key: key_at(out[0], 0), count: 0 }
+    let from_client = Lane { cipher: a.cipher, key: key_at(out[1], 0), count: 0 }
+    if is_server {
+        Channel { sending: from_server, receiving: from_client, hash: a.hash.clone() }
+    } else {
+        Channel { sending: from_client, receiving: from_server, hash: a.hash.clone() }
+    }
+}
+
+/// The server's half, waiting for the client's answer.
+pub struct ServerHandshake { priv agreed: Agreed, priv me: KeyPair, priv once: KeyPair, priv client: Vec<u8> }
+
+/// Starts a handshake. `once` must be a fresh key pair that is never used again. Returns the first
+/// message to send. Its payload is hidden from outsiders but not yet protected by the shared key.
+pub fn ServerHandshake.start(cipher: Cipher, prologue: [u8], me: KeyPair, once: KeyPair, client: Vec<u8>, payload: [u8])
+    -> (ServerHandshake, Vec<u8>) needs { Curve } fails { Broken } {
+    if once.family != me.family { fail Broken {} }
+    let a = Agreed.start(me.family, cipher, prologue, me.public, client)
+    a.mix_hash(once.public)
+    a.mix_key(once.public)?
+    a.mix_key(once.with(client)?)?
+    a.mix_key(me.with(client)?)?
+    let message = once.public.clone()
+    message.append_move(a.seal(payload)?)
+    (ServerHandshake { agreed: a, me: me.clone(), once: once.clone(), client: client.clone() }, message)
+}
+
+/// Checks the client's answer against `psk`. The handshake itself stays as it was, so the caller
+/// may try another key on the same answer.
+pub fn ServerHandshake.finish(s: ServerHandshake, message: [u8], psk: [u8; 32]) -> (Channel, Vec<u8>)
+    needs { Curve } fails { Broken } {
+    let n = s.me.family.key_len()
+    if message.len() < n + TAG_LEN { fail Broken {} }
+    let a = s.agreed.clone()
+    let theirs = message[0..n].to_vec()
+    a.mix_hash(theirs)
+    a.mix_key(theirs)?
+    a.mix_key(s.once.with(theirs)?)?
+    a.mix_key(s.me.with(theirs)?)?
+    a.mix_psk(psk)?
+    let payload = a.open(message[n..message.len()])?
+    (a.finish(true)?, payload)
+}
+
+/// The client's half, after reading the server's first message.
+pub struct ClientHandshake { priv agreed: Agreed, priv server: Vec<u8>, priv server_once: Vec<u8> }
+
+/// Reads the first message. Its payload tells the client which key to use in `answer`.
+pub fn ClientHandshake.read(cipher: Cipher, prologue: [u8], me: KeyPair, server: Vec<u8>, message: [u8])
+    -> (ClientHandshake, Vec<u8>) needs { Curve } fails { Broken } {
+    let n = me.family.key_len()
+    if message.len() < n + TAG_LEN { fail Broken {} }
+    let a = Agreed.start(me.family, cipher, prologue, server, me.public)
+    let theirs = message[0..n].to_vec()
+    a.mix_hash(theirs)
+    a.mix_key(theirs)?
+    a.mix_key(me.with(theirs)?)?
+    a.mix_key(me.with(server)?)?
+    let payload = a.open(message[n..message.len()])?
+    (ClientHandshake { agreed: a, server: server.clone(), server_once: theirs }, payload)
+}
+
+pub fn ClientHandshake.answer(c: ClientHandshake, once: KeyPair, psk: [u8; 32], payload: [u8]) -> (Channel, Vec<u8>)
+    needs { Curve } fails { Broken } {
+    let a = c.agreed.clone()
+    a.mix_hash(once.public)
+    a.mix_key(once.public)?
+    a.mix_key(once.with(c.server_once)?)?
+    a.mix_key(once.with(c.server)?)?
+    a.mix_psk(psk)?
+    let message = once.public.clone()
+    message.append_move(a.seal(payload)?)
+    (a.finish(false)?, message)
+}

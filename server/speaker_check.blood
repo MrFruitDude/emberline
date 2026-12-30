@@ -1,0 +1,30 @@
+/// Plays a test pattern to one speaker on this machine: `speaker_check PORT`. Each chunk holds its
+/// own number in every sample, so the far end can prove what arrived and when it is due.
+namespace server.speaker_check
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, link.speaker.Ended, link.noise.Broken, std.os.Errno } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.noise.Curve, server.Programme.Memory } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let me = link.noise.Identity.from_secret(std.sys.Random.bytes(link.noise.IDENTITY_LEN)?)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(std.num.parse_u64(args[0])?.to_u16()), .{})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        std.sys.Stdio.eprintln("waiting for a speaker")
+        let fd = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close(move fd) ?? () }
+        let _ = server.Programme.begin(server.steady_us() + 2_000_000)
+        for n in 0..400u64 {
+            let sound = std.bytes.Bytes.with_capacity(server.CHUNK_BYTES)
+            for _ in 0..server.CHUNK_BYTES / 2 { sound.push_u16_le(n.to_u16()) }
+            server.Programme.add(std.bytes.Bytes.into_vec(move sound))
+        }
+        let who = server.run_speaker(fd, me, "Emberline") catch {
+            link.speaker.Ended.Broken => "ended: broken"
+            link.speaker.Ended.Unsupported => "ended: unsupported"
+            link.speaker.Ended.Goodbye => "the speaker said goodbye"
+            e => fail e
+        }
+        std.sys.Stdio.eprintln("finished: $who")
+        0
+    }
+}
