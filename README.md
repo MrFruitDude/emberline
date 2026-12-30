@@ -9,6 +9,11 @@ and weather from one process and serves a web page made for phones.
 > This is early work built around one home. Blood itself is pre-alpha, and its cryptography is
 > unaudited. Do not expose Emberline to the internet.
 
+![Private memory: Home Assistant 527 MB, Emberline 3.8 MB. CPU time per hour: Home Assistant 6.5 seconds, Emberline 0.73 seconds.](assets/benchmark.png)
+
+Both ran in the same home, on the same machine, for the same ten minutes. This is not a like-for-like
+test: Emberline ran only lights, heating and weather, and Home Assistant did those and more.
+
 ## What works
 
 - **Philips Hue:** pairing, live changes, and switching, dimming and colouring lights. Lamps the
