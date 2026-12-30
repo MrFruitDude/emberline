@@ -68,6 +68,10 @@ may use it to `access.json`:
 {"owner": "you@example.com"}
 ```
 
+## Licence
+
+Emberline is under the [MIT licence](LICENSE). The typeface keeps its own licence, listed below.
+
 ## Credits
 
 - Synchronised playback is compatible with the Sendspin protocol. It is written from the
