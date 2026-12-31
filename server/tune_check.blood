@@ -1,13 +1,14 @@
 /// Does what the page does, with any microphone: starts a measurement on the Emberline that runs on
 /// this machine, records it, sends the recording and prints the result.
 ///
-/// `tune_check [apply] [reference=ROOM] [rooms=ROOM,ROOM] -- COMMAND...`
+/// `tune_check rooms=ROOM,ROOM [apply] [reference=ROOM] -- COMMAND...`
 ///
 /// COMMAND must write what the microphone hears to its output, as raw 48 kHz 16-bit mono, until it is
 /// ended. For a microphone on this machine: `arecord -q -t raw -f S16_LE -r 48000 -c 1`. For one on a
 /// laptop: `ssh LAPTOP ffmpeg -v error -f avfoundation -i :0 -ar 48000 -ac 1 -f s16le -`.
 ///
-/// This plays sound in every room that is chosen. The recording stays in memory.
+/// This plays sound in the rooms that are named, and only there, so there is no "all rooms". The
+/// recording stays in memory.
 namespace server.tune_check
 
 struct Reply { status: u16, body: str }
@@ -92,7 +93,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Net, std.sys.Process, std.sys.Clock,
             order.rooms = .Some("${a[6..a.len()]}".split(","))
         } else { fail Trouble { why: "unknown word: $a" } }
     }
-    if words.is_empty() { fail Trouble { why: "usage: tune_check [apply] [reference=ROOM] [rooms=ROOM,ROOM] -- COMMAND..." } }
+    if words.is_empty() || order.rooms.is_none() { fail Trouble { why: "usage: tune_check rooms=ROOM,ROOM [apply] [reference=ROOM] -- COMMAND..." } }
     let cmd = std.sys.command(words[0])
     for w in words.view_of()[1..words.len()] { std.sys.arg(mut cmd, w) }
     let child = std.sys.spawn_stdin(cmd)?
