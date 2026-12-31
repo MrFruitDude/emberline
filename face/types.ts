@@ -19,6 +19,79 @@ export interface News {
   items: Sent[];
 }
 
+/** `name` goes back with the answer. */
+export interface Read {
+  name: string;
+  path: string;
+}
+
+/** The card that is open: `now`, `lamp`, `room`, `speaker` or `thermostat`, or nothing. */
+export interface Open {
+  card?: string;
+  id?: string;
+  lyrics?: boolean;
+}
+
+export interface Hour {
+  time: string;
+  temperature: number;
+  symbol: string;
+  rain?: number | null;
+}
+
+export interface ListLine {
+  id: number;
+  name: string;
+  done: boolean;
+}
+
+export interface ShoppingAnswer {
+  items: ListLine[];
+}
+
+export interface Station {
+  id: string;
+  name: string;
+}
+
+export interface RadioAnswer {
+  stations?: Station[];
+}
+
+export interface Item {
+  uri: string;
+  kind: string;
+  title: string;
+  artists?: string;
+  art?: string;
+  favourite?: boolean;
+}
+
+export interface QueueLine {
+  id: number;
+  item: Item;
+  radio?: boolean;
+}
+
+export interface QueueAnswer {
+  rows: QueueLine[];
+  now: number;
+  endless?: string;
+}
+
+export interface Line {
+  at: number;
+  text: string;
+}
+
+export interface LyricsAnswer {
+  state: string;
+  timed?: boolean;
+  instrumental?: boolean;
+  lines?: Line[];
+  source?: string;
+}
+
 export interface Lamp {
   id: string;
   name: string;
@@ -36,6 +109,14 @@ export interface Scene {
   id: string;
   name: string;
   on: boolean;
+}
+
+export interface Sensor {
+  id: string;
+  name: string;
+  state: string;
+  reachable: boolean;
+  moves: boolean;
 }
 
 export interface Speaker {
@@ -105,11 +186,49 @@ export interface Outside {
   line: string;
 }
 
+/** One hour of the forecast as a bar: as high as it is warm, dark where it is wet. */
+export interface Bar {
+  id: number;
+  height: number;
+  wet: boolean;
+  about: string;
+}
+
+/** Hours in a row with the same weather, so a change stands out. */
+export interface Spell {
+  id: number;
+  sky: string;
+  when: string;
+  range: string;
+}
+
+export interface Weather {
+  now: string;
+  sky: string;
+  aside: string;
+  bars: Bar[];
+  spells: Spell[];
+}
+
 export interface Music {
   aside: string;
   song: Song;
   speakers: Speaker[];
   groups: Group[];
+  radio: Radio | null;
+}
+
+export interface Radio {
+  on: boolean;
+  about: string;
+}
+
+/** A line that opens a card of the page. */
+export interface Link {
+  id: string;
+  name: string;
+  state: string;
+  alarm: boolean;
 }
 
 export interface Lights {
@@ -138,11 +257,92 @@ export interface Screen {
   music: Music | null;
   lights: Lights | null;
   heating: Heating | null;
+  sensors: Sensor[];
+  weather: Weather | null;
+  house: Link[];
+}
+
+export interface Tint {
+  name: string;
+  colour: string;
+}
+
+export interface LampCard {
+  lamp: Lamp;
+  about: string;
+  kelvin: number | null;
+  white: string;
+  hue: number | null;
+  tints: Tint[];
+  scenes: Scene[];
+}
+
+export interface SpeakerCard {
+  speaker: Speaker;
+  about: string;
+  delay: number;
+  timing: string;
+}
+
+export interface ThermostatCard {
+  thermostat: Thermostat;
+  about: string;
+  face: string;
+}
+
+export interface QueueRow {
+  id: number;
+  title: string;
+  about: string;
+  art: string;
+  kind: string;
+  clip: boolean;
+}
+
+export interface QueueCard {
+  title: string;
+  rows: QueueRow[];
+  first: number;
+  note: string;
+  waiting: boolean;
+  failed: boolean;
+}
+
+export interface Lyrics {
+  lines: Line[];
+  timed: boolean;
+  note: string;
+  source: string;
+  waiting: boolean;
+  failed: boolean;
+}
+
+export interface NowCard {
+  song: Song;
+  under: string;
+  rooms: string;
+  radio: string;
+  can_sing: boolean;
+  favourite: boolean | null;
+  uri: string;
+  repeats: string;
+  hint: string;
+  queue: QueueCard;
+  lyrics: Lyrics;
+}
+
+/** Only the one that is open is there. None is when its thing has just been removed. */
+export interface Card {
+  now?: NowCard | null;
+  lamp?: LampCard | null;
+  speaker?: SpeakerCard | null;
+  thermostat?: ThermostatCard | null;
 }
 
 export interface Order {
   order: string;
   id?: string;
+  group?: boolean;
   on?: boolean | null;
   number?: number | null;
   word?: string;

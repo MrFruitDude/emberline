@@ -13,22 +13,22 @@ pub struct Sent {
 @derive(std.Json)
 pub struct News { pub seq: u64, pub items: Vec<Sent> }
 
-pub struct Item { pub id: str, pub name: str, pub value: core.Value }
+pub struct Known { pub id: str, pub name: str, pub value: core.Value }
 
 /// Something asked for that the home has not confirmed yet.
 pub struct Hope { pub id: str, pub value: core.Value, pub until_ms: i64, pub order: u64 }
 
 @derive(Copy, Eq, Show)
-pub enum Link { Connecting, Up, Down }
+pub enum Connection { Connecting, Up, Down }
 
 /// Hopes are given up after this long.
 const PATIENCE_MS: i64 = 4000
 const NOTICE_MS: i64 = 5000
 
 pub struct Home {
-    pub items: std.OrderedMap<str, Item>
+    pub items: std.OrderedMap<str, Known>
     pub hopes: Vec<Hope>
-    pub link: Link
+    pub link: Connection
     pub notice: str
     /// 0 while it stays until something else happens.
     pub notice_until_ms: i64
@@ -38,10 +38,16 @@ pub struct Home {
     /// How often everything was read afresh. 0 means that nothing is known yet.
     pub loads: u64
     pub orders: u64
+    /// What to say once an order has worked.
+    pub then: Vec<(u64, str)>
+    pub open: Open
+    pub asked: Vec<Asked>
+    pub library: Library
 }
 
 pub fn Home.new() -> Home {
-    Home { items: std.OrderedMap.new<str, Item>(), hopes: [], link: .Connecting, notice: "", notice_until_ms: 0, told_lost: false, seq: 0, loads: 0, orders: 0 }
+    Home { items: std.OrderedMap.new<str, Known>(), hopes: [], link: .Connecting, notice: "", notice_until_ms: 0, told_lost: false, seq: 0, loads: 0, orders: 0, then: [], open: Open {}, asked: [],
+        library: Library { hours: [], to_buy: 0, radio: RadioAnswer {}, queue: .None, lyrics: .None } }
 }
 
 pub fn Home.say(mut h: Home, notice: str, now_ms: i64) {
@@ -76,7 +82,7 @@ pub fn Home.take(mut h: Home, news: News, fresh: bool) {
         if s.name is .Some(n) { name = n.clone() }
         let value = sent_value(s)
         h.hopes.retain { hope => hope.id != s.id || !is_met(hope.value, value) }
-        h.items.insert(s.id.clone(), Item { id: s.id.clone(), name, value })
+        h.items.insert(s.id.clone(), Known { id: s.id.clone(), name, value })
     }
     h.seq = news.seq
     h.link = .Up

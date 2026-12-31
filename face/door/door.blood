@@ -6,6 +6,9 @@ priv struct Held { home: face.Home, shifts: Vec<face.Shift>, out: str }
 @derive(std.Json)
 priv struct Answer { order: u64, status: u64, said: str }
 
+@derive(std.Json)
+priv struct Got { name: str, status: u64, body: str }
+
 /// Opens a home that knows nothing yet. 0 when there is no memory for it.
 @export("face_open") pub fn open() -> u64 {
     match std.hot.try_box_new(Held { home: face.Home.new(), shifts: [], out: "" }) { .Ok(at) => at, .Err(_) => 0 }
@@ -31,6 +34,17 @@ priv fn act(mut h: Held, what: u32, said: str, now_ms: i64) -> str fails { std.j
         7 => "${h.home.wait(now_ms)}"
         // The connection is lost.
         8 => { h.home.lost(std.num.parse_u64(said) ?? 0); "" }
+        // The card that is open, or none.
+        9 => { h.home.open = std.json.decode<face.Open>(said)?; "" }
+        10 => std.json.encode(h.home.card())
+        // What has to be read now, and what came back.
+        11 => std.json.encode(h.home.reads())
+        12 => {
+            let g = std.json.decode<Got>(said)?
+            h.home.got(g.name, g.status, g.body)
+            ""
+        }
+        13 => { h.home.again(); "" }
         _ => ""
     }
 }

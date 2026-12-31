@@ -106,3 +106,89 @@ pub fn Home.scenes(h: Home) -> Vec<Scene> {
     }
     out
 }
+
+/// The full colour of an angle on the colour wheel, as CIE x and y, for the lamps.
+pub fn colour_at(hue: f64) -> (f64, f64) {
+    let parts = [5.0f64, 3.0, 1.0]
+    for p in mut parts {
+        let k = std.f64.rem_euclid(p + hue / 60.0, 6.0)
+        let c = 1.0 - std.f64.max(0.0, std.f64.min(k, std.f64.min(4.0 - k, 1.0)))
+        p = if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+    }
+    let (r, g, b) = (parts[0], parts[1], parts[2])
+    let x = 0.4124 * r + 0.3576 * g + 0.1805 * b
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    let z = 0.0193 * r + 0.1192 * g + 0.9505 * b
+    (whole(x / (x + y + z) * 10_000.0).to_f64() / 10_000.0, whole(y / (x + y + z) * 10_000.0).to_f64() / 10_000.0)
+}
+
+/// Where a colour is on the colour wheel, from 0 to 360.
+fn hue_of(x: Option<f64>, y: Option<f64>) -> Option<f64> {
+    if (x ?? 0.0) == 0.0 || (y ?? 0.0) == 0.0 { return .None }
+    let c = screen_colour(.None, x, y)
+    let (r, g, b) = (byte_at(c, 1), byte_at(c, 3), byte_at(c, 5))
+    let top = std.f64.max(r, std.f64.max(g, b))
+    let d = top - std.f64.min(r, std.f64.min(g, b))
+    if d == 0.0 { return .None }
+    let h = if top == r { (g - b) / d } else if top == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+    .Some(std.f64.rem_euclid(whole(h * 60.0 + 360.0).to_f64(), 360.0))
+}
+
+fn byte_at(hex: str, at: u64) -> f64 {
+    let n: u64 = 0
+    for i in at..at + 2 {
+        let b = hex.byte(i)
+        n = n * 16 + (if b >= 'a' { b - 'a' + 10 } else { b - '0' }).to_u64()
+    }
+    n.to_f64()
+}
+
+// ---- sensors and buttons of the light bridge
+
+@derive(std.Json)
+pub struct Sensor {
+    /// The device's name, which also joins what it measures.
+    pub id: str
+    pub name: str
+    pub state: str
+    pub reachable: bool
+    pub moves: bool
+}
+
+struct Reading { name: str, motion: Option<bool>, temperature: Option<f64>, battery: Option<f64>, button: str, reachable: bool }
+
+pub fn Home.sensors(h: Home, now: Now) -> Vec<Sensor> {
+    let all: Vec<Reading> = []
+    for i in 0..h.items.len() {
+        let .Some(item) = h.items.value_view_at(i) else { break }
+        let parts = item.id.clone().split(".")
+        if parts.len() < 3 || parts[0] != "hue" || item.name.starts_with("hue.") { continue }
+        let what = parts[2].clone()
+        if what != "motion" && what != "temperature" && what != "button" && what != "battery" { continue }
+        let at = all.find_index({ r => r.name == item.name }) ?? all.len()
+        if at == all.len() { all.push(Reading { name: item.name.clone(), motion: .None, temperature: .None, battery: .None, button: "", reachable: false }) }
+        match what {
+            "motion" => { all[at].motion = h.flag(item.id.clone()) }
+            "temperature" => { all[at].temperature = h.number(item.id.clone()) }
+            "battery" => { all[at].battery = h.number(item.id.clone()) }
+            _ => if h.text(item.id.clone()) is .Some(t) { all[at].button = t }
+        }
+        if h.value(item.id.clone()) != .Unknown { all[at].reachable = true }
+    }
+    all.sort_by({ (a: Reading, b: Reading) -> Ordering => by_name(a.name, b.name) })
+    let out: Vec<Sensor> = []
+    for r in all { out.push(Sensor { id: r.name.clone(), name: r.name.clone(), state: r.told(now), reachable: r.reachable, moves: r.motion == .Some(true) }) }
+    out
+}
+
+fn Reading.told(r: Reading, now: Now) -> str {
+    if !r.reachable { return "Out of reach" }
+    let parts: Vec<str> = []
+    if r.motion is .Some(m) { parts.push(if m { "Sees movement" } else { "No movement" }) }
+    if r.temperature is .Some(t) { parts.push(degrees(t)) }
+    // The bridge adds the moment of the press, in UTC.
+    let press = r.button.split(" ")
+    if press.len() > 1 { if moment(press[1]) is .Some(ms) { parts.push("Pressed ${now.day_inside(ms)} at ${now.clock(ms)}") } }
+    if r.battery is .Some(b) { parts.push("battery ${whole(b)}%") }
+    upper(std.text.join(parts, ", "))
+}

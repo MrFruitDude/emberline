@@ -1,0 +1,99 @@
+/// Answers that are read apart from the live values, such as the queue. `face` says which address to
+/// read and when again; whoever runs it does the reading.
+namespace face
+
+/// `name` goes back with the answer.
+@derive(std.Json)
+pub struct Read { pub name: str, pub path: str }
+
+/// Something that was asked for, and for which state of the home.
+pub struct Asked { pub name: str, pub path: str, pub version: str, pub failed: bool }
+
+/// The card that is open: `now`, `lamp`, `room`, `speaker` or `thermostat`, or nothing.
+@derive(std.Json)
+pub struct Open { pub card: str = "", pub id: str = "", pub lyrics: bool = false }
+
+@derive(std.Json)
+pub struct Hour { pub time: str, pub temperature: f64, pub symbol: str, pub rain: Option<f64> = .None }
+
+@derive(std.Json)
+pub struct ListLine { pub id: u64, pub name: str, pub done: bool }
+@derive(std.Json)
+pub struct ShoppingAnswer { pub items: Vec<ListLine> }
+
+@derive(std.Json)
+pub struct Station { pub id: str, pub name: str }
+@derive(std.Json)
+pub struct RadioAnswer { pub stations: Vec<Station> = [] }
+
+@derive(std.Json)
+pub struct Item { pub uri: str, pub kind: str, pub title: str, pub artists: str = "", pub art: str = "", pub favourite: bool = false }
+@derive(std.Json)
+pub struct QueueLine { pub id: u64, pub item: Item, pub radio: bool = false }
+@derive(std.Json)
+pub struct QueueAnswer { pub rows: Vec<QueueLine>, pub now: u64, pub endless: str = "" }
+
+@derive(std.Json)
+pub struct Line { pub at: f64, pub text: str }
+@derive(std.Json)
+pub struct LyricsAnswer { pub state: str, pub timed: bool = false, pub instrumental: bool = false, pub lines: Vec<Line> = [], pub source: str = "" }
+
+/// What was read. It stays while a newer version is on its way.
+pub struct Library {
+    pub hours: Vec<Hour>
+    pub to_buy: u64
+    pub radio: RadioAnswer
+    pub queue: Option<QueueAnswer>
+    pub lyrics: Option<LyricsAnswer>
+}
+
+fn shown(v: core.Value) -> str {
+    match v { .Unknown => "", .Switch(on) => "$on", .Number(n) => "$n", .Text(t) => t.clone() }
+}
+
+/// What has to be read now. Each is told once, until something in the home says that it changed.
+pub fn Home.reads(mut h: Home) -> Vec<Read> {
+    let out: Vec<Read> = []
+    if h.loads == 0 { return out }
+    let want: Vec<(str, str, str)> = [("radio", "/api/music/radio", "")]
+    if h.number("weather.temperature").is_some() { want.push(("hours", "/api/forecast", "${shown(h.value("weather.temperature"))} ${h.words("weather.symbol")}")) }
+    if h.number("list.shopping").is_some() { want.push(("list", "/api/list", shown(h.value("list.shopping")))) }
+    if h.open.card == "now" {
+        want.push(("queue", "/api/music/queue", shown(h.value("music.queue"))))
+        if h.open.lyrics { want.push(("lyrics", "/api/music/lyrics", "${h.words("music.title")} ${h.words("music.artists")} ${h.words("music.station")} ${shown(h.value("music.facts"))}")) }
+    }
+    for w in want {
+        let version = "${h.loads} ${w.2}"
+        let known = false
+        for a in h.asked { if a.name == w.0 && a.version == version { known = true } }
+        if known { continue }
+        h.asked.retain { a => a.name != w.0 }
+        h.asked.push(Asked { name: w.0.clone(), path: w.1.clone(), version, failed: false })
+        out.push(Read { name: w.0.clone(), path: w.1.clone() })
+    }
+    out
+}
+
+/// Takes in an answer. One that makes no sense counts as none.
+pub fn Home.got(mut h: Home, name: str, status: u64, body: str) {
+    let good = status == 200
+    if good {
+        match name {
+            "hours" => if (try std.json.decode<Vec<Hour>>(body)) is .Ok(x) { h.library.hours = x } else { good = false }
+            "list" => if (try std.json.decode<ShoppingAnswer>(body)) is .Ok(x) { h.library.to_buy = [l.id for l in x.items if !l.done].len() } else { good = false }
+            "radio" => if (try std.json.decode<RadioAnswer>(body)) is .Ok(x) { h.library.radio = x } else { good = false }
+            "queue" => if (try std.json.decode<QueueAnswer>(body)) is .Ok(x) { h.library.queue = .Some(x) } else { good = false }
+            "lyrics" => if (try std.json.decode<LyricsAnswer>(body)) is .Ok(x) { h.library.lyrics = .Some(x) } else { good = false }
+            _ => {}
+        }
+    }
+    for a in mut h.asked { if a.name == name { a.failed = !good } }
+}
+
+/// Reads again what failed.
+pub fn Home.again(mut h: Home) { h.asked.retain { a => !a.failed } }
+
+fn Home.has_failed(h: Home, name: str) -> bool {
+    for a in h.asked { if a.name == name { return a.failed } }
+    false
+}

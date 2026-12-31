@@ -2,7 +2,7 @@
 /// With `check` in front it only compares, and fails when a file is out of date.
 namespace face.types
 
-const FILES: [str; 8] = ["words", "home", "lights", "music", "heating", "weather", "screen", "orders"]
+const FILES: [str; 10] = ["words", "home", "reading", "lights", "music", "heating", "weather", "screen", "cards", "orders"]
 
 struct Part { name: str, kind: str, about: Vec<str>, optional: bool }
 struct Shape { name: str, about: Vec<str>, parts: Vec<Part> }
@@ -85,10 +85,10 @@ fn swift(all: Vec<Shape>) -> str {
         if i > 0 { out.push("\n") }
         told(mut out, s.about, "    ")
         let has_id = s.parts.find_index({ p => p.name == "id" }).is_some()
-        out.push("    struct ${s.name}: Codable, Hashable, Sendable${if has_id { ", Identifiable" } else { "" }} {\n")
+        out.push("    nonisolated struct ${s.name}: Codable, Hashable, Sendable${if has_id { ", Identifiable" } else { "" }} {\n")
         for p in s.parts {
             told(mut out, p.about, "        ")
-            let start = if !p.optional { "" } else if p.kind == "str" { " = \"\"" } else { "" }
+            let start = if !p.optional { "" } else if p.kind == "str" { " = \"\"" } else if p.kind == "bool" { " = false" } else { "" }
             out.push("        var ${camel(p.name)}: ${swift_kind(p.kind)}$start\n")
         }
         if s.parts.find_index({ p => p.name.contains("_") }).is_some() {

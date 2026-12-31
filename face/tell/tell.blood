@@ -1,13 +1,25 @@
-/// `tell NOW_MS SHIFTS < HOME` reads the answer of `/api/home` and writes the first screen as JSON.
+/// `tell NOW_MS SHIFTS [CARD ID] < ANSWERS` writes what the app would show, as JSON: the first screen, or
+/// a card. The first line of the input is the answer of `/api/home`, and each one after it another
+/// answer, as `NAME BODY`, with the names of `Home.reads`.
 namespace face.tell
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() != 2 { std.sys.Stdio.eprintln("tell NOW_MS SHIFTS < HOME"); return 2 }
+        if args.len() != 2 && args.len() != 4 { std.sys.Stdio.eprintln("tell NOW_MS SHIFTS [CARD ID] < ANSWERS"); return 2 }
+        let lines = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?.split("\n")
         let h = face.Home.new()
-        h.take(std.json.decode<face.News>(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?)?, true)
+        h.take(std.json.decode<face.News>(lines[0])?, true)
+        for i in 1..lines.len() {
+            let space = lines[i].find(" ") catch { _ => continue }
+            h.got(lines[i][0..space].clone(), 200, lines[i][space + 1..lines[i].len()].clone())
+        }
         let now = face.Now { ms: std.num.parse_i64(args[0])?, shifts: std.json.decode<Vec<face.Shift>>(args[1])? }
+        if args.len() == 4 {
+            h.open = face.Open { card: args[2].clone(), id: args[3].clone(), lyrics: true }
+            std.sys.Stdio.write_out("${std.json.encode(h.card())}\n")?
+            return 0
+        }
         std.sys.Stdio.write_out("${std.json.encode(h.screen(now))}\n")?
         0
     }

@@ -2,7 +2,21 @@
 namespace face
 
 @derive(std.Json)
-pub struct Music { pub aside: str, pub song: Song, pub speakers: Vec<Speaker>, pub groups: Vec<Group> }
+pub struct Music {
+    pub aside: str
+    pub song: Song
+    pub speakers: Vec<Speaker>
+    pub groups: Vec<Group>
+    /// My Radio, where there is one.
+    pub radio: Option<Radio>
+}
+
+@derive(std.Json)
+pub struct Radio { pub on: bool, pub about: str }
+
+/// A line that opens a card of the page.
+@derive(std.Json)
+pub struct Link { pub id: str, pub name: str, pub state: str, pub alarm: bool }
 
 @derive(std.Json)
 pub struct Lights { pub aside: str, pub lamps: Vec<Lamp>, pub rooms: Vec<Lamp>, pub scenes: Vec<Scene> }
@@ -27,6 +41,9 @@ pub struct Screen {
     pub music: Option<Music>
     pub lights: Option<Lights>
     pub heating: Option<Heating>
+    pub sensors: Vec<Sensor>
+    pub weather: Option<Weather>
+    pub house: Vec<Link>
 }
 
 /// Music leads, also while no speaker has said yet that it plays.
@@ -40,7 +57,7 @@ fn sentence(lit: u64, playing: Vec<str>, music: bool) -> str {
 }
 
 /// The ember rests low, wakes with music and grows with its volume. Without a home it is out.
-fn ember(link: Link, all: Vec<Speaker>) -> f64 {
+fn ember(link: Connection, all: Vec<Speaker>) -> f64 {
     if link != .Up { return 0.0 }
     let loudest = -1.0
     for s in all { if s.playing { loudest = std.f64.max(loudest, s.volume ?? 40.0) } }
@@ -72,12 +89,36 @@ pub fn Home.screen(h: Home, now: Now) -> Screen {
     if !speakers.is_empty() || h.text("music.account").is_some() {
         let chosen = [s.id.clone() for s in speakers if s.chosen].len()
         let groups = h.groups(speakers)
-        music = .Some(Music { aside: if speakers.is_empty() { "" } else { "$chosen of ${speakers.len()} rooms" }, song, groups, speakers })
+        let radio: Option<Radio> = .None
+        if !h.library.radio.stations.is_empty() {
+            let on = !h.words("music.radio").is_empty()
+            radio = .Some(Radio { on, about: if on { "On. Touch to end it, the music goes on" } else { "Songs you like, with clips between them" } })
+        }
+        music = .Some(Music { radio, aside: if speakers.is_empty() { "" } else { "$chosen of ${speakers.len()} rooms" }, song, groups, speakers })
     }
     let lights: Option<Lights> = .None
     if !lamps.is_empty() || !rooms.is_empty() { lights = .Some(Lights { aside: "$lit of ${lamps.len()} on", scenes: h.scenes(), lamps, rooms }) }
     Screen {
         link: match h.link { .Connecting => "connecting", .Up => "up", .Down => "down" }, notice: h.notice.clone(), known: h.loads > 0,
         sentence: words, ember: glow, outside: h.outside(now), main, music, lights, heating: h.heating(now),
+        sensors: h.sensors(now), weather: h.weather(now), house: h.house(now),
     }
+}
+
+fn Home.house(h: Home, now: Now) -> Vec<Link> {
+    let on: u64 = 0
+    let all: u64 = 0
+    for r in h.each("rule.", ".on") { if h.flag("rule.${r.id}.on") is .Some(b) { all += 1; if b { on += 1 } } }
+    let buy = h.library.to_buy
+    let out: Vec<Link> = [
+        Link { id: "shopping", name: "Shopping list", state: if buy > 0 { "$buy to buy" } else { "Nothing to buy" }, alarm: false },
+        Link { id: "log", name: "What happened", state: "Everything that changed, newest first", alarm: false },
+        Link { id: "rules", name: "Rules", state: if all > 0 { "$on of $all on" } else { "None yet" }, alarm: false },
+    ]
+    if h.text("backup.last") is .Some(last) {
+        let failed = h.flag("backup.good") == .Some(false)
+        let state = if failed { "The last one failed" } else if moment(last) is .Some(ms) { "${now.day(ms)} at ${now.clock(ms)}" } else { "None yet" }
+        out.push(Link { id: "backup", name: "Backups", state, alarm: failed })
+    }
+    out
 }
