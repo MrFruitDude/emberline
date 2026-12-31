@@ -1,0 +1,131 @@
+/// Tells what happened in plain words. Readings that move all day, such as power, are left to charts.
+namespace history
+
+@derive(std.Json, Eq, Show)
+pub struct Told {
+    pub at_ms: i64
+    pub text: str
+    /// Every entity it is about.
+    pub ids: Vec<str>
+}
+
+priv struct Happening { at_ms: i64, ids: Vec<str>, names: Vec<str>, what: str, spoken: bool }
+
+/// Lamps that a scene or a room switches together arrive one by one within this time.
+priv const TOGETHER_MS: i64 = 3_000
+/// While somebody moves a slider, only where it ends counts.
+priv const SLIDE_MS: i64 = 60_000
+
+/// Goes through changes in order and keeps what is worth telling.
+pub struct Teller { priv before: Map<str, core.Value>, priv found: Vec<Happening> }
+
+pub fn Teller.new() -> Teller { Teller { before: Map.new<str, core.Value>(), found: [] } }
+
+priv fn trimmed(n: f64) -> str {
+    let tenths = std.f64.round(n * 10.0).to_i64()
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths.to_f64() / 10.0}" }
+}
+
+/// What a change means, as the end of a sentence that starts with the name. An empty name in the
+/// answer means the words are a whole sentence.
+priv fn meaning(id: str, name: str, was: core.Value, now: core.Value) -> Option<(str, str)> {
+    let dot: u64 = 0
+    for i in 0..id.len() { if id.byte(i) == '.' { dot = i + 1 } }
+    let what = id[dot..id.len()]
+    let family = if id.starts_with("hue.") { "hue" } else if id.starts_with("hilo.") { "hilo" } else if id.starts_with("rule.") { "rule" } else { "" }
+    match (family, what, was, now) {
+        ("hue", "on", .Switch(_), .Switch(on)) => .Some((name.clone(), if on { "turned on" } else { "turned off" }))
+        ("hue", "brightness", .Number(_), .Number(n)) => .Some((name.clone(), "set to ${trimmed(std.f64.round(n))}%"))
+        ("hue", "scene", _, .Switch(true)) => .Some(("", "Scene $name chosen"))
+        ("hue", "enabled", _, .Switch(on)) => .Some((name.clone(), if on { "switched on as a Hue automation" } else { "switched off as a Hue automation" }))
+        ("hue", "motion", _, .Switch(true)) => .Some((name.clone(), "saw movement"))
+        ("hue", "button", _, .Text(s)) => if s.starts_with("initial_press") { .Some((name.clone(), "pressed")) } else { .None }
+        ("hue", "battery", .Number(a), .Number(b)) => if b <= 20.0 && b < a { .Some((name.clone(), "battery at ${trimmed(b)}%")) } else { .None }
+        ("hue", "connected", _, .Switch(on)) => .Some((name.clone(), if on { "back in reach" } else { "out of reach" }))
+        ("hilo", "target", .Number(_), .Number(n)) => .Some((name.clone(), "set to ${trimmed(n)} °C"))
+        ("hilo", "temperature", .Number(_), .Unknown) => .Some((name.clone(), "thermostat out of reach"))
+        ("hilo", "temperature", .Unknown, .Number(_)) => .Some((name.clone(), "thermostat back in reach"))
+        ("rule", "ran", _, .Text(_)) => .Some(("", "Rule $name ran"))
+        ("rule", "on", _, .Switch(on)) => .Some(("", if on { "Rule $name switched on" } else { "Rule $name switched off" }))
+        _ => match (id, was, now) {
+            ("sun.up", _, .Switch(up)) => .Some(("", if up { "The sun rose" } else { "The sun set" }))
+            ("backup.good", _, .Switch(good)) => .Some(("", if good { "The daily backup works again" } else { "The daily backup failed" }))
+            ("music.playing", _, .Switch(on)) => .Some(("", if on { "Music started" } else { "Music stopped" }))
+            ("hilo.challenge.phase", _, .Text(p)) => match p {
+                "preheat" => .Some(("", "Hilo challenge: heating up beforehand"))
+                "reduction" => .Some(("", "Hilo challenge started"))
+                "recovery" => .Some(("", "Hilo challenge ended"))
+                _ => .None
+            }
+            _ => .None
+        }
+    }
+}
+
+/// `name` is what the entity is called today, if it still exists.
+pub fn Teller.see(mut t: Teller, e: Entry, who: Known, name: Option<str>) {
+    if who.id == SELF {
+        // Nobody knows when things changed while Emberline was away.
+        t.before = Map.new<str, core.Value>()
+        t.found.push(Happening { at_ms: e.at_ms, ids: [who.id.clone()], names: [], what: "Emberline started", spoken: true })
+        return
+    }
+    let was = t.before.lookup(who.id)
+    t.before.insert(who.id.clone(), e.value.clone())
+    if e.carried { return }
+    // The first value after a start is news to us, not to the home.
+    let .Some(old) = was else { return }
+    let called = name ?? who.name
+    let .Some((subject, what)) = meaning(who.id, called, old, e.value) else { return }
+    let slides = who.id.ends_with(".brightness")
+    // Look back over what happened a moment ago.
+    let i = t.found.len()
+    while i > 0 {
+        i -= 1
+        let far = e.at_ms - t.found[i].at_ms
+        if far > SLIDE_MS { break }
+        let same_one = t.found[i].ids.len() == 1 && t.found[i].ids[0] == who.id
+        if slides && same_one {
+            t.found[i].what = what.clone()
+            t.found[i].at_ms = e.at_ms
+            return
+        }
+        if far > TOGETHER_MS { continue }
+        // A lamp that comes on reports its brightness too.
+        if slides && t.found[i].what == "turned on" && t.found[i].names.contains(called) { return }
+        if !subject.is_empty() && t.found[i].what == what && !t.found[i].spoken {
+            if !t.found[i].names.contains(called) {
+                t.found[i].names.push(called.clone())
+                t.found[i].ids.push(who.id.clone())
+            }
+            return
+        }
+    }
+    let spoken = subject.is_empty()
+    t.found.push(Happening { at_ms: e.at_ms, ids: [who.id.clone()], names: if spoken { [] } else { [subject] }, what, spoken })
+}
+
+priv fn listed(names: Vec<str>) -> str {
+    if names.len() == 1 { return names[0].clone() }
+    if names.len() > 4 { return "${names[0]}, ${names[1]} and ${names.len() - 2} more" }
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(if i + 1 == names.len() { " and " } else { ", " }) }
+        out.push(names[i])
+    }
+    out
+}
+
+/// The newest `most` things that happened before `before_ms`, newest first.
+pub fn Teller.tell(t: Teller, before_ms: i64, most: u64) -> Vec<Told> {
+    let out: Vec<Told> = []
+    let i = t.found.len()
+    while i > 0 && out.len() < most {
+        i -= 1
+        let h = t.found[i].clone()
+        if h.at_ms >= before_ms { continue }
+        let text = if h.spoken { h.what.clone() } else { "${listed(h.names)} ${h.what}" }
+        out.push(Told { at_ms: h.at_ms, text, ids: h.ids.clone() })
+    }
+    out
+}

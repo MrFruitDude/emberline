@@ -1,0 +1,124 @@
+/// Follows the clock, the sun and the home, and says which rules are due.
+namespace rules
+
+priv const MINUTE_MS: i64 = 60_000
+priv const DAY_MS: i64 = 86_400_000
+/// A moment missed for longer than this has passed. After a night of sleep, nobody wants last
+/// evening's lights.
+priv const LATE_MS: i64 = 600_000
+/// Two rules that set each other off are stopped after this many runs within a minute.
+priv const MOST_A_MINUTE: u64 = 6
+
+priv struct Track {
+    /// Whether what it waits for was so, as far as known.
+    was: Option<bool>
+    /// The last text it heard. A device that comes back repeats its last one, which is not news.
+    said: str
+    /// The day it last ran by the clock, so that the hour that comes twice in autumn counts once.
+    ran_on: Option<std.time.Date>
+    runs: Vec<i64>
+}
+
+pub struct Watch { priv rules: Vec<Rule>, priv place: Option<sky.Place>, priv tracks: Vec<Track>, priv last_ms: i64, priv last_offset_s: Option<i64> }
+
+/// Give only rules that passed `check`. `place` is needed for the sun.
+pub fn Watch.new(rules: Vec<Rule>, place: Option<sky.Place>, now_ms: i64) -> Watch {
+    let tracks: Vec<Track> = []
+    for _ in rules { tracks.push(Track { was: .None, said: "", ran_on: .None, runs: [] }) }
+    Watch { rules: rules.clone(), place, tracks: move tracks, last_ms: now_ms, last_offset_s: .None }
+}
+
+priv fn local(ms: i64, offset_s: i64) -> std.time.DateTime { std.time.at_offset(std.time.Timestamp { ns: ms * 1_000_000 }, offset_s) }
+
+/// The first time after `after_ms` that a moment comes, not looking at days of the week.
+priv fn next_of(m: Moment, place: Option<sky.Place>, after_ms: i64, offset_s: i64) -> Option<i64> {
+    match m {
+        .Clock(minute) => {
+            let shift = offset_s * 1000
+            let there = after_ms + shift
+            let at = there - there % DAY_MS + minute * MINUTE_MS
+            .Some((if at > there { at } else { at + DAY_MS }) - shift)
+        }
+        .Sun { height, rising, offset_ms } => {
+            let .Some(p) = place else { return .None }
+            let .Some(at) = sky.next_crossing(p, after_ms - offset_ms, height, rising) else { return .None }
+            .Some(at + offset_ms)
+        }
+    }
+}
+
+/// When a rule runs next by itself, or `None` if that depends on something else.
+pub fn Watch.next(w: Watch, i: u64, now_ms: i64, offset_s: i64) -> Option<i64> {
+    let found = w.rules[i].moment() catch { _ => return .None }
+    let .Some(m) = found else { return .None }
+    let at = now_ms
+    for _ in 0..8u64 {
+        at = next_of(m, w.place, at, offset_s) ?? return .None
+        if w.rules[i].is_on_day(local(at, offset_s).date) { return .Some(at) }
+    }
+    .None
+}
+
+/// The earliest time that anything is due, so that the caller can sleep until then.
+pub fn Watch.wake_ms(w: Watch, now_ms: i64, offset_s: i64) -> Option<i64> {
+    let best: Option<i64> = .None
+    for i in 0..w.rules.len() {
+        if w.next(i, now_ms, offset_s) is .Some(at) { best = .Some(std.num.min(at, best ?? at)) }
+    }
+    best
+}
+
+/// Counts a run, or refuses it when a rule runs wild.
+priv fn Watch.may_run(mut w: Watch, i: u64, now_ms: i64) -> bool {
+    w.tracks[i].runs.retain { t => now_ms - t < MINUTE_MS && t <= now_ms }
+    if w.tracks[i].runs.len() >= MOST_A_MINUTE { return false }
+    w.tracks[i].runs.push(now_ms)
+    true
+}
+
+/// The rules whose time came since the last call. `offset_s` is how far local time is ahead of UTC.
+pub fn Watch.tick(mut w: Watch, now_ms: i64, offset_s: i64) -> Vec<u64> {
+    let due: Vec<u64> = []
+    let from = std.num.max(w.last_ms, now_ms - LATE_MS)
+    // A clock that was set back starts over from there.
+    if now_ms <= w.last_ms {
+        w.last_ms = now_ms
+        return due
+    }
+    w.last_ms = now_ms
+    // In spring the wall clock leaps over an hour, and what was planned within it still counts.
+    let leap = std.num.max(offset_s - (w.last_offset_s ?? offset_s), 0) * 1000
+    w.last_offset_s = .Some(offset_s)
+    for i in 0..w.rules.len() {
+        let found = w.rules[i].moment() catch { _ => continue }
+        let .Some(m) = found else { continue }
+        let start = if m is .Clock(_) { from - leap } else { from }
+        let .Some(at) = next_of(m, w.place, start, offset_s) else { continue }
+        if at > now_ms { continue }
+        let day = local(at, offset_s).date
+        if !w.rules[i].is_on_day(day) || w.tracks[i].ran_on == .Some(day) { continue }
+        w.tracks[i].ran_on = .Some(day)
+        due.push(i)
+    }
+    due
+}
+
+/// The rules that wait for this change. The first value after a start only tells how things stand.
+pub fn Watch.hear(mut w: Watch, id: str, value: core.Value, now_ms: i64, offset_s: i64) -> Vec<u64> {
+    let due: Vec<u64> = []
+    for i in 0..w.rules.len() {
+        let .Some(when) = w.rules[i].when.clone() else { continue }
+        if when.id != id { continue }
+        let .Some(now) = when.holds(value) else { continue }
+        let before = w.tracks[i].was
+        w.tracks[i].was = .Some(now)
+        let starts = now && before == .Some(false)
+        if value is .Text(s) {
+            // Each new text is an event of its own.
+            starts = now && before.is_some() && s != w.tracks[i].said
+            w.tracks[i].said = s.clone()
+        }
+        if starts && w.rules[i].is_on_day(local(now_ms, offset_s).date) && w.may_run(i, now_ms) { due.push(i) }
+    }
+    due
+}

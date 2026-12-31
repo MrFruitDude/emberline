@@ -19,8 +19,13 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
 - **Philips Hue:** pairing, live changes, and switching, dimming and colouring lights. Lamps the
   bridge has lost show as out of reach, even though the bridge still calls them on.
 - **Hilo** (Hydro-Québec's home service): thermostats and the power meter, and setting temperatures
-  between 5 and 30 °C.
+  between 5 and 30 °C. Its gateway, challenges, savings and weather are written from public
+  descriptions and have not been tried on a real account yet.
 - **Sun and weather:** sun times are calculated locally. Forecasts come from MET Norway.
+- **Looking back:** charts of any reading over the last 13 months, and a log in plain words.
+- **Your own rules:** at a time, by the sun, or when something changes.
+- **A shopping list** that all open pages share.
+- **Daily backups** of settings and history, on the same machine.
 - **The page:** the front of a house, where each lamp is a window glowing in its real colour.
 - **Synchronised sound:** a test chime has played on two Google Home speakers together, within a few
   milliseconds of each other by their own reports. Older Google speakers cannot keep time by
@@ -29,7 +34,8 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
 - **Music building blocks:** finding beats, matching loudness and blending songs. There is no music
   player yet.
 
-Room and scene buttons are in the page but have not been tried on real lights yet.
+Room and scene buttons are in the page but have not been tried on real lights yet. History, rules and
+the shopping list have addresses (below) but no place in the page yet.
 
 ## How it is built
 
@@ -37,11 +43,13 @@ Room and scene buttons are in the page but have not been tried on real lights ye
 |---|---|
 | `core` | The state of the home and a feed of changes. No I/O |
 | `link/tls` | TLS 1.2 and 1.3 through the system's OpenSSL. Blood's own TLS is 1.3 only, and some devices need 1.2 |
-| `link/web` | One HTTPS request at a time, including replies that stream for hours |
+| `link/web` | HTTPS requests, replies that stream for hours, and connections that stay open |
 | `link/hue`, `link/hilo` | One package per device family |
 | `link/noise`, `link/speaker` | The encrypted connection to synchronised speakers |
 | `link/cast` | Opens the player on Google speakers, and sets their volume |
 | `sky` | Sun times and forecasts |
+| `history` | Packs changes into less than 1 MB a month, thins them for charts and tells them in words |
+| `rules` | Decides when a rule is due |
 | `tvhome` | Shows a clock on displays while a TV launcher runs |
 | `music` | Audio analysis and mixing |
 | `server`, `page` | The program, its HTTP API and the web page |
@@ -62,6 +70,55 @@ folder and open <http://localhost:8140>.
 
 Settings and keys are kept in `~/.config/emberline`, readable only by you. Set `EMBERLINE_CONFIG` to
 use another folder.
+
+## Rules
+
+Write them in `~/.config/emberline/rules.json`. They are read when Emberline starts, and one with a
+mistake is left out with a message.
+
+```json
+[
+  {"name": "Evening", "at": "sunset", "offset_min": -20, "then": [{"scene": "SCENE"}]},
+  {"name": "Night", "at": "23:30", "days": ["sun", "mon"], "then": [{"thermostat": 7, "celsius": 17}]},
+  {"name": "Hall", "when": {"id": "hue.SENSOR.motion", "on": true},
+   "then": [{"light": "LAMP", "on": true, "percent": 30}]}
+]
+```
+
+- `at` is a time, `sunrise`, `sunset`, `dawn` or `dusk`.
+- `when` waits for a state from `/api/home` to become `on`, `above` or `below` a number, or a `text`
+  that begins in a certain way.
+- `then` sets a `light`, a `group` (`on`, `percent`, `mirek`), a `scene` or a `thermostat` (`celsius`).
+
+## Looking back, and the shopping list
+
+| Address | What it does |
+|---|---|
+| `GET /api/history/ID?from=&to=&points=` | One state over time, in Unix milliseconds. The last day in 300 points unless you say otherwise |
+| `GET /api/log?before=&limit=` | What happened, newest first |
+| `GET /api/list`, `POST /api/list` | The list, and one change to it: `{"add": "Milk"}`, `{"id": 3, "done": true}`, `{"id": 3, "name": "Tea"}`, `{"id": 3, "before": 1}`, `{"id": 3, "remove": true}` or `{"clear_done": true}` |
+| `POST /api/list/import` | Takes over Home Assistant's `.shopping_list.json` |
+| `GET /api/rules`, `POST /api/rule/ID`, `POST /api/rule/ID/run` | The rules, switching one with `{"enabled": false}`, and running one now |
+
+Every `POST` needs the header `X-Emberline`.
+
+History waits in memory for up to 15 minutes, so that the disk can rest. A power cut loses no more.
+
+## Backups
+
+Emberline makes one a day in `~/.config/emberline-backups`, reads it back to check it, and keeps the
+last 7 days, 4 weeks and 6 months. It holds your keys, so only you can read it. To keep it on another
+disk, write `{"folder": "/path"}` to `backup.json`.
+
+```sh
+./emberline backup
+./emberline restore ~/.config/emberline-backups/emberline-DATE.tar.gz
+```
+
+Stop Emberline before you restore. Files that would be replaced are moved to a `before-restore` folder.
+
+`tools/archive-container.sh` archives the data of a stopped container, such as Home Assistant's, and
+tests that the archive can be restored.
 
 ## Access
 

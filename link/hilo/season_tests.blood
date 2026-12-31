@@ -1,0 +1,71 @@
+namespace link.hilo
+
+/// 15 January 2027, 21:00 UTC, when the invented challenge begins to count.
+priv const START: i64 = 1_800_046_800_000
+priv const HOUR: i64 = 3_600_000
+
+const LIST: str = r#"{"type":1,"target":"EventListInitialValuesReceived","arguments":[[{"id":41,"progress":"completed","isParticipating":true,"currentPhase":null,"period":"am"},{"id":42,"progress":"scheduled","isParticipating":true,"currentPhase":null,"period":"pm"}]]}"#
+const DETAILS: str = r#"{"type":1,"target":"EventFlexDetailsInitialValuesReceived","arguments":[{"consumption":{"baselineWh":1.5},"id":42,"progress":"scheduled","period":"PM","phases":{"settingsDeadlineUTC":"2027-01-15T05:00:00Z","preheatStartDateUTC":"2027-01-15T19:00:00Z","preheatEndDateUTC":"2027-01-15T21:00:00Z","reductionStartDateUtc":"2027-01-15T21:00:00Z","reductionEndDateUtc":"2027-01-16T01:00:00Z","recoveryStartDateUTC":"2027-01-16T01:00:00Z","recoveryEndDateUTC":"2027-01-16T02:00:00Z"}}]}"#
+
+priv fn text_of(reports: Vec<core.Report>, id: str) -> str {
+    for r in reports { if r.id == id { if r.value is .Text(s) { return s.clone() } } }
+    "nothing"
+}
+
+test "a challenge goes through its phases by the clock" {
+    let known: Vec<Challenge> = []
+    assert read_challenges("{}\u{1e}$LIST\u{1e}", mut known)? == Heard { list: true, refused: false }
+    assert known.len() == 2 && known[0].closed
+    // Announced, but without times yet.
+    assert text_of(challenge_reports(known, START), "hilo.challenge.phase") == "planned"
+    assert text_of(challenge_reports(known, START), "hilo.challenge.start") == "nothing"
+    assert !read_challenges("$DETAILS\u{1e}{\"type\":6}\u{1e}", mut known)?.list
+    assert known.len() == 2
+    for (at, phase) in [(START - 3 * HOUR, "planned"), (START - HOUR, "preheat"), (START, "reduction"), (START + 4 * HOUR, "recovery"), (START + 5 * HOUR, "none")] {
+        assert text_of(challenge_reports(known, at), "hilo.challenge.phase") == phase
+    }
+    let r = challenge_reports(known, START)
+    assert text_of(r, "hilo.challenge.start") == "2027-01-15T21:00:00Z" && text_of(r, "hilo.challenge.end") == "2027-01-16T01:00:00Z"
+}
+
+test "later news about a challenge keeps its times, and calling it off ends it" {
+    let known: Vec<Challenge> = []
+    let _ = read_challenges("$LIST\u{1e}$DETAILS\u{1e}", mut known)?
+    let news = r#"{"type":1,"target":"EventFlexDetailsUpdatedValuesReceived","arguments":[{"id":42,"progress":"STATE","isParticipating":JOINED,"currentPhase":"reduction"}]}"#
+    let _ = read_challenges(news.replace("STATE", "inProgress").replace("JOINED", "false"), mut known)?
+    assert known[1].reduction.is_some() && !known[1].joined
+    assert text_of(challenge_reports(known, START), "hilo.challenge.phase") == "none"
+    let _ = read_challenges(news.replace("STATE", "cancelled").replace("JOINED", "true"), mut known)?
+    assert next_challenge(known, START).is_none()
+}
+
+test "no challenges, a refusal and strange times are all understood" {
+    let known: Vec<Challenge> = []
+    let empty = r#"{"type":1,"target":"EventListInitialValuesReceived","arguments":[[]]}"#
+    assert read_challenges(empty, mut known)?.list && known.is_empty()
+    assert text_of(challenge_reports(known, START), "hilo.challenge.phase") == "none"
+    assert read_challenges(r#"{"type":3,"invocationId":"1","error":"no"}"#, mut known)?.refused
+    let odd = r#"{"type":1,"target":"EventAdded","arguments":[{"id":7,"phases":{"reductionStartDateUTC":"soon","reductionEndDateUTC":null,"recoveryStartDateUTC":"2027-01-16T02:00:00Z","recoveryEndDateUTC":"2027-01-16T01:00:00Z"}}]}"#
+    let _ = read_challenges(odd, mut known)?
+    assert known[0].reduction.is_none() && known[0].recovery.is_none()
+}
+
+test "the season's savings come as a total, or as one reward per challenge" {
+    let seasons = r#"[{"season":2025,"ratePlan":"CH","periodId":"old"},{"season":2026,"ratePlan":"Flex","periodId":"a|b="}]"#
+    assert read_seasons(std.bytes.of_str(seasons))? == .Some(Season { year: 2026, rate: "Flex", period: "a|b=" })
+    assert read_seasons(std.bytes.of_str("[]"))?.is_none()
+    assert read_savings(std.bytes.of_str(r#"{"season":2026,"totalSavings":24.5,"events":[{"id":1,"reward":3}],"periodId":"x"}"#))? == 24.5
+    assert read_savings(std.bytes.of_str(r#"{"season":2025,"events":[{"id":1,"reward":10.1},{"id":2,"reward":null},{"id":3,"reward":0.2}]}"#))? == 10.3
+}
+
+test "the gateway, the weather and the rate are read" {
+    let reading = r#"{"data":{"getLocation":{"devices":[{"__typename":"Gateway","hiloId":"urn:g","connectionStatus":"DISCONNECTED"}]}}}"#
+    let r = read_devices(std.bytes.of_str(reading), [])?
+    assert r.len() == 1 && r[0].id == "hilo.gateway.connected" && r[0].value == .Switch(false)
+    let w = read_weather(std.bytes.of_str(r#"{"temperature":-5.0,"time":"0001-01-01T00:00:00Z","condition":"Cloudy","icon":3,"humidity":65.0}"#))?
+    assert w[0].value == .Number(-5.0) && w[2].value == .Text("Cloudy")
+    let place = r#"[{"id":5,"name":"Home","locationHiloId":"urn:x:1","ratePlan":RATE}]"#
+    assert read_place(std.bytes.of_str(place.replace("RATE", r#"{"current":"Flex","history":[]}"#)))? == Place { id: 5, urn: "urn:x:1", rate: "Flex" }
+    assert read_place(std.bytes.of_str(place.replace("RATE", "\"CH\"")))?.rate == "CH"
+    assert read_place(std.bytes.of_str(place.replace("RATE", "null")))?.rate == ""
+}

@@ -141,7 +141,7 @@ priv fn on_event(mut p: Player, e: SpotifyEvent) -> bool needs { State, http.Sse
     match e.kind {
         // Someone picked the group in the app, so everyone plays. Rooms can still be switched off
         // on the page, until the next time.
-        "session_connected" => gather(.None)
+        "session_connected" => bring_in(.None)
         "playing" => {
             Rooms.set_music(true)
             if p.mode == .Paused {

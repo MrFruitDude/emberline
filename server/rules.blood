@@ -1,0 +1,210 @@
+/// Runs the home's own rules from `rules.json`, a list written by hand and read at the start:
+///
+///   [{"name": "Evening", "at": "sunset", "offset_min": -20, "then": [{"scene": "ID"}]},
+///    {"name": "Night", "at": "23:30", "days": ["sun", "mon"], "then": [{"thermostat": 7, "celsius": 17}]},
+///    {"name": "Hall", "when": {"id": "hue.ID.motion", "on": true}, "then": [{"light": "ID", "on": true, "percent": 30}]}]
+///
+/// A rule with a mistake is left out, and `/api/rules` says why. The others still run.
+namespace server
+
+@derive(std.Json, Eq, Show)
+pub struct RuleItem {
+    /// The name as it stands in addresses and states.
+    pub id: str
+    pub rule: rules.Rule
+    pub on: bool
+    /// When it runs next by itself.
+    pub next_ms: Option<i64>
+    /// What is wrong with it. Such a rule never runs.
+    pub problem: Option<str>
+}
+
+pub shareable service Rules {
+    fn list(now_ms: i64, offset_s: i64) -> Vec<RuleItem>
+    /// Returns false when there is no such rule, or its new setting cannot be stored.
+    fn set_on(id: str, on: bool) -> bool
+    /// The rules that are due by the clock and for these changes. Switched-off ones are left out.
+    fn due(changes: Vec<Item>, now_ms: i64, offset_s: i64) -> Vec<RuleItem>
+    fn wake_ms(now_ms: i64, offset_s: i64) -> Option<i64>
+}
+
+/// Something a rule can send.
+@derive(Eq, Show)
+pub enum Order {
+    Hue { command: link.hue.Command }
+    Heat { order: HeatOrder }
+}
+
+/// Turns one thing to do into an order, or says what is wrong with it.
+pub fn order_of(a: rules.Act) -> Order fails { rules.Flaw } {
+    let targets: u64 = 0
+    for given in [a.light.is_some(), a.group.is_some(), a.scene.is_some(), a.thermostat.is_some()] { if given { targets += 1 } }
+    if targets != 1 { fail rules.Flaw { why: "each thing to do needs one light, group, scene or thermostat" } }
+    if a.thermostat is .Some(device) {
+        let celsius = a.celsius ?? fail rules.Flaw { why: "a thermostat needs celsius" }
+        if link.hilo.target_body(celsius).is_none() { fail rules.Flaw { why: "celsius must be from 5 to 30" } }
+        return .Heat(HeatOrder { device, celsius })
+    }
+    let want = link.hue.Want { on: a.on, percent: a.percent, mirek: a.mirek, x: .None, y: .None }
+    let command: link.hue.Command = .Scene(a.scene.clone() ?? "")
+    if a.light is .Some(rid) { command = .Light { rid: rid.clone(), want: want.clone() } }
+    if a.group is .Some(rid) { command = .Group { rid: rid.clone(), want } }
+    command.message() catch { link.hue.BadCommand { why } => fail rules.Flaw { why } }
+    .Hue(command)
+}
+
+priv struct RuleBook { items: Vec<RuleItem>, watch: rules.Watch, dir: str }
+
+@derive(std.Json)
+priv struct SavedOff { off: Vec<str> }
+
+priv fn rule_id(name: str) -> str {
+    let id = slug(name)
+    if id.ends_with("-") { id[0..id.len() - 1].clone() } else { id }
+}
+
+/// `place` is needed for rules that go by the sun.
+pub fn new_rules(written: Vec<rules.Rule>, off: Vec<str>, place: Option<HomePlace>, dir: str, now_ms: i64) -> RuleBook {
+    let items: Vec<RuleItem> = []
+    let good: Vec<rules.Rule> = []
+    for r in written {
+        let problem = flaw_in(r, place.is_some())
+        let id = rule_id(r.name)
+        if problem.is_none() && items.any({ x => x.id == id }) { problem = .Some("another rule has the same name") }
+        if problem.is_none() { good.push(r.clone()) }
+        items.push(RuleItem { id: id.clone(), rule: r.clone(), on: !off.contains(id), next_ms: .None, problem })
+    }
+    let at: Option<sky.Place> = match place { .Some(p) => .Some(sky.Place { latitude: p.latitude, longitude: p.longitude }), .None => .None }
+    RuleBook { items, watch: rules.Watch.new(good, at, now_ms), dir: dir.clone() }
+}
+
+priv fn flaw_in(r: rules.Rule, knows_place: bool) -> Option<str> {
+    r.check() catch { rules.Flaw { why } => return .Some(why) }
+    let moment = r.moment() catch { rules.Flaw { why } => return .Some(why) }
+    if !knows_place && moment is .Some(.Sun { .. }) { return .Some("the sun needs place.json") }
+    for a in r.then { let _ = order_of(a) catch { rules.Flaw { why } => return .Some(why) } }
+    if rule_id(r.name).is_empty() { return .Some("the name needs a letter or a number") }
+    .None
+}
+
+priv fn RuleBook.good(b: RuleBook, i: u64) -> u64 {
+    let left = i
+    for k in 0..b.items.len() {
+        if b.items[k].problem.is_some() { continue }
+        if left == 0 { return k }
+        left -= 1
+    }
+    b.items.len()
+}
+
+priv fn hold_rules(move b: RuleBook) -> Shared<Mutex<RuleBook>> { Shared.new_mutex(move b) }
+
+pub layer Rules.Book(move book: RuleBook): Rules needs { std.sys.Fs } {
+    let held: Shared<Mutex<RuleBook>> = hold_rules(move book)
+
+    fn list(now_ms: i64, offset_s: i64) -> Vec<RuleItem> {
+        Shared.with_mutex(held, { b =>
+            let out = b.items.clone()
+            let n: u64 = 0
+            for k in 0..out.len() {
+                if out[k].problem.is_some() { continue }
+                if out[k].on { out[k].next_ms = b.watch.next(n, now_ms, offset_s) }
+                n += 1
+            }
+            out
+        })
+    }
+    fn set_on(id: str, on: bool) -> bool {
+        Shared.with_mutex(held, { mut b =>
+            let .Some(k) = b.items.find_index({ x => x.id == id }) else { return false }
+            let off: Vec<str> = []
+            for i in 0..b.items.len() { if !(if i == k { on } else { b.items[i].on }) { off.push(b.items[i].id.clone()) } }
+            if (try save_private_in(b.dir, "rules-off.json", std.json.encode(SavedOff { off }))).is_err() { return false }
+            b.items[k].on = on
+            true
+        })
+    }
+    fn due(changes: Vec<Item>, now_ms: i64, offset_s: i64) -> Vec<RuleItem> {
+        Shared.with_mutex(held, { mut b =>
+            let which = b.watch.tick(now_ms, offset_s)
+            for c in changes { which.append_move(b.watch.hear(c.id, c.value(), now_ms, offset_s)) }
+            let out: Vec<RuleItem> = []
+            for i in which {
+                let k = b.good(i)
+                if b.items[k].on { out.push(b.items[k].clone()) }
+            }
+            out
+        })
+    }
+    fn wake_ms(now_ms: i64, offset_s: i64) -> Option<i64> { Shared.with_mutex(held, { b => b.watch.wake_ms(now_ms, offset_s) }) }
+}
+
+pub fn load_rules(place: Option<HomePlace>, dir: str, now_ms: i64) -> RuleBook needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { BadConfig, std.sys.IoError } {
+    let off: Vec<str> = []
+    if load_private("rules-off.json")? is .Some(text) {
+        off = (std.json.decode<SavedOff>(text) catch { _ => fail BadConfig { why: "rules-off.json is damaged" } }).off
+    }
+    let .Some(text) = load_private("rules.json")? else { return new_rules([], off, place, dir, now_ms) }
+    let written = std.json.decode<Vec<rules.Rule>>(text) catch { _ => fail BadConfig { why: "rules.json is not a list of rules" } }
+    let book = new_rules(written, off, place, dir, now_ms)
+    for i in book.items { if i.problem is .Some(why) { std.sys.Stdio.eprintln("Rule ${i.rule.name} is left out: $why") } }
+    book
+}
+
+/// How far local time is ahead of UTC, in seconds.
+pub fn local_offset(now_ms: i64) -> i64 needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: now_ms * 1_000_000 }
+    let here = std.time.local(t) catch { _ => return 0 }
+    let there = std.time.utc(t)
+    let days = std.time.days_from_civil(here.date) - std.time.days_from_civil(there.date)
+    days * 86_400 + seconds_in(here.time) - seconds_in(there.time)
+}
+
+priv fn seconds_in(t: std.time.TimeOfDay) -> i64 { t.hour.to_i64() * 3600 + t.minute.to_i64() * 60 + t.second.to_i64() }
+
+/// Sends everything a rule asks for and notes that it ran. Returns false if something had no room.
+pub fn run_rule(r: RuleItem, now_ms: i64) -> bool needs { State, Commands, HeatOrders, http.SseHub } {
+    let good = true
+    for a in r.rule.then {
+        let order = order_of(a) catch { _ => continue }
+        let taken = match order {
+            .Hue(c) => Commands.give(c.clone())
+            .Heat(h) => HeatOrders.give(h)
+        }
+        good = good && taken
+    }
+    let when = std.time.format_rfc3339(std.time.Timestamp { ns: now_ms * 1_000_000 })
+    publish([core.Report { id: "rule.${r.id}.ran", name: .Some(r.rule.name.clone()), value: .Text(when) }], now_ms)
+    good
+}
+
+pub fn rule_switch(r: RuleItem) -> core.Report {
+    core.Report { id: "rule.${r.id}.on", name: .Some(r.rule.name.clone()), value: .Switch(r.on) }
+}
+
+/// Sleeps until a rule is due or something changes. Without rules it ends at once and costs nothing.
+pub fn keep_rules()
+    needs { State, Rules, Commands, HeatOrders, http.SseHub, std.sys.Clock, std.sys.Stdio } {
+    let start = unix_ms()
+    let all = Rules.list(start, local_offset(start))
+    let first: Vec<core.Report> = []
+    for r in all {
+        if r.problem.is_some() { continue }
+        first.push(rule_switch(r))
+        first.push(core.Report { id: "rule.${r.id}.ran", name: .Some(r.rule.name.clone()), value: .Text("") })
+    }
+    if first.is_empty() { return }
+    publish(first, start)
+    let seq: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let now = unix_ms()
+        let news = State.since(seq) ?? State.snapshot()
+        seq = news.seq
+        for r in Rules.due(news.items, now, local_offset(now)) {
+            if !run_rule(r, now) { std.sys.Stdio.eprintln("Rule ${r.rule.name}: too many commands were waiting") }
+        }
+        // Look at the clock at least every ten minutes, in case somebody sets it.
+        let next = Rules.wake_ms(now, local_offset(now)) ?? now + 600_000
+        State.wait(seq, std.num.clamp(next - unix_ms(), 0, 600_000).to_u64() + 50)
+    }
+}

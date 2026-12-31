@@ -1,0 +1,7 @@
+/// `rules`: when to do something by itself: at a time, by the sun, or when something changes.
+/// Decides only. No I/O and no clock of its own.
+Package {
+    name: "rules"
+    caps: []
+    deps: [Dep { name: "core", caps: [] }, Dep { name: "sky", caps: [] }]
+}

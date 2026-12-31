@@ -65,6 +65,11 @@ pub fn read_devices(body: [u8], known: Vec<Device>) -> Vec<core.Report> fails { 
     let out: Vec<core.Report> = []
     let items = std.json.Cursor.new(body).field("data")?.field("getLocation")?.field("devices")?
     while items.next_elem()? is .Some(d) {
+        // The gateway has no readings, only whether Hilo can reach it.
+        if d.str_or("__typename", "")? == "Gateway" {
+            out.push(core.Report { id: "hilo.gateway.connected", name: .Some("Hilo gateway"), value: .Switch(d.str_or("connectionStatus", "")? == "CONNECTED") })
+            continue
+        }
         let hilo_id = d.str_or("hiloId", "")?
         let .Some(i) = known.find_index({ k => k.hiloId == hilo_id }) else { continue }
         let name = known[i].name.clone()

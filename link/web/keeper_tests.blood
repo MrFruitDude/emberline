@@ -1,0 +1,18 @@
+namespace link.web
+
+priv fn stays(head: str) -> bool fails { http.BadReply } {
+    stays_open(http.parse_reply_head(std.bytes.of_str(head), false)?)
+}
+
+test "a connection is only kept when the other side agrees" {
+    assert stays("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")?
+    assert stays("HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\n")?
+    assert !stays("HTTP/1.1 200 OK\r\nCONNECTION: Close\r\nContent-Length: 2\r\n\r\n")?
+    assert !stays("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n")?
+}
+
+test "a request says whether the connection should stay" {
+    let ask = Ask { method: "POST", host: "example.com", path: "/a", body: "hello" }
+    assert request_text(ask, true).contains("Connection: keep-alive\r\n") && request_text(ask, true).ends_with("Content-Length: 5\r\n\r\nhello")
+    assert request_text(ask, false).contains("Connection: close\r\n")
+}
