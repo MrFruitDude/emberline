@@ -551,3 +551,20 @@ pub fn Net.until(mut n: Net, mut e: link.spotify.Engine, ns: u64, done: (link.sp
     while !done(e, n) { if !n.step(mut e, end)? { return done(e, n) } }
     true
 }
+
+/// The sound of a whole song in one go, to compare with.
+pub fn decoded(ogg: [u8]) -> Vec<f32> fails { link.spotify.Problem } {
+    let song = link.spotify.Song { id: [0; 16], title: "", artists: "", length_ms: 0, file: [], quality: 0 }
+    let t = link.spotify.Track.new(song)
+    let key = key_of([])
+    t.open(key)
+    let all: Vec<u8> = Vec.filled(link.spotify.OWN_PAGE, 0)
+    all.push_bytes(ogg)
+    t.size = .Some(all.len())
+    let lock = link.spotify.Unlock.new(key, link.spotify.SONG_START)
+    lock.apply(mut all)
+    t.take(all)
+    let pcm: Vec<f32> = []
+    while t.sound(mut pcm)? is .Sound(_) {}
+    pcm
+}

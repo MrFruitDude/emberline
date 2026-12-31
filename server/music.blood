@@ -115,6 +115,8 @@ struct Deck {
     left_at: Option<(u64, u64)>
     /// Rows Spotify was asked to play.
     lent: Vec<Queued>
+    /// When Spotify began the one that is heard.
+    lent_us: i64
     /// A title that came before the first sound.
     early: Option<(str, str)>
     /// Where in the item a pause began.
@@ -125,7 +127,7 @@ pub fn Deck.new(crossfade_ms: u64) -> Deck {
     Deck {
         doing: .Nothing, smooth: Smoother.new(), blend: music.mix.Blender.new(crossfade_ms), crossfade_ms, job: 0, row: .None, from_ms: 0,
         seconds: 0, level: Level.new(0.0), waiting: std.VecDeque.new(), started: false, ended: false, over: false, begun: false, made: 1_000,
-        marks: std.VecDeque.new(), failures: 0, heard: .None, heard_from: 0, heard_ms: 0, left_at: .None, lent: [], early: .None, paused_ms: 0,
+        marks: std.VecDeque.new(), failures: 0, heard: .None, heard_from: 0, heard_ms: 0, left_at: .None, lent: [], lent_us: 0, early: .None, paused_ms: 0,
     }
 }
 
@@ -493,6 +495,8 @@ priv fn Deck.now_heard(d: Deck) -> u64 needs { Programme, std.sys.Clock } {
 fn Deck.position_ms(d: Deck) -> u64 needs { Programme, std.sys.Clock } {
     if d.heard.is_none() { return 0 }
     if d.doing == .Paused { return d.paused_ms }
+    // Close enough to tell the beginning of a song from the rest.
+    if d.doing == .Lending { return (std.num.max(steady_us() - d.lent_us, 0) / 1000).to_u64() }
     let at = d.now_heard()
     d.heard_ms + (at - std.num.min(d.heard_from, at)) * 20
 }
@@ -611,6 +615,7 @@ priv fn Deck.on_spotify(mut d: Deck, kind: str, track: str) needs { State, http.
             for r in d.lent {
                 if r.item.uri == uri {
                     d.heard = .Some(r.clone())
+                    d.lent_us = steady_us()
                     let _ = Library.edit(.GoTo(r.id))
                     let _ = Library.change([music.library.Record { op: "played", uri, at: .Some(unix_ms() / 1000) }])
                     tell_changed("queue")
