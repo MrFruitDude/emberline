@@ -160,6 +160,13 @@ test "a mistake is explained with its line and what to write" {
     }
 }
 
+test "a suggestion goes on from what was written" {
+    assert nearest("turnOf", ["turnOn", "turnOff"]) == .Some("turnOff")
+    assert nearest("turnof", ["turnOff", "turnOn"]) == .Some("turnOff")
+    assert nearest("volum", ["value", "volume"]) == .Some("volume")
+    assert nearest("zzz", ["turnOn", "turnOff"]).is_none()
+}
+
 test "an unknown value is neither small nor large" {
     provide { Outside.Empty } {
         assert answer("[null < 18, null > 18, undefined <= 1, null >= 0]") == "[false,false,false,false]"

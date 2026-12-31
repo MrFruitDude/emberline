@@ -255,6 +255,9 @@ fn shape(t: Tree, mut r: Run, name: str, args: Vec<Value>) -> Value needs { Outs
     r.list(move out)?
 }
 
+/// A value from JSON, or undefined when it is not JSON.
+pub fn read_plain(json: str) -> Plain { if (try std.json.Value.parse(json)) is .Ok(v) { plain_of(v) } else { .Undefined } }
+
 fn plain_of(v: std.json.Value) -> Plain {
     match v {
         .Null => .Null

@@ -46,6 +46,10 @@ pub shareable service State {
     fn has_text(id: str, text: str) -> bool
     /// What changed after `seq`, or `None` if the reader must load a new snapshot.
     fn since(seq: u64) -> Option<Snapshot>
+    /// Waits until something changes after `seq`, somebody calls `ring`, or the time is up. Any
+    /// number of tasks may wait at once. Stopping the program ends it early.
+    fn wait(seq: u64, limit_ms: u64)
+    fn ring()
 }
 
 /// Changes kept for browsers that reconnect.
@@ -53,9 +57,19 @@ priv const KEEP: u64 = 512
 
 pub layer State.Memory: State {
     let home: Shared<Mutex<core.Home>> = Shared.new_mutex(core.Home.new(KEEP))
+    let bell: Shared<Mutex<Bell>> = Shared.new_mutex(Bell.new())
+    defer drop_bell(move bell)
+
+    fn wait(seq: u64, limit_ms: u64) {
+        // Take hold of the bell before looking, so a change in between still rings it.
+        let flag = Shared.with_mutex(bell, { mut b => b.hold() })
+        if Shared.with_mutex(home, { h => h.last_seq() }) <= seq { let _ = flag.with { f => f.wait_cancel(.Some(limit_ms * 1_000_000)) } }
+        drop_flag(move flag)
+    }
+    fn ring() { ring_bell(bell) }
 
     fn apply(reports: Vec<core.Report>, now_ms: i64) -> Option<Snapshot> {
-        Shared.with_mutex(home, { mut h =>
+        let changed = Shared.with_mutex(home, { mut h =>
             let before = h.last_seq()
             if h.apply(reports, now_ms) == 0 {
                 Option<Snapshot>.None
@@ -66,6 +80,8 @@ pub layer State.Memory: State {
                 }
             }
         })
+        if changed.is_some() { ring_bell(bell) }
+        changed
     }
 
     fn snapshot() -> Snapshot {

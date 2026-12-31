@@ -1,0 +1,296 @@
+/// Lights, heating, weather, rooms and music, as things and actions. See `actions.blood`.
+namespace server
+
+pub fn home_things() -> Vec<Thing> {
+    [
+        Thing {
+            name: "lights", one: "light", about: "One lamp or plug", prefix: "hue.", key: "on", words: "lamp plug bulb"
+            fields: [
+                Field { name: "on", from: "on", kind: .Yes }
+                Field { name: "percent", from: "brightness", about: "Brightness, 1 to 100. Missing on plugs" }
+                Field { name: "kelvin", from: "mirek", look: .Kelvin, about: "White tone, 2000 (warm) to 6500 (cold), while it shows white" }
+                Field { name: "color", from: "color_x", look: .Colour, kind: .Text, about: "About #rrggbb" }
+            ]
+        }
+        Thing {
+            name: "lightGroups", one: "lightGroup", about: "The lamps of one room or zone together, such as \"Bedroom\"", prefix: "hue.", key: "group_on", words: "room zone lamps light"
+            fields: [
+                Field { name: "on", from: "group_on", kind: .Yes, about: "Whether any of its lamps is on" }
+                Field { name: "percent", from: "group_brightness", about: "Average brightness" }
+            ]
+        }
+        Thing {
+            name: "scenes", one: "scene", about: "A stored look of a light group", prefix: "hue.", key: "scene", words: "mood look light"
+            fields: [Field { name: "active", from: "scene", kind: .Yes }]
+        }
+        Thing {
+            name: "automations", one: "automation", about: "One of the light bridge's own automations", prefix: "hue.", key: "enabled", words: "rule schedule timer light"
+            fields: [Field { name: "enabled", from: "enabled", kind: .Yes }]
+        }
+        Thing {
+            name: "thermostats", one: "thermostat", about: "The heating of one room", prefix: "hilo.", key: "target", words: "heating temperature warm cold climate"
+            fields: [
+                Field { name: "temperature", from: "temperature", about: "Measured now, in °C" }
+                Field { name: "target", from: "target", about: "Wanted, in °C" }
+                Field { name: "watts", from: "power", about: "Power it draws now" }
+            ]
+        }
+        Thing {
+            name: "meters", one: "meter", about: "The home's electricity meter", prefix: "hilo.", key: "power", unless: "target", words: "electricity power energy consumption"
+            fields: [Field { name: "watts", from: "power", about: "Power the whole home draws now" }]
+        }
+        Thing {
+            name: "rooms", one: "room", about: "A room's speaker", prefix: "room.", key: "chosen", words: "speaker sound music audio"
+            fields: [
+                Field { name: "chosen", from: "chosen", kind: .Yes, about: "Whether it plays along when music plays" }
+                Field { name: "volume", from: "volume", about: "0 to 100" }
+                Field { name: "connected", from: "connected", kind: .Yes }
+            ]
+        }
+        Thing {
+            name: "speakerGroups", one: "speakerGroup", about: "A named set of rooms. \"$EVERYONE\" always has them all", prefix: "group.", key: "rooms", goes: true, words: "speaker music set"
+            fields: [Field { name: "rooms", from: "rooms", look: .Names, kind: .Texts }]
+        }
+        Thing {
+            name: "music", about: "What is playing", prefix: "music.", words: "song track artist spotify play"
+            fields: [
+                Field { name: "playing", from: "playing", kind: .Yes }
+                Field { name: "title", from: "title", kind: .Text }
+                Field { name: "artists", from: "artists", kind: .Text }
+                Field { name: "spotify", from: "account", kind: .Text, about: "Its sign-in: ready, none, waiting or failed. Only a person can sign in, on the page" }
+            ]
+        }
+        Thing {
+            name: "weather", about: "Outside now", prefix: "weather.", words: "rain snow wind outside temperature"
+            fields: [
+                Field { name: "temperature", from: "temperature", about: "°C" }
+                Field { name: "humidity", from: "humidity", about: "%" }
+                Field { name: "wind", from: "wind", about: "km/h" }
+                Field { name: "cloud", from: "cloud", about: "% of the sky" }
+                Field { name: "sky", from: "symbol", kind: .Text, about: "Such as partlycloudy_night, lightrain or snow" }
+            ]
+        }
+        Thing {
+            name: "sun", about: "Daylight. Times are ISO texts for new Date(...)", prefix: "sun.", words: "sunset sunrise dark day night"
+            fields: [
+                Field { name: "up", from: "up", kind: .Yes }
+                Field { name: "dawn", from: "dawn", kind: .Text, about: "The next one, as all of these" }
+                Field { name: "rise", from: "rise", kind: .Text }
+                Field { name: "set", from: "set", kind: .Text }
+                Field { name: "dusk", from: "dusk", kind: .Text }
+            ]
+        }
+    ]
+}
+
+/// What a lamp and a group of lamps can be told.
+priv fn light_args() -> Vec<Arg> {
+    [
+        Arg { name: "on", kind: .Yes }
+        Arg { name: "percent", kind: .Number, least: 1.0, most: 100.0, about: "brightness. Does not switch it on by itself" }
+        Arg { name: "kelvin", kind: .Number, least: 2000.0, most: 6535.0, about: "white tone, low is warm" }
+        Arg { name: "color", kind: .Text, most: 7.0, about: "#rrggbb" }
+        Arg { name: "mirek", kind: .Whole, least: 153.0, most: 500.0, is_plain: false }
+        Arg { name: "x", kind: .Number, most: 1.0, needs: "y", is_plain: false }
+        Arg { name: "y", kind: .Number, most: 1.0, needs: "x", is_plain: false }
+    ]
+}
+
+priv fn switches() -> Vec<Short> { [Short { name: "turnOn", fixed: r#"{"on":true}"# }, Short { name: "turnOff", fixed: r#"{"on":false}"# }] }
+
+pub fn home_actions() -> Vec<Action> {
+    [
+        Action {
+            name: "lights.set", about: "Changes a lamp. Only what is given changes", path: "/api/hue/light/{id}", route: 3
+            args: light_args(), shorts: switches(), words: "dim brightness colour switch"
+        }
+        Action {
+            name: "lightGroups.set", about: "Changes all lamps of a room or zone at once", path: "/api/hue/group/{id}", route: 4
+            args: light_args(), shorts: switches(), words: "dim brightness colour switch"
+        }
+        Action { name: "scenes.activate", about: "Shows this scene on its lamps", path: "/api/hue/scene/{id}", route: 5, words: "recall start" }
+        Action {
+            name: "automations.setEnabled", about: "Switches one of the bridge's automations on or off", path: "/api/hue/automation/{id}", route: 6
+            args: [Arg { name: "enabled", kind: .Yes, required: true }]
+        }
+        Action {
+            name: "thermostats.setTarget", about: "Sets the wanted temperature", path: "/api/hilo/target/{id}", route: 7, words: "heat warmer colder"
+            args: [Arg { name: "celsius", kind: .Number, least: 5.0, most: 30.0, required: true, sets: "target" }]
+        }
+        Action {
+            name: "rooms.set", about: "Lets a room play along or not, and sets its volume", path: "/api/room/{name}", route: 15, words: "speaker loud quiet mute"
+            args: [
+                Arg { name: "chosen", also: "on", kind: .Yes, about: "whether it plays along" }
+                Arg { name: "volume", kind: .Whole, most: 100.0 }
+            ]
+            shorts: [Short { name: "setVolume", arg: "volume" }, Short { name: "choose", fixed: r#"{"chosen":true}"# }, Short { name: "leaveOut", fixed: r#"{"chosen":false}"# }]
+        }
+        Action {
+            name: "speakerGroups.set", about: "Changes which rooms are in a group, or lets exactly this group play", path: "/api/group/{name}", route: 17
+            args: [
+                Arg { name: "rooms", kind: .Texts, about: "names of rooms. An empty list removes the group" }
+                Arg { name: "choose", kind: .Yes, about: "true: from now on exactly these rooms play along" }
+            ]
+            shorts: [Short { name: "choose", fixed: r#"{"choose":true}"# }, Short { name: "setRooms", arg: "rooms" }, Short { name: "remove", fixed: r#"{"rooms":[]}"# }]
+        }
+        Action {
+            name: "home.addSpeakerGroup", about: "Makes a new named set of rooms"
+            args: [
+                Arg { name: "name", kind: .Text, most: 64.0, required: true }
+                Arg { name: "rooms", kind: .Texts, required: true, about: "names of rooms" }
+            ]
+        }
+        Action {
+            name: "music.setVolume", about: "Makes all rooms that play along louder or softer together, keeping their balance. The loudest gets this volume"
+            args: [Arg { name: "percent", kind: .Whole, most: 100.0, required: true }], words: "loud quiet everywhere all speakers"
+        }
+        Action {
+            name: "weather.forecast", about: "The coming hours", effect: .Read, words: "rain tomorrow later"
+            args: [Arg { name: "hours", kind: .Whole, least: 1.0, most: 72.0, about: "how many, 24 when left out" }]
+            gives: "{time: string, temperature: number, rain: number, wind: number, sky: string}[]"
+        }
+    ]
+}
+
+priv fn mirek_of(kelvin: f64) -> u64 { std.num.clamp(std.f64.round(1_000_000.0 / kelvin).to_i64(), 153, 500).to_u64() }
+
+/// Kelvin for people, in steps nobody can tell apart.
+pub fn kelvin_of(mirek: f64) -> f64 { if mirek > 0.0 { std.f64.round(100_000.0 / mirek) * 10.0 } else { 0.0 } }
+
+priv fn linear(c: f64) -> f64 { if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) } }
+priv fn bent(c: f64) -> f64 { if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055 } }
+
+/// CIE x and y of a screen colour such as `#ff8800`. Black has no colour.
+pub fn xy_of(hex: str) -> Option<(f64, f64)> {
+    let digits = if hex.starts_with("#") { hex[1..hex.len()].clone() } else { hex.clone() }
+    if digits.len() != 6 { return .None }
+    let b = std.text.from_hex(digits) catch { _ => return .None }
+    let r = linear(b[0].to_f64() / 255.0)
+    let g = linear(b[1].to_f64() / 255.0)
+    let bl = linear(b[2].to_f64() / 255.0)
+    let x = 0.4124 * r + 0.3576 * g + 0.1805 * bl
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * bl
+    let z = 0.0193 * r + 0.1192 * g + 0.9505 * bl
+    let sum = x + y + z
+    if sum <= 0.0 { return .None }
+    .Some((std.f64.round(x / sum * 10_000.0) / 10_000.0, std.f64.round(y / sum * 10_000.0) / 10_000.0))
+}
+
+/// The screen colour of CIE x and y at full brightness.
+pub fn hex_of(x: f64, y: f64) -> str {
+    if y <= 0.0 { return "#ffffff" }
+    let big = x / y
+    let z = (1.0 - x - y) / y
+    let rgb: Vec<f64> = [3.2406 * big - 1.5372 - 0.4986 * z, -0.9689 * big + 1.8758 + 0.0415 * z, 0.0557 * big - 0.204 + 1.057 * z]
+    let top: f64 = 0.0001
+    for c in rgb { top = std.f64.max(top, c) }
+    let bytes: Vec<u8> = []
+    for c in rgb { bytes.push(std.f64.round(255.0 * bent(std.f64.max(0.0, c / top))).to_u8()) }
+    "#${std.enc.hex_str(bytes)}"
+}
+
+priv fn number_of(v: std.json.Value, name: str) -> Option<f64> { if v.get_view(name) is .Some(x) { x.as_f64() } else { .None } }
+priv fn yes_of(v: std.json.Value, name: str) -> Option<bool> { if v.get_view(name) is .Some(x) { x.as_bool() } else { .None } }
+
+/// What to send to the light bridge.
+priv fn want_of(args: std.json.Value) -> link.hue.Want fails { WrongArgs } {
+    let w = link.hue.Want { on: yes_of(args, "on"), percent: number_of(args, "percent"), mirek: .None, x: number_of(args, "x"), y: number_of(args, "y") }
+    if number_of(args, "mirek") is .Some(m) { w.mirek = .Some(m.to_u64()) }
+    if number_of(args, "kelvin") is .Some(k) { w.mirek = .Some(mirek_of(k)) }
+    if args.get_view("color") is .Some(c) {
+        let .Some(xy) = xy_of(c.as_str() ?? "") else { fail WrongArgs { why: "color must look like #ff8800, and black is not a colour a lamp can show" } }
+        w.x = .Some(xy.0)
+        w.y = .Some(xy.1)
+    }
+    w
+}
+
+priv fn give_hue(c: link.hue.Command) -> Done needs { Commands } {
+    c.message() catch { link.hue.BadCommand { why } => return Done.refused(400, why) }
+    if Commands.give(c.clone()) { Done.accepted() } else { Done.refused(503, "too many commands are waiting") }
+}
+
+/// Changes one room, by the name in its address.
+priv fn set_room(place: str, args: std.json.Value, dir: str) -> Done needs { State, Rooms, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    let found: Option<str> = .None
+    for i in State.snapshot().items { if i.id == "room.$place.chosen" { found = i.name.clone() } }
+    let .Some(name) = found else { return Done.refused(404, "no such room") }
+    if number_of(args, "volume") is .Some(v) {
+        Rooms.set_volume(name, v.to_u64())
+        publish([room_volume(name, v.to_u64())], unix_ms())
+    }
+    if yes_of(args, "chosen") is .Some(on) {
+        Rooms.choose(name, on)
+        publish([room_switch(name, "chosen", on)], unix_ms())
+        if !save_rooms(dir) { return Done.refused(500, "the choice works now, but could not be stored") }
+    }
+    Done.accepted()
+}
+
+priv fn set_group(place: str, args: std.json.Value, dir: str) -> Done needs { State, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    let want = std.json.decode<GroupWant>(args.encode()) catch { _ => return Done.refused(400, "rooms must be a list of names") }
+    // An address stands for the group that has it, which keeps its name.
+    let name = place.clone()
+    for g in Groups.all() { if slug(g.name) == place { name = g.name.clone() } }
+    Done.from_answer(change_group(name, want, dir))
+}
+
+@derive(std.Json)
+priv struct ShownHour { time: str, temperature: f64, rain: Option<f64>, wind: Option<f64>, sky: str }
+
+/// Carries out the actions of this file. `dir` is where choices are stored.
+pub fn perform_home(name: str, target: str, args: std.json.Value, dir: str) -> Done
+    needs { State, Forecast, Commands, HeatOrders, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    match name {
+        "lights.set" | "lightGroups.set" => {
+            let want = want_of(args) catch { WrongArgs { why } => return Done.refused(400, why) }
+            give_hue(if name == "lights.set" { link.hue.Command.Light { rid: target.clone(), want } } else { link.hue.Command.Group { rid: target.clone(), want } })
+        }
+        "scenes.activate" => give_hue(.Scene(target.clone()))
+        "automations.setEnabled" => give_hue(.Automation { rid: target.clone(), enabled: yes_of(args, "enabled") ?? false })
+        "thermostats.setTarget" => {
+            let device = std.num.parse_u64(target) catch { _ => return Done.refused(404, "no such thermostat") }
+            if HeatOrders.give(HeatOrder { device, celsius: number_of(args, "celsius") ?? 0.0 }) { Done.accepted() } else { Done.refused(503, "too many commands are waiting") }
+        }
+        "rooms.set" => set_room(target, args, dir)
+        "speakerGroups.set" => set_group(target, args, dir)
+        "home.addSpeakerGroup" => {
+            let place = if args.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+            for g in Groups.all() { if slug(g.name) == slug(place) { return Done.refused(400, "there already is a group \"${g.name}\". Use its setRooms(...)") } }
+            set_group(place, args, dir)
+        }
+        "music.setVolume" => {
+            let all = Rooms.set_all((number_of(args, "percent") ?? 0.0).to_u64())
+            if all.is_empty() { return Done.refused(400, "no room plays along") }
+            publish(all.map { r => room_volume(r.0, r.1) }, unix_ms())
+            Done.accepted()
+        }
+        "weather.forecast" => {
+            let most = (number_of(args, "hours") ?? 24.0).to_u64()
+            // The hour that has begun still counts.
+            let from = std.time.format_rfc3339(std.time.Timestamp { ns: (unix_ms() - 3_600_000) * 1_000_000 })
+            let out: Vec<ShownHour> = []
+            for h in Forecast.get() { if out.len() < most && std.text.cmp(h.time, from) is .Greater { out.push(ShownHour { time: h.time.clone(), temperature: h.temperature, rain: h.rain, wind: h.wind, sky: h.symbol.clone() }) } }
+            Done { status: 200, data: std.json.encode(out) }
+        }
+        _ => Done.refused(404, "there is no action \"$name\"")
+    }
+}
+
+/// The home's things and actions, in front of those of `Actions` below it.
+pub layer Actions.Home(dir: str): Actions needs { Actions, State, Forecast, Commands, HeatOrders, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    fn things() -> Vec<Thing> {
+        let all = home_things()
+        all.append_move(Actions.things())
+        all
+    }
+    fn all() -> Vec<Action> {
+        let list = home_actions()
+        list.append_move(Actions.all())
+        list
+    }
+    fn perform(name: str, target: str, args: std.json.Value) -> Done {
+        if find_action(home_actions(), name).is_none() { return Actions.perform(name, target, args) }
+        perform_home(name, target, args, dir)
+    }
+}

@@ -1,0 +1,38 @@
+/// Wakes everyone who waits for a change, however many they are. Each ring uses up one flag, and
+/// whoever waits next takes hold of a new one. Without anyone waiting, a ring costs nothing.
+namespace server
+
+pub struct Bell { priv flag: Shared<std.sync.WaitFlag>, priv is_held: bool }
+
+pub fn Bell.new() -> Bell { Bell { flag: Shared.new(std.sync.WaitFlag.new()), is_held: false } }
+
+/// The flag that the next ring raises.
+pub fn Bell.hold(mut b: Bell) -> Shared<std.sync.WaitFlag> {
+    b.is_held = true
+    b.flag.share()
+}
+
+pub fn drop_flag(move flag: Shared<std.sync.WaitFlag>) { Shared.release_with(move flag) { move f => std.sync.WaitFlag.close(move f) } }
+
+pub fn ring_bell(bell: Shared<Mutex<Bell>>) {
+    let old: Option<Shared<std.sync.WaitFlag>> = Shared.with_mutex(bell, { mut b =>
+        if b.is_held {
+            b.is_held = false
+            let used = std.mem.replace(mut b.flag, Shared.new(std.sync.WaitFlag.new()))
+            Option<Shared<std.sync.WaitFlag>>.Some(move used)
+        } else {
+            Option<Shared<std.sync.WaitFlag>>.None
+        }
+    })
+    if move old is .Some(flag) {
+        flag.with { f => f.notify_all() }
+        drop_flag(move flag)
+    }
+}
+
+pub fn drop_bell(move bell: Shared<Mutex<Bell>>) {
+    Shared.release_with(move bell) { move m =>
+        let Bell { flag, .. } = std.sync.Mutex.into_inner(move m)
+        drop_flag(move flag)
+    }
+}

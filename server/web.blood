@@ -19,53 +19,9 @@ pub fn publish(reports: Vec<core.Report>, now_ms: i64) needs { State, http.SseHu
     }
 }
 
-@derive(std.Json, Copy)
-priv struct Enabled { enabled: bool }
-
-/// Reads a command from its address and body. `None` means there is no such command.
-priv fn command(route: u32, mut req: http.Request) -> Option<link.hue.Command> fails { http.Answered } {
-    let rid = req.param(0) ?? ""
-    match route {
-        3 => .Some(.Light { rid, want: req.json<link.hue.Want>()? })
-        4 => .Some(.Group { rid, want: req.json<link.hue.Want>()? })
-        5 => .Some(.Scene(rid))
-        6 => .Some(.Automation { rid, enabled: req.json<Enabled>()?.enabled })
-        _ => .None
-    }
-}
-
-@derive(std.Json, Copy)
-priv struct Target { celsius: f64 }
-
 /// Starts a sign-in, or finishes one with the address where it ended.
 @derive(std.Json)
 priv struct SignIn { address: Option<str> }
-
-@derive(std.Json, Copy)
-pub struct RoomWant {
-    /// Whether the room plays along.
-    pub on: Option<bool>
-    /// From 0 to 100.
-    pub volume: Option<u64>
-}
-
-/// Changes one room, by the name in its address.
-priv fn change_room(place: str, want: RoomWant, dir: str) -> http.Response needs { State, Rooms, http.SseHub, std.sys.Fs, std.sys.Clock } {
-    let found: Option<str> = .None
-    for i in State.snapshot().items { if i.id == "room.$place.chosen" { found = i.name.clone() } }
-    let .Some(name) = found else { return http.Response.text(404, "no such room\n") }
-    if want.on is .Some(on) {
-        Rooms.choose(name, on)
-        publish([room_switch(name, "chosen", on)], unix_ms())
-        if !save_rooms(dir) { return http.Response.text(500, "the choice works now, but could not be stored\n") }
-    }
-    if want.volume is .Some(v) {
-        if v > 100 { return http.Response.text(400, "the volume must be from 0 to 100\n") }
-        Rooms.set_volume(name, v)
-        publish([room_volume(name, v)], unix_ms())
-    }
-    http.Response.empty(202)
-}
 
 /// Everything comes from this server, and no other site may frame the page.
 priv const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -90,18 +46,12 @@ pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/home", 1)?
         b.add(.Get, "/api/changes/{since}", 2)?
-        b.add(.Post, "/api/hue/light/{id}", 3)?
-        b.add(.Post, "/api/hue/group/{id}", 4)?
-        b.add(.Post, "/api/hue/scene/{id}", 5)?
-        b.add(.Post, "/api/hue/automation/{id}", 6)?
-        b.add(.Post, "/api/hilo/target/{id}", 7)?
+        for a in home_actions() { if a.route != 0 { b.add(.Post, a.path, a.route)? } }
         // The address the launcher already uses, so it needs no change.
         b.add(.Post, "/api/webhook/{id}", 8)?
         b.add(.Get, "/api/forecast", 9)?
         b.add(.Post, "/api/spotify/{key}", 14)?
-        b.add(.Post, "/api/room/{name}", 15)?
         b.add(.Post, "/api/sign-in/spotify", 16)?
-        b.add(.Post, "/api/group/{name}", 17)?
         b.add(.Get, "/", 10)?
         b.add(.Get, "/page.css", 11)?
         b.add(.Get, "/page.js", 12)?
@@ -145,26 +95,10 @@ pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page
                 if !SpotifyInbox.give(event) { return .Reply(http.Response.text(503, "too many commands are waiting\n")) }
                 return .Reply(http.Response.empty(202))
             }
-            if meta.route_id == 17 {
-                let want = req.json<GroupWant>() catch { http.Answered { answer } => return .Reply(answer) }
-                return .Reply(change_group(req.param(0) ?? "", want, rooms_dir))
-            }
-            if meta.route_id == 15 {
-                let want = req.json<RoomWant>() catch { http.Answered { answer } => return .Reply(answer) }
-                return .Reply(change_room(req.param(0) ?? "", want, rooms_dir))
-            }
-            if meta.route_id == 7 {
-                let device = std.num.parse_u64(req.param(0) ?? "") catch { _ => return .Reply(http.Response.text(404, "no such thermostat\n")) }
-                let t = req.json<Target>() catch { http.Answered { answer } => return .Reply(answer) }
-                if link.hilo.target_body(t.celsius).is_none() { return .Reply(http.Response.text(400, "the temperature must be from 5 to 30\n")) }
-                if !HeatOrders.give(HeatOrder { device, celsius: t.celsius }) { return .Reply(http.Response.text(503, "too many commands are waiting\n")) }
-                return .Reply(http.Response.empty(202))
-            }
-            let c = command(meta.route_id, mut req) catch { http.Answered { answer } => return .Reply(answer) }
-            let .Some(cmd) = c else { return .Reply(http.Response.text(404, "no such command\n")) }
-            cmd.message() catch { link.hue.BadCommand { why } => return .Reply(http.Response.text(400, "$why\n")) }
-            if !Commands.give(cmd) { return .Reply(http.Response.text(503, "too many commands are waiting\n")) }
-            return .Reply(http.Response.empty(202))
+            let all = home_actions()
+            let .Some(i) = all.find_index({ a => a.route == meta.route_id }) else { return .Reply(http.Response.text(404, "no such command\n")) }
+            let args = all[i].web_args(mut req) catch { http.Answered { answer } => return .Reply(answer) }
+            return .Reply(perform_home(all[i].name, req.param(0) ?? "", args, rooms_dir).answer())
         }
         // A browser that reconnects by itself sends the last id it saw.
         let from = req.header("last-event-id") ?? req.param(0) ?? ""

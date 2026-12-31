@@ -1,0 +1,396 @@
+/// The home as a script sees it: `home.lights`, `home.room("Kitchen").setVolume(20)` and so on, all
+/// made from the lists in `actions.blood`. Values are read as they are at that moment.
+namespace server
+
+/// How often one script may act. A home has nowhere near this many things.
+priv const MOST_ACTS: u64 = 200
+
+/// What a script may do.
+@derive(Copy, Eq, Show)
+pub enum Leave {
+    /// Look only. Actions are written down but not done, and the script sees what they would change.
+    Trial
+    Act
+    /// Also what people in the home would notice at once or could lose something by.
+    Disrupt
+}
+
+/// One script's view of the home.
+pub struct Visit {
+    priv leave: Leave
+    priv things: Vec<Thing>
+    priv actions: Vec<Action>
+    /// Every area of `home`: the things, and names that only have actions. A `script.Ref` of kind
+    /// `n` belongs to area `n - 1`.
+    priv areas: Vec<str>
+    priv items: std.OrderedMap<str, Item>
+    priv seq: u64
+    /// What was done, in order, in words.
+    pub done: Vec<str>
+    priv acts: u64
+}
+
+pub fn Visit.new(leave: Leave) -> Visit needs { Actions, State } {
+    let things = Actions.things()
+    let actions = Actions.all()
+    let areas: Vec<str> = []
+    for t in things { areas.push(t.name.clone()) }
+    for a in actions {
+        let area = area_of(a.name)
+        if area != "home" && !areas.contains(area) { areas.push(area) }
+    }
+    let v = Visit { leave, things, actions, areas, items: std.OrderedMap.new(), seq: 0, done: [], acts: 0 }
+    v.load(State.snapshot())
+    v
+}
+
+priv fn Visit.load(mut v: Visit, s: Snapshot) {
+    v.items = std.OrderedMap.new()
+    for i in s.items { v.items.insert(i.id.clone(), i.clone()) }
+    v.seq = s.seq
+}
+
+/// Takes in what changed since the last look. A trial keeps the state it began with.
+priv fn Visit.refresh(mut v: Visit) needs { State } {
+    if v.leave == .Trial { return }
+    let .Some(news) = State.since(v.seq) else {
+        v.load(State.snapshot())
+        return
+    }
+    if news.seq == v.seq { return }
+    for i in news.items {
+        let name: Option<str> = if i.name.is_some() { i.name.clone() } else if v.items.get_cloned(i.id) is .Some(old) { old.name } else { Option<str>.None }
+        if name.is_none() {
+            // Something new. Changes do not carry names, so read everything once more.
+            v.load(State.snapshot())
+            return
+        }
+        v.items.insert(i.id.clone(), Item { name, ..i.clone() })
+    }
+    v.seq = news.seq
+}
+
+/// `lights` of `lights.set`.
+pub fn area_of(action: str) -> str { let at = action.find(".") catch { _ => return "home" }; action[0..at].clone() }
+pub fn verb_of(action: str) -> str { let at = action.find(".") catch { _ => return action.clone() }; action[at + 1..action.len()].clone() }
+
+priv fn Item.is_known(i: Item) -> bool { i.on.is_some() || i.number.is_some() || i.text.is_some() }
+
+/// The things of one kind, as pairs of id and name.
+pub fn Visit.list(v: Visit, t: Thing) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let end = ".${t.key}"
+    for id in v.items.keys() {
+        if !id.starts_with(t.prefix) || !id.ends_with(end) || id.len() <= t.prefix.len() + end.len() { continue }
+        let own = id[t.prefix.len()..id.len() - end.len()].clone()
+        let .Some(i) = v.items.get_cloned(id) else { continue }
+        if !t.unless.is_empty() && v.items.get_cloned("${t.prefix}$own.${t.unless}").is_some() { continue }
+        if t.goes && !i.is_known() { continue }
+        let name = i.name ?? ""
+        // Without a name of its own, nobody could tell what it is.
+        if name.is_empty() || name.starts_with("${t.prefix}$own") { continue }
+        out.push((own, name))
+    }
+    out
+}
+
+priv fn plain(i: Item) -> script.Plain {
+    if i.on is .Some(b) { return .Yes(b) }
+    if i.number is .Some(n) { return .Num(std.f64.round(n * 100.0) / 100.0) }
+    if i.text is .Some(s) { return .Text(s.clone()) }
+    .Null
+}
+
+priv fn Visit.item(v: Visit, t: Thing, id: str, from: str) -> Option<Item> { v.items.get_cloned(if t.one.is_empty() { "${t.prefix}$from" } else { "${t.prefix}$id.$from" }) }
+
+priv fn Visit.field(v: Visit, t: Thing, id: str, f: Field) -> script.Plain {
+    let .Some(i) = v.item(t, id, f.from) else { return .Undefined }
+    let p = plain(i)
+    match f.look {
+        .Plain => p
+        .Kelvin => if p is .Num(n) { .Num(kelvin_of(n)) } else { p }
+        .Colour => {
+            // A trial stores the colour as it was asked for.
+            if p is .Text(_) { return p }
+            let .Num(x) = p else { return p }
+            let .Some(other) = v.item(t, id, "color_y") else { return .Null }
+            .Text(hex_of(i.number ?? x, other.number ?? 0.33))
+        }
+        .Names => {
+            let .Text(s) = p else { return p }
+            if s.is_empty() { return .List { items: [] } }
+            .List { items: s.split(", ").map { n => script.Plain.Text(n.clone()) } }
+        }
+    }
+}
+
+priv fn Visit.name_of(v: Visit, of: script.Ref) -> str {
+    let k = of.kind.to_u64()
+    if k == 0 || k > v.things.len() { return "home" }
+    let t = v.things[k - 1]
+    if t.one.is_empty() { return t.name.clone() }
+    if v.item(t, of.id, t.key) is .Some(i) { i.name ?? of.id } else { of.id.clone() }
+}
+
+/// An action or one of its shorter names, by the area and the word a script used.
+priv fn Visit.find(v: Visit, area: str, word: str) -> Option<(u64, Option<u64>)> {
+    for i in 0..v.actions.len() {
+        if area_of(v.actions[i].name) != area { continue }
+        if verb_of(v.actions[i].name) == word { return .Some((i, Option<u64>.None)) }
+        for s in 0..v.actions[i].shorts.len() { if v.actions[i].shorts[s].name == word { return .Some((i, Option<u64>.Some(s))) } }
+    }
+    .None
+}
+
+priv fn Visit.read(v: Visit, of: script.Ref, name: str) -> script.Found {
+    if of.kind == 0 {
+        if v.areas.find_index({ a => a == name }) is .Some(i) {
+            let kind = (i + 1).to_u32()
+            if i >= v.things.len() || v.things[i].one.is_empty() { return .Value(.Thing(script.Ref { kind, id: "" })) }
+            return .Value(.List { items: v.list(v.things[i]).map { x => script.Plain.Thing(script.Ref { kind, id: x.0.clone() }) } })
+        }
+        if v.things.any({ t => t.one == name && !t.one.is_empty() }) || v.find("home", name).is_some() { return .Action }
+        return .Missing
+    }
+    let k = of.kind.to_u64() - 1
+    if k < v.things.len() {
+        let t = v.things[k]
+        if !t.one.is_empty() {
+            if name == "name" { return .Value(.Text(v.name_of(of))) }
+            if name == "id" { return .Value(.Text(of.id.clone())) }
+            if name == "reachable" && !t.goes { return .Value(.Yes(if v.item(t, of.id, t.key) is .Some(i) { i.is_known() } else { false })) }
+        }
+        for f in t.fields { if f.name == name { return .Value(v.field(t, of.id, f)) } }
+    }
+    if v.find(v.areas[k], name).is_some() { .Action } else { .Missing }
+}
+
+priv fn Visit.fields(v: Visit, of: script.Ref) -> Vec<str> {
+    let out: Vec<str> = []
+    if of.kind == 0 {
+        for t in v.things { out.push(t.name.clone()) }
+        return out
+    }
+    let k = of.kind.to_u64() - 1
+    if k >= v.things.len() { return out }
+    let t = v.things[k]
+    if !t.one.is_empty() { out.push("name") }
+    for f in t.fields { out.push(f.name.clone()) }
+    // Only worth a word when it is not so.
+    if !t.one.is_empty() && !t.goes { if v.item(t, of.id, t.key) is .Some(i) { if !i.is_known() { out.push("reachable") } } }
+    out
+}
+
+priv fn Visit.verbs(v: Visit, of: script.Ref) -> Vec<str> {
+    let out: Vec<str> = []
+    let area = if of.kind == 0 { "home" } else { v.areas[of.kind.to_u64() - 1].clone() }
+    if of.kind == 0 { for t in v.things { if !t.one.is_empty() { out.push(t.one.clone()) } } }
+    for a in v.actions {
+        if area_of(a.name) != area { continue }
+        out.push(verb_of(a.name))
+        for s in a.shorts { out.push(s.name.clone()) }
+    }
+    if of.kind == 0 {
+        out.push("waitFor")
+        out.push("sleep")
+    }
+    out
+}
+
+/// `home.light("desk")`: the one with this name, or the only one whose name contains it.
+priv fn Visit.pick(v: Visit, i: u64, args: Vec<script.Plain>) -> Result<script.Plain, str> {
+    let t = v.things[i]
+    let wanted = if args.len() == 1 { if args[0] is .Text(s) { s.trim() } else { "" } } else { "" }
+    if wanted.is_empty() { return .Err("${t.one} needs a name, as in: home.${t.one}(\"...\")") }
+    let low = std.text.lower(wanted)
+    let near: Vec<(str, str)> = []
+    let names: Vec<str> = []
+    for x in v.list(t) {
+        let name = std.text.lower(x.1)
+        if name == low { return .Ok(.Thing(script.Ref { kind: (i + 1).to_u32(), id: x.0.clone() })) }
+        if name.contains(low) { near.push(x.clone()) }
+        names.push("\"${x.1}\"")
+    }
+    if near.len() == 1 { return .Ok(.Thing(script.Ref { kind: (i + 1).to_u32(), id: near[0].0.clone() })) }
+    if names.is_empty() { return .Err("there are no ${t.name} here now") }
+    if near.len() > 1 { return .Err("several ${t.name} have \"$wanted\" in their name: ${std.text.join(near.map { x => "\"${x.1}\"" }, ", ")}. Give the whole name, or use home.${t.name}.filter(...)") }
+    .Err("there is no ${t.one} called \"$wanted\". There is: ${std.text.join(names, ", ")}")
+}
+
+priv fn json_of(v: Visit, p: script.Plain) -> std.json.Value {
+    match p {
+        .Undefined | .Null => .Null
+        .Yes(b) => .Bool(b)
+        .Num(n) => if std.f64.is_finite(n) { std.json.Value.from_f64(n) } else { .Null }
+        .Text(s) => .Str(s.clone())
+        // Where a name is expected, the thing itself will do.
+        .Thing(of) => .Str(v.name_of(of))
+        .List { items } => std.json.Value.parse("[${std.text.join(items.map { x => json_of(v, x).encode() }, ",")}]") ?? .Null
+        .Record { keys, values } => {
+            let o = std.json.object()
+            for i in 0..keys.len() { if !(values[i] is .Undefined) { o.push(keys[i], json_of(v, values[i])) } }
+            o.finish()
+        }
+    }
+}
+
+/// Puts what a script gave into named arguments: one object, or the values in order.
+priv fn Visit.arguments(v: Visit, a: Action, short: Option<u64>, args: Vec<script.Plain>) -> std.json.Value fails { WrongArgs } {
+    let shown: Vec<str> = []
+    for x in a.args { if x.is_plain { shown.push(x.name.clone()) } }
+    let o = std.json.object()
+    let names = shown.clone()
+    if short is .Some(s) {
+        let fixed = std.json.Value.parse(a.shorts[s].fixed) ?? .Null
+        if fixed is .Object { keys, values } { for i in 0..fixed.len() { o.push(std.buf.get(keys, i), std.buf.get(values, i)) } }
+        names = if a.shorts[s].arg.is_empty() { [] } else { [a.shorts[s].arg.clone()] }
+    }
+    let count = args.len()
+    while count > 0 && args[count - 1] is .Undefined { count -= 1 }
+    if names.is_empty() {
+        if count > 0 { fail WrongArgs { why: "this takes nothing" } }
+        return check_args(a, o.finish(), a.args.is_empty())?
+    }
+    if count == 1 && args[0] is .Record { .. } {
+        let given = json_of(v, args[0])
+        // Only the argument that is still open may be given to a short name.
+        if short.is_some() && given.get_view(names[0]).is_none() { fail WrongArgs { why: "give ${names[0]} alone, as in: (${names[0]})" } }
+        return check_args(a, given, true)?
+    }
+    // One value for an action of several arguments says nothing about which one is meant.
+    let first_only = a.args.len() == 1 || short.is_some() || a.args.any({ x => x.required })
+    if count > names.len() || (count > 0 && !first_only) { fail WrongArgs { why: "give an object, such as {${names[0]}: ...}. It takes: ${std.text.join(names, ", ")}" } }
+    for i in 0..count { o.push(names[i], json_of(v, args[i])) }
+    if count == 0 && short.is_some() { fail WrongArgs { why: "${names[0]} is missing" } }
+    check_args(a, o.finish(), true)?
+}
+
+/// Arguments in words: `on, percent 20`.
+priv fn told(args: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if args is .Object { keys, values } {
+        for i in 0..args.len() {
+            let k = std.buf.get(keys, i).clone()
+            let x = std.buf.get(values, i)
+            parts.push(match x {
+                .Bool(b) => if b { k } else if k == "on" { "off" } else { "not $k" }
+                .Str(s) => "$k \"$s\""
+                .List { .. } => "$k ${x.encode()}"
+                _ => "$k ${script.number_text(x.as_f64() ?? 0.0)}"
+            })
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Shows a trial what the action would change.
+priv fn Visit.pretend(mut v: Visit, of: script.Ref, a: Action, args: std.json.Value) {
+    let k = of.kind.to_u64()
+    if k == 0 || k > v.things.len() { return }
+    let t = v.things[k - 1]
+    let changes: Vec<(str, Item)> = []
+    for x in a.args {
+        let .Some(given) = args.get_view(x.name) else { continue }
+        let shown = if x.sets.is_empty() { x.name.clone() } else { x.sets.clone() }
+        for f in t.fields {
+            if f.name != shown { continue }
+            let id = if t.one.is_empty() { "${t.prefix}${f.from}" } else { "${t.prefix}${of.id}.${f.from}" }
+            let .Some(old) = v.items.get_cloned(id) else { continue }
+            let number = given.as_f64()
+            if f.look == .Kelvin { number = number.map { move n => 1_000_000.0 / n } }
+            changes.push((id, Item { on: given.as_bool(), number, text: given.as_str(), ..old }))
+        }
+    }
+    for c in changes { v.items.insert(c.0.clone(), c.1.clone()) }
+}
+
+/// What `act` has to do once the lock is free again.
+priv enum Decision {
+    Finished { r: Result<script.Plain, str> }
+    Perform { action: str, target: str, args: std.json.Value }
+}
+
+priv fn Visit.decide(mut v: Visit, of: script.Ref, word: str, args: Vec<script.Plain>) -> Decision {
+    if of.kind == 0 {
+        if v.things.find_index({ t => t.one == word && !t.one.is_empty() }) is .Some(i) { return .Finished(v.pick(i, args)) }
+    }
+    let area = if of.kind == 0 { "home" } else { v.areas[of.kind.to_u64() - 1].clone() }
+    let .Some((at, short)) = v.find(area, word) else { return .Finished(.Err("there is no \"$word\"")) }
+    let a = v.actions[at]
+    let given = v.arguments(a, short, args) catch { WrongArgs { why } => return .Finished(.Err("$word: $why")) }
+    let name = a.name.clone()
+    let effect = a.effect
+    if effect == .Read { return .Perform { action: name, target: of.id.clone(), args: given } }
+    if effect == .Disruptive && v.leave == .Act {
+        return .Finished(.Err("$word can disturb people or lose something: ${a.about}. Ask the person first, then run this again with allow_disruptive set to true"))
+    }
+    if v.acts >= MOST_ACTS { return .Finished(.Err("one script may change at most $MOST_ACTS things")) }
+    v.acts += 1
+    let what = told(given)
+    let who = v.name_of(of)
+    let said = if what.is_empty() { "$who: ${verb_of(name)}" } else { "$who: $what" }
+    if v.leave == .Trial {
+        let a = v.actions[at]
+        v.done.push(said)
+        v.pretend(of, a, given)
+        return .Finished(.Ok(.Undefined))
+    }
+    v.done.push(said)
+    .Perform { action: name, target: of.id.clone(), args: given }
+}
+
+/// The last thing written down did not happen after all.
+priv fn Visit.undo(mut v: Visit) { let _ = v.done.pop() ?? "" }
+
+/// Devices take their time, so a full queue empties by itself. This is how long that may take.
+priv const PATIENCE_MS: u64 = 15_000
+
+pub layer script.Outside.Home(visit: view Shared<Mutex<Visit>>, began_ns: u64): script.Outside needs { Actions, State, std.sys.Clock } {
+    fn read(of: script.Ref, name: str) -> script.Found {
+        Shared.with_mutex(visit, { mut v =>
+            v.refresh()
+            v.read(of, name)
+        })
+    }
+    fn fields(of: script.Ref) -> Vec<str> { Shared.with_mutex(visit, { v => v.fields(of) }) }
+    fn actions(of: script.Ref) -> Vec<str> { Shared.with_mutex(visit, { v => v.verbs(of) }) }
+    fn act(of: script.Ref, name: str, args: Vec<script.Plain>) -> Result<script.Plain, str> {
+        let plan = Shared.with_mutex(visit, { mut v => v.decide(of, name, args) })
+        match plan {
+            .Finished(r) => r.clone()
+            .Perform { action, target, args: given } => {
+                let end = std.sys.Clock.now() + PATIENCE_MS * 1_000_000
+                let d = Actions.perform(action, target, given)
+                while d.status == 503 && std.sys.Clock.now() < end && !std.tasks.scope_cancelled() {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    d = Actions.perform(action, target, given)
+                }
+                if !d.is_good() {
+                    // 500 means that it was done, but will be forgotten.
+                    if d.status != 500 { Shared.with_mutex(visit, { mut v => v.undo() }) }
+                    return .Err("$name: ${d.why}")
+                }
+                .Ok(if d.data.is_empty() { script.Plain.Undefined } else { script.read_plain(d.data) })
+            }
+        }
+    }
+    fn wait(ms: u64) -> bool {
+        let seq = Shared.with_mutex(visit, { v => v.seq })
+        State.wait(seq, ms)
+        !std.tasks.scope_cancelled()
+    }
+    fn is_trial() -> bool { Shared.with_mutex(visit, { v => v.leave == .Trial }) }
+    fn now_ms() -> i64 { unix_ms() }
+    fn offset_ms(at_ms: i64) -> i64 { zone_offset_ms(at_ms) }
+    fn spent_ms() -> u64 { (std.sys.Clock.now() - began_ns) / 1_000_000 }
+}
+
+/// How far local time is ahead of UTC at a moment, in milliseconds.
+pub fn zone_offset_ms(at_ms: i64) -> i64 needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: std.num.clamp(at_ms, -9_000_000_000_000, 9_000_000_000_000) * 1_000_000 }
+    let here = std.time.local(t) catch { _ => return 0 }
+    let there = std.time.utc(t)
+    let days = std.time.days_from_civil(here.date) - std.time.days_from_civil(there.date)
+    let minutes = (here.time.hour.to_i64() - there.time.hour.to_i64()) * 60 + here.time.minute.to_i64() - there.time.minute.to_i64()
+    (days * 1440 + minutes) * 60_000
+}

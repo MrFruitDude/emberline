@@ -1,0 +1,38 @@
+namespace server
+
+priv fn lamp_is(on: bool) -> Vec<core.Report> { [core.Report { id: "hue.l1.on", name: .Some("Desk"), value: .Switch(on) }] }
+
+test "a change wakes everyone who waits, and nobody else has to" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, State.Memory } {
+        let _ = State.apply(lamp_is(true), 1)
+        let began = std.sys.Clock.now()
+        // What happened before waiting counts too.
+        State.wait(0, 10_000)
+        scope {
+            let a = fork { State.wait(1, 10_000) }
+            let b = fork { State.wait(1, 10_000) }
+            let c = fork { State.wait(1, 10_000) }
+            std.sys.Clock.sleep(std.time.millis(50))
+            let _ = State.apply(lamp_is(false), 2)
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+            std.tasks.Task.join_ok(move c)
+        }
+        assert std.sys.Clock.now() - began < 5_000_000_000
+        // Nothing changes, so this one ends by itself.
+        State.wait(2, 20)
+        assert State.since(2) == .Some(Snapshot { seq: 2, items: [] })
+    }
+}
+
+test "stopping ends a wait" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, State.Memory } {
+        let began = std.sys.Clock.now()
+        scope {
+            let a = fork { State.wait(0, 10_000) }
+            std.sys.Clock.sleep(std.time.millis(50))
+            std.tasks.Task.cancel(move a)
+        }
+        assert std.sys.Clock.now() - began < 5_000_000_000
+    }
+}

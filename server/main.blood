@@ -4,12 +4,14 @@ namespace server
 pub const PORT: u16 = 8140
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
-    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, Programme.Memory, std.os.Libc, Relays.Memory, link.noise.Curve, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, TvInbox.Queue, http.SseHub.Memory(http.SseHubConfig {}), http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, Programme.Memory, std.os.Libc, Relays.Memory, link.noise.Curve, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, TvInbox.Queue, http.SseHub.Memory(http.SseHubConfig {}), http.Ticker.None, http.PipeLane.None } {
         // librespot runs this same program to report what it does.
         if std.sys.Env.arg(0) == .Some("spotify-event") {
             pass_on_event()
             return
         }
+        // For agents that can only start a program and talk to it.
+        if std.sys.Env.arg(0) == .Some("mcp") { return pass_on_messages(PORT)? }
         let bridge = load_bridge()?
         let hilo_login = load_hilo()?
         let dir = config_dir()?
@@ -24,12 +26,17 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
         let casts = load_casts()?
         let left_out = load_rooms()?
         let groups = load_groups()?
+        let token = open_agent_token(dir)?
         let random = std.sys.Random.bytes(24) catch { _ => fail BadConfig { why: "no secure random numbers" } }
         let event_key = std.enc.hex_str(random)
         let spotify = load_spotify(event_key)?
         let home = std.sys.Env.var("HOME") ?? "/"
         let ring_dir = dir.clone()
-        provide { Keyring.File(move ring, move ring_dir), Rooms.Memory(left_out), Groups.Memory(groups) } {
+        provide { Keyring.File(move ring, move ring_dir), Rooms.Memory(left_out), Groups.Memory(groups), Actions.Nothing, Actions.Home(dir) } {
+        let desk = new_agent_server(Actions.things(), Actions.all()) catch { _ => fail BadConfig { why: "the list of actions is not valid" } }
+        let scripts = http.WorkerPool.new(agent_workers()) catch { _ => fail BadConfig { why: "there is no room for scripts" } }
+        defer scripts.release()
+        provide { AgentDesk(move desk, access.owner, token) } {
         scope {
             // Cancelled on every way out. The scope then waits for it to finish.
             let hue = fork { keep_paired_hue(bridge) }
@@ -48,10 +55,14 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
             defer std.tasks.Task.cancel(move google)
             let music = fork { keep_spotify(spotify, home) }
             defer std.tasks.Task.cancel(move music)
+            let agents = fork { scripts.run() }
+            defer std.tasks.Task.cancel(move agents)
+            defer scripts.close()
             let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: PORT, max_conns: 64 })?
             defer http.ServerHandle.release(move handle)
             std.sys.Stdio.eprintln("Emberline is on http://localhost:$PORT")
-            provide { Web(hook, event_key, dir, access, page) } { bound.run_on_signals(signals)? }
+            provide { Web(hook, event_key, dir, access, page), AgentDoor(access.owner, token), http.WorkerLane.FromPool(scripts) } { bound.run_on_signals(signals)? }
+        }
         }
         }
     }

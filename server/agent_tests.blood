@@ -1,0 +1,203 @@
+namespace server
+
+/// A home with a few of everything, and one secret that nobody may see.
+priv fn furnish() needs { State, Rooms, Groups, Forecast, http.SseHub, std.sys.Clock } {
+    publish([
+        core.Report { id: "hue.l1.on", name: .Some("Desk lamp"), value: .Switch(true) }
+        core.Report { id: "hue.l1.brightness", name: .Some("Desk lamp"), value: .Number(90.004) }
+        core.Report { id: "hue.l1.mirek", name: .Some("Desk lamp"), value: .Number(366.0) }
+        core.Report { id: "hue.l2.on", name: .Some("Shelf lamp"), value: .Switch(false) }
+        core.Report { id: "hue.l3.on", name: .Some("Fan"), value: .Unknown }
+        core.Report { id: "hue.g1.group_on", name: .Some("Office"), value: .Switch(true) }
+        core.Report { id: "hue.g2.group_on", name: .None, value: .Switch(true) }
+        core.Report { id: "hue.s1.scene", name: .Some("Calm"), value: .Switch(false) }
+        core.Report { id: "hue.a1.enabled", name: .Some("Wake up"), value: .Switch(true) }
+        core.Report { id: "hilo.7.temperature", name: .Some("office"), value: .Number(19.5) }
+        core.Report { id: "hilo.7.target", name: .Some("office"), value: .Number(20.0) }
+        core.Report { id: "hilo.7.power", name: .Some("office"), value: .Number(0.0) }
+        core.Report { id: "hilo.8.power", name: .Some("Meter"), value: .Number(900.0) }
+        core.Report { id: "music.playing", name: .Some("Music"), value: .Switch(false) }
+        core.Report { id: "music.sign_in", name: .Some("Sign-in page"), value: .Text("https://example.com/authorize?code=SECRET") }
+    ], 1)
+    for n in ["Kitchen", "Office"] {
+        let _ = Rooms.heard_volume(n, 40)
+        publish([room_switch(n, "chosen", true), room_volume(n, 40)], 1)
+    }
+    tell_groups()
+}
+
+priv fn ask(code: str, leave: Leave) -> str needs { Actions, State, std.sys.Clock, std.sys.Stdio } { run_agent_script(code, leave, "test").0 }
+
+test "a script controls everything a person can" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("agent")?
+    let path = dir.path()
+    defer std.r#test.TempDir.close_quiet(move dir)
+    provide { State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home(path) } {
+        furnish()
+        assert ask("return home.light('desk')", .Act) == r#"{"name":"Desk lamp","on":true,"percent":90,"kelvin":2730}"#
+        assert ask("home.light('desk').set({on: true, percent: 20, kelvin: 2700})", .Act) == "Done: Desk lamp: on, percent 20, kelvin 2700"
+        assert Commands.take() == .Some(.Light { rid: "l1", want: link.hue.Want { on: .Some(true), percent: .Some(20.0), mirek: .Some(370), x: .None, y: .None } })
+        assert ask("home.lightGroup('office').turnOff()", .Act) == "Done: Office: off"
+        assert Commands.take() == .Some(.Group { rid: "g1", want: link.hue.Want { on: .Some(false), percent: .None, mirek: .None, x: .None, y: .None } })
+        let _ = ask("home.light('shelf').set({color: '#0000ff'})", .Act)
+        let .Some(.Light { want, .. }) = Commands.take() else { assert false; return }
+        assert want.x == .Some(0.15) && want.y == .Some(0.06)
+        assert ask("home.scene('calm').activate()", .Act) == "Done: Calm: activate"
+        assert Commands.take() == .Some(.Scene("s1"))
+        assert ask("home.automation('wake up').setEnabled(false)", .Act) == "Done: Wake up: not enabled"
+        assert Commands.take() == .Some(.Automation { rid: "a1", enabled: false })
+        assert ask("const t = home.thermostat('office'); t.setTarget(t.target - 1)", .Act) == "Done: office: celsius 19"
+        assert HeatOrders.take() == .Some(HeatOrder { device: 7, celsius: 19.0 })
+        assert ask("home.rooms.filter(r => r.chosen).forEach(r => r.setVolume(20)); return home.room('kitchen').volume", .Act) == "20\nDone: Kitchen: volume 20; Office: volume 20"
+        assert Rooms.order("Kitchen", false).percent == 20
+        assert ask("home.music.setVolume(50); home.room('office').leaveOut()", .Act) == "Done: music: percent 50; Office: not chosen"
+        assert Rooms.order("Kitchen", false).percent == 50 && !Rooms.is_in("Office")
+        // Groups of speakers: made, changed, chosen and removed. A room may stand for its name.
+        assert ask("home.addSpeakerGroup('Evening', [home.room('Kitchen')])", .Act) == r#"Done: home: name "Evening", rooms ["Kitchen"]"#
+        assert Groups.all() == [Group { name: "Evening", rooms: ["Kitchen"] }]
+        assert ask("home.speakerGroup('evening').setRooms(['Office']); home.speakerGroup('evening').choose(); return home.rooms.filter(r => r.chosen).map(r => r.name)", .Act).starts_with(r#"["Office"]"#)
+        assert ask("home.speakerGroup('evening').remove(); return home.speakerGroups.map(g => g.name)", .Act).starts_with(r#"["All speakers"]"#)
+        assert ask("home.speakerGroup('all speakers').remove()", .Act).contains("always has every speaker")
+        assert ask("home.speakerGroup('all speakers').choose(); return home.rooms.every(r => r.chosen)", .Act).starts_with("true")
+        assert ask("return [home.sun, home.meters]", .Act) == r#"[{},[{"name":"Meter","watts":900}]]"#
+    }
+    }
+}
+
+test "a trial changes nothing, but shows what would be" {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
+        furnish()
+        let said = ask("home.lights.forEach(l => l.turnOn()); home.thermostat('office').setTarget(25); home.room('kitchen').setVolume(5); await home.waitFor(() => false, 40); await home.sleep(40); return [home.lights.filter(l => l.on).length, home.thermostat('office').target, home.room('kitchen').volume]", .Trial)
+        assert said == "[3,25,5]\nNothing was changed. run_script would do: Desk lamp: on; Shelf lamp: on; Fan: on; office: celsius 25; Kitchen: volume 5"
+        assert Commands.take().is_none() && HeatOrders.take().is_none()
+        assert Rooms.order("Kitchen", false).number == 0
+        // The limits hold in a trial too.
+        assert ask("home.thermostat('office').setTarget(45)", .Trial).contains("celsius must be from 5 to 30, not 45")
+    }
+}
+
+test "secrets are not in anything an agent can read" {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
+        furnish()
+        assert State.snapshot().items.any { i => (i.text ?? "").contains("SECRET") }
+        for code in ["return home", "return home.music", "return Object.entries(home.music)", "return JSON.stringify(home)", "return [home.music.sign_in]", "return home.music['sign_in']"] {
+            let said = ask(code, .Act)
+            assert !said.contains("SECRET") && !said.contains("authorize")
+        }
+        let v = Visit.new(.Trial)
+        for full in [true, false] { assert !v.look_up("", full).contains("SECRET") }
+    }
+}
+
+test "mistakes with the home are explained" {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
+        furnish()
+        assert ask("home.light('lamp')", .Act).starts_with("Line 1: several lights have \"lamp\" in their name: \"Desk lamp\", \"Shelf lamp\"")
+        assert ask("home.light('sofa')", .Act).starts_with("Line 1: there is no light called \"sofa\". There is: \"Desk lamp\", \"Shelf lamp\", \"Fan\"")
+        assert ask("home.light('desk').set({percnt: 5})", .Act).starts_with("Line 1: set: \"percnt\" is not known here. Did you mean \"percent\"?")
+        assert ask("home.light('desk').set(20)", .Act).starts_with("Line 1: set: give an object, such as {on: ...}")
+        assert ask("home.light('desk').set({})", .Act).starts_with("Line 1: set: nothing to change")
+        assert ask("home.light('desk').set({color: 'blue'})", .Act).contains("color must look like #ff8800")
+        assert ask("home.light('desk').turnOn(5)", .Act).contains("turnOn: this takes nothing")
+        assert ask("home.room('kitchen').setVolume()", .Act).contains("volume is missing")
+        assert ask("home.room('kitchen').setVolume(20.5)", .Act).contains("volume must be a whole number from 0 to 100")
+        assert ask("home.light('desk').turnOf()", .Act).contains("Did you mean \"turnOff\"?")
+        let said = ask("home.light('desk').turnOff();\nhome.light('shelf').turnOff();\nhome.lamp('x')", .Act)
+        assert said == "Line 3: \"lamp\" is not part of home. There is: lights, lightGroups, scenes, automations, thermostats, meters, rooms, speakerGroups, music, weather, sun, light(), lightGroup(), scene(), automation(), thermostat(), meter(), room(), speakerGroup(), addSpeakerGroup(), waitFor(), sleep().\n  home.lamp('x')\nAlready done before the error, so do not repeat it: Desk lamp: off; Shelf lamp: off"
+        assert ask("for (let i = 0; i < 999; i++) home.room('kitchen').setVolume(1)", .Act).contains("at most 200 things")
+    }
+}
+
+/// Stands for the action of another lane.
+layer Actions.Loud: Actions needs { Actions } {
+    fn things() -> Vec<Thing> { Actions.things() }
+    fn all() -> Vec<Action> {
+        let list = Actions.all()
+        list.push(Action { name: "tuning.measure", about: "Plays test sounds in every room", effect: .Disruptive, gives: "number" })
+        list
+    }
+    fn perform(name: str, target: str, args: std.json.Value) -> Done { if name == "tuning.measure" { Done { status: 200, data: "7" } } else { Actions.perform(name, target, args) } }
+}
+
+test "another lane joins with a layer, and what disturbs people needs leave" {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent"), Actions.Loud } {
+        furnish()
+        assert ask("return home.tuning.measure()", .Act).contains("Ask the person first")
+        assert ask("return home.tuning.measure()", .Disrupt) == "7\nDone: home: measure"
+        assert ask("return home.tuning.measure()", .Trial).contains("Nothing was changed")
+        assert ask("home.light('desk').turnOff()", .Act) == "Done: Desk lamp: off"
+        let tools = agent_tools(Actions.things(), Actions.all())?
+        assert tools[0].input_schema.as_str().contains("allow_disruptive")
+        assert Visit.new(.Trial).look_up("test sounds", true).contains("home.tuning.measure(): number")
+    }
+}
+
+/// Addresses that change something but belong to no action, and why.
+priv const APART: [(str, str); 3] = [
+    ("/api/webhook/x", "the TV launcher reports with its own secret")
+    ("/api/spotify/x", "librespot reports with its own secret")
+    ("/api/sign-in/spotify", "signing in is for the person, and its link is a secret")
+]
+
+test "every web address that changes something is an action" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent"), Web("secret-name", "spotify-key", "", access, page_files) } {
+        let b = http.RouterBuilder.new()
+        http.Exchange.routes(mut b)?
+        let router = b.compile()?
+        let listed = Actions.all()
+        let changing: u64 = 0
+        // Route numbers are small. This reaches well beyond every lane's.
+        for id in 0..1000u32 {
+            let .Some(pattern) = router.route_pattern(id) else { continue }
+            let path = pattern.to_owned()
+            let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+            let example = "${path.split("{")[0]}${if path.contains("{") { "x" } else { "" }}"
+            let is_changing = false
+            for m in [http.Method.Post, http.Method.Put, http.Method.Patch, http.Method.Delete] { if router.match_bytes(m, std.bytes.of_str(example), mut spans) is .Found { .. } { is_changing = true } }
+            if !is_changing { continue }
+            changing += 1
+            let known = listed.any({ a => a.path == path })
+            for a in APART { if a.0 == example { known = true } }
+            if !known { dbg("$path changes something, but no Action in the lists of actions.blood names it as its path") }
+            assert known
+        }
+        assert changing >= 10
+        // Nothing is listed that does not exist.
+        for a in listed {
+            if a.path.is_empty() { continue }
+            assert router.route_pattern(a.route) is .Some(p) && p.to_owned() == a.path
+        }
+    }
+}
+
+test "each action is carried out, and each argument belongs to something" {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
+        let empty = std.json.object().finish()
+        let seen: Vec<str> = []
+        for a in Actions.all() {
+            assert !seen.contains(a.name)
+            seen.push(a.name.clone())
+            assert !Actions.perform(a.name, "x", empty).why.starts_with("there is no action")
+            assert !a.about.is_empty() && !a.about.ends_with(".")
+            for s in a.shorts {
+                let fixed = std.json.Value.parse(s.fixed)?
+                let _ = check_args(a, fixed, false)?
+                assert s.arg.is_empty() || a.args.any({ x => x.name == s.arg })
+            }
+        }
+        assert Actions.perform("lights.explode", "x", empty).status == 404
+    }
+}
+
+test "colours survive the way to a lamp and back" {
+    for hex in ["#ff0000", "#00ff00", "#0000ff", "#ff8800", "#ffffff"] {
+        let .Some((x, y)) = xy_of(hex) else { assert false; return }
+        let back = std.text.from_hex(hex_of(x, y)[1..7])?
+        let want = std.text.from_hex(hex[1..7])?
+        for i in 0..3u64 { assert std.num.max(back[i], want[i]) - std.num.min(back[i], want[i]) <= 3 }
+    }
+    assert xy_of("#000000").is_none() && xy_of("red").is_none() && xy_of("#12345").is_none() && xy_of("#gggggg").is_none()
+}

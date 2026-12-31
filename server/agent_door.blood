@@ -1,0 +1,231 @@
+/// Lets agents in at `/mcp`, by the Model Context Protocol. They get three tools: search what the
+/// home can do, run a script that only looks, and run one that acts. Blood's `mcp` packages speak
+/// the protocol, in its present form (2026-07-28) and the one with sessions before it.
+///
+/// A script runs in a task of its own, never in the one that serves the page.
+namespace server
+
+/// Route numbers of this file.
+priv const ASK: u32 = 90
+priv const LEAVE: u32 = 91
+
+/// Scripts that run at once, and requests that may wait for their turn. More are turned away.
+priv const AT_ONCE: u64 = 3
+priv const MOST_WAITING: u64 = 8
+priv const LONGEST_REQUEST: u64 = 65_536
+
+/// Who is asking.
+@derive(Copy, Eq, Show)
+pub enum Caller {
+    /// A program on this machine that can read the token file.
+    Program
+    /// The owner, through Tailscale.
+    Owner
+}
+
+pub struct TurnedAway { pub status: u16, pub why: str }
+
+/// The secret that programs on this machine show. It is made on first use, in a file that only
+/// this user can read, and is never printed.
+pub fn open_agent_token(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { BadConfig, std.sys.IoError } {
+    if load_private(TOKEN_FILE)? is .Some(text) {
+        let t = text.trim()
+        if t.len() != 64 { fail BadConfig { why: "$TOKEN_FILE is damaged. Delete it, and a new one is made" } }
+        return t
+    }
+    let random = std.sys.Random.bytes(32) catch { _ => fail BadConfig { why: "no secure random numbers" } }
+    let t = std.enc.hex_str(random)
+    save_private_in(dir, TOKEN_FILE, t)?
+    t
+}
+
+pub const TOKEN_FILE: str = "agent-token"
+
+/// Decides who may come in. A browser always names the page that asks in `Origin`, so any page but
+/// our own is refused, also one whose name was pointed at this machine.
+pub fn let_in(host: Option<str>, origin: Option<str>, login: Option<str>, bearer: Option<str>, owner: Option<str>, token: str) -> Caller fails { TurnedAway } {
+    if !is_allowed(host, login, owner) { fail TurnedAway { status: 403, why: "this account or address may not use this home" } }
+    if origin is .Some(o) {
+        let own = host ?? ""
+        if o != "http://$own" && o != "https://$own" { fail TurnedAway { status: 403, why: "other websites may not use this home" } }
+    }
+    if login.is_some() { return .Owner }
+    let given = bearer ?? ""
+    if token.is_empty() || !std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(token)) {
+        fail TurnedAway { status: 401, why: "programs on this machine need the token in $TOKEN_FILE, in Emberline's settings folder, as: Authorization: Bearer ..." }
+    }
+    .Program
+}
+
+priv fn check_caller(req: http.Request, owner: Option<str>, token: str) -> Caller fails { TurnedAway } {
+    let_in(req.header("host"), req.header("origin"), req.header("tailscale-user-login"), req.bearer(), owner, token)?
+}
+
+priv fn turn_away(t: TurnedAway) -> http.Response {
+    let r = http.Response.text(t.status, "${t.why}\n")
+    if t.status == 401 { r.with_header("WWW-Authenticate", "Bearer") } else { r }
+}
+
+/// Adds `/mcp` to the web interface below it.
+pub layer AgentDoor(owner: Option<str>, token: str): http.Exchange needs { http.Exchange } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        b.add_with_plan(.Post, "/mcp", ASK, .Worker { max_bytes: .Some(LONGEST_REQUEST) })?
+        b.add_with_plan(.Delete, "/mcp", LEAVE, .Worker { max_bytes: .Some(LONGEST_REQUEST) })?
+    }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if meta.route_id != ASK && meta.route_id != LEAVE { return http.Exchange.check_head(meta, req) }
+        // Strangers are refused before they can send anything.
+        let _ = check_caller(req, owner, token) catch { t => return .Reply(turn_away(t)) }
+        .Proceed
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id != ASK && meta.route_id != LEAVE { return http.Exchange.handle(meta, mut req, body) }
+        .Reply(http.Response.text(503, "scripts cannot run now\n"))
+    }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) { http.Exchange.on_close(meta, reason) }
+}
+
+pub fn agent_workers() -> http.WorkerConfig {
+    http.WorkerConfig { workers: AT_ONCE, offload: http.OffloadOptions { max_in_flight: MOST_WAITING, retry_after_secs: .Some(2) }, max_response_bytes: 262_144 }
+}
+
+priv const ABOUT_FIND: str = "Searches what this home can do: lights, heating, speakers, music, weather and more. Answers with one line per match, and the names of matching things here. An empty query lists everything. The lines in run_script are usually enough, so use this for exact types and limits (full: true), or to see names."
+
+priv const ABOUT_READ: str = "Runs the same kind of script as run_script, but only looks: actions are not done, and the answer says what they would change. For questions about the home, and for trying a script first."
+
+/// What a model has to know to write a script at the first try.
+priv fn about_run(things: Vec<Thing>, actions: Vec<Action>) -> str {
+    let singles: Vec<str> = []
+    for t in things { if !t.one.is_empty() { singles.push("home.${t.one}") } }
+    "Controls the home with one short JavaScript program. Do the whole task in one script: read, decide, act, and return only what you need.\n\nEverything is in `home`. Lines show {values} and actions(...), [] marks an array:\n${describe_briefly(things, actions)}\nhome.waitFor(() => condition, seconds): waits for a change, at most 45 s, and gives whether it came\nhome.sleep(seconds)\n\nOne by name, or by a unique part of it: ${std.text.join(singles, ", ")}, each as home.light(\"desk\"). A wrong name gives an error that lists the names, so there is no need to look first. A value is null when the device is out of reach. Devices take about a second, so a value read right after an action may still be the old one.\n\nExample:\nconst bedroom = home.lightGroup(\"bedroom\");\nif (!home.music.playing) bedroom.set({on: true, percent: 20});\nconst t = home.thermostat(\"bedroom\");\nt.setTarget(t.target - 1);\nreturn {was: t.target, now: t.temperature};\n\nPlain JavaScript, without classes, regular expressions or imports. new Date() is the home's local time. The answer also lists every change that was made."
+}
+
+@derive(std.Json)
+priv struct FindWant { query: str = "", full: bool = false }
+@derive(std.Json)
+priv struct ScriptWant { code: str, allow_disruptive: bool = false }
+
+priv fn hints(title: str, only_reads: bool) -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations { title: .Some(title.clone()), read_only_hint: .Some(only_reads), destructive_hint: .Some(!only_reads), idempotent_hint: .Some(only_reads), open_world_hint: .Some(false) }
+}
+
+priv fn agent_tools(things: Vec<Thing>, actions: Vec<Action>) -> Vec<mcp.Tool> fails { mcp.Error } {
+    let find = mcp.Schema.parse(r#"{"type":"object","properties":{"query":{"type":"string","description":"Words to look for, such as \"heating\" or \"bedroom\". Empty for everything"},"full":{"type":"boolean","description":"Also types, limits and explanations"}},"required":["query"],"additionalProperties":false}"#)?
+    let code = r#""code":{"type":"string","description":"The script. Its return value is the answer"}"#
+    let look = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{$code},\"required\":[\"code\"],\"additionalProperties\":false}")?
+    // Only worth its words where something disruptive exists.
+    let extra = if actions.any({ a => a.effect == .Disruptive }) { r#","allow_disruptive":{"type":"boolean","description":"Only after the person agreed: allows actions that disturb people or can lose something"}"# } else { "" }
+    let act = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{$code$extra},\"required\":[\"code\"],\"additionalProperties\":false}")?
+    [
+        mcp.Tool.new("run_script", about_run(things, actions), move act).with_annotations(hints("Control the home", false))
+        mcp.Tool.new("read_home", ABOUT_READ.clone(), move look).with_annotations(hints("Look at the home", true))
+        mcp.Tool.new("find_actions", ABOUT_FIND.clone(), move find).with_annotations(hints("Find what the home can do", true))
+    ]
+}
+
+/// The protocol's side of the door. Its lists hold only short sessions of older clients.
+pub fn new_agent_server(things: Vec<Thing>, actions: Vec<Action>) -> mcp.http.Server fails { mcp.Error, mcp.http.Error } {
+    let session = mcp.Session.Config.new("emberline", "1")
+    session.max_message_bytes = LONGEST_REQUEST
+    // The tools only change with a new version of the program.
+    session.cache = mcp.CachePolicy { ttl: .Some(std.time.seconds(300)), scope: .Private }
+    let catalog = mcp.Catalog.new(tools: agent_tools(things, actions)?)?
+    // `let_in` has checked the address and the page already, more strictly.
+    mcp.http.Server.new(mcp.http.Server.Config { session, origin: .AllowAny, max_message_bytes: LONGEST_REQUEST, max_sessions: 128, session_ttl_ns: 900_000_000_000, max_streams: 32 }, move catalog)?
+}
+
+/// A name that a program gave itself, made harmless for the log.
+priv fn harmless(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if out.len() < 40 && b >= ' ' && b <= '~' { out.push_byte(b) }
+    }
+    if out.is_empty() { "a program" } else { out }
+}
+
+priv fn listed(list: Vec<str>) -> str {
+    let some: Vec<str> = []
+    for x in list { if some.len() < 40 { some.push(x.clone()) } }
+    let more = if list.len() > some.len() { "; and ${list.len() - some.len()} more" } else { "" }
+    "${std.text.join(some, "; ")}$more"
+}
+
+/// The line of a script that an error is about.
+priv fn line_of(code: str, n: u32) -> str {
+    let lines = code.lines()
+    let i = n.to_u64()
+    if i == 0 || i > lines.len() { return "" }
+    let s = lines[i - 1].trim()
+    if s.len() > 160 { s[0..s.floor_char_boundary(160)].clone() } else { s }
+}
+
+/// What the agent reads after a script.
+priv fn report(code: str, e: script.Ended, done: Vec<str>, trial: bool) -> str {
+    let parts: Vec<str> = []
+    if e.fault is .Some(f) {
+        parts.push("Line ${f.line}: ${f.why}\n  ${line_of(code, f.line)}")
+        if !done.is_empty() { parts.push(if trial { "Up to there it would change: ${listed(done)}" } else { "Already done before the error, so do not repeat it: ${listed(done)}" }) }
+    } else {
+        if e.result is .Some(r) { parts.push(r.clone()) }
+        if e.is_cut { parts.push("The result was too long and is cut off here. The script did run to its end. Return less, for example only names") }
+        if !done.is_empty() { parts.push(if trial { "Nothing was changed. run_script would do: ${listed(done)}" } else { "Done: ${listed(done)}" }) }
+        if parts.is_empty() && e.printed.is_empty() { parts.push("The script ran, returned nothing and changed nothing. Write return ... to get an answer") }
+    }
+    if !e.printed.is_empty() { parts.push("Printed:\n${std.text.join(e.printed, "\n")}") }
+    std.text.join(parts, "\n")
+}
+
+/// Runs one script for an agent, and writes down who did what.
+pub fn run_agent_script(code: str, leave: Leave, who: str) -> (str, bool) needs { Actions, State, std.sys.Clock, std.sys.Stdio } {
+    let began = std.sys.Clock.now()
+    let visit = Shared.new_mutex(Visit.new(leave))
+    let e = provide { script.Outside.Home(visit, began) } { script.run(code, script.Limits {}) }
+    let done = Shared.with_mutex(visit, { v => v.done.clone() })
+    Shared.release_mutex(move visit)
+    let ms = (std.sys.Clock.now() - began) / 1_000_000
+    let trial = leave == .Trial
+    let what = if done.is_empty() { "and changed nothing" } else if trial { "as a trial, without doing: ${listed(done)}" } else { "and did: ${listed(done)}" }
+    let end = if e.fault is .Some(f) { ". It stopped at line ${f.line}: ${f.why}" } else { "" }
+    // A script may name things over several lines, but the log has one line for each run.
+    std.sys.Stdio.eprintln("Agent ${harmless(who)} ran a script $what$end ($ms ms)".replace("\n", " "))
+    (report(code, e, done, trial), e.fault.is_some())
+}
+
+priv fn answer_tool(call: mcp.Tool.Call, who: str) -> mcp.Tool.Result needs { Actions, State, std.sys.Clock, std.sys.Stdio } {
+    if call.name == "find_actions" {
+        let want = call.decode<FindWant>() catch { bad => return mcp.Tool.Result.error("find_actions takes {query: string, full?: boolean}") }
+        let v = Visit.new(.Trial)
+        return mcp.Tool.Result.text(v.look_up(want.query, want.full))
+    }
+    let want = call.decode<ScriptWant>() catch { bad => return mcp.Tool.Result.error("${call.name} takes {code: string}, a JavaScript program") }
+    let leave: Leave = if call.name == "read_home" { .Trial } else if want.allow_disruptive { .Disrupt } else { .Act }
+    let (text, is_wrong) = run_agent_script(want.code, leave, who)
+    if is_wrong { mcp.Tool.Result.error(text) } else { mcp.Tool.Result.text(text) }
+}
+
+/// Answers `/mcp` in a task of its own.
+pub layer AgentDesk(move server: mcp.http.Server, owner: Option<str>, token: str): http.WorkerHandler needs { Actions, State, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    // Held only while a message is read or written, never while a script runs.
+    let held: Shared<Mutex<mcp.http.Server>> = Shared.new_mutex(move server)
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let caller = check_caller(req, owner, token) catch { t => return .Reply(turn_away(t)) }
+        let broken = http.Response.text(500, "the message could not be handled\n")
+        let taken = try { Shared.with_mutex(held, { mut s => s.handle_http(req)? }) } catch { _ => return .Reply(broken) }
+        let mcp.http.Outcome { response, event, stream_id, .. } = move taken
+        if event is .Some(e) {
+            let id = stream_id ?? 0
+            match e {
+                .CallTool(call) => {
+                    let name = if call.meta.client_info is .Some(c) { c.name.clone() } else { req.header("user-agent") ?? "" }
+                    let result = answer_tool(call, if caller == .Owner { "$name (for the owner)" } else { name })
+                    let _ = Shared.with_mutex(held, { mut s => s.reply_tool(id, result.clone()) })
+                }
+                _ => {}
+            }
+        }
+        .Reply(Shared.with_mutex(held, { mut s => s.finish_http_response(response.clone()) }))
+    }
+}

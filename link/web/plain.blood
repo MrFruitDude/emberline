@@ -12,6 +12,23 @@ pub fn is_home_addr(a: std.sys.SocketAddr) -> bool {
 /// Posts JSON and returns the status. `headers` are complete lines, each ending in CR LF.
 pub fn post_home(addr: std.sys.SocketAddr, path: str, headers: str, body: str, limit_ms: u64) -> u16
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    talk_home(addr, path, headers, body, limit_ms, 0)?.status
+}
+
+pub struct Reply { pub status: u16, pub head: str, pub body: Vec<u8> }
+
+/// The longest body that `ask_home` takes.
+priv const MOST_REPLY: u64 = 1_048_576
+
+/// Posts JSON and returns the whole answer.
+pub fn ask_home(addr: std.sys.SocketAddr, path: str, headers: str, body: str, limit_ms: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    talk_home(addr, path, headers, body, limit_ms, MOST_REPLY)?
+}
+
+/// With `most` at 0, the body is not waited for.
+priv fn talk_home(addr: std.sys.SocketAddr, path: str, headers: str, body: str, limit_ms: u64, most: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     if !is_home_addr(addr) { fail .Untrusted }
     let deadline = std.sys.Clock.now() + limit_ms * 1_000_000
     let limit = std.os.Timespec { sec: (limit_ms / 1000).to_i64(), nsec: ((limit_ms % 1000) * 1_000_000).to_i64() }
@@ -30,9 +47,15 @@ pub fn post_home(addr: std.sys.SocketAddr, path: str, headers: str, body: str, l
         wait(mut poller, raw, .WantRead, deadline)?
         let got = std.sys.Net.recv_upto(fd, mut rx, 8192) catch { _ => fail .Unreachable }
         let seen: u64 = 0
-        if (try http.scan_head(rx.view_of(), mut seen)).is_ok() {
-            let head = http.parse_reply_head(rx.view_of(), true) catch { _ => fail .Garbled }
-            return head.status
+        if (try http.scan_head(rx.view_of(), mut seen)) is .Ok(end) {
+            // The other side closes the connection after its answer, as we asked.
+            if most == 0 || got == 0 {
+                let head = http.parse_reply_head(rx.view_of(), true) catch { _ => fail .Garbled }
+                let all = rx.view_of()
+                return Reply { status: head.status, head: std.text.from_utf8_lossy(all[0..end]), body: all[end..all.len()].to_vec() }
+            }
+            if rx.len() > most { fail .Garbled }
+            continue
         }
         if got == 0 { fail .Unreachable }
         if rx.len() > MAX_HEAD { fail .Garbled }

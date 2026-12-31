@@ -1,0 +1,234 @@
+/// The one list of what a person can see and do here. The web interface, agents (`agent_home.blood`)
+/// and anything else that acts for a person go through it, so they can all do the same, within the
+/// same limits.
+///
+/// To add a feature, write a file like `home_actions.blood`: a list of `Thing`s for what can be read
+/// from the state, a list of `Action`s, one function that carries them out, and a layer that puts
+/// both in front of the others. Then name that layer in `main`. A test fails for a web address that
+/// changes something and is in no `Action`.
+namespace server
+
+/// What an argument may be.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Yes
+    Number
+    Whole
+    Text
+    /// A list of texts, such as names of rooms.
+    Texts
+}
+
+pub struct Arg {
+    pub name: str
+    pub kind: Kind
+    /// The smallest and largest number, or the longest text in bytes.
+    pub least: f64 = 0.0
+    pub most: f64 = 200.0
+    pub about: str = ""
+    pub required: bool = false
+    /// Another argument that must come with this one.
+    pub needs: str = ""
+    /// The only texts that are allowed, when there are any.
+    pub words: Vec<str> = []
+    /// The field that shows this value afterwards, when it has another name.
+    pub sets: str = ""
+    /// An older name that the web interface still uses.
+    pub also: str = ""
+    /// Only for the web interface. Agents are shown something easier.
+    pub is_plain: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum Effect {
+    Read
+    Change
+    /// People in the home would notice at once or lose something: test sounds, or a restored backup.
+    /// Agents must be allowed to do these each time.
+    Disruptive
+}
+
+/// A shorter name for an action with some of its arguments filled in.
+pub struct Short {
+    pub name: str
+    /// The argument that the caller still gives, or empty.
+    pub arg: str = ""
+    /// The arguments that are filled in, as JSON.
+    pub fixed: str = "{}"
+}
+
+pub struct Action {
+    /// `lights.set`: the thing it belongs to, and what it does. `home.` for the home as a whole.
+    pub name: str
+    /// One plain sentence.
+    pub about: str
+    pub args: Vec<Arg> = []
+    /// What comes back, for actions that read.
+    pub gives: str = ""
+    pub effect: Effect = .Change
+    /// The web address that does the same, with the thing's id in braces, and its route number.
+    pub path: str = ""
+    pub route: u32 = 0
+    pub shorts: Vec<Short> = []
+    /// Other words people use for it, for searching.
+    pub words: str = ""
+}
+
+/// How a stored value is shown.
+@derive(Copy, Eq, Show)
+pub enum Look {
+    Plain
+    /// A colour temperature, stored as `mirek` and shown in kelvin.
+    Kelvin
+    /// A colour, stored as CIE x and y, and shown as `#rrggbb`.
+    Colour
+    /// Names, stored as one text.
+    Names
+}
+
+pub struct Field {
+    pub name: str
+    /// The last part of the state's name.
+    pub from: str
+    pub about: str = ""
+    pub look: Look = .Plain
+    /// `true or false`, `number` or `text`.
+    pub kind: Kind = .Number
+}
+
+/// A kind of thing that can be read from the state, one per lamp or room. State that no `Thing`
+/// names is never shown to agents, so a new secret cannot leak by itself.
+pub struct Thing {
+    /// `lights`, and `light` for one of them. Without a `one` there is a single thing, as `weather`.
+    pub name: str
+    pub one: str = ""
+    pub about: str
+    /// The state is named `prefix` + id + `.` + field. There is one thing for each id with a `key`.
+    pub prefix: str
+    pub key: str = ""
+    /// Ids that also have this field are something else.
+    pub unless: str = ""
+    /// Things whose `key` is unknown are gone, not merely out of reach.
+    pub goes: bool = false
+    pub fields: Vec<Field>
+    pub words: str = ""
+}
+
+/// How carrying out an action went, in the terms of the web interface.
+@derive(Eq, Show)
+pub struct Done {
+    /// 200 with `data`, 202 when accepted, 400 or 404 for a mistake, 503 when too much is waiting.
+    pub status: u16
+    /// One line for people when it did not work.
+    pub why: str = ""
+    /// JSON, for actions that read.
+    pub data: str = ""
+}
+
+pub fn Done.accepted() -> Done { Done { status: 202 } }
+pub fn Done.refused(status: u16, why: str) -> Done { Done { status, why: why.clone() } }
+pub fn Done.is_good(d: Done) -> bool { d.status < 300 }
+
+/// The answer of a web address that already exists, for lanes whose actions call their own.
+pub fn Done.from_answer(r: http.Response) -> Done {
+    let text = match r.body {
+        .Text(s) => s.clone()
+        .Bytes(b) => std.text.from_utf8_lossy(b.view_of())
+        _ => ""
+    }
+    if r.status < 300 { Done { status: r.status, data: text } } else { Done { status: r.status, why: "${text.trim()}" } }
+}
+
+pub shareable service Actions {
+    fn things() -> Vec<Thing>
+    fn all() -> Vec<Action>
+    /// Carries out one action. `target` is the id of the thing, and `args` have passed `check_args`.
+    fn perform(name: str, target: str, args: std.json.Value) -> Done
+}
+
+/// The base that other layers build on.
+pub layer Actions.Nothing: Actions {
+    fn things() -> Vec<Thing> { [] }
+    fn all() -> Vec<Action> { [] }
+    fn perform(name: str, target: str, args: std.json.Value) -> Done { Done.refused(404, "there is no action \"$name\"") }
+}
+
+pub fn find_action(list: Vec<Action>, name: str) -> Option<u64> { list.find_index { a => a.name == name } }
+
+priv fn show_number(n: f64) -> str { script.number_text(n) }
+
+/// Checks one value. Returns what is wrong with it.
+priv fn check_arg(a: Arg, v: std.json.Value) -> Option<str> {
+    let name = a.name.clone()
+    match a.kind {
+        .Yes => { if !v.is_bool() { return .Some("$name must be true or false") } }
+        .Number | .Whole => {
+            let range = "from ${show_number(a.least)} to ${show_number(a.most)}"
+            let .Some(n) = v.as_f64() else { return .Some("$name must be a number $range") }
+            if !(n >= a.least && n <= a.most) { return .Some("$name must be $range, not ${show_number(n)}") }
+            if a.kind == .Whole && n != std.f64.trunc(n) { return .Some("$name must be a whole number $range") }
+        }
+        .Text => {
+            let .Some(s) = v.as_str() else { return .Some("$name must be a text") }
+            if !a.words.is_empty() && !a.words.contains(s) { return .Some("$name must be one of: ${std.text.join(a.words, ", ")}") }
+            if s.len().to_f64() > a.most { return .Some("$name is too long") }
+        }
+        .Texts => {
+            if !v.is_array() || v.len() > 64 { return .Some("$name must be a list of at most 64 texts") }
+            for i in 0..v.len() {
+                let ok = if v.at_view(i) is .Some(x) { x.is_str() && (x.as_str() ?? "").len().to_f64() <= a.most } else { false }
+                if !ok { return .Some("$name must be a list of texts") }
+            }
+        }
+    }
+    .None
+}
+
+/// Checks arguments against the list and gives them their proper names. With `strict`, a name that
+/// the action does not know is an error too. The web interface never minded those.
+pub fn check_args(a: Action, given: std.json.Value, strict: bool) -> std.json.Value fails { WrongArgs } {
+    let out = std.json.object()
+    let seen: Vec<str> = []
+    if !given.is_object() { fail WrongArgs { why: "the values must be an object" } }
+    let names: Vec<str> = []
+    for x in a.args { if x.is_plain { names.push(x.name.clone()) } }
+    if given is .Object { keys, values } {
+        for i in 0..given.len() {
+            let key = std.buf.get(keys, i).clone()
+            let value = std.buf.get(values, i)
+            let .Some(at) = a.args.find_index({ x => x.name == key || (!x.also.is_empty() && x.also == key) }) else {
+                if !strict { continue }
+                let what = if names.is_empty() { " It takes nothing." } else { script.hint(key, names) }
+                fail WrongArgs { why: "\"$key\" is not known here.$what" }
+            }
+            // Null means the same as leaving it out.
+            if value.is_null() { continue }
+            if check_arg(a.args[at], value) is .Some(why) { fail WrongArgs { why } }
+            let name = a.args[at].name.clone()
+            if seen.contains(name) { continue }
+            out.push(name, value.clone())
+            seen.push(name)
+        }
+    }
+    for x in a.args {
+        if x.required && !seen.contains(x.name) { fail WrongArgs { why: "${x.name} is missing${if x.about.is_empty() { "" } else { ": ${x.about}" }}" } }
+        if !x.needs.is_empty() && seen.contains(x.name) && !seen.contains(x.needs) { fail WrongArgs { why: "${x.name} needs ${x.needs} too" } }
+    }
+    if strict && seen.is_empty() && !a.args.is_empty() { fail WrongArgs { why: "nothing to change. Give at least one of: ${std.text.join(names, ", ")}" } }
+    out.finish()
+}
+
+pub struct WrongArgs { pub why: str }
+
+/// The checked arguments of a web request for an action.
+pub fn Action.web_args(a: Action, mut req: http.Request) -> std.json.Value fails { http.Answered } {
+    let given: std.json.Value = std.json.object().finish()
+    if !a.args.is_empty() { given = req.json<std.json.Value>()? }
+    check_args(a, given, false) catch { WrongArgs { why } => fail http.Answered { answer: http.Response.text(400, "$why\n") } }
+}
+
+/// The web interface's answer.
+pub fn Done.answer(d: Done) -> http.Response {
+    if !d.is_good() { return http.Response.text(d.status, "${d.why}\n") }
+    if d.data.is_empty() { http.Response.empty(d.status) } else { http.Response.bytes(d.status, std.bytes.of_str(d.data)).with_content_type("application/json") }
+}

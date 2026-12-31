@@ -1,0 +1,158 @@
+/// Emberline with a made-up home, to try out agents and scripts without touching a real device.
+/// It is on http://localhost:8142. Give it a folder of its own: `EMBERLINE_CONFIG=... ./made_up`.
+/// `made_up mcp` passes messages on to it, as `emberline mcp` does to the real one.
+namespace server.made_up
+
+const MADE_UP_PORT: u16 = 8142
+
+/// Made-up devices answer after this long.
+const SLOW_MS: i64 = 300
+
+fn on(id: str, name: str, value: bool) -> core.Report { core.Report { id: id.clone(), name: .Some(name.clone()), value: .Switch(value) } }
+fn number(id: str, name: str, n: f64) -> core.Report { core.Report { id: id.clone(), name: .Some(name.clone()), value: .Number(n) } }
+fn text(id: str, name: str, s: str) -> core.Report { core.Report { id: id.clone(), name: .Some(name.clone()), value: .Text(s.clone()) } }
+
+/// The lamps, and whether each is in reach. The number in the id says which group it is in.
+const LAMPS: [(str, str, bool, f64); 9] = [
+    ("b1", "Bedroom ceiling", true, 80.0), ("b2", "Bedside lamp", false, 40.0), ("k1", "Kitchen counter", true, 100.0), ("k2", "Kitchen table", true, 60.0),
+    ("l1", "Reading lamp", false, 50.0), ("l2", "Sofa lamp", true, 30.0), ("l3", "TV backlight", true, 20.0), ("d1", "Desk lamp", true, 90.0), ("h1", "Hallway", false, 70.0),
+]
+const GROUPS: [(str, str, str); 5] = [("gb", "Bedroom", "b"), ("gk", "Kitchen", "k"), ("gl", "Living room", "l"), ("gd", "Office", "d"), ("gh", "Hallway", "h")]
+const HEATING: [(str, str, f64, f64, f64); 3] = [("101", "bedroom", 20.5, 20.0, 450.0), ("102", "kitchen", 19.0, 18.0, 0.0), ("103", "living room", 21.0, 21.0, 800.0)]
+const SPEAKERS: [(str, u64, bool); 4] = [("Kitchen", 35, true), ("Bedroom", 20, true), ("Office", 45, false), ("Living Room", 60, false)]
+
+fn first_reports() -> Vec<core.Report> {
+    let out: Vec<core.Report> = []
+    for l in LAMPS {
+        out.push(on("hue.${l.0}.on", l.1, l.2))
+        out.push(number("hue.${l.0}.brightness", l.1, l.3))
+        out.push(number("hue.${l.0}.color_x", l.1, 0.4575))
+        out.push(number("hue.${l.0}.color_y", l.1, 0.4099))
+        out.push(number("hue.${l.0}.mirek", l.1, 366.0))
+    }
+    // A plug that somebody pulled out, and one that works.
+    out.push(core.Report { id: "hue.p1.on", name: .Some("Fan"), value: .Unknown })
+    out.push(on("hue.p2.on", "Coffee machine", false))
+    for g in GROUPS {
+        out.push(on("hue.${g.0}.group_on", g.1, g.0 != "gh"))
+        out.push(number("hue.${g.0}.group_brightness", g.1, 60.0))
+    }
+    for s in [("s1", "Living room relax"), ("s2", "Living room bright"), ("s3", "Bedroom nightlight")] { out.push(on("hue.${s.0}.scene", s.1, false)) }
+    out.push(on("hue.a1.enabled", "Wake up", true))
+    out.push(on("hue.a2.enabled", "Lights off at midnight", false))
+    for t in HEATING {
+        out.push(number("hilo.${t.0}.temperature", t.1, t.2))
+        out.push(number("hilo.${t.0}.target", t.1, t.3))
+        out.push(number("hilo.${t.0}.power", t.1, t.4))
+    }
+    out.push(number("hilo.104.power", "Meter", 2350.0))
+    out.push(on("music.playing", "Music", true))
+    out.push(text("music.title", "Title", "Morning Light"))
+    out.push(text("music.artists", "Artists", "The Example Band"))
+    out.push(text("music.account", "Spotify", "ready"))
+    // Never to be shown to an agent. The checks look for this word.
+    out.push(text("music.sign_in", "Sign-in page", "https://secret.example/authorize?code=SECRET"))
+    out.push(number("weather.temperature", "Outside", -4.2))
+    out.push(number("weather.humidity", "Outside humidity", 71.0))
+    out.push(number("weather.wind", "Wind", 18.0))
+    out.push(number("weather.cloud", "Cloud cover", 90.0))
+    out.push(text("weather.symbol", "Weather", "lightsnow"))
+    out.push(on("sun.up", "Sun is up", false))
+    out
+}
+
+fn in_hours(now: i64, hours: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: (now / 1000 + hours * 3600) * 1_000_000_000 }) }
+
+fn sun_reports(now: i64) -> Vec<core.Report> {
+    [
+        text("sun.dawn", "Next dawn", in_hours(now, 9)), text("sun.rise", "Next sunrise", in_hours(now, 10)),
+        text("sun.set", "Next sunset", in_hours(now, 19)), text("sun.dusk", "Next dusk", in_hours(now, 20)),
+    ]
+}
+
+fn lamp_reports(id: str, w: link.hue.Want) -> Vec<core.Report> {
+    let out: Vec<core.Report> = []
+    let put = [(w.percent, "brightness"), (w.x, "color_x"), (w.y, "color_y"), (w.mirek.map { move m => m.to_f64() }, "mirek")]
+    if w.on is .Some(b) { out.push(core.Report { id: "hue.$id.on", name: .None, value: .Switch(b) }) }
+    for p in put { if p.0 is .Some(n) { out.push(core.Report { id: "hue.$id.${p.1}", name: .None, value: .Number(n) }) } }
+    out
+}
+
+/// Plays the light bridge.
+fn keep_lights() needs { server.State, server.Commands, http.SseHub, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        let .Some(c) = server.Commands.take() else { continue }
+        std.sys.Clock.sleep(std.time.millis(SLOW_MS / 3))
+        let news: Vec<core.Report> = []
+        match c {
+            .Light { rid, want } => { news = lamp_reports(rid, want) }
+            .Group { rid, want } => {
+                for g in GROUPS {
+                    if g.0 != rid { continue }
+                    for l in LAMPS { if l.0.starts_with(g.2) { news.append_move(lamp_reports(l.0, want)) } }
+                    if want.on is .Some(b) { news.push(core.Report { id: "hue.$rid.group_on", name: .None, value: .Switch(b) }) }
+                    if want.percent is .Some(p) { news.push(core.Report { id: "hue.$rid.group_brightness", name: .None, value: .Number(p) }) }
+                }
+            }
+            .Scene(rid) => { news.push(core.Report { id: "hue.$rid.scene", name: .None, value: .Switch(true) }) }
+            .Automation { rid, enabled } => { news.push(core.Report { id: "hue.$rid.enabled", name: .None, value: .Switch(enabled) }) }
+        }
+        server.publish(news, server.unix_ms())
+    }
+}
+
+/// Plays the heating.
+fn keep_heat() needs { server.State, server.HeatOrders, http.SseHub, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        let .Some(o) = server.HeatOrders.take() else { continue }
+        std.sys.Clock.sleep(std.time.millis(SLOW_MS))
+        server.publish([core.Report { id: "hilo.${o.device}.target", name: .None, value: .Number(o.celsius) }], server.unix_ms())
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
+    provide { std.sys.Host, std.tasks.PoolTasks, server.State.Memory, server.Forecast.Memory, server.Commands.Queue, server.HeatOrders.Queue, server.TvInbox.Queue, http.SseHub.Memory(http.SseHubConfig {}), server.SpotifyInbox.Queue, http.Ticker.None, http.PipeLane.None, server.Rooms.Memory(["Office", "Living Room"]), server.Groups.Memory([server.Group { name: "Evening", rooms: ["Kitchen", "Bedroom"] }]) } {
+        if std.sys.Env.arg(0) == .Some("mcp") { return server.pass_on_messages(MADE_UP_PORT)? }
+        if std.sys.Env.var("EMBERLINE_CONFIG").is_none() { fail server.BadConfig { why: "set EMBERLINE_CONFIG to an empty folder first" } }
+        let dir = server.config_dir()?
+        let token = server.open_agent_token(dir)?
+        let now = server.unix_ms()
+        server.publish(first_reports(), now)
+        server.publish(sun_reports(now), now)
+        for s in SPEAKERS {
+            let _ = server.Rooms.heard_volume(s.0, s.1)
+            server.publish([server.room_switch(s.0, "chosen", s.2), server.room_switch(s.0, "connected", true), server.room_volume(s.0, s.1)], now)
+        }
+        server.tell_groups()
+        let hours: Vec<sky.Hour> = []
+        for i in 0..48i64 {
+            let time = std.time.format_rfc3339(std.time.Timestamp { ns: (now / 3_600_000 + i) * 3_600_000_000_000 })
+            hours.push(sky.Hour { time, temperature: -4.0 - (i % 5).to_f64(), humidity: .Some(70.0), wind: .Some(15.0), cloud: .Some(90.0), rain: .Some(if i > 5 && i < 9 { 1.2 } else { 0.0 }), symbol: if i > 5 && i < 9 { "snow" } else { "cloudy" } })
+        }
+        server.Forecast.set(move hours)
+        let access = server.Access { owner: .Some("owner@example.com") }
+        let page = server.Page.empty()
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        provide { server.Actions.Nothing, server.Actions.Home(dir) } {
+        let desk = server.new_agent_server(server.Actions.things(), server.Actions.all()) catch { _ => fail server.BadConfig { why: "the list of actions is not valid" } }
+        let scripts = http.WorkerPool.new(server.agent_workers()) catch { _ => fail server.BadConfig { why: "there is no room for scripts" } }
+        defer scripts.release()
+        provide { server.AgentDesk(move desk, access.owner, token) } {
+        scope {
+            let lights = fork { keep_lights() }
+            defer std.tasks.Task.cancel(move lights)
+            let heat = fork { keep_heat() }
+            defer std.tasks.Task.cancel(move heat)
+            let agents = fork { scripts.run() }
+            defer std.tasks.Task.cancel(move agents)
+            defer scripts.close()
+            let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: MADE_UP_PORT, max_conns: 64 })?
+            defer http.ServerHandle.release(move handle)
+            std.sys.Stdio.eprintln("A made-up home is on http://localhost:$MADE_UP_PORT")
+            provide { server.Web("", "", dir, access, page), server.AgentDoor(access.owner, token), http.WorkerLane.FromPool(scripts) } { bound.run_on_signals(signals)? }
+        }
+        }
+        }
+    }
+}

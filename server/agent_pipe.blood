@@ -1,0 +1,133 @@
+/// `emberline mcp`: for agents that can only start a program and write to it. It passes each line to
+/// the running Emberline and writes the answer back. It knows nothing of the home itself.
+namespace server
+
+/// Longer than any script may take.
+priv const LONGEST_ANSWER_MS: u64 = 120_000
+priv const LONGEST_LINE: u64 = 65_536
+
+/// What older agents agreed on when they said hello. Each later message has to repeat it.
+struct Agreed { session: str, version: str }
+
+/// The value of a header in an answer.
+priv fn header_in(head: str, name: str) -> str {
+    for line in head.lines() {
+        let at = line.find(":") catch { _ => continue }
+        if std.text.eq_ignore_ascii_case(line[0..at], name) { return line[at + 1..line.len()].trim() }
+    }
+    ""
+}
+
+/// Whether a text may stand in a header as it is.
+priv fn is_header_safe(s: str) -> bool {
+    if s.is_empty() || s.len() > 256 || s.starts_with("=?") { return false }
+    for i in 0..s.len() { if s.byte(i) <= ' ' || s.byte(i) > '~' { return false } }
+    true
+}
+
+/// The headers that repeat what is in the message, as the protocol asks for.
+priv fn headers_for(message: std.json.Value, agreed: Agreed, token: str) -> str {
+    let out = "Authorization: Bearer $token\r\nAccept: application/json, text/event-stream\r\nUser-Agent: emberline-mcp\r\n"
+    let method = if message.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    let version = agreed.version.clone()
+    let is_new = false
+    if message.get_view("params") is .Some(p) {
+        if p.get_view("_meta") is .Some(meta) {
+            if meta.get_view("io.modelcontextprotocol/protocolVersion") is .Some(v) {
+                version = v.as_str() ?? ""
+                is_new = true
+            }
+        }
+        if p.get_view("name") is .Some(n) {
+            let name = n.as_str() ?? ""
+            out.push("Mcp-Name: ${if is_header_safe(name) { name } else { "=?base64?${std.enc.base64_str(std.bytes.of_str(name), .Standard)}?=" }}\r\n")
+        }
+    }
+    if is_header_safe(method) { out.push("Mcp-Method: $method\r\n") }
+    if is_header_safe(version) && method != "initialize" { out.push("MCP-Protocol-Version: $version\r\n") }
+    if !is_new && is_header_safe(agreed.session) && method != "initialize" { out.push("Mcp-Session-Id: ${agreed.session}\r\n") }
+    out
+}
+
+/// An error in the protocol's own form, for the message with this id.
+priv fn failure(id: std.json.Value, why: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"error\":{\"code\":-32603,\"message\":${std.json.encode(why.clone())}}}"
+}
+
+/// Passes on one message. Returns the line to write back, if there is one.
+priv fn pass_on(line: str, agreed: Shared<Mutex<Agreed>>, token: str, port: u16) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let message = std.json.Value.parse(line) catch { _ => return .Some("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"that is not JSON\"}}") }
+    let id = if message.get_view("id") is .Some(i) { Option<std.json.Value>.Some(i.to_owned()) } else { Option<std.json.Value>.None }
+    let method = if message.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    // A script ends by itself soon enough, and the answer of a cancelled one is ignored.
+    if id.is_none() && method == "notifications/cancelled" { return .None }
+    let headers = Shared.with_mutex(agreed, { a => headers_for(message, a, token) })
+    let sent = try link.web.ask_home(std.sys.SocketAddr.localhost(port), "/mcp", headers, line, LONGEST_ANSWER_MS)
+    let .Some(asked) = id else { return .None }
+    let reply = match sent {
+        .Ok(r) => r.clone()
+        .Err(_) => return .Some(failure(asked, "Emberline does not answer on this machine. Is it running?"))
+    }
+    let body = std.text.from_utf8_lossy(reply.body)
+    let answer = std.json.Value.parse(body) catch { _ => return .Some(failure(asked, "Emberline answered ${reply.status}: ${body.trim()}")) }
+    if method == "initialize" {
+        let version = if answer.get_view("result") is .Some(r) { if r.get_view("protocolVersion") is .Some(v) { v.as_str() ?? "" } else { "" } } else { "" }
+        Shared.with_mutex(agreed, { mut a =>
+            a.session = header_in(reply.head, "mcp-session-id")
+            a.version = version.clone()
+        })
+    }
+    // One message is one line.
+    .Some(answer.encode())
+}
+
+/// Passes messages on until the agent closes its end. A few may be under way at once.
+pub fn pass_on_messages(port: u16) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { BadConfig, std.sys.IoError } {
+    let token = (load_private(TOKEN_FILE)? ?? fail BadConfig { why: "there is no $TOKEN_FILE yet. Start Emberline once" }).trim()
+    let agreed = Shared.new_mutex(Agreed { session: "", version: "" })
+    defer Shared.release_mutex(move agreed)
+    // Two answers must not mix on one line.
+    let turn = Shared.new_mutex(true)
+    defer Shared.release_mutex(move turn)
+    let lines: std.sync.Channel<str> = std.sync.Channel.new(16)
+    defer std.sync.Channel.release(move lines)
+    let rx = std.bytes.Bytes.new()
+    scope {
+        let a = fork { pass_on_lines(lines, agreed, token, port, turn) }
+        let b = fork { pass_on_lines(lines, agreed, token, port, turn) }
+        let c = fork { pass_on_lines(lines, agreed, token, port, turn) }
+        // On every way out: no more lines, and the workers finish what they have.
+        defer std.tasks.Task.join_ok(move c)
+        defer std.tasks.Task.join_ok(move b)
+        defer std.tasks.Task.join_ok(move a)
+        defer std.sync.Channel.close(lines)
+        while next_line(mut rx)? is .Some(line) {
+            // The first message decides how the later ones are sent, so it goes alone.
+            if line.contains("\"initialize\"") { write_line(pass_on(line, agreed, token, port), turn) } else if !line.is_empty() { let _ = lines.send(line.clone()) }
+        }
+    }
+}
+
+priv fn pass_on_lines(lines: std.sync.Channel<str>, agreed: Shared<Mutex<Agreed>>, token: str, port: u16, turn: Shared<Mutex<bool>>) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while (try lines.recv()) is .Ok(line) { write_line(pass_on(line, agreed, token, port), turn) }
+}
+
+/// The next line, or `None` when the agent is gone.
+priv fn next_line(mut rx: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } fails { BadConfig, std.sys.IoError } {
+    while true {
+        let end = std.bytes.find_byte(rx.view_of(), 0, rx.len(), '\n')
+        if end < rx.len() {
+            let line = std.text.from_utf8_lossy(rx.view_of()[0..end]).trim()
+            rx.consume(end + 1)
+            return .Some(line)
+        }
+        if rx.len() > LONGEST_LINE { fail BadConfig { why: "a message is too long" } }
+        if std.sys.Stdio.read_in(mut rx)? == 0 { return .None }
+    }
+    .None
+}
+
+priv fn write_line(line: Option<str>, turn: Shared<Mutex<bool>>) needs { std.sys.Stdio } {
+    let .Some(text) = line else { return }
+    Shared.with_mutex(turn, { _ => std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? () })
+}
