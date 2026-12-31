@@ -83,7 +83,7 @@ priv fn expression(mut random: std.Tape, deep: u64) -> str {
             let c = expression(mut random, d)
             "($a).${CALLS[random.pick(76)]}($b, $c)"
         }
-        5 | 6 => "($a).${CALLS[random.pick(76)]}((x, y) => ${expression(mut random, d)})"
+        5 | 6 => "($a).${CALLS[random.pick(76)]}((x, y) => (${expression(mut random, d)}))"
         7 => {
             let b = expression(mut random, d)
             "${BUILT[random.pick(30)]}($a, $b)"
