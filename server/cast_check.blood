@@ -7,7 +7,8 @@
 /// Halfway, the notes pause for five seconds.
 ///
 /// `cast_check fake PORT SLOWER SECONDS` is a make-believe speaker on this machine, whose clock is
-/// SLOWER millionths slow, and `cast_check drive PORT SECONDS` plays a test sound to it.
+/// SLOWER millionths slow, and `cast_check drive PORT SECONDS [COUNT]` plays a test sound to it.
+/// With COUNT, there is one at PORT, one at the next port and so on. 0 shows what the rest costs.
 namespace server.cast_check
 
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
@@ -38,7 +39,7 @@ priv fn make_sound(until: i64, is_chime: bool, pause_at: i64)
 /// Follows one session and tells how it goes, until `until`.
 priv fn watch(addr: str, began: i64, until: i64) needs { server.Relays, std.sys.Clock, std.sys.Stdio } {
     let steady = false
-    while server.steady_us() < until && !std.tasks.scope_cancelled() {
+    while !addr.is_empty() && server.steady_us() < until && !std.tasks.scope_cancelled() {
         std.sys.Clock.sleep(std.time.millis(if steady { 5_000 } else { 100 }))
         let .Some(a) = server.Relays.account(addr) else { continue }
         if steady {
@@ -60,6 +61,7 @@ priv fn perform(casts: Vec<server.CastSpeaker>, port: u16, seconds: i64, percent
     let listener = std.sys.Net.listen(if local { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.unspecified(port) }, .{})?
     defer { std.sys.Net.close(move listener) ?? () }
     let began = server.steady_us()
+    let first = if casts.is_empty() { "" } else { casts[0].addr.clone() }
     scope {
         let serving = fork { server.serve_speakers(listener) }
         defer std.tasks.Task.cancel(move serving)
@@ -85,7 +87,7 @@ priv fn perform(casts: Vec<server.CastSpeaker>, port: u16, seconds: i64, percent
         let from = server.steady_us()
         let until = from + seconds * 1_000_000
         let halfway = if local { 0 } else { from + seconds * 500_000 }
-        std.tasks.for_n_unordered(2, 2, { i => if i == 0 { make_sound(until, !local, halfway) } else { watch(casts[0].addr, began, until) } })
+        std.tasks.for_n_unordered(2, 2, { i => if i == 0 { make_sound(until, !local, halfway) } else { watch(first, began, until) } })
         for i in 0..casts.len() { if before[i] is .Some(v) { server.Rooms.set_volume(casts[i].name, v) } }
         std.sys.Clock.sleep(std.time.seconds(2))
         for c in casts { server.Rooms.choose(c.name, false) }
@@ -107,8 +109,10 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std
         let keys = server.open_keys(dir)?
         provide { server.Keyring.File(move keys, move dir) } {
             if args[0] == "drive" {
-                let fake = server.CastSpeaker { name: "Fake", addr: "127.0.0.1", port: port.to_u64(), kind: "stream" }
-                perform([fake], port + 1, std.num.parse_u64(args[2])?.to_i64(), .None)?
+                let count = if args.len() > 3 { std.num.min(std.num.parse_u64(args[3])?, 8) } else { 1 }
+                let fakes: Vec<server.CastSpeaker> = []
+                for i in 0..count { fakes.push(server.CastSpeaker { name: "Fake $i", addr: "127.0.0.1", port: port.to_u64() + i, kind: "stream" }) }
+                perform(fakes, port + 100, std.num.parse_u64(args[2])?.to_i64(), .None)?
                 return 0
             }
             if args[0] != "play" || args.len() < 5 { return 2 }
