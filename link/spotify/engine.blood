@@ -1335,3 +1335,6 @@ pub fn Engine.told(mut e: Engine, playing: bool, ms: u64) {
     e.shown.at_ms = e.wall_ms
     e.changed()
 }
+
+/// The login to keep, once Spotify has accepted the one given.
+pub fn Engine.login_to_keep(e: Engine) -> Option<str> { if e.who is .Some(w) { .Some(w.to_keep()) } else { .None } }

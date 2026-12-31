@@ -368,3 +368,46 @@ pub fn Pass.put_inactive(p: Pass, device: str, connection: str, salt: u64) -> li
 
 /// Takes this speaker out of the app's list.
 pub fn Pass.delete_device(p: Pass, device: str, salt: u64) -> link.web.Ask { p.ask("DELETE", "/connect-state/v1/devices/$device${p.tail(salt)}", [], "") }
+
+// Signing in, once, on Spotify's own page.
+
+/// Where that page ends. Nothing listens there: the person copies the address.
+priv const RETURN: str = "http://127.0.0.1:5588/login"
+/// What librespot asks for. The page shows it to the person.
+priv const SCOPES: str = "app-remote-control playlist-modify playlist-modify-private playlist-modify-public playlist-read playlist-read-collaborative playlist-read-private streaming ugc-image-upload user-follow-modify user-follow-read user-library-modify user-library-read user-modify user-modify-playback-state user-modify-private user-personalized user-read-birthdate user-read-currently-playing user-read-email user-read-play-history user-read-playback-position user-read-playback-state user-read-private user-read-recently-played user-top-read"
+
+/// The page to sign in on. `secret` must be random, and is needed again for `ask_login` (RFC 7636).
+pub fn sign_in_page(secret: str) -> str {
+    let page = "https://accounts.spotify.com/authorize?response_type=code&code_challenge_method=S256&client_id=$CLIENT"
+    let shown = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(secret)), .UrlNoPad)
+    for pair in [("redirect_uri", RETURN.clone()), ("scope", SCOPES.clone()), ("code_challenge", shown)] {
+        page.push("&")
+        std.url.push_query(mut page, pair.0, pair.1, .Percent)
+    }
+    page
+}
+
+/// Turns the code from the end of that page into a login. `code` is already fit for an address.
+pub fn ask_login(code: str, secret: str) -> link.web.Ask {
+    let form = "grant_type=authorization_code&client_id=$CLIENT&code=$code"
+    for pair in [("redirect_uri", RETURN.clone()), ("code_verifier", secret.clone())] {
+        form.push("&")
+        std.url.push_query(mut form, pair.0, pair.1)
+    }
+    link.web.Ask { method: "POST", host: "accounts.spotify.com", path: "/api/token", kind: "application/x-www-form-urlencoded", body: form, agent: AGENT }
+}
+
+@derive(std.Json)
+priv struct Fresh { access_token: str }
+
+/// A login that works once. The access point answers it with one to keep.
+pub fn read_login(body: [u8]) -> Login fails { Problem } {
+    let f = std.json.decode<Fresh>(std.text.from_utf8_slice(body) catch { _ => fail .Garbled }) catch { _ => fail .Garbled }
+    if !is_plain(f.access_token) { fail .Garbled }
+    Login { user: "", kind: 3, secret: std.bytes.of_str(f.access_token) }
+}
+
+/// The login to keep, in librespot's own form, so that librespot can use it too.
+pub fn Welcome.to_keep(w: Welcome) -> str {
+    std.json.encode(Stored { username: .Some(w.user.clone()), auth_type: 1, auth_data: std.enc.base64_str(w.secret, .Standard) })
+}

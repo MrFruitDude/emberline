@@ -1,0 +1,495 @@
+/// Emberline's own Spotify speaker: joins `link.spotify` to the rooms, the page and the queue.
+///
+/// One task does it all and sleeps until something happens. Sound is decoded about four seconds
+/// ahead of what is heard. Whatever depends on the moment a song is heard waits in `marks`.
+namespace server
+
+/// How long our queue may take to say what follows, and may hold the programme meanwhile.
+priv const HANDOVER_US: i64 = 300_000
+priv const FOLLOW_US: i64 = 2_000_000
+/// Sound is decoded this much at a time: a tenth of a second.
+priv const BATCH: u64 = 4_410
+/// After filling up, the task rests until this much has been heard.
+priv const REST_US: i64 = 1_000_000
+
+/// A song that begins at this place in the sound.
+priv struct Begin { at: i64, begun: link.spotify.Begun }
+
+struct Stage {
+    mode: Mode
+    /// Someone paused it, though nothing may be playing yet.
+    paused: bool
+    smooth: Smoother
+    pcm: Vec<f32>
+    /// Sound taken since the start, in frames, and where in it the current song began.
+    taken: u64
+    song_from: i64
+    marks: std.VecDeque<Begin>
+    /// How much was still to be heard when it was paused.
+    held: i64
+    song: Option<link.spotify.Song>
+    uri: str
+    /// The last song of our queue is complete, since then.
+    at_end: Option<i64>
+    /// The rooms of each speaker, or `None` for all of them.
+    rooms: Vec<Option<Vec<str>>>
+    /// When it was asked for, to say how long it took.
+    asked_us: i64
+    /// Where in the sound the last break was. What comes right after it follows nothing.
+    broke_us: i64
+    /// The first song of a series was announced early, and its place has to be put right here.
+    fix_at: Option<i64>
+}
+
+fn Stage.new(rooms: Vec<Option<Vec<str>>>) -> Stage {
+    Stage {
+        mode: .Quiet, paused: false, smooth: Smoother.new(), pcm: [], taken: 0, song_from: 0, marks: std.VecDeque.new(), held: 0, song: .None, uri: "", at_end: .None
+        rooms: rooms.clone(), asked_us: 0, broke_us: 0, fix_at: .None
+    }
+}
+
+priv fn Stage.taken_us(s: Stage) -> i64 { (s.taken * 1_000_000 / link.spotify.RATE).to_i64() }
+
+/// How long until the sound taken last is heard.
+priv fn Stage.ahead(s: Stage) -> i64 needs { Programme, Rooms, std.sys.Clock } {
+    match s.mode {
+        .Paused => s.held
+        .Quiet => 0
+        .Playing => std.num.max(Programme.end_at() + Rooms.held_back() - steady_us(), 0) + s.smooth.held_us()
+    }
+}
+
+/// Where in the song the rooms are, in milliseconds. Below zero, it is about to begin.
+priv fn Stage.place(s: Stage) -> i64 needs { Programme, Rooms, std.sys.Clock } { (s.taken_us() - s.ahead() - s.song_from) / 1000 }
+fn Stage.place_ms(s: Stage) -> u64 needs { Programme, Rooms, std.sys.Clock } { std.num.max(s.place(), 0).to_u64() }
+
+/// Stops our sound at once. Spotify keeps the programme, so that the page still controls it.
+priv fn Stage.silence(mut s: Stage) needs { Programme } {
+    // While quiet, what may be in the programme is not ours to stop: our sound is to follow it.
+    if s.mode != .Quiet && Programme.holder() == .Spotify { Programme.end() }
+    s.smooth.reset()
+    s.marks.clear()
+    s.mode = .Quiet
+    s.at_end = .None
+    s.fix_at = .None
+    s.broke_us = s.taken_us()
+}
+
+priv fn tell_music(on: bool) needs { State, http.SseHub, Rooms, std.sys.Clock } {
+    Rooms.set_music(on)
+    publish([core.Report { id: "music.playing", name: .Some("Music"), value: .Switch(on) }], unix_ms())
+}
+
+/// The page counts from the moment the song began, so nobody has to send the time every second.
+priv fn Stage.tell_place(s: Stage) needs { State, http.SseHub, Programme, Rooms, std.sys.Clock } {
+    let ms = s.place()
+    publish([
+        if s.mode == .Paused {
+            core.Report { id: "music.position", name: .Some("Position"), value: .Number((std.num.max(ms, 0) / 1000).to_f64()) }
+        } else {
+            core.Report { id: "music.started_ms", name: .Some("Started"), value: .Number((unix_ms() - ms).to_f64()) }
+        }
+    ], unix_ms())
+}
+
+priv fn tell_title(s: link.spotify.Song) needs { State, http.SseHub, std.sys.Clock } {
+    publish([
+        now_text("title", "Title", link.stream.clean_text(std.bytes.of_str(s.title), 300))
+        now_text("artists", "Artists", link.stream.clean_text(std.bytes.of_str(s.artists), 300))
+        now_text("source", "Source", "spotify")
+        now_text("station", "Station", "")
+        now_text("art", "Picture", safe_picture(s.art()))
+        core.Report { id: "music.length", name: .Some("Length"), value: .Number((s.length_ms / 1000).to_f64()) }
+    ], unix_ms())
+}
+
+/// A song is heard from now on. The first of a series is announced a moment early.
+priv fn Stage.announce(mut s: Stage, mut e: link.spotify.Engine, m: Begin) needs { State, http.SseHub, Programme, Rooms, Library, MusicOrders, std.sys.Clock } {
+    e.heard(m.begun)
+    s.song = .Some(m.begun.song.clone())
+    s.uri = m.begun.uri.clone()
+    s.song_from = m.at - (m.begun.ms * 1000).to_i64()
+    tell_title(m.begun.song)
+    tell_problem("")
+    s.tell_place()
+    let _ = MusicOrders.give(.Spotify { kind: "track_changed", track: after_colon(after_colon(m.begun.uri)) })
+    if e.is_ours() { e.expect(next_in_queue(m.begun.uri)) }
+}
+
+/// The song that our queue has after this one, if Spotify plays it.
+priv fn next_in_queue(uri: str) -> str needs { Library } {
+    let q = Library.queue()
+    if q.now >= q.rows.len() || q.rows[q.now].item.uri != uri { return "" }
+    let next = if q.repeat == "one" { q.now } else if q.now + 1 < q.rows.len() { q.now + 1 } else if q.repeat == "all" && !q.shuffled { 0 } else { return "" }
+    if q.rows[next].item.kind == .Track { q.rows[next].item.uri.clone() } else { "" }
+}
+
+/// The songs that follow in our queue, for the app to show.
+priv fn rest_of_queue() -> Vec<str> needs { Library } {
+    let out: Vec<str> = []
+    let q = Library.queue()
+    for i in q.now + 1..q.rows.len() {
+        if out.len() == 30 || q.rows[i].item.kind != .Track { break }
+        out.push(q.rows[i].item.uri.clone())
+    }
+    out
+}
+
+fn spotify_problem(p: link.spotify.Problem, title: str) -> str {
+    let why = match p {
+        .KeyRefused { a, b } => "Spotify does not give Emberline the key for this song (audio key error $a $b)"
+        .NoFile | .NotStored(_) => "Spotify does not have this song here"
+        .Unreachable => "Spotify does not answer"
+        .Untrusted => "That is not Spotify that answers"
+        .LoginRefused(11) => "Spotify needs Premium for this"
+        .LoginRefused(code) => "Spotify refused the login (code $code)"
+        .TokenRefused(code) => "Spotify refused the login (token code $code)"
+        .Status(code) => "Spotify refused this (status $code)"
+        _ => "Spotify's answer made no sense"
+    }
+    if title.is_empty() { why } else { "$title: $why" }
+}
+
+/// Does what the page or our queue asks for.
+fn Stage.obey(mut s: Stage, mut e: link.spotify.Engine, v: SpotifyEvent) needs { State, http.SseHub, Programme, Rooms, Library, MusicOrders, std.sys.Clock } {
+    match v.kind {
+        "play" => {
+            if v.uris.is_empty() { return }
+            s.asked_us = steady_us()
+            if s.at_end.is_some() && e.is_ours() {
+                s.at_end = .None
+                e.follow(v.uris[0], [])
+                return
+            }
+            s.paused = false
+            e.play_here(v.uris[0], v.length_ms, rest_of_queue())
+        }
+        "soon" => e.wish(v.uris)
+        "next" => { s.asked_us = steady_us(); let _ = e.next("", "") }
+        "back" => { s.asked_us = steady_us(); e.back() }
+        "seek" => { s.asked_us = steady_us(); e.seek(v.length_ms) }
+        "hold" => s.pause(mut e)
+        "go" => s.resume(mut e)
+        _ => {}
+    }
+}
+
+priv fn Stage.pause(mut s: Stage, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, std.sys.Clock } {
+    if s.paused { return }
+    s.paused = true
+    if s.mode == .Playing {
+        let ahead = s.ahead()
+        if Programme.pause_for(.Spotify, steady_us() - Rooms.held_back()) {
+            s.held = ahead
+            s.mode = .Paused
+        }
+    }
+    e.told(false, s.place_ms())
+    if Programme.holder() == .Queue { return }
+    tell_music(false)
+    s.tell_place()
+}
+
+priv fn Stage.resume(mut s: Stage, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, std.sys.Clock } {
+    if !s.paused { return }
+    s.paused = false
+    tell_music(true)
+    if s.mode == .Paused {
+        let at = s.place_ms()
+        if Programme.resume_for(.Spotify, steady_us() + START_US) { s.mode = .Playing } else {
+            // Someone else played in the meantime, and our sound is gone.
+            s.mode = .Quiet
+            e.seek(at)
+            return
+        }
+    }
+    e.told(true, s.place_ms())
+    s.tell_place()
+}
+
+fn Stage.on_news(mut s: Stage, mut e: link.spotify.Engine, n: link.spotify.News) needs { State, http.SseHub, Programme, Rooms, MusicOrders, std.sys.Clock } {
+    match n {
+        .Taken { speaker, here } => {
+            // Someone picked the speaker in the app, so all its rooms play. They can still be
+            // switched off on the page. A song started on the page keeps the rooms chosen there.
+            if !here { bring_in(s.rooms[speaker]) }
+            s.paused = false
+            tell_music(true)
+        }
+        .Left => {
+            s.silence()
+            s.song = .None
+            let _ = Programme.end_for(.Spotify)
+            if Programme.holder() != .Queue { tell_music(false) }
+        }
+        .Cut => {
+            s.silence()
+            s.paused = e.shown.paused
+            if s.asked_us == 0 { s.asked_us = steady_us() }
+        }
+        .Pause => s.pause(mut e)
+        .Resume => s.resume(mut e)
+        .Volume(level) => {
+            let now = Rooms.set_all((level * 100 + 32_767) / 65_535)
+            publish(now.map { r => room_volume(r.0, r.1) }, unix_ms())
+        }
+        .SongOver(uri) => {
+            s.at_end = .Some(steady_us())
+            let _ = MusicOrders.give(.Spotify { kind: "end_of_track", track: after_colon(after_colon(uri)) })
+        }
+        .Pressed(back) => { let _ = MusicOrders.give(if back { .Back } else { .Next }) }
+        .Finished => {
+            s.paused = true
+            if Programme.holder() != .Queue { tell_music(false) }
+        }
+        .Trouble { problem, title } => {
+            let why = spotify_problem(problem, title)
+            if e.is_ours() { let _ = MusicOrders.give(.SpotifyFailed(why)) } else { tell_problem(why) }
+        }
+        .SignedIn => tell_account("ready", "")
+        .SignedOut(_) => {}
+    }
+}
+
+/// Moves sound on, and says when it wants to be called again, on the steady clock.
+fn Stage.play(mut s: Stage, mut e: link.spotify.Engine) -> i64 needs { State, http.SseHub, Programme, Rooms, Library, MusicOrders, std.sys.Clock } {
+    let now = steady_us()
+    let later = now + 3_600_000_000
+    let holder = Programme.holder()
+    if s.at_end is .Some(since) {
+        // Our queue has the programme for a moment, even when it wants another song from us.
+        if now - since < (if holder == .Queue { HANDOVER_US } else { FOLLOW_US }) { return since + (if holder == .Queue { HANDOVER_US } else { FOLLOW_US }) }
+        s.step_back(mut e)
+        return later
+    }
+    // Another source took over.
+    if s.mode != .Quiet && holder != .Spotify { s.step_back(mut e); return later }
+    if s.mode == .Paused || s.paused { return later }
+    let wake = later
+    while true {
+        let ahead = s.ahead()
+        if s.mode == .Playing && ahead > AHEAD_US { wake = now + ahead - AHEAD_US + REST_US; break }
+        s.pcm.clear()
+        let dry = false
+        while s.pcm.len() < BATCH * 2 && !dry {
+            let before = s.pcm.len() / 2
+            match e.pull(mut s.pcm) {
+                .Sound => {}
+                .Begins(b) => s.marks.push_back(Begin { at: ((s.taken + before) * 1_000_000 / link.spotify.RATE).to_i64(), begun: b })
+                .Wait => { dry = true }
+            }
+        }
+        s.taken += s.pcm.len() / 2
+        s.smooth.add_floats(s.pcm)
+        s.deliver()
+        if dry {
+            if s.mode == .Playing {
+                // Late sound cannot be played in time, so after a gap everyone starts afresh together.
+                let left = Programme.end_at() - steady_us()
+                if left <= 0 {
+                    s.silence()
+                    if e.is_spent() { e.ran_out(); let _ = Programme.end_for(.Spotify) }
+                    return later
+                }
+                wake = steady_us() + left
+            }
+            break
+        }
+    }
+    s.tell_heard(mut e)
+    let next = if s.fix_at is .Some(f) { Option.Some(f) } else if s.marks.front() is .Some(m) { Option.Some(m.at) } else { Option<i64>.None }
+    if next is .Some(at) && s.mode == .Playing { wake = std.num.min(wake, steady_us() + std.num.max(at - s.taken_us() + s.ahead(), 5_000)) }
+    wake
+}
+
+priv fn Stage.tell_heard(mut s: Stage, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, Library, MusicOrders, std.sys.Clock } {
+    if s.mode != .Playing { return }
+    if s.fix_at is .Some(f) && s.taken_us() - s.ahead() >= f {
+        s.fix_at = .None
+        e.told(true, s.place_ms())
+    }
+    while s.marks.front() is .Some(m) {
+        // The first song after a break is announced as soon as it is on its way: nothing else is
+        // heard, and the app should not wait for the speakers.
+        let first = m.at <= s.broke_us
+        if !first && s.taken_us() - s.ahead() < m.at { return }
+        let .Some(b) = s.marks.pop_front() else { return }
+        s.announce(mut e, b)
+        if !first { continue }
+        s.fix_at = .Some(b.at)
+        if s.asked_us != 0 { publish([core.Report { id: "music.start_ms", name: .Some("Time to first sound"), value: .Number(((steady_us() - s.asked_us) / 1000).to_f64()) }], unix_ms()) }
+        s.asked_us = 0
+    }
+}
+
+/// Moves whole chunks into the programme, starting or restarting it when needed.
+priv fn Stage.deliver(mut s: Stage) needs { State, http.SseHub, Programme, std.sys.Clock } {
+    while s.smooth.take() is .Some(chunk) {
+        let now = steady_us()
+        // While quiet, the programme is only ours when the queue passed it on, to follow what is in it.
+        if Programme.holder() != .Spotify || Programme.current() == 0 || Programme.end_at() < now + 200_000 {
+            let _ = Programme.begin_for(.Spotify, now + START_US)
+        }
+        s.mode = .Playing
+        let _ = Programme.add_for(.Spotify, move chunk)
+    }
+}
+
+/// Another source plays now, or nothing is wanted anymore. The programme is not ours to stop.
+priv fn Stage.step_back(mut s: Stage, mut e: link.spotify.Engine) needs { Programme } {
+    s.mode = .Quiet
+    s.smooth.reset()
+    s.marks.clear()
+    s.at_end = .None
+    s.fix_at = .None
+    s.broke_us = s.taken_us()
+    s.paused = true
+    e.stop()
+}
+
+// Running it.
+
+/// Why the player ended.
+priv enum Ended {
+    /// The program stops.
+    Stopped
+    /// The speakers in the app have to be others from now on.
+    Renew
+    /// Spotify does not accept the login.
+    Refused { why: str }
+}
+
+/// The name in the app, and the rooms. Spotify knows a speaker by a number made from its name, as
+/// with librespot, so it stays the same one after a restart.
+priv fn our_speakers(name: str) -> (Vec<link.spotify.Speaker>, Vec<Option<Vec<str>>>) needs { Groups } {
+    let speakers = [speaker_of(name)]
+    let list: Vec<link.spotify.Speaker> = speakers.to_vec()
+    let rooms: Vec<Option<Vec<str>>> = [.None]
+    for g in Groups.all() {
+        if !g.spotify || slug(g.name) == slug(name) { continue }
+        list.push(speaker_of(g.name))
+        rooms.push(.Some(g.rooms.clone()))
+    }
+    (list, rooms)
+}
+
+priv fn speaker_of(name: str) -> link.spotify.Speaker { link.spotify.Speaker { id: std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(name))), name: name.clone() } }
+
+priv fn run_player(setup: SpotifySetup, move login: link.spotify.Login, is_new: bool, spotify: str) -> Ended
+    needs { State, http.SseHub, Programme, Rooms, Groups, Library, SpotifyInbox, MusicOrders, link.tls.Native, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { link.spotify.Problem } {
+    let (speakers, rooms) = our_speakers(setup.name)
+    let seed: u64 = 0
+    for b in std.sys.Random.bytes(8) catch { _ => fail .Stopped } { seed = seed << 8 | b.to_u64() }
+    let e = link.spotify.Engine.new(move login, speakers, (Rooms.loudest() ?? 30) * 65_535 / 100, seed)
+    let s = Stage.new(rooms)
+    provide { link.spotify.Names.Queue } {
+        let w = link.spotify.Wires.new(speakers.len(), std.enc.hex_decode_vec(spotify) ?? [])?
+        defer link.spotify.Wires.release(move w)
+        let bell = w.bell()
+        defer std.sys.Waker.release(move bell)
+        SpotifyInbox.wake_with(bell)
+        SpotifyInbox.set_takes_songs(true)
+        defer SpotifyInbox.set_takes_songs(false)
+        scope {
+            let names = fork { link.spotify.look_up_names(bell) }
+            defer std.tasks.Task.cancel(move names)
+            defer s.silence()
+            // The speakers leave the app's list at once, and not when Spotify notices.
+            defer say_goodbye(mut e, mut w)
+            let renew = false
+            while !std.tasks.scope_cancelled() {
+                while SpotifyInbox.take(0) is .Some(v) {
+                    if v.kind == "stop" { return .Stopped }
+                    if v.kind == "speakers" { renew = true }
+                    s.obey(mut e, v)
+                }
+                e.turn(std.sys.Clock.now(), unix_ms())
+                let wake: i64 = 0
+                // News may come of the sound, and new sound of the news.
+                for _ in 0..4u64 {
+                    while e.news.pop_front() is .Some(n) {
+                        if n is .SignedOut(p) { return .Refused(spotify_problem(p, "")) }
+                        if n == .SignedIn && is_new && e.login_to_keep() is .Some(text) { let _ = try save_private_in(setup.store, "credentials.json", text) }
+                        s.on_news(mut e, n)
+                    }
+                    wake = s.play(mut e)
+                    e.turn(std.sys.Clock.now(), unix_ms())
+                    if e.news.is_empty() { break }
+                }
+                if renew && s.mode != .Playing { return .Renew }
+                w.wait(mut e, std.num.min(e.wake_at(), std.num.max(wake, 0).to_u64() * 1000))
+            }
+            .Stopped
+        }
+    }
+}
+
+priv fn say_goodbye(mut e: link.spotify.Engine, mut w: link.spotify.Wires)
+    needs { link.tls.Native, link.spotify.Names, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    e.goodbye()
+    let end = std.sys.Clock.now() + 1_500_000_000
+    while e.is_waiting() && std.sys.Clock.now() < end { w.wait(mut e, end) }
+}
+
+/// Waits until someone has signed in on Spotify's page.
+priv fn wait_for_sign_in() -> Option<link.spotify.Login>
+    needs { State, http.SseHub, SpotifyInbox, link.tls.Native, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let secret = ""
+    while !std.tasks.scope_cancelled() {
+        let .Some(v) = SpotifyInbox.take(3_600 * SECOND_NS) else { continue }
+        match v.kind {
+            "stop" => return .None
+            "sign_in" => {
+                secret = std.enc.base64_str(std.sys.Random.bytes(48) ?? [], .UrlNoPad)
+                if secret.len() == 64 { tell_account("waiting", link.spotify.sign_in_page(secret)) }
+            }
+            "signed_in" => {
+                let .Some(path) = sign_in_answer(v.title) else { continue }
+                if secret.is_empty() { continue }
+                let ask = link.spotify.ask_login("${path[12..path.len()]}", secret)
+                // Each code and secret works once.
+                secret = ""
+                let answer = link.web.fetch(ask) catch { _ => link.web.Answer { status: 0, body: [] } }
+                if answer.status == 200 && (try link.spotify.read_login(answer.body)) is .Ok(login) {
+                    return .Some(login)
+                }
+                tell_account("failed", "")
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Keeps the speakers in the app's list until the program ends.
+fn keep_player(setup: SpotifySetup)
+    needs { State, http.SseHub, Programme, Rooms, Groups, Library, SpotifyInbox, MusicOrders, link.tls.Native, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let path = std.path.join(setup.store, "credentials.json")
+    let state = "none"
+    let refused = false
+    while !std.tasks.scope_cancelled() {
+        let kept: Option<link.spotify.Login> = .None
+        let text = std.sys.Fs.read_text(path) catch { _ => "" }
+        if !refused && !text.is_empty() { kept = (try link.spotify.Login.read(text)).ok() }
+        let is_new = kept.is_none()
+        if is_new {
+            tell_account(state, "")
+            kept = wait_for_sign_in()
+        }
+        let .Some(login) = kept else { return }
+        match (try run_player(setup, move login, is_new, link.spotify.SPOTIFY_KEY)) {
+            .Ok(.Stopped) => return
+            .Ok(.Renew) => { refused = false }
+            .Ok(.Refused(why)) => {
+                std.sys.Stdio.eprintln("Spotify: $why")
+                tell_problem(why)
+                state = "failed"
+                refused = true
+            }
+            .Err(_) => {
+                std.sys.Stdio.eprintln("Spotify: this machine could not open a connection")
+                std.sys.Clock.sleep(std.time.seconds(30))
+            }
+        }
+    }
+}
