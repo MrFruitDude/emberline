@@ -11,6 +11,9 @@ pub fn add_home_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/api/list", 42)?
     b.add(.Post, "/api/list", 43)?
     b.add(.Post, "/api/list/import", 44)?
+    b.add(.Get, "/api/rules", 45)?
+    b.add(.Post, "/api/rule/{id}", 46)?
+    b.add(.Post, "/api/rule/{id}/run", 47)?
 }
 
 priv const HOUR_MS: i64 = 3_600_000
@@ -39,7 +42,7 @@ priv fn log_answer(q: str) -> http.Response needs { History, std.sys.Clock } fai
     http.Response.json(200, History.told(before, most.to_u64()))
 }
 
-pub fn home_answer(route: u32, mut req: http.Request) -> http.Response needs { State, History, Shopping, http.SseHub, std.sys.Clock } {
+pub fn home_answer(route: u32, mut req: http.Request) -> http.Response needs { State, History, Shopping, Rules, Commands, HeatOrders, http.SseHub, std.sys.Clock } {
     // Other websites cannot add this header, so they cannot make a visitor's browser change things.
     if req.method() != .Get && req.header("x-emberline").is_none() { return http.Response.text(403, "missing X-Emberline header\n") }
     let q = std.bytes.to_str(req.query()) ?? ""
@@ -55,6 +58,21 @@ pub fn home_answer(route: u32, mut req: http.Request) -> http.Response needs { S
         44 => {
             let old = req.json<Vec<OldItem>>() catch { http.Answered { answer } => return answer }
             list_answer(Shopping.take_over(old))
+        }
+        45 => http.Response.json(200, Rules.list(unix_ms(), local_offset(unix_ms())))
+        46 | 47 => {
+            let id = req.param(0) ?? ""
+            let all = Rules.list(unix_ms(), local_offset(unix_ms()))
+            let .Some(i) = all.find_index({ r => r.id == id && r.problem.is_none() }) else { return http.Response.text(404, "no such rule\n") }
+            if route == 47 {
+                if !run_rule(all[i], unix_ms()) { return http.Response.text(503, "too many commands are waiting\n") }
+                return http.Response.empty(202)
+            }
+            let want = req.json<Enabled>() catch { http.Answered { answer } => return answer }
+            if !Rules.set_on(id, want.enabled) { return http.Response.text(500, "the choice could not be stored, so nothing was changed\n") }
+            all[i].on = want.enabled
+            publish([rule_switch(all[i])], unix_ms())
+            http.Response.empty(202)
         }
         _ => http.Response.empty(404)
     }

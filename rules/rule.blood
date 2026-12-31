@@ -1,0 +1,117 @@
+/// One rule as a person writes it in `rules.json`.
+namespace rules
+
+/// Something that changes. The rule runs at the moment this becomes true, not while it stays true.
+@derive(std.Json, Eq, Show)
+pub struct When {
+    /// The name of a state, as `/api/home` lists it.
+    pub id: str
+    pub on: Option<bool> = .None
+    pub above: Option<f64> = .None
+    pub below: Option<f64> = .None
+    /// How a text begins. Every new text that begins so counts, such as each press of a button.
+    pub text: Option<str> = .None
+}
+
+/// One thing to do: a lamp, a room, a scene or a thermostat, by its id.
+@derive(std.Json, Eq, Show)
+pub struct Act {
+    pub light: Option<str> = .None
+    pub group: Option<str> = .None
+    pub scene: Option<str> = .None
+    pub thermostat: Option<u64> = .None
+    pub on: Option<bool> = .None
+    pub percent: Option<f64> = .None
+    pub mirek: Option<u64> = .None
+    pub celsius: Option<f64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Rule {
+    pub name: str
+    /// `06:30`, `sunrise`, `sunset`, `dawn` or `dusk`.
+    pub at: Option<str> = .None
+    /// Minutes later than the sun, or earlier when negative.
+    pub offset_min: Option<i64> = .None
+    /// Such as `["mon", "tue"]`. Every day when left out.
+    pub days: Option<Vec<str>> = .None
+    pub when: Option<When> = .None
+    pub then: Vec<Act>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Moment {
+    /// Minutes after midnight, on the clock on the wall.
+    Clock { minute: i64 }
+    Sun { height: f64, rising: bool, offset_ms: i64 }
+}
+
+priv fn day_name(d: std.time.Weekday) -> str {
+    match d { .Mon => "mon", .Tue => "tue", .Wed => "wed", .Thu => "thu", .Fri => "fri", .Sat => "sat", .Sun => "sun" }
+}
+
+priv fn read_clock(s: str) -> Option<i64> {
+    if s.len() != 5 || s.byte(2) != ':' { return .None }
+    let h = std.num.parse_u64(s[0..2]) catch { _ => return .None }
+    let m = std.num.parse_u64(s[3..5]) catch { _ => return .None }
+    if h > 23 || m > 59 { return .None }
+    .Some((h * 60 + m).to_i64())
+}
+
+/// What is wrong with a rule, in words for the person who wrote it.
+pub struct Flaw { pub why: str }
+
+pub fn Rule.moment(r: Rule) -> Option<Moment> fails { Flaw } {
+    let .Some(at) = r.at else { return .None }
+    let offset = r.offset_min ?? 0
+    if offset < -720 || offset > 720 { fail Flaw { why: "offset_min must be within 12 hours" } }
+    if read_clock(at) is .Some(minute) {
+        if offset != 0 { fail Flaw { why: "offset_min only goes with the sun" } }
+        return .Some(.Clock(minute))
+    }
+    let offset_ms = offset * 60_000
+    match at {
+        "sunrise" => .Some(.Sun { height: sky.RISE_SET, rising: true, offset_ms })
+        "sunset" => .Some(.Sun { height: sky.RISE_SET, rising: false, offset_ms })
+        "dawn" => .Some(.Sun { height: sky.DAWN_DUSK, rising: true, offset_ms })
+        "dusk" => .Some(.Sun { height: sky.DAWN_DUSK, rising: false, offset_ms })
+        _ => fail Flaw { why: "at must be a time such as 06:30, or sunrise, sunset, dawn or dusk" }
+    }
+}
+
+/// Finds mistakes in when the rule runs. What it does is checked by whoever carries it out.
+pub fn Rule.check(r: Rule) fails { Flaw } {
+    if r.name.trim().is_empty() || r.name.len() > 60 { fail Flaw { why: "it needs a short name" } }
+    let _ = r.moment()?
+    if r.at.is_some() == r.when.is_some() { fail Flaw { why: "it needs either at or when" } }
+    if r.days is .Some(days) {
+        if days.is_empty() { fail Flaw { why: "days is empty" } }
+        let known: Vec<str> = [day_name(.Mon), day_name(.Tue), day_name(.Wed), day_name(.Thu), day_name(.Fri), day_name(.Sat), day_name(.Sun)]
+        for d in days { if !known.contains(d) { fail Flaw { why: "days are mon, tue, wed, thu, fri, sat and sun" } } }
+    }
+    if r.when is .Some(w) {
+        let kinds: u64 = 0
+        for given in [w.on.is_some(), w.above.is_some() || w.below.is_some(), w.text.is_some()] { if given { kinds += 1 } }
+        if kinds != 1 { fail Flaw { why: "when needs one of on, above or below, or text" } }
+    }
+    if r.then.is_empty() || r.then.len() > 20 { fail Flaw { why: "then needs something to do" } }
+}
+
+/// Whether the rule runs on this day.
+pub fn Rule.is_on_day(r: Rule, day: std.time.Date) -> bool {
+    let .Some(days) = r.days else { return true }
+    days.contains(day_name(std.time.weekday(day)))
+}
+
+/// Whether a value is what the rule waits for. `None` while the device is out of reach.
+pub fn When.holds(w: When, v: core.Value) -> Option<bool> {
+    match v {
+        .Unknown => .None
+        .Switch(on) => .Some(w.on == .Some(on))
+        .Number(n) => {
+            if w.above.is_none() && w.below.is_none() { return .Some(false) }
+            .Some(n > (w.above ?? -1.0e300) && n < (w.below ?? 1.0e300))
+        }
+        .Text(s) => match w.text { .Some(t) => .Some(s.starts_with(t)), .None => .Some(false) }
+    }
+}

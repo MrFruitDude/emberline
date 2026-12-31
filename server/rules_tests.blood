@@ -1,0 +1,67 @@
+namespace server
+
+/// Friday, 1 January 2027, noon UTC.
+priv const NOON: i64 = 1_798_804_800_000
+
+priv fn written() -> Vec<rules.Rule> fails { std.json.Bad } {
+    std.json.decode<Vec<rules.Rule>>(r#"[
+        {"name":"Late evening","at":"12:01","then":[{"light":"l1","on":true,"percent":40},{"thermostat":7,"celsius":18.5}]},
+        {"name":"Cold","when":{"id":"hilo.7.temperature","below":15},"then":[{"scene":"s1"}]},
+        {"name":"Too hot","at":"08:00","then":[{"thermostat":7,"celsius":45}]},
+        {"name":"By the sun","at":"sunset","then":[{"group":"g1","on":false}]},
+        {"name":"cold!","at":"08:00","then":[{"scene":"s1"}]}]"#)?
+}
+
+priv fn degrees(n: f64) -> Vec<Item> { [Item { id: "hilo.7.temperature", name: .None, on: .None, number: .Some(n), text: .None, changed_ms: NOON }] }
+
+test "rules send what they say, and mistakes are left out with a reason" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rules")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { State.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rules.Book(new_rules(written()?, [], .None, dir, NOON)) } {
+            let all = Rules.list(NOON, 0)
+            assert all.map({ r => r.problem.is_some() }) == [false, false, true, true, true]
+            assert all[0].id == "late-evening" && all[0].next_ms == .Some(NOON + 60_000) && all[1].next_ms.is_none()
+            assert Rules.wake_ms(NOON, 0) == .Some(NOON + 60_000)
+            assert Rules.due([], NOON + 30_000, 0).is_empty()
+            let due = Rules.due([], NOON + 60_000, 0)
+            assert due.len() == 1 && run_rule(due[0], NOON + 60_000)
+            let .Some(.Light { rid, want }) = Commands.take() else { assert false; return }
+            assert rid == "l1" && want.percent == .Some(40.0)
+            assert HeatOrders.take() == .Some(HeatOrder { device: 7, celsius: 18.5 })
+            assert State.has_text("rule.late-evening.ran", "2027-01-01T12:01:00Z")
+
+            assert Rules.due(degrees(16.0), NOON + 70_000, 0).is_empty()
+            assert Rules.due(degrees(14.5), NOON + 80_000, 0).len() == 1
+
+            // Switched off, it stays quiet, and that outlives a restart.
+            assert Rules.set_on("cold", false) && !Rules.set_on("nothing", false)
+            assert Rules.due(degrees(16.0), NOON + 90_000, 0).is_empty() && Rules.due(degrees(14.0), NOON + 95_000, 0).is_empty()
+            assert std.sys.Fs.read_text(std.path.join(dir, "rules-off.json"))? == r#"{"off":["cold"]}"#
+        }
+        provide { Rules.Book(new_rules(written()?, ["cold"], .None, dir, NOON)) } { assert !Rules.list(NOON, 0)[1].on }
+    }
+}
+
+test "a page can see rules, switch them and run them" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rules")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, dir), Rules.Book(new_rules(written()?, [], .None, dir, NOON)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Web("", "", "", access, page_files) } {
+            let page = http.TestServer.new()?
+            let seen = std.json.decode<Vec<RuleItem>>(page.call(http.TestReq.get("/api/rules").host("localhost")).body_text()?)?
+            assert seen.len() == 5 && seen[2].problem == .Some("celsius must be from 5 to 30")
+            assert page.call(http.TestReq.post("/api/rule/cold/run").host("localhost")).status == 403
+            assert page.call(http.TestReq.post("/api/rule/cold/run").host("localhost").header("X-Emberline", "1")).status == 202
+            assert Commands.take() == .Some(.Scene("s1"))
+            assert page.call(http.TestReq.post("/api/rule/too-hot/run").host("localhost").header("X-Emberline", "1")).status == 404
+            let off = http.TestReq.post("/api/rule/cold").host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json").body_text(r#"{"enabled":false}"#)
+            assert page.call(off).status == 202
+            assert !Rules.list(NOON, 0)[1].on
+        }
+    }
+}

@@ -46,16 +46,25 @@ pub shareable service State {
     fn has_text(id: str, text: str) -> bool
     /// What changed after `seq`, or `None` if the reader must load a new snapshot.
     fn since(seq: u64) -> Option<Snapshot>
+    /// Waits until something changes after `seq`, somebody calls `ring`, or the time is up.
+    fn wait(seq: u64, limit_ms: u64)
+    fn ring()
 }
+
+priv fn new_bell() -> std.sync.Channel<bool> { std.sync.Channel.new(1) }
+priv fn drop_bell(move b: std.sync.Channel<bool>) { std.sync.Channel.release(move b) }
 
 /// Changes kept for browsers that reconnect.
 priv const KEEP: u64 = 512
 
 pub layer State.Memory: State {
     let home: Shared<Mutex<core.Home>> = Shared.new_mutex(core.Home.new(KEEP))
+    // Holds one ring, so a change between looking and waiting is not missed.
+    let bell: std.sync.Channel<bool> = new_bell()
+    defer drop_bell(move bell)
 
     fn apply(reports: Vec<core.Report>, now_ms: i64) -> Option<Snapshot> {
-        Shared.with_mutex(home, { mut h =>
+        let changed = Shared.with_mutex(home, { mut h =>
             let before = h.last_seq()
             if h.apply(reports, now_ms) == 0 {
                 Option<Snapshot>.None
@@ -66,6 +75,8 @@ pub layer State.Memory: State {
                 }
             }
         })
+        if changed.is_some() { let _ = bell.try_send(true) }
+        changed
     }
 
     fn snapshot() -> Snapshot {
@@ -92,4 +103,10 @@ pub layer State.Memory: State {
             }
         })
     }
+
+    fn wait(seq: u64, limit_ms: u64) {
+        if Shared.with_mutex(home, { h => h.last_seq() }) > seq { return }
+        let _ = bell.recv_timeout(limit_ms * 1_000_000)
+    }
+    fn ring() { let _ = bell.try_send(true) }
 }

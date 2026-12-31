@@ -34,7 +34,8 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
         let past = std.path.join(dir, "history")
         let backups = backup_dir(dir)?
         let wanted = load_shopping()?
-        provide { Keyring.File(move ring, move ring_dir), Rooms.Memory(left_out), History.Files(past), Shopping.File(wanted, dir) } {
+        let plans = load_rules(place, dir, unix_ms())?
+        provide { Keyring.File(move ring, move ring_dir), Rooms.Memory(left_out), History.Files(past), Shopping.File(wanted, dir), Rules.Book(move plans) } {
         // Runs last, when nothing changes anymore.
         defer History.catch_up(unix_ms(), true)
         scope {
@@ -57,6 +58,10 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
             defer std.tasks.Task.cancel(move music)
             let memory = fork { keep_records(dir, backups) }
             defer std.tasks.Task.cancel(move memory)
+            // It sleeps until something happens, so stopping has to be something that happens.
+            defer State.ring()
+            let own_rules = fork { keep_rules() }
+            defer std.tasks.Task.cancel(move own_rules)
             let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: PORT, max_conns: 64 })?
             defer http.ServerHandle.release(move handle)
             std.sys.Stdio.eprintln("Emberline is on http://localhost:$PORT")

@@ -19,7 +19,7 @@ layer Ticks: http.Ticker needs { server.State, http.SseHub, std.sys.Clock } {
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     let access = server.Access { owner: .None }
     let page = server.Page.empty()
-    provide { std.sys.Host, server.State.Memory, server.History.Files("/nonexistent"), server.Shopping.File(server.ShoppingList { version: 0, items: [] }, "/nonexistent"), server.Forecast.Memory, server.Commands.Queue, server.HeatOrders.Queue, server.TvInbox.Queue, http.SseHub.Memory(http.SseHubConfig {}), server.SpotifyInbox.Queue, server.Rooms.Memory([]), server.Web("", "", "", access, page), Ticks, http.WorkerLane.None, http.PipeLane.None } {
+    provide { std.sys.Host, server.State.Memory, server.History.Files("/nonexistent"), server.Shopping.File(server.ShoppingList { version: 0, items: [] }, "/nonexistent"), server.Rules.Book(server.new_rules([], [], .None, "/nonexistent", 0)), server.Forecast.Memory, server.Commands.Queue, server.HeatOrders.Queue, server.TvInbox.Queue, http.SseHub.Memory(http.SseHubConfig {}), server.SpotifyInbox.Queue, server.Rooms.Memory([]), server.Web("", "", "", access, page), Ticks, http.WorkerLane.None, http.PipeLane.None } {
         let all: Vec<core.Report> = []
         for i in 0..ENTITIES { all.push(reading(i, i + 1)) }
         server.publish(all, server.unix_ms())

@@ -5,6 +5,7 @@ Package {
     deps: [
         Dep { name: "core", caps: [] }
         Dep { name: "history", caps: [] }
+        Dep { name: "rules", caps: [] }
         Dep { name: "tvhome", caps: [] }
         Dep { name: "sky", caps: [] }
         Dep { name: "link.web", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
