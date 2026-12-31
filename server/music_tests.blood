@@ -83,10 +83,11 @@ test "a pause is heard at once, and playing goes on where the sound stopped" {
         let d = Deck.new(0)
         let f = FakeTap.new(400)
         d.obey(.Start)
-        play_for(mut d, mut f, 11_200)
+        // Long enough that it counts as played, although no speaker had any of it. Before that, it would begin again.
+        play_for(mut d, mut f, 16_200)
         let at = d.position_ms()
         // With no speaker ready, sound begins half a second after the press.
-        assert at > 10_500 && at < 11_000
+        assert at > 15_500 && at < 16_000
         d.obey(.Pause)
         assert Programme.current() == 0 && !Rooms.music() && State.has_switch("music.playing", false)
         std.sys.Clock.Test.advance(std.time.seconds(60))
