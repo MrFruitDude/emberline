@@ -72,11 +72,14 @@ pub fn Account.renew_if_due(mut a: Account) -> Option<Tokens>
 
 priv fn ask(move q: link.web.Ask) -> Vec<u8>
     needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    let answer = link.web.fetch(q) catch { e => fail from_web(e) }
+    checked(link.web.fetch(q) catch { e => fail from_web(e) })?
+}
+
+priv fn checked(answer: link.web.Answer) -> Vec<u8> fails { Error } {
     if answer.status == 401 { fail .SignInAgain }
     if answer.status >= 500 || answer.status == 429 { fail .Offline }
     if answer.status < 200 || answer.status > 299 { fail .Refused(answer.status) }
-    answer.body
+    answer.body.clone()
 }
 
 priv fn Account.api(a: Account, method: str, path: str, body: str) -> Vec<u8>
@@ -220,16 +223,20 @@ pub fn Account.savings(a: Account) -> Vec<core.Report>
 /// Whether the home itself was found, which is the first step of `load`.
 pub fn Account.has_home(a: Account) -> bool { a.place.id != 0 }
 
-/// Reads every thermostat and the meter.
-pub fn Account.read(a: Account) -> Vec<core.Report>
+/// The connection for readings, which are asked for so often that it stays open.
+pub fn new_line() -> link.web.Keeper { link.web.Keeper.new(TWIN) }
+
+/// Reads every thermostat and the meter over a line from `new_line`.
+pub fn Account.read(a: Account, mut line: link.web.Keeper) -> Vec<core.Report>
     needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let q = std.json.encode(READING_QUERY.clone())
     let id = std.json.encode(a.place.urn)
-    let body = ask(link.web.Ask {
-        method: "POST", host: TWIN, path: "/api/digital-twin/v3/graphql", headers: bearer(a.tokens.access_token)?,
+    let headers = bearer(a.tokens.access_token)?
+    let answer = line.fetch(link.web.Ask {
+        method: "POST", host: TWIN, path: "/api/digital-twin/v3/graphql", headers,
         kind: "application/json", body: "{\"query\":$q,\"variables\":{\"id\":$id}}",
-    })?
-    read_devices(body, a.devices) catch { _ => fail .Garbled }
+    }) catch { e => fail from_web(e) }
+    read_devices(checked(answer)?, a.devices) catch { _ => fail .Garbled }
 }
 
 /// Sets a thermostat. Only thermostats of this home, and only 5 to 30 degrees.

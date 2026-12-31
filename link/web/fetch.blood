@@ -16,15 +16,21 @@ pub struct Ask {
 
 priv const MAX_ANSWER: u64 = 8_388_608
 
+/// The request as it is sent. `stay` asks the other side to keep the connection open.
+priv fn request_text(a: Ask, stay: bool) -> str {
+    let kind = if a.kind.is_empty() { "" } else { "Content-Type: ${a.kind}\r\n" }
+    let size = if a.method == "GET" { "" } else { "Content-Length: ${a.body.len()}\r\n" }
+    let after = if stay { "keep-alive" } else { "close" }
+    "${a.method} ${a.path} HTTP/1.1\r\nHost: ${a.host}\r\nUser-Agent: Emberline\r\nAccept: ${a.accept}\r\nConnection: $after\r\n${a.headers}$kind$size\r\n${a.body}"
+}
+
 /// Looks up `host`, checks its certificate against the system's authorities, and hands each piece
 /// of the answer to `on_part`, as `exchange` does. Tries each address until one answers.
 pub fn stream(ask: Ask, idle_ms: u64, on_part: (u16, [u8]) -> bool)
     needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let names = std.sys.Dns.resolve(ask.host) catch { _ => fail .Unreachable }
     let addrs = std.sys.SocketAddr.from_dns(names, 443) catch { _ => fail .Unreachable }
-    let kind = if ask.kind.is_empty() { "" } else { "Content-Type: ${ask.kind}\r\n" }
-    let size = if ask.method == "GET" { "" } else { "Content-Length: ${ask.body.len()}\r\n" }
-    let request = "${ask.method} ${ask.path} HTTP/1.1\r\nHost: ${ask.host}\r\nUser-Agent: Emberline\r\nAccept: ${ask.accept}\r\nConnection: close\r\n${ask.headers}$kind$size\r\n${ask.body}"
+    let request = request_text(ask, false)
     for addr in addrs {
         let answered = false
         let sent = try exchange(addr, .Cloud(ask.host.clone()), request, idle_ms, { status, part =>

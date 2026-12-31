@@ -1,7 +1,8 @@
 /// Reads the real Hilo home once: `hilo_check`. With `keep`, it also sets each thermostat to the
 /// target it already has, which proves that commands work without changing the heating. With `more`,
 /// it also asks for challenges, savings and Hilo's weather. Stop Emberline first: two programs that
-/// renew the same login could sign each other out.
+/// renew the same login could sign each other out. With `rest`, it reads three times, half a minute
+/// apart, and says whether Hilo kept the connection open.
 namespace server.hilo_check
 
 pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig, std.json.Bad, link.hilo.Error } {
@@ -20,9 +21,19 @@ pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig, std.json.Bad, lin
             return 1
         }
         std.sys.Stdio.eprintln("devices: ${a.devices.len()}")
-        let reports = a.read()?
+        let line = link.hilo.new_line()
+        defer link.web.Keeper.release(move line)
+        let reports = a.read(mut line)?
         for r in reports { std.sys.Stdio.eprintln("${r.name ?? "?"} ${r.id} ${r.value}") }
         let args = std.os.args()
+        if args.len() == 1 && args[0] == "rest" {
+            for _ in 0..2u64 {
+                std.sys.Clock.sleep(std.time.seconds(30))
+                let again = a.read(mut line)?
+                std.sys.Stdio.eprintln("${again.len()} values, ${line.opened()} connections so far")
+            }
+            return 0
+        }
         if args.len() == 1 && args[0] == "more" {
             let good = true
             match (try a.challenges()) {

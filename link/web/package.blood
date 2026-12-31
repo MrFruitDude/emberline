@@ -1,4 +1,5 @@
-/// `link.web`: one HTTPS request at a time over `link.tls`, with replies that may stream for hours.
+/// `link.web`: HTTPS requests over `link.tls`, with replies that may stream for hours, and with
+/// connections that may stay open for the next request.
 Package {
     name: "link.web"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]

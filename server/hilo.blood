@@ -63,7 +63,7 @@ priv fn Around.look(mut x: Around, a: link.hilo.Account, round: u64)
 }
 
 /// One round: stay signed in, know the devices, read them.
-priv fn hilo_round(mut a: link.hilo.Account, relist: bool, dir: str)
+priv fn hilo_round(mut a: link.hilo.Account, mut line: link.web.Keeper, relist: bool, dir: str)
     needs { State, http.SseHub, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { link.hilo.Error } {
     if a.renew_if_due()? is .Some(fresh) {
         if (try save_private_in(dir, "hilo.json", std.json.encode(fresh))).is_err() {
@@ -71,7 +71,7 @@ priv fn hilo_round(mut a: link.hilo.Account, relist: bool, dir: str)
         }
     }
     if relist || a.devices.is_empty() { a.load()? }
-    publish(a.read()?, unix_ms())
+    publish(a.read(mut line)?, unix_ms())
 }
 
 /// `dir` is where a renewed login is stored.
@@ -82,12 +82,14 @@ pub fn keep_hilo(saved: Option<link.hilo.Tokens>, dir: str)
         return
     }
     let a = link.hilo.Account.from_tokens(tokens)
+    let line = link.hilo.new_line()
+    defer link.web.Keeper.release(move line)
     let failures: u64 = 0
     let rounds: u64 = 0
     let around = Around { challenges: .None, failed: false }
     let good_rounds: u64 = 0
     while !std.tasks.scope_cancelled() {
-        let round = try hilo_round(mut a, rounds % RELIST_EVERY == 0, dir)
+        let round = try hilo_round(mut a, mut line, rounds % RELIST_EVERY == 0, dir)
         rounds += 1
         match round {
             .Ok(_) => {
