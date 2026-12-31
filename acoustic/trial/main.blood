@@ -1,5 +1,7 @@
 /// `trial signal TRIALS`   compares two kinds of test sound in made-up rooms.
 /// `trial rooms TRIALS`    measures how far off the results are, one disturbance at a time.
+/// `trial house TRIALS`    does it with whole runs in made-up houses: loudness, tone and time.
+/// `trial match TRIALS`    says how far the rooms are apart in truth, before and after.
 /// `trial music TRIALS [FILE...]` does the same with music: made up, or raw 48 kHz 16-bit mono.
 /// `trial make ROOMS FILE` writes one full-length recording.
 /// `trial cost ROOMS FILE` analyses it as the server does, and says what that took.
@@ -209,6 +211,8 @@ pub fn main() -> u8 fails { std.Malformed, std.Overflow, std.sys.IoError, acoust
                 for rate in RATES { report("microphone at $rate Hz", Setting { rate: .Some(rate) }, trials)? }
                 report("everything at once", Setting { noise: .Voices, noise_db: 3.0, quiet_db: -12.0, ring: Range { low: 0.3, high: 0.9 }, direct: Range { low: 0.4, high: 1.2 }, drift: 0.0003, level: 1.5 }, trials)?
             }
+            "house" => report_houses(trials)?
+            "match" => report_matches(trials)?
             "music" => {
                 let files: Vec<Vec<f32>> = []
                 for f in args.view_of()[2..args.len()] { files.push(load_mono(f)?) }

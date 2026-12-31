@@ -1,0 +1,233 @@
+/// A house with speakers that differ in loudness, bass, tone and volume scale, and the telephone that
+/// listens to them. All of it is known here, so what `acoustic.tone` says can be checked.
+namespace acoustic.trial
+
+/// How a speaker turns its percent into decibels below its loudest.
+@derive(Copy, Eq, Show)
+pub enum Scale { Even, Wide, Square, Cube, Fifteen }
+
+pub fn Scale.db(s: Scale, percent: f64) -> f64 {
+    let p = std.f64.max(percent, 0.5) / 100.0
+    match s {
+        .Even => 50.0 * (p - 1.0)
+        .Wide => 34.0 * (p - 1.0)
+        .Square => 40.0 * std.f64.log10(p)
+        .Cube => 60.0 * std.f64.log10(p)
+        .Fifteen => 40.0 * std.f64.log10(std.f64.max(std.f64.round(p * 15.0), 1.0) / 15.0)
+    }
+}
+
+@derive(Copy)
+pub struct Bump { pub hz: f64, pub db: f64, pub octaves: f64 }
+
+pub struct Box {
+    pub scale: Scale
+    /// Sound pressure at the telephone, in decibels, for a full-scale tone at the highest volume.
+    pub loud: f64
+    /// Below this it gives up, 24 dB an octave.
+    pub low: f64
+    /// How much brighter each octave is than the one below, in decibels.
+    pub tilt: f64 = 0.0
+    pub bumps: Vec<Bump> = []
+    /// Its distortion at full level, as a share.
+    pub bend: f64 = 0.02
+    pub placed: Placed
+    /// The same room each time: its echoes follow from this.
+    pub seed: u64 = 1
+    /// Behind a closed door: the highs are gone.
+    pub is_walled: bool = false
+}
+
+pub fn Box.db_at(b: Box, hz: f64) -> f64 {
+    let out = -10.0 * std.f64.log10(1.0 + std.f64.pow(b.low / hz, 8.0)) + b.tilt * std.f64.log2(hz / 1_000.0)
+    for x in b.bumps { out += x.db * std.f64.exp(-0.5 * std.f64.pow(std.f64.log2(hz / x.hz) / x.octaves, 2.0)) }
+    if b.is_walled { out -= 12.0 + 6.0 * std.f64.max(std.f64.log2(hz / 250.0), 0.0) }
+    out
+}
+
+/// How it sounds where the telephone is, with all that the room adds, in decibels.
+pub fn Box.true_sound(b: Box) -> Vec<f64> {
+    let d = acoustic.Dice.new(b.seed)
+    let ir = answer(b.placed, 0.0, mut d)
+    let n: u64 = 65_536
+    let re: Vec<f32> = Vec.filled(n, 0.0f32)
+    let im: Vec<f32> = Vec.filled(n, 0.0f32)
+    for i in 0..ir.len() { re[i] = ir[i] }
+    audio.fft_radix2_inplace(mut re, mut im, n)
+    let out: Vec<f64> = []
+    for k in 0..acoustic.tone.BANDS {
+        let (low, high) = acoustic.tone.edges(k)
+        let (first, last) = ((low / RATE * n.to_f64()).to_u64(), (high / RATE * n.to_f64()).to_u64())
+        let sum = 0.0f64
+        for i in first..=last { sum += (re[i] * re[i] + im[i] * im[i]).to_f64() * std.f64.pow(10.0, b.db_at(i.to_f64() * RATE / n.to_f64()) / 10.0) }
+        out.push(10.0 * std.f64.log10(sum / (last - first + 1).to_f64() + 1.0e-30))
+    }
+    out
+}
+
+pub struct Phone {
+    pub rate: u32 = 48_000
+    pub drift: f64 = 0.00003
+    /// Its loss at 60 Hz and its rise around 9 kHz, in decibels.
+    pub bass_loss: f64 = 5.0
+    pub presence: f64 = 2.0
+    /// Its own noise and that of the room, as sound pressure in decibels.
+    pub own_noise: f64 = 28.0
+    pub noise: f64 = 34.0
+    pub kind: Noise = .Hiss
+    /// Evens out loud and soft, as for a call.
+    pub levels: bool = false
+    /// Takes away what sounds like noise.
+    pub cleans: bool = false
+    /// Somebody carries it away in the middle: from then on everything is this much softer.
+    pub moved_db: f64 = 0.0
+}
+
+/// 94 dB is an amplitude of 1 here, and what a usual microphone makes of it.
+priv const PHONE_GAIN: f64 = 0.05
+priv fn pressure(db: f64) -> f64 { std.f64.pow(10.0, (db - 94.0) / 20.0) }
+
+const TAPS: u64 = 8_192
+
+/// The filter with this curve that answers as early as it can, as speakers do.
+priv fn quick_filter(db_at: (f64) -> f64) -> Vec<f32> {
+    let re: Vec<f32> = Vec.filled(TAPS, 0.0f32)
+    let im: Vec<f32> = Vec.filled(TAPS, 0.0f32)
+    for k in 0..=TAPS / 2 {
+        let hz = std.f64.max(k.to_f64() * RATE / TAPS.to_f64(), 8.0)
+        let v = (std.f64.clamp(db_at(hz), -90.0, 40.0) / 20.0 * std.f64.ln(10.0)).to_f32()
+        re[k] = v
+        if k > 0 && k < TAPS / 2 { re[TAPS - k] = v }
+    }
+    audio.ifft_radix2_inplace(mut re, mut im, TAPS)
+    for i in 1..TAPS / 2 {
+        re[i] = re[i] * 2.0f32
+        re[TAPS - i] = 0.0f32
+    }
+    for i in 0..TAPS { im[i] = 0.0f32 }
+    audio.fft_radix2_inplace(mut re, mut im, TAPS)
+    for i in 0..TAPS {
+        let size = std.f64.exp(re[i].to_f64())
+        let (s, c) = std.f64.sin_cos(im[i].to_f64())
+        re[i] = (size * c).to_f32()
+        im[i] = (size * s).to_f32()
+    }
+    audio.ifft_radix2_inplace(mut re, mut im, TAPS)
+    re
+}
+
+/// `x` through a filter.
+priv fn through(x: Vec<f32>, filter: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(x.len(), 0.0f32)
+    add_heard(mut out, x, filter, 0)
+    out
+}
+
+/// What reaches the telephone while the speakers follow the script, from `before` seconds before it
+/// begins. `gain` is what each speaker's sound is multiplied by first, for a correction.
+pub fn house(boxes: Vec<Box>, s: acoustic.tone.Script, volumes: [u64], before: f64, mut d: acoustic.Dice) -> Vec<f32> {
+    let turn = (acoustic.TURN_SECONDS * RATE).to_u64()
+    let total = ((before + s.length.to_f64() * acoustic.TURN_SECONDS + 3.0) * RATE).to_u64()
+    let out: Vec<f32> = Vec.filled(total, 0.0f32)
+    let whistle = acoustic.tone.sweep(48_000)
+    for v in 0..boxes.len() {
+        let b = boxes.get_view(v) ?? continue
+        let own = acoustic.signal(v)
+        let dry: Vec<f32> = Vec.filled(s.length * turn, 0.0f32)
+        for t in 0..s.length {
+            let volume = b.scale.db(volumes[s.round(t)].to_f64())
+            let drive = std.f64.pow(10.0, volume / 20.0)
+            match s.cue(t) {
+                .Rush { who, round } if who == v => { for i in 0..own.len() { dry[t * turn + i] = (own[i].to_f64() * acoustic.tone.RUSH[round] * s.gains[v] * drive).to_f32() } }
+                .Sweep { who, part } if who == v => {
+                    for i in 0..turn { if part * turn + i < whistle.len() { dry[t * turn + i] = (whistle[part * turn + i].to_f64() * acoustic.tone.SWEEP * s.gains[v] * drive).to_f32() } }
+                }
+                _ => {}
+            }
+        }
+        // The harder it works, the more it adds of its own.
+        for i in 0..dry.len() {
+            let x = dry[i].to_f64()
+            dry[i] = (x + b.bend * x * std.f64.abs(x) + b.bend * 4.0 * x * x * x).to_f32()
+        }
+        let wet = through(dry, quick_filter({ hz => b.db_at(hz) }))
+        let at = (before + b.placed.delay) * RATE - 20.0
+        let whole = std.f64.floor(at)
+        let own_room = acoustic.Dice.new(b.seed)
+        let ir = answer(b.placed, at - whole, mut own_room)
+        let g = pressure(b.loud).to_f32()
+        for i in 0..ir.len() { ir[i] = ir[i] * g }
+        add_heard(mut out, wet, ir, whole.to_u64())
+    }
+    out
+}
+
+priv fn rms(x: Vec<f32>) -> f64 {
+    let sum = 0.0f64
+    for v in x { sum += (v * v).to_f64() }
+    std.f64.sqrt(sum / std.num.max(x.len(), 1).to_f64())
+}
+
+/// What the telephone sends.
+pub fn Phone.record(p: Phone, air: Vec<f32>, mut d: acoustic.Dice) -> Vec<u8> {
+    let x = air.clone()
+    let seconds = x.len().to_f64() / RATE
+    let around = match p.kind { .Voices => voices(seconds, 3, mut d), .Song => song(seconds, false, mut d), _ => hiss(seconds, mut d) }
+    let g = (pressure(p.noise) / std.f64.max(rms(around), 1.0e-9)).to_f32()
+    for i in 0..x.len() { x[i] = x[i] + around[i % around.len()] * g + (bell(mut d) * pressure(p.own_noise)).to_f32() }
+    if p.moved_db != 0.0 { for i in x.len() / 2..x.len() { x[i] = x[i] * std.f64.pow(10.0, p.moved_db / 20.0).to_f32() } }
+    x = through(x, quick_filter({ hz => -10.0 * std.f64.log10(1.0 + (std.f64.pow(10.0, p.bass_loss / 10.0) - 1.0) * std.f64.pow(60.0 / hz, 4.0)) + p.presence * std.f64.exp(-2.0 * std.f64.pow(std.f64.log2(hz / 9_000.0), 2.0)) }))
+    for i in 0..x.len() { x[i] = x[i] * PHONE_GAIN.to_f32() }
+    if p.levels { even_out(mut x) }
+    if p.cleans { clean(mut x) }
+    let warped: Vec<f32> = Vec.with_capacity(x.len())
+    let i: u64 = 0
+    while true {
+        let at = i.to_f64() / (1.0 + p.drift) + 1.0
+        let k = at.to_u64()
+        if k + 2 >= x.len() { break }
+        warped.push(audio.hermite4(x[k - 1], x[k], x[k + 1], x[k + 2], (at - k.to_f64()).to_f32()))
+        i += 1
+    }
+    let r = audio.MonoResampler.new(48_000, p.rate)
+    let small: Vec<f32> = Vec.filled((warped.len().to_f64() * p.rate.to_f64() / RATE).to_u64() + 16, 0.0f32)
+    let done = r.process(warped.view_of(), mut small.slice_mut(0, small.len()))
+    let out = std.bytes.Bytes.with_capacity(done.written * 2)
+    for j in 0..done.written { out.push_u16_le((std.num.clamp(std.f64.round(small[j].to_f64() * 32_767.0).to_i64(), -32_768, 32_767) & 65_535).to_u16()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Automatic gain, as telephones use it for calls: everything ends up nearly as loud.
+priv fn even_out(mut x: Vec<f32>) {
+    let level = 0.001f64
+    for i in 0..x.len() {
+        let a = std.f64.abs(x[i].to_f64())
+        level += (a - level) * (if a > level { 0.002 } else { 0.00004 })
+        x[i] = (x[i].to_f64() * std.f64.min(std.f64.pow(0.05 / std.f64.max(level, 1.0e-6), 0.7), 60.0)).to_f32()
+    }
+}
+
+/// Noise suppression: what stays the same for long is turned down.
+priv fn clean(mut x: Vec<f32>) {
+    let (fast, slow) = (0.0f64, 0.0001f64)
+    for i in 0..x.len() {
+        let a = std.f64.abs(x[i].to_f64())
+        fast += (a - fast) * 0.004
+        slow += (a - slow) * 0.00006
+        let g = std.f64.clamp((fast / std.f64.max(slow, 1.0e-9) - 0.6) * 0.8, 0.05, 1.0)
+        x[i] = (x[i].to_f64() * g).to_f32()
+    }
+}
+
+/// Speakers like those that this was made for: two small round ones, an older one, a soundbar and two
+/// displays, all with their own scale.
+pub fn usual_house(seed: u64) -> Vec<Box> {
+    let d = acoustic.Dice.new(seed)
+    let kinds: [(Scale, f64, f64, f64); 6] = [(.Even, 88.0, 95.0, -0.5), (.Even, 87.0, 100.0, 0.3), (.Wide, 92.0, 75.0, -1.0), (.Square, 101.0, 42.0, 0.2), (.Square, 84.0, 150.0, 0.8), (.Cube, 85.0, 145.0, 0.5)]
+    [Box {
+        scale: k.0, loud: k.1 + d.roll() * 3.0, low: k.2, tilt: k.3
+        bumps: [Bump { hz: 180.0 * std.f64.pow(2.0, i.to_f64() * 1.7 + d.roll()), db: d.roll() * 8.0 - 4.0, octaves: 0.5 + 0.5 * d.roll() } for i in 0..4u64]
+        seed: (d.roll() * 1.0e9).to_u64()
+        placed: Placed { delay: d.roll() * 0.12, gain: 1.0, ring: 0.25 + 0.3 * d.roll(), direct: 0.8 + 0.4 * d.roll() }
+    } for k in kinds]
+}

@@ -51,9 +51,10 @@ pub fn Curve.fit(points: [Point]) -> Curve {
             xx += (shape(even, x.percent) - sx) * (shape(even, x.percent) - sx)
         }
         // Held near the usual size, and never the wrong way round.
-        let size = std.f64.clamp((xy + 4.0) / (xx + 4.0), 0.4, 2.0)
+        let size = std.f64.clamp((xy + 1.0) / (xx + 1.0), 0.4, 2.0)
         let base = sy - size * sx
-        let wrong = 2.0 * (size - 1.0) * (size - 1.0) + 0.5 * (even - 0.5) * (even - 0.5)
+        // Points are good to about a third of a decibel, so they say more than what is usual.
+        let wrong = 0.2 * (size - 1.0) * (size - 1.0) + 0.05 * (even - 0.5) * (even - 0.5)
         for x in p { wrong += (base + size * shape(even, x.percent) - x.db) * (base + size * shape(even, x.percent) - x.db) }
         if wrong < least {
             least = wrong

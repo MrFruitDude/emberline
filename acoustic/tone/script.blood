@@ -1,0 +1,173 @@
+/// One guided run: what every speaker plays and when, and what the recording says of it.
+///
+/// First come the soft rushes that tell the time, three from each speaker. Each round of them is
+/// played at another volume of the speakers, which gives the scale of each. Then every speaker plays
+/// one soft sweep, which gives its tone.
+///
+/// The highest volume is not loud here: at that volume, what is played is made softer by as much. So
+/// a speaker's scale is known far up, and nobody has to hear it.
+namespace acoustic.tone
+
+/// The rounds, in order: a low volume, a high one, and the middle one, at which the sweeps are played.
+pub const ROUNDS: u64 = 3
+pub const MIDDLE: u64 = 2
+/// The speakers' own volumes for them, in percent.
+pub const VOLUMES: [u64; 3] = [20, 75, 40]
+/// The same in a second take, for speakers that were too faint.
+pub const HIGHER: [u64; 3] = [35, 85, 60]
+/// How strong the rushes are in each round, as average power, and the peaks of the sweeps. Music is
+/// about 0.2 on average, so this is far softer than music at the same volume.
+pub const RUSH: [f64; 3] = [0.06, 0.01, 0.03]
+pub const SWEEP: f64 = 0.1
+/// A speaker that was too faint plays stronger by this in a second take. Then it is about as strong as
+/// soft music.
+pub const STRONGER: f64 = 3.2
+/// Silent turns before each new volume, because speakers take a moment to follow.
+pub const GAP: u64 = 2
+/// Turns that a sweep takes.
+pub const SWEEP_TURNS: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub enum Cue {
+    Silence
+    /// Speaker `who` plays its own rush, in round `round`.
+    Rush { who: u64, round: u64 }
+    /// Speaker `who` plays part `part` of the sweep, each as long as a turn.
+    Sweep { who: u64, part: u64 }
+}
+
+/// `gains` says for each speaker how much stronger than usual it plays.
+pub struct Script { pub speakers: u64, pub gains: Vec<f64>, pub plan: acoustic.Plan, pub length: u64, priv sweeps: u64 }
+
+/// For so many speakers, each as strong as `gains` says.
+pub fn Script.new(gains: Vec<f64>) -> Script requires gains.len() > 0 {
+    let speakers = gains.len()
+    let p = acoustic.plan(speakers)
+    // The rounds follow each other without a break there, and get their breaks here. The two waits of a
+    // speaker grow by the same, so they stay different from each other.
+    for v in 0..speakers {
+        let t = p.turns[v]
+        p.turns[v] = [t[0], t[1] + GAP, t[2] + 2 * GAP]
+    }
+    p.length += 2 * GAP
+    Script { speakers, gains: gains.clone(), sweeps: p.length + 1, length: p.length + 1 + speakers * SWEEP_TURNS, plan: move p }
+}
+
+pub fn Script.cue(s: Script, turn: u64) -> Cue {
+    if turn >= s.sweeps {
+        let n = turn - s.sweeps
+        return if n / SWEEP_TURNS < s.speakers { .Sweep { who: n / SWEEP_TURNS, part: n % SWEEP_TURNS } } else { .Silence }
+    }
+    for v in 0..s.speakers { for k in 0..ROUNDS { if s.plan.turns[v][k] == turn { return .Rush { who: v, round: k } } } }
+    .Silence
+}
+
+/// The round whose volume the speakers should have at this turn, or move to in it.
+pub fn Script.round(s: Script, turn: u64) -> u64 {
+    let n = s.speakers
+    if turn < n { 0 } else if turn < 2 * n + GAP { 1 } else { MIDDLE }
+}
+
+/// What one speaker's sounds say.
+pub struct SpeakerHeard {
+    /// When it is heard. `None` if it was not, and then nothing else is known.
+    pub time: Option<acoustic.Heard>
+    /// How it sounds in each band, in decibels against what was played, with a usual telephone's own
+    /// sound taken off. Where a band is not clear, it is at most this.
+    pub sound: Vec<f64>
+    pub is_clear: Vec<bool>
+    /// How much louder it was in each round than in the middle one, at the same sound.
+    pub steps: Vec<Option<f64>>
+    /// How much louder a sweep is than a rush of the same strength. Far from 0 when the telephone
+    /// changes sounds, for both were as loud.
+    pub bend: Option<f64>
+}
+
+pub struct RunHeard { pub speakers: Vec<SpeakerHeard>, pub clipped: f64, pub drift_ppm: f64 }
+
+/// What telephones typically do to the lowest and highest notes, by half. More would trust a guess.
+priv const PHONE: [f64; 26] = [-3.5, -2.5, -1.5, -1.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 0.5, 0.0, -1.5]
+
+/// The telephone's clock against ours.
+@derive(Copy)
+priv struct Clock { drift: f64, middle: f64 }
+
+/// When a turn begins in the recording, for a speaker that is heard `at`. See `acoustic.Heard`, which
+/// counts by our clock.
+priv fn Clock.moment(c: Clock, at: f64, turn: u64) -> f64 {
+    let t = turn.to_f64() * acoustic.TURN_SECONDS
+    at * (1.0 + c.drift) + t + c.drift * (t - c.middle)
+}
+
+/// From when to when only speaker `v` can be heard in one of its turns, in seconds from its own start:
+/// the one before it may be late, and the one after it early. An echo of the one before takes a moment.
+priv fn Script.alone(s: Script, m: acoustic.Measured, v: u64, turn: u64) -> (f64, f64) {
+    let own = if m.speakers[v] is .Some(h) { h.at } else { 0.0 }
+    let (from, to) = (0.0f64, acoustic.TURN_SECONDS - 0.02)
+    if turn > 0 { if s.cue(turn - 1) is .Rush { who, .. } { if m.speakers[who] is .Some(h) { from = std.f64.max(h.at - own - (acoustic.TURN_SECONDS - acoustic.SIGNAL_SECONDS) + 0.12, 0.0) } } }
+    if s.cue(turn + 1) is .Rush { who, .. } { if m.speakers[who] is .Some(h) { to = std.f64.min(to, acoustic.TURN_SECONDS + h.at - own - 0.02) } }
+    (from, to)
+}
+
+/// Reads the recording of a run.
+pub fn Script.read(s: Script, pcm: [u8], rate: u32) -> RunHeard fails { acoustic.Unusable } {
+    let h = acoustic.Hearing.new(pcm, rate)?
+    let m = acoustic.measure(h, s.plan)
+    let t = Tape.new(pcm, rate)
+    let clock = Clock { drift: m.drift_ppm / 1.0e6, middle: s.plan.length.to_f64() * acoustic.TURN_SECONDS / 2.0 }
+    let out = RunHeard { speakers: [], clipped: m.clipped, drift_ppm: m.drift_ppm }
+    for v in 0..s.speakers {
+        let one = SpeakerHeard { time: m.speakers[v], sound: Vec.filled(BANDS, SILENT_DB), is_clear: Vec.filled(BANDS, false), steps: [.None, .None, .None], bend: .None }
+        if m.speakers[v] is .Some(found) && found.confidence >= acoustic.SURE {
+            let rushes: Vec<Answer> = [t.rush_at(v, clock.moment(found.at, s.plan.turns[v][k]), s.alone(m, v, s.plan.turns[v][k])).weaker(RUSH[k] * s.gains[v]) for k in 0..ROUNDS]
+            for k in 0..ROUNDS { one.steps[k] = louder(rushes[MIDDLE], rushes[k]) }
+            let start = clock.moment(found.at, s.sweeps + v * SWEEP_TURNS)
+            let a = t.sweep_at(start, 0.25).weaker(SWEEP * s.gains[v])
+            for b in 0..BANDS {
+                one.sound[b] = a.level[b] - PHONE[b]
+                one.is_clear[b] = a.clear[b] >= CLEAR_TONE_DB
+            }
+            // The same stretch of the answer as for the rush, or the echoes would count for more.
+            one.bend = louder(rushes[MIDDLE], t.sweep_at(start, 0.09).weaker(SWEEP * s.gains[v]))
+        }
+        out.speakers.push(move one)
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Good
+    /// It was not found in the recording.
+    Unheard
+    /// It was too soft against the noise to say how it sounds or how loud it gets.
+    Faint
+    /// The telephone changed the sound, or was moved.
+    Changed
+}
+
+/// More than this, and both sounds were not treated alike. In quiet rooms it stays under 0.4.
+priv const MOST_BEND: f64 = 1.5
+
+/// Whether what was heard is good enough to correct the speaker by.
+pub fn SpeakerHeard.verdict(h: SpeakerHeard) -> Verdict {
+    let .Some(t) = h.time else { return .Unheard }
+    if t.confidence < acoustic.SURE { return .Unheard }
+    let clear: u64 = 0
+    for b in 7..20u64 { if h.is_clear[b] { clear += 1 } }
+    if h.bend is .Some(b) && std.f64.abs(b) > MOST_BEND { return .Changed }
+    if clear < 11 || h.bend.is_none() || (h.steps[0].is_none() && h.steps[1].is_none()) { return .Faint }
+    .Good
+}
+
+/// Its scale: how loud music is on it at each of these volumes, which are what it really had in each
+/// round.
+pub fn SpeakerHeard.points(h: SpeakerHeard, volumes: [f64]) -> Vec<Point> requires volumes.len() == ROUNDS {
+    let level = loudness(h.sound)
+    let out: Vec<Point> = []
+    for k in 0..ROUNDS { if h.steps[k] is .Some(s) { out.push(Point { percent: volumes[k], db: level + s }) } }
+    out
+}
+
+/// The answer to a sound that was played with this strength.
+priv fn Answer.weaker(a: Answer, gain: f64) -> Answer { Answer { level: [x - 20.0 * std.f64.log10(gain) for x in a.level], clear: a.clear.clone() } }

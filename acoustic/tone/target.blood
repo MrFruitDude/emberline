@@ -1,0 +1,190 @@
+/// Finds a few broad filters for each speaker, so that all of them come closer to one pleasant sound.
+///
+/// The aim is not a flat line. Half of it is what the speakers have in common, which also takes most
+/// of the telephone's own error out, and half is how rooms with good speakers usually measure: a
+/// little more bass and gently falling highs.
+namespace acoustic.tone
+
+/// One speaker as it was heard, from `Script.read`.
+pub struct Voice { pub sound: Vec<f64>, pub is_clear: Vec<bool> }
+
+pub struct Correction {
+    pub tone: Vec<music.shape.Band>
+    pub low_cut: f64
+    /// The lowest note it plays well, in hertz.
+    pub low_end: f64
+}
+
+/// Between these bands, all speakers are at home.
+priv const HOME: u64 = 7
+priv const HOME_END: u64 = 19
+/// From 160 Hz to 8 kHz, nearly every band has to be clear.
+priv const SURELY: u64 = 5
+priv const SURELY_END: u64 = 22
+/// So much weaker than its middle, and a note counts as one that the speaker cannot play.
+priv const GIVES_UP: f64 = -9.0
+/// Only this share of what is off is corrected. The rest may be the room at this one spot.
+priv const SHARE: f64 = 0.8
+priv const MOST_FILTERS: u64 = 4
+
+/// How rooms with good speakers measure, in decibels.
+priv fn pleasant(hz: f64) -> f64 {
+    let bass = 3.0 * (1.0 - std.f64.smoothstep(100.0, 300.0, hz))
+    bass - 0.8 * std.f64.max(std.f64.log2(hz / 1_000.0), 0.0)
+}
+
+/// The sound around its middle level, with single bands evened out.
+priv fn Voice.centred(v: Voice) -> Vec<f64> {
+    // A hole between two sound neighbours is two paths cancelling at this one spot. A boost would not
+    // fill it, and would be heard everywhere else.
+    let whole = v.sound.clone()
+    for b in 1..BANDS - 1 { if v.is_clear[b - 1] && v.is_clear[b + 1] { whole[b] = std.f64.max(whole[b], std.f64.min(v.sound[b - 1], v.sound[b + 1])) } }
+    let (sum, count) = (0.0f64, 0.0f64)
+    for b in HOME..=HOME_END { if v.is_clear[b] {
+        sum += whole[b]
+        count += 1.0
+    } }
+    let middle = sum / std.f64.max(count, 1.0)
+    let out: Vec<f64> = []
+    for b in 0..BANDS {
+        let (s, w) = (whole[b] * 0.5, 0.5f64)
+        if b > 0 && v.is_clear[b - 1] {
+            s += whole[b - 1] * 0.25
+            w += 0.25
+        }
+        if b + 1 < BANDS && v.is_clear[b + 1] {
+            s += whole[b + 1] * 0.25
+            w += 0.25
+        }
+        out.push(s / w - middle)
+    }
+    out
+}
+
+/// Whether enough of it was heard clearly to say how it sounds. With people talking, a wrong filter is
+/// worse than none.
+pub fn Voice.is_known(v: Voice) -> bool {
+    let clear: u64 = 0
+    for b in SURELY..=SURELY_END { if v.is_clear[b] { clear += 1 } }
+    clear + 2 >= SURELY_END - SURELY + 1
+}
+
+/// The lowest band it plays.
+priv fn first_band(centred: Vec<f64>, v: Voice) -> u64 {
+    let b = HOME + 3
+    while b > 0 && v.is_clear[b - 1] && centred[b - 1] >= GIVES_UP { b -= 1 }
+    b
+}
+
+/// A correction for each speaker. They are looked at together, for they are to become alike.
+pub fn corrections(all: Vec<Voice>) -> Vec<Correction> {
+    let centred = all.map { v => v.centred() }
+    let first: Vec<u64> = [first_band(centred[i], all.get_view(i) ?? continue) for i in 0..all.len()]
+    let target: Vec<f64> = []
+    for b in 0..BANDS {
+        let (sum, count) = (0.0f64, 0.0f64)
+        for i in 0..all.len() { if b >= first[i] && (all.get_view(i) ?? continue).is_known() && (all.get_view(i) ?? continue).is_clear[b] {
+            sum += centred[i][b]
+            count += 1.0
+        } }
+        let shared = if count > 0.0 { sum / count } else { pleasant(CENTRES[b]) }
+        target.push(0.5 * shared + 0.5 * pleasant(CENTRES[b]))
+    }
+    let out: Vec<Correction> = []
+    for i in 0..all.len() {
+        let v = all.get_view(i) ?? continue
+        if !v.is_known() {
+            out.push(Correction { tone: [], low_cut: 0.0, low_end: 0.0 })
+            continue
+        }
+        let (off, weight): (Vec<f64>, Vec<f64>) = ([], [])
+        for b in 0..BANDS {
+            let e = std.f64.clamp((target[b] - centred[i][b]) * SHARE, -10.0, music.shape.MOST_BOOST)
+            // What it cannot play is not asked of it.
+            let plays = b >= first[i]
+            off.push(if v.is_clear[b] && plays { e } else { 0.0 })
+            weight.push(if !v.is_clear[b] { 0.0 } else if !plays { 0.1 } else if CENTRES[b] > 11_000.0 { 0.3 } else { 1.0 })
+        }
+        let low_end = CENTRES[first[i]]
+        out.push(Correction { tone: few_filters(off, weight, low_end), low_cut: if low_end > 60.0 { std.f64.round(low_end * 0.7) } else { 0.0 }, low_end })
+    }
+    out
+}
+
+/// What a filter of 1 dB does to each band. Filters are nearly proportional to their decibels.
+priv fn effect(b: music.shape.Band) -> Vec<f64> {
+    let v = music.shape.Version { tone: [music.shape.Band { db: -4.0, ..b }] }
+    [v.db_at(hz) / -4.0 for hz in CENTRES]
+}
+
+priv struct Choice { band: music.shape.Band, does: Vec<f64> }
+
+priv fn choice(b: music.shape.Band) -> Choice { Choice { band: b, does: effect(b) } }
+
+priv fn choices(low_end: f64) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for hz in [120.0f64, 200.0, 350.0] { out.push(choice(music.shape.Band { kind: .Low, hz, db: 0.0, q: 0.7 })) }
+    for hz in [2_000.0f64, 4_000.0, 8_000.0] { out.push(choice(music.shape.Band { kind: .High, hz, db: 0.0, q: 0.7 })) }
+    for b in 1..BANDS - 1 {
+        if CENTRES[b] < low_end { continue }
+        for q in [0.5f64, 0.9, 1.4] { out.push(choice(music.shape.Band { kind: .Peak, hz: CENTRES[b], db: 0.0, q })) }
+    }
+    out
+}
+
+/// The few filters that together come nearest to `off`: one after another the one that helps most,
+/// and then each once more, now that the others are there.
+priv fn few_filters(off: Vec<f64>, weight: Vec<f64>, low_end: f64) -> Vec<music.shape.Band> {
+    let all = choices(low_end)
+    let picked: Vec<(u64, f64)> = []
+    for _ in 0..MOST_FILTERS {
+        let left = rest(off, all, picked, std.u64.MAX)
+        let before = size_of(left, weight)
+        let (best, gain, after) = best_for(left, weight, all)
+        // Not worth it for less than this.
+        if before - after < 0.06 * size_of(off, weight) || before < 0.4 * total(weight) { break }
+        picked.push((best, gain))
+        for k in 0..picked.len() {
+            let (again, g, _) = best_for(rest(off, all, picked, k), weight, all)
+            picked[k] = (again, g)
+        }
+    }
+    let out: Vec<music.shape.Band> = []
+    for p in picked {
+        let b = all[p.0].band
+        let db = std.f64.round(p.1 * 10.0) / 10.0
+        if std.f64.abs(db) >= 0.5 { out.push(music.shape.Band { db, ..b }) }
+    }
+    out
+}
+
+priv fn total(weight: Vec<f64>) -> f64 { let s = 0.0f64; for w in weight { s += w }; s }
+priv fn size_of(x: Vec<f64>, weight: Vec<f64>) -> f64 { let s = 0.0f64; for i in 0..x.len() { s += weight[i] * x[i] * x[i] }; s }
+
+/// What is still off with all filters but number `without`.
+priv fn rest(off: Vec<f64>, all: Vec<Choice>, picked: Vec<(u64, f64)>, without: u64) -> Vec<f64> {
+    let out = off.clone()
+    for k in 0..picked.len() { if k != without { for b in 0..BANDS { out[b] = out[b] - picked[k].1 * all[picked[k].0].does[b] } } }
+    out
+}
+
+priv fn best_for(left: Vec<f64>, weight: Vec<f64>, all: Vec<Choice>) -> (u64, f64, f64) {
+    let (best, gain, least) = (0u64, 0.0f64, std.f64.MAX)
+    for c in 0..all.len() {
+        let (up, down) = (0.0f64, 1.0e-9f64)
+        for b in 0..BANDS {
+            up += weight[b] * left[b] * all[c].does[b]
+            down += weight[b] * all[c].does[b] * all[c].does[b]
+        }
+        // Cuts are free, boosts cost the speaker's strength.
+        let g = std.f64.clamp(up / down, -9.0, 4.0)
+        let after = 0.0f64
+        for b in 0..BANDS { after += weight[b] * std.f64.pow(left[b] - g * all[c].does[b], 2.0) }
+        if after < least {
+            least = after
+            gain = g
+            best = c
+        }
+    }
+    (best, gain, least)
+}
