@@ -24,8 +24,11 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
 - **The page:** the front of a house, where each lamp is a window glowing in its real colour.
 - **Synchronised sound:** a test chime has played on two Google Home speakers together, within a few
   milliseconds of each other by their own reports.
-- **Music building blocks:** finding beats, matching loudness and blending songs. There is no music
-  player yet.
+- **Music:** a queue of radio stations, recordings and ambient sounds, with favourites, playlists,
+  history, even loudness and crossfade. Tested without speakers so far. The page has no buttons for it
+  yet: [its addresses are described here](server/music_web.md).
+- **Spotify:** Emberline is a speaker in the Spotify app, through librespot. Your library, search and
+  starting songs from here are written, but were only tested against a stand-in.
 
 Room and scene buttons are in the page but have not been tried on real lights yet.
 
@@ -38,14 +41,16 @@ Room and scene buttons are in the page but have not been tried on real lights ye
 | `link/web` | One HTTPS request at a time, including replies that stream for hours |
 | `link/hue`, `link/hilo` | One package per device family |
 | `link/noise`, `link/speaker` | The encrypted connection to synchronised speakers |
+| `link/stream` | Radio streams, their titles, and the playlist files that lead to them |
+| `link/decode` | Decodes sound with the system's FFmpeg, in a child process that can open no file and no connection |
 | `sky` | Sun times and forecasts |
 | `tvhome` | Shows a clock on displays while a TV launcher runs |
-| `music` | Audio analysis and mixing |
+| `music` | Audio analysis and mixing, the library and queue, ambient sounds, and moving a library here |
 | `server`, `page` | The program, its HTTP API and the web page |
 
 ## Build
 
-You need Linux, Blood 0.0.28, OpenSSL 4 and Clang 16 or newer. Avoid Clang 23 before 23.1.8, which
+You need Linux, Blood 0.0.28, OpenSSL 4, FFmpeg 9 and Clang 16 or newer. Avoid Clang 23 before 23.1.8, which
 Blood warns can miscompile optimised loops.
 
 ```sh
@@ -59,6 +64,27 @@ folder and open <http://localhost:8140>.
 
 Settings and keys are kept in `~/.config/emberline`, readable only by you. Set `EMBERLINE_CONFIG` to
 use another folder.
+
+## Music
+
+`music.json` in the settings folder names your own folders. `loops` holds sounds to repeat for ever:
+
+```json
+{"recordings": "/music/recordings", "loops": "/music/loops", "crossfade_ms": 3000}
+```
+
+For your Spotify library, make an app for yourself in
+[Spotify's dashboard](https://developer.spotify.com/dashboard) with the redirect address
+`http://127.0.0.1:5589/callback`, and put its client id into `spotify.json` as `client_id`. This needs
+Spotify Premium, and is for personal use only. The sign-in has to be renewed every six months.
+
+To move a Music Assistant library here, once, give a copy of its `library.db` to `music.bring`. Emberline
+adds the result when it next starts:
+
+```sh
+blood build music.bring.main -o bring
+./bring copy-of-library.db ~/.config/emberline
+```
 
 ## Access
 
