@@ -75,6 +75,8 @@ pub shareable service Library {
     fn endless() -> str
     /// A song to look for at another service, apart from these, and how many there are.
     fn next_search(except: Vec<str>) -> (Option<(music.library.Item, music.library.Search)>, u64)
+    /// Every song here that is the same recording, under whatever name. See `Shelf.same`.
+    fn same(i: music.library.Item) -> Vec<music.library.Item>
     /// Where somebody stopped in an episode, also in one that is not in the library.
     fn stop_in(uri: str) -> music.library.Stop
 }
@@ -344,5 +346,6 @@ pub layer Library.File(move drawer: Drawer): Library needs { std.sys.Fs, std.sys
     fn auto_len(id: str) -> u64 { Shared.with_mutex(held, { d => d.shelf.auto_len(id) }) }
     fn endless() -> str { Shared.with_mutex(held, { d => d.shelf.endless.clone() }) }
     fn next_search(except: Vec<str>) -> (Option<(music.library.Item, music.library.Search)>, u64) { Shared.with_mutex(held, { d => d.shelf.next_search(except) }) }
+    fn same(i: music.library.Item) -> Vec<music.library.Item> { Shared.with_mutex(held, { d => [d.shelf.out(p) for p in d.shelf.same(i)] }) }
     fn stop_in(uri: str) -> music.library.Stop { Shared.with_mutex(held, { d => d.shelf.stop_in(uri) }) }
 }

@@ -129,6 +129,7 @@ pub layer MusicPages(access: view Access, setup: view MusicSetup): http.Exchange
         b.add(.Get, "/api/music/radio", 209)?
         b.add(.Post, "/api/music/look", 210)?
         b.add(.Post, "/api/music/radio", 231)?
+        b.add(.Post, "/api/music/favourites", 232)?
         b.add(.Post, "/api/music/play", 211)?
         b.add(.Post, "/api/music/queue", 212)?
         b.add(.Post, "/api/music/control", 213)?
@@ -206,7 +207,7 @@ priv fn music_answer(route: u32, mut req: http.Request, setup: MusicSetup) -> ht
             http.Response.json(200, ItemsAnswer { items: a.items.map { i => shown(i) }, folders: [], problem: a.problem.clone() })
         }
         209 => http.Response.json(200, radio_answer())
-        210 | 211 | 212 | 213 | 214 | 215 | 216 | 231 => {
+        210 | 211 | 212 | 213 | 214 | 215 | 216 | 231 | 232 => {
             let all = music_actions()
             let .Some(i) = all.find_index({ a => a.route == route }) else { return refuse(404, "no such page") }
             change_music(route, all[i].web_args(mut req)?, setup)
@@ -239,6 +240,7 @@ pub fn change_music(route: u32, args: std.json.Value, setup: MusicSetup) -> http
             }
             216 => change_list(std.json.decode<ListWant>(text)?, setup)
             231 => change_radio(std.json.decode<RadioWant>(text)?)
+            232 => keep_favourites(std.json.decode<HeartsWant>(text)?)
             _ => refuse(404, "no such page")
         }
     }
@@ -486,6 +488,16 @@ priv fn radio_answer() -> RadioAnswer needs { Library, Radio } {
     }
 }
 
+@derive(std.Json)
+priv struct HeartsWant { place: str }
+
+/// Whether a favourite here is also a liked song in Spotify.
+priv fn keep_favourites(want: HeartsWant) -> http.Response needs { SpotifyInbox } {
+    if want.place != "here" && want.place != "spotify" { return refuse(400, "the place must be here or spotify") }
+    if !SpotifyInbox.takes_songs() { return refuse(409, "Spotify is not signed in here") }
+    if SpotifyInbox.give(SpotifyEvent { kind: "favourites_in", on: want.place == "spotify" }) { http.Response.empty(202) } else { busy() }
+}
+
 /// Turns a radio on or off, or changes how clips and songs are played.
 priv fn change_radio(want: RadioWant) -> http.Response needs { Radio, SpotifyInbox, std.sys.Clock } {
     if want.every is .Some(n) && n > MOST_SONGS_BETWEEN { return refuse(400, "at most $MOST_SONGS_BETWEEN songs between two clips, or 0 for no clips") }
@@ -530,8 +542,14 @@ priv fn love(want: LoveWant, setup: MusicSetup) -> http.Response needs { State, 
     }
     let uri = (want.uri ?? "").clone()
     let .Some(records) = known(uri, setup) else { return refuse(404, "that is not known here") }
-    records.push(music.library.Record { op: "love", uri, on: .Some(want.on) })
-    let answer = stored(records)
+    if !records.is_empty() { let _ = Library.change(records) }
+    let i = Library.find(uri) ?? music.library.Item { uri: uri.clone() }
+    let hearts: Vec<music.library.Record> = []
+    // One recording may be here under several names. It has one heart.
+    if !want.on { for x in Library.same(i) { if x.favourite { hearts.push(music.library.Record { op: "love", uri: x.uri.clone(), on: .Some(false) }) } } }
+    if i.favourite != want.on && (!want.on || !has_heart(i)) && !(hearts.any { r => r.uri == uri }) { hearts.push(music.library.Record { op: "love", uri: uri.clone(), on: .Some(want.on) }) }
+    let answer = stored(hearts)
+    if i.is_song() && SpotifyInbox.takes_songs() { let _ = SpotifyInbox.give(SpotifyEvent { kind: "heart", uris: [uri.clone()], on: want.on }) }
     tell_heart()
     answer
 }

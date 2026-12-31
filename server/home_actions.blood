@@ -73,6 +73,7 @@ pub fn home_things() -> Vec<Thing> {
                 Field { name: "album", from: "album", kind: .Text }
                 Field { name: "uri", from: "uri", kind: .Text, about: "Its name for setFavourite and others, or empty" }
                 Field { name: "favourite", from: "favourite", kind: .Yes }
+                Field { name: "favouritesIn", from: "favourites_in", kind: .Text, about: "here, or spotify when a favourite is a liked song there too" }
                 Field { name: "canSeek", from: "can_seek", kind: .Yes }
                 Field { name: "chosenIn", from: "led_by", kind: .Text, about: "queue for our own, spotify for the Spotify app, or empty" }
                 Field { name: "list", from: "list", kind: .Text, about: "The playlist or album that the Spotify app plays, if it says one" }

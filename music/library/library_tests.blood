@@ -369,3 +369,18 @@ test "an endless list never ends and never grows" (seed: u64) {
     s.endless = ""
     assert !s.refill(seed)
 }
+
+test "the same recording is known under every name it has" {
+    let s = Shelf.new(key())
+    for (uri, title, artists, seconds) in [("spotify:track:a", "Été", "One, Two", 200u32), ("spotify:track:b", "ete", "one", 202), ("spotify:track:c", "Ete", "One", 203), ("spotify:track:d", "Ete (Live)", "One", 200), ("spotify:track:e", "Ete", "", 200), ("apple:track:f", "Another title", "One", 90), ("file:g.mp3", "Ete", "One", 200)] {
+        s.apply(Record.of(Item { uri: uri.clone(), kind: if uri.starts_with("file") { .Recording } else { .Track }, title: title.clone(), artists: artists.clone(), seconds }))
+    }
+    s.apply(Record { op: "match", uri: "apple:track:f", uris: ["spotify:track:b"] })
+    assert same_names(s, "spotify:track:a") == ["spotify:track:a", "spotify:track:b"]
+    // The one of another service goes with its twin, whatever it is called there.
+    assert same_names(s, "spotify:track:b") == ["spotify:track:a", "spotify:track:b", "spotify:track:c", "apple:track:f"]
+    assert same_names(s, "spotify:track:d") == ["spotify:track:d"] && same_names(s, "spotify:track:e") == ["spotify:track:e"]
+    assert same_names(s, "file:g.mp3").is_empty()
+}
+
+priv fn same_names(s: Shelf, uri: str) -> Vec<str> { [s.item(p).uri.clone() for p in s.same(s.out(s.place(uri) ?? 0))] }

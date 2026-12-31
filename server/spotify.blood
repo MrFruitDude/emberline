@@ -572,6 +572,7 @@ pub fn keep_spotify(setup: Option<SpotifySetup>, home: str)
     needs { State, http.SseHub, Programme, Rooms, Groups, Library, Radio, Tap, SpotifyInbox, MusicOrders, link.tls.Native, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let .Some(s) = setup else { return }
     if s.is_own { keep_player(s); return }
+    publish([now_text("favourites_in", "Favourites are kept", "here")], unix_ms())
     // librespot takes no songs from here.
     tell_can_start(false)
     let login = std.path.join(s.store, "credentials.json")

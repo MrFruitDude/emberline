@@ -47,6 +47,17 @@ pub enum News {
     /// What these songs are, as asked with `look_up` or `find_similar`. Then `seed` is the song that
     /// they are like, and empty otherwise.
     Facts { seed: str, songs: Vec<(str, Song)> }
+    /// Some of what is liked, and where the next part begins. With the last part comes a mark, to ask later what
+    /// changed since.
+    Likes { likes: Vec<Like>, next: str, mark: str }
+    /// What changed since a mark. If that one is too old, `is_known` is false and all has to be read again.
+    LikesSince { is_known: bool, likes: Vec<Like>, mark: str }
+    /// Spotify has taken over these changes.
+    LikesKept { likes: Vec<Like> }
+    /// A question about likes was in vain. `is_final` when the same one would be refused again.
+    LikesFailed { problem: Problem, is_final: bool }
+    /// Something was liked, or no longer, somewhere else.
+    LikesMoved
     /// What a search found, best first. When Spotify refused, `wait` is how many seconds it wants to be left
     /// alone, or 0.
     Found { id: u64, songs: Vec<(str, Song)>, problem: Option<Problem>, wait: u64 }
@@ -154,6 +165,9 @@ priv enum Why {
     Similar { seed: str }
     /// Songs for a search, and then what they are.
     Search { id: u64 }
+    Likes
+    LikesSince
+    LikesKept { likes: Vec<Like> }
     SearchFacts { id: u64, uris: Vec<str> }
     Facts { seed: str, uris: Vec<str> }
     Nothing
@@ -256,7 +270,7 @@ pub fn Engine.new(move login: Login, speakers: Vec<Speaker>, volume: u64, seed: 
     e
 }
 
-priv fn Engine.random(mut e: Engine) -> u64 {
+fn Engine.random(mut e: Engine) -> u64 {
     e.seed = step(e.seed)
     e.seed
 }
@@ -526,6 +540,7 @@ pub fn Engine.answered(mut e: Engine, id: u64, status: u16, headers: str, move b
         .State { seat, .. } => "state:$seat"
         .Similar { .. } | .Facts { .. } => "facts"
         .Search { .. } | .SearchFacts { .. } => "search"
+        .Likes | .LikesSince | .LikesKept(_) => LIKES.clone()
         _ => return
     }
     let tries = e.went_wrong(what)
@@ -539,6 +554,7 @@ pub fn Engine.answered(mut e: Engine, id: u64, status: u16, headers: str, move b
         e.news.push_back(.Found { id, songs: [], problem: .Some(p), wait })
         return
     }
+    if w is .Likes | .LikesSince | .LikesKept(_) { e.news.push_back(.LikesFailed { problem: p, is_final: final }); return }
     match w {
         .Access => if p is .TokenRefused(_) { e.give_up(p) }
         .Song(uri) => {
@@ -637,6 +653,20 @@ priv fn Engine.on_answer(mut e: Engine, w: Why, body: Vec<u8>) fails { Problem }
             for s in read_songs(body)? { if uris.contains(s.0) { songs.push(s.clone()) } }
             e.went_well("facts")
             e.news.push_back(.Facts { seed: seed.clone(), songs })
+        }
+        .Likes => {
+            let n = read_page_of_likes(body)?
+            e.went_well(LIKES)
+            e.news.push_back(n)
+        }
+        .LikesSince => {
+            let n = read_new_likes(body)?
+            e.went_well(LIKES)
+            e.news.push_back(n)
+        }
+        .LikesKept(likes) => {
+            e.went_well(LIKES)
+            e.news.push_back(.LikesKept(likes.clone()))
         }
         .Search(id) => {
             let l = read_list(body)?
@@ -766,6 +796,7 @@ priv fn Engine.on_message(mut e: Engine, seat: u64, v: std.json.Value) fails { P
         e.leave()
         return
     }
+    if uri.starts_with("hm://collection/") { e.news.push_back(.LikesMoved); return }
     if uri.starts_with("hm://playlist/v2/playlist/") {
         let changed = std.text.from_utf8(Message.read(read_payload(v)?)?.bytes(1)) catch { _ => fail .Garbled }
         if changed == e.rows.uri && !changed.is_empty() { e.ask_list(changed, true) }

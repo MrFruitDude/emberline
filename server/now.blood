@@ -5,21 +5,25 @@ namespace server
 /// to go to.
 pub fn about_heard(i: music.library.Item, can_seek: bool) -> Vec<core.Report> needs { Library } {
     let known = if i.uri.is_empty() { Option<music.library.Item>.None } else { Library.find(i.uri) }
+    let whole = if known is .Some(k) { k.clone() } else { i.clone() }
     [
         now_text("uri", "Address", i.uri)
         now_text("album", "Album", if i.album.is_empty() && known is .Some(k) { k.album.clone() } else { i.album.clone() })
-        heart(if known is .Some(k) { k.favourite } else { false })
+        heart(!i.uri.is_empty() && has_heart(whole))
         core.Report { id: "music.can_seek", name: .Some("Can go to a place"), value: .Switch(can_seek) }
     ]
 }
 
 priv fn heart(on: bool) -> core.Report { core.Report { id: "music.favourite", name: .Some("Favourite"), value: .Switch(on) } }
 
+/// Whether an item is a favourite. A song also is when the same recording is, under another name.
+pub fn has_heart(i: music.library.Item) -> bool needs { Library } { i.favourite || (i.is_song() && Library.same(i).any({ x => x.favourite })) }
+
 /// Somebody changed a favourite, which may be what is heard.
-pub fn tell_heart() needs { State, http.SseHub, Library, std.sys.Clock } {
+pub fn tell_heart() needs { State, http.SseHub, Library, SpotifyInbox, std.sys.Clock } {
     let uri = text_now("music.uri")
     if uri.is_empty() { return }
-    publish([heart(if Library.find(uri) is .Some(i) { i.favourite } else { false })], unix_ms())
+    publish([heart(if Library.find(uri) is .Some(i) { has_heart(i) } else if item_in_app(uri) is .Some(i) { has_heart(i) } else { false })], unix_ms())
 }
 
 /// The text of a state, or empty.

@@ -1,0 +1,147 @@
+namespace server
+
+/// A player that cares for favourites, with a make-believe Spotify.
+priv struct Den { t: Theatre, h: Hearts, moved: u64 }
+
+priv fn den(move h: Hearts) -> Den fails { link.spotify.Problem } { Den { t: theatre(5)?, h, moved: 0 } }
+
+/// Lets time pass, as `run_player` does, without any music.
+priv fn Den.wait(mut d: Den, ms: u64) needs { State, http.SseHub, Library, Radio, Errands, MusicOrders, SpotifyInbox, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Clock.TestControl } fails { link.spotify.Problem } {
+    let end = d.t.net.now + ms * 1_000_000
+    while d.t.net.now < end {
+        std.sys.Clock.Test.advance(std.time.nanos(d.t.net.now - std.num.min(std.sys.Clock.now(), d.t.net.now)))
+        while SpotifyInbox.take(0) is .Some(v) { let _ = care_for(mut d.h, v) }
+        while d.t.engine.news.pop_front() is .Some(n) { if d.h.hear(n) { d.moved += 1; tell_heart() } }
+        let look = d.h.turn(mut d.t.engine)
+        let _ = d.t.net.step(mut d.t.engine, std.num.min(std.num.min(std.num.max(look, d.t.net.now + 1_000_000), d.t.net.now + 20_000_000), end))?
+    }
+}
+
+priv fn the_uri(n: u64) -> str { link.spotify.pretend.uri(n) }
+priv fn shelf_song(n: u64, title: str, loved: bool) needs { Library } { let _ = Library.change([music.library.Record.of(music.library.Item { uri: the_uri(n), title: title.clone(), artists: "Band, Guest", seconds: 200, favourite: loved, kept: loved })]) }
+priv fn loved() -> Vec<str> needs { Library } {
+    let all = [i.uri.clone() for i in Library.search("", .None, true, 500)]
+    all.sort()
+    all
+}
+priv fn sorted(all: Vec<str>) -> Vec<str> { let s = all.clone(); s.sort(); s }
+priv fn heart_press(body: str) -> u16 needs { State, http.SseHub, Library, Radio, Errands, MusicOrders, SpotifyInbox, std.sys.Fs, std.sys.Clock } { change_music(214, std.json.Value.parse(body) ?? .Null, MusicSetup {}).status }
+
+test "both sides are put together, nothing goes, and no song is liked twice under two names" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Test, State.Memory, http.SseHub.None, Library.File(no_library()), MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Errands.Queue } {
+        shelf_song(1, "Only here", true)
+        shelf_song(2, "Only there", false)
+        shelf_song(3, "Two names", true)
+        shelf_song(13, "two  names".replace("  ", " "), false)
+        let d = den(load_hearts(""))?
+        for n in [2u64, 13, 50] { let _ = d.t.net.there.like(the_uri(n), true) }
+        SpotifyInbox.set_takes_songs(true)
+        d.wait(2_000)?
+        // Until somebody wants it, nobody even asks.
+        assert loved() == sorted([the_uri(1), the_uri(3)]) && !(d.t.net.there.log.any { l => l.contains("collection") })
+        assert change_music(232, std.json.Value.parse("{\"place\":\"spotify\"}")?, MusicSetup {}).status == 202
+        d.wait(2_000)?
+        assert State.has_text("music.favourites_in", "spotify") && d.h.saved.joined && d.h.saved.to_tell.is_empty()
+        // The song that our library did not know was looked up.
+        assert loved() == sorted([the_uri(1), the_uri(2), the_uri(3), the_uri(50)]) && Library.find(the_uri(50)) is .Some(i) && i.title == name_of(50)
+        assert sorted(d.t.net.there.liked()) == sorted([the_uri(1), the_uri(2), the_uri(13), the_uri(50)])
+        assert !(d.t.net.there.likes.any { l => l.gone })
+        // Again, and after an hour, nothing more happens.
+        let asked = d.t.net.there.likes.len()
+        d.wait(3_700_000)?
+        assert d.t.net.there.likes.len() == asked && loved().len() == 4
+    }
+}
+
+test "what somebody does on one side happens on the other, by whatever name the song goes" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Test, State.Memory, http.SseHub.None, Library.File(no_library()), MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Errands.Queue } {
+        for n in 1..9u64 { shelf_song(n, "Song $n", false) }
+        shelf_song(18, "Song 8", false)
+        // From another service, with a twin there.
+        let _ = Library.change([
+            music.library.Record.of(music.library.Item { uri: "apple:track:7", title: "Song seven", artists: "Band", seconds: 190 })
+            music.library.Record { op: "match", uri: "apple:track:7", uris: [the_uri(7)] }
+        ])
+        let d = den(Hearts { saved: SavedHearts { on: true }, ..load_hearts("") })?
+        SpotifyInbox.set_takes_songs(true)
+        d.wait(2_000)?
+        assert d.h.saved.joined && d.t.net.there.likes.is_empty()
+        publish([now_text("uri", "Address", the_uri(1))], unix_ms())
+        assert heart_press("{\"uri\":\"${the_uri(1)}\",\"on\":true}") == 202 && State.has_switch("music.favourite", true)
+        d.wait(500)?
+        assert d.t.net.there.liked() == [the_uri(1)]
+        // On the phone: one goes, others come.
+        d.t.net.app(0, d.t.net.there.like(the_uri(1), false))
+        d.t.net.app(0, d.t.net.there.like(the_uri(2), true))
+        d.wait(1_500)?
+        assert loved() == [the_uri(2)] && State.has_switch("music.favourite", false)
+        // Liked there under one name, and taken away here under the other.
+        d.t.net.app(0, d.t.net.there.like(the_uri(18), true))
+        d.wait(1_500)?
+        assert has_heart(Library.find(the_uri(8)) ?? music.library.Item { uri: "" })
+        assert heart_press("{\"uri\":\"${the_uri(8)}\",\"on\":true}") == 202
+        d.wait(500)?
+        assert d.t.net.there.liked() == [the_uri(2), the_uri(18)]
+        assert heart_press("{\"uri\":\"${the_uri(8)}\",\"on\":false}") == 202
+        d.wait(500)?
+        assert d.t.net.there.liked() == [the_uri(2)] && loved() == [the_uri(2)]
+        // A quick change of mind leaves things as they were.
+        for on in [true, false, true, false] { let _ = heart_press("{\"uri\":\"${the_uri(3)}\",\"on\":$on}") }
+        d.wait(500)?
+        assert d.t.net.there.liked() == [the_uri(2)]
+        assert heart_press("{\"uri\":\"apple:track:7\",\"on\":true}") == 202
+        d.wait(500)?
+        assert d.t.net.there.liked() == [the_uri(2), the_uri(7)]
+        // No like for anything but songs, and refusals harm nobody.
+        let _ = Library.change([music.library.Record.of(music.library.Item { uri: "radio:one", kind: .Station, title: "One" })])
+        assert heart_press("{\"uri\":\"radio:one\",\"on\":true}") == 202
+        d.t.net.there.fault = .Some(("collection/v2/write", 500, 2))
+        assert heart_press("{\"uri\":\"${the_uri(4)}\",\"on\":true}") == 202
+        d.wait(20_000)?
+        assert d.t.net.there.liked() == [the_uri(2), the_uri(7), the_uri(4)] && d.h.saved.to_tell.is_empty()
+        d.t.net.there.fault = .Some(("collection/v2/write", 403, 1))
+        assert heart_press("{\"uri\":\"${the_uri(5)}\",\"on\":true}") == 202
+        d.wait(20_000)?
+        assert d.t.net.there.liked().len() == 3 && d.h.saved.to_tell.is_empty() && loved().contains(the_uri(5))
+    }
+}
+
+test "it goes on after a restart, and never takes many away at once" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("hearts")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.path()
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Test, State.Memory, http.SseHub.None, Library.File(no_library()), MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Errands.Queue } {
+        for n in 1..12u64 { shelf_song(n, "Song $n", true) }
+        let d = den(Hearts { saved: SavedHearts { on: true }, ..load_hearts(path) })?
+        SpotifyInbox.set_takes_songs(true)
+        d.wait(5_000)?
+        assert d.t.net.there.liked().len() == 11
+        // While Emberline is off, two likes go and one comes. Its mark is still known.
+        for n in [1u64, 2] { let _ = d.t.net.there.like(the_uri(n), false) }
+        let _ = d.t.net.there.like(the_uri(1), true)
+        d.h = load_hearts(path)
+        assert d.h.saved.joined && d.h.liked.len() == 11
+        d.wait(2_000)?
+        assert loved().len() == 10 && !loved().contains(the_uri(2)) && loved().contains(the_uri(1))
+        // And once more, for so long that the mark is not known anymore.
+        let _ = d.t.net.there.like(the_uri(3), false)
+        d.t.net.there.oldest_mark = 1_000
+        d.h = load_hearts(path)
+        d.wait(2_000)?
+        assert loved().len() == 9 && !loved().contains(the_uri(3))
+        d.t.net.there.oldest_mark = 0
+        // Everything but one is gone there. Here it stays, and nothing is sent back either.
+        let sent = d.t.net.there.likes.len()
+        for n in 4..12u64 { d.t.net.app(0, d.t.net.there.like(the_uri(n), false)) }
+        d.wait(3_000)?
+        assert loved().len() == 9 && d.t.net.there.likes.len() == sent + 8 && d.t.net.there.liked() == [the_uri(1)]
+        // Switched off, both sides keep what they have.
+        let _ = SpotifyInbox.give(SpotifyEvent { kind: "favourites_in", on: false })
+        d.wait(500)?
+        assert heart_press("{\"uri\":\"${the_uri(1)}\",\"on\":false}") == 202
+        d.wait(2_000)?
+        assert State.has_text("music.favourites_in", "here") && d.t.net.there.liked() == [the_uri(1)] && loved().len() == 8
+    }
+    }
+}

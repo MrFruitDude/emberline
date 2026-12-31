@@ -1,0 +1,89 @@
+/// Liked songs, as the apps read and change them. It takes no sign-in but the player's own, and it is not
+/// the Web API, so its limits do not count here.
+namespace link.spotify
+
+/// Songs and albums that somebody likes.
+priv const SET: str = "collection"
+priv const COLLECTION: str = "application/vnd.collection-v2.spotify.proto"
+/// How many come with one answer.
+priv const PAGE: u64 = 300
+/// The most that is ever changed with one question.
+pub const MOST_LIKES_AT_ONCE: u64 = 50
+/// What the questions are called among those that may have to wait.
+const LIKES: str = "likes"
+
+/// One that is liked, or not anymore. `at` is in seconds since 1970.
+@derive(Eq, Show)
+pub struct Like { pub uri: str, pub at: u64 = 0, pub gone: bool = false }
+
+priv fn Pass.collection(p: Pass, path: str, move bytes: Vec<u8>) -> link.web.Ask {
+    let a = p.ask("POST", "/collection/v2/$path", move bytes, "")
+    a.accept = COLLECTION
+    a.kind = COLLECTION
+    a
+}
+
+/// Whose likes. Every question begins like this.
+priv fn whose(who: str) -> Writer {
+    let w = Writer.new()
+    w.text(1, who)
+    w.text(2, SET)
+    w
+}
+
+fn likes_in(m: Message, field: u64) -> Vec<Like> fails { Problem } {
+    let out: Vec<Like> = []
+    for i in m.parts(field)? { out.push(Like { uri: i.text(1)?, at: i.number(2) ?? 0, gone: (i.number(3) ?? 0) == 1 }) }
+    out
+}
+
+/// Whether a question about likes can be asked now.
+pub fn Engine.can_ask_likes(e: Engine) -> bool { e.pass.is_some() && e.who.is_some() && e.may(LIKES) }
+
+priv fn Engine.ask_collection(mut e: Engine, path: str, move w: Writer, move why: Why) {
+    let .Some(p) = e.pass.clone() else { return }
+    let _ = e.underway.insert(LIKES.clone())
+    let _ = e.ask(p.collection(path, Writer.done(move w)), why, false)
+}
+
+/// Asks for all that is liked, page by page. `from` is empty for the first one. The answer is `Likes`.
+pub fn Engine.read_likes(mut e: Engine, from: str) {
+    let .Some(who) = e.who else { return }
+    let w = whose(who.user)
+    w.word(3, from)
+    w.number(4, PAGE)
+    e.ask_collection("paging", w, .Likes)
+}
+
+/// Asks what changed since `mark`, which came with an earlier answer. The answer is `LikesSince`.
+pub fn Engine.read_likes_since(mut e: Engine, mark: str) {
+    let .Some(who) = e.who else { return }
+    let w = whose(who.user)
+    w.text(3, mark)
+    e.ask_collection("delta", w, .LikesSince)
+}
+
+/// Likes these songs, or no longer. The answer is `LikesKept`.
+pub fn Engine.change_likes(mut e: Engine, likes: Vec<Like>) requires likes.len() > 0 && likes.len() <= MOST_LIKES_AT_ONCE {
+    let .Some(who) = e.who else { return }
+    let w = whose(who.user)
+    for l in likes { w.part(3, { mut i =>
+        i.text(1, l.uri)
+        i.number(2, l.at)
+        i.flag(3, l.gone)
+    }) }
+    let name = std.bytes.Bytes.new()
+    name.push_u64_be(e.random())
+    w.text(4, std.enc.hex_str(name))
+    e.ask_collection("write", w, .LikesKept(likes.clone()))
+}
+
+fn read_page_of_likes(body: [u8]) -> News fails { Problem } {
+    let m = Message.read(body)?
+    .Likes { likes: likes_in(m, 1)?, next: m.text(2)?, mark: m.text(3)? }
+}
+
+fn read_new_likes(body: [u8]) -> News fails { Problem } {
+    let m = Message.read(body)?
+    .LikesSince { is_known: (m.number(1) ?? 0) == 1, likes: likes_in(m, 2)?, mark: m.text(3)? }
+}
