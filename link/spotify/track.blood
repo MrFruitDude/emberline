@@ -16,7 +16,7 @@ pub const RATE: u64 = 44_100
 
 /// A search for a place inside the song: between which bytes it lies, and which frames those are.
 @derive(Copy)
-priv struct Hunt { low: u64, high: u64, low_frame: u64, high_frame: u64, tries: u64 }
+priv struct Hunt { low: u64, high: u64, low_frame: u64, high_frame: u64, tries: u64, late: u64 }
 
 /// What decoding gave.
 @derive(Copy, Eq, Show)
@@ -132,7 +132,7 @@ pub fn Track.go(mut t: Track, ms: u64) {
 
 priv fn Track.search(mut t: Track) {
     let end = std.num.max(t.song.length_ms * RATE / 1000, t.from + 1)
-    t.hunt = .Some(Hunt { low: OWN_PAGE, high: t.size ?? OWN_PAGE + 1, low_frame: 0, high_frame: end, tries: 0 })
+    t.hunt = .Some(Hunt { low: OWN_PAGE, high: t.size ?? OWN_PAGE + 1, low_frame: 0, high_frame: end, tries: 0, late: 0 })
     t.aim()
 }
 
@@ -149,9 +149,11 @@ priv fn Track.aim(mut t: Track) {
     let .Some(h) = t.hunt else { return }
     let span = std.num.max(h.high_frame - h.low_frame, 1)
     let guess = h.low + (h.high - h.low) * std.num.min(t.from - std.num.min(t.from, h.low_frame), span) / span
-    // A page and half a second, so that the guess is rarely too late. More each time that it was.
     let second = (h.high - h.low) * RATE / span
-    let back = (5_000 + second / 2) << std.num.min(h.tries, 4).to_u32()
+    // A page, half a second and more the further away the nearest known place is, so that the guess
+    // is rarely too late. More each time that it was.
+    let far = std.num.min(guess - h.low, h.high - guess)
+    let back = (5_000 + second / 2 + std.num.min(far / 16, second * 3 / 2)) << std.num.min(h.late, 4).to_u32()
     t.next = std.num.max(h.low, guess - std.num.min(guess, back))
     t.asked_to = t.next
     t.unlock.go(t.next)
@@ -171,7 +173,7 @@ priv fn Track.landed(mut t: Track) -> bool {
         let begin = t.next - t.pages.rx.len()
         let n = h
         n.tries += 1
-        if g > t.from { n.high = std.num.max(begin, n.low + 1); n.high_frame = std.num.max(g, n.low_frame + 1) } else {
+        if g > t.from { n.late += 1; n.high = std.num.max(begin, n.low + 1); n.high_frame = std.num.max(g, n.low_frame + 1) } else {
             n.low = begin
             n.low_frame = g
         }

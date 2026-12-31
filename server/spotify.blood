@@ -117,28 +117,43 @@ pub fn pass_on_event() needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.C
     let _ = try link.web.post_home(std.sys.SocketAddr.localhost(PORT), "/api/spotify/$key", "", std.json.encode(e), 2_000)
 }
 
-/// Turns Spotify's 44.1 kHz into the 48 kHz chunks that every speaker plays.
+/// Turns Spotify's 44.1 kHz into the 48 kHz chunks that every speaker plays. 160 samples come out
+/// for every 147 that go in, so 160 filters are all it takes. Both channels run through them in one
+/// go, eight samples at a time.
 pub struct Smoother {
-    priv left: audio.MonoResampler
-    priv right: audio.MonoResampler
+    priv filters: audio.PolyphaseResampler
     /// Bytes of a frame that has only partly arrived.
     priv rest: std.bytes.Bytes
     priv ready: std.bytes.Bytes
-    priv in_left: Vec<f32> = []
-    priv in_right: Vec<f32> = []
-    priv out_left: Vec<f32> = []
-    priv out_right: Vec<f32> = []
+    /// What came in and is still needed, `held` samples of it.
+    priv left: Vec<f32> = []
+    priv right: Vec<f32> = []
+    priv held: u64 = 0
+    /// Which filter makes the next sample.
+    priv phase: u64 = 0
 }
 
+/// A filter looks at this many samples, half of them ahead.
+priv const TAPS: u64 = 64
+
 pub fn Smoother.new() -> Smoother {
-    Smoother { left: audio.MonoResampler.new(44_100, 48_000), right: audio.MonoResampler.new(44_100, 48_000), rest: std.bytes.Bytes.new(), ready: std.bytes.Bytes.new() }
+    let s = Smoother { filters: audio.PolyphaseResampler.new(44_100, 48_000), rest: std.bytes.Bytes.new(), ready: std.bytes.Bytes.new() }
+    s.reset()
+    s
 }
 
 pub fn Smoother.reset(mut s: Smoother) {
-    s.left.reset()
-    s.right.reset()
     s.rest.clear()
     s.ready.clear()
+    // Silence before the first sample, which then sits in the middle of the filter.
+    s.held = 0
+    s.phase = 0
+    s.make_room(TAPS / 2 - 1)
+    for i in 0..TAPS / 2 - 1 {
+        s.left[i] = 0.0f32
+        s.right[i] = 0.0f32
+    }
+    s.held = TAPS / 2 - 1
 }
 
 priv fn sample(b: [u8], at: u64) -> f32 {
@@ -147,7 +162,8 @@ priv fn sample(b: [u8], at: u64) -> f32 {
 }
 
 priv fn put_sample(mut out: std.bytes.Bytes, v: f32) {
-    let n = std.num.clamp((if v < 0.0f32 { v - 0.5f32 } else { v + 0.5f32 }).to_i64(), -32_768, 32_767)
+    // A damaged file can decode to something that is no number.
+    let n = if !std.f32.is_finite(v) { 0 } else { std.num.clamp((if v < 0.0f32 { v - 0.5f32 } else { v + 0.5f32 }).to_i64(), -32_768, 32_767) }
     out.push_u16_le((if n < 0 { n + 65_536 } else { n }).to_u16())
 }
 
@@ -158,8 +174,8 @@ pub fn Smoother.add(mut s: Smoother, sound: [u8]) {
     s.make_room(frames)
     let bytes = s.rest.view_of()
     for i in 0..frames {
-        s.in_left[i] = sample(bytes, i * 4)
-        s.in_right[i] = sample(bytes, i * 4 + 2)
+        s.left[s.held + i] = sample(bytes, i * 4)
+        s.right[s.held + i] = sample(bytes, i * 4 + 2)
     }
     s.rest.consume(frames * 4)
     s.turn(frames)
@@ -171,37 +187,49 @@ pub fn Smoother.add_floats(mut s: Smoother, sound: [f32]) {
     let frames = sound.len() / 2
     s.make_room(frames)
     for i in 0..frames {
-        s.in_left[i] = sound[2 * i] * 32_768.0f32
-        s.in_right[i] = sound[2 * i + 1] * 32_768.0f32
+        s.left[s.held + i] = sound[2 * i] * 32_768.0f32
+        s.right[s.held + i] = sound[2 * i + 1] * 32_768.0f32
     }
     s.turn(frames)
 }
 
 /// The buffers grow to the largest piece and stay.
 priv fn Smoother.make_room(mut s: Smoother, frames: u64) {
-    while s.in_left.len() < frames {
-        s.in_left.push(0.0f32)
-        s.in_right.push(0.0f32)
-    }
-    while s.out_left.len() < frames * 160 / 147 + 2 {
-        s.out_left.push(0.0f32)
-        s.out_right.push(0.0f32)
+    while s.left.len() < s.held + frames {
+        s.left.push(0.0f32)
+        s.right.push(0.0f32)
     }
 }
 
 priv fn Smoother.turn(mut s: Smoother, frames: u64) {
-    if frames == 0 { return }
-    let room = frames * 160 / 147 + 2
-    let made = s.left.process(s.in_left.view_of()[0..frames], mut s.out_left.slice_mut(0, room))
-    let _ = s.right.process(s.in_right.view_of()[0..frames], mut s.out_right.slice_mut(0, room))
-    for i in 0..made.written {
-        put_sample(mut s.ready, s.out_left[i])
-        put_sample(mut s.ready, s.out_right[i])
+    s.held += frames
+    let (left, right, weights) = (s.left.view_of(), s.right.view_of(), s.filters.weights.view_of())
+    let at: u64 = 0
+    while at + TAPS <= s.held {
+        let first = s.phase * TAPS
+        let (l, r) = (std.simd.f32x8.splat(0.0f32), std.simd.f32x8.splat(0.0f32))
+        let i: u64 = 0
+        while i < TAPS {
+            let w = std.simd.f32x8.load_slice(weights, first + i)
+            l = std.simd.f32x8.add(l, std.simd.f32x8.mul(w, std.simd.f32x8.load_slice(left, at + i)))
+            r = std.simd.f32x8.add(r, std.simd.f32x8.mul(w, std.simd.f32x8.load_slice(right, at + i)))
+            i += 8
+        }
+        put_sample(mut s.ready, std.simd.f32x8.reduce_add(l))
+        put_sample(mut s.ready, std.simd.f32x8.reduce_add(r))
+        s.phase += 147
+        if s.phase >= 160 {
+            s.phase -= 160
+            at += 1
+        }
     }
+    s.held -= at
+    s.left.copy_within(0, at, s.held)
+    s.right.copy_within(0, at, s.held)
 }
 
 /// How much sound is still inside, in microseconds.
-pub fn Smoother.held_us(s: Smoother) -> i64 { (s.ready.len() * 1_000 / 192 + s.left.latency_samples() * 1_000_000 / 44_100).to_i64() }
+pub fn Smoother.held_us(s: Smoother) -> i64 { (s.ready.len() * 1_000 / 192 + TAPS / 2 * 1_000_000 / 44_100).to_i64() }
 
 /// The next whole chunk, if there is one.
 pub fn Smoother.take(mut s: Smoother) -> Option<Vec<u8>> {

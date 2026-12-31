@@ -80,12 +80,6 @@ priv fn tenth(v: f64) -> str {
     "${" ".repeat(8 - std.num.min(t.len(), 8))}$t"
 }
 
-priv fn memory_kb(what: str) -> u64 needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("/proc/self/smaps_rollup") catch { _ => return 0 }
-    for l in text.lines() { if l.starts_with(what) { return std.num.parse_u64(l.replace(what, "").replace("kB", "").trim()) ?? 0 } }
-    0
-}
-
 pub fn main() -> u8 fails { std.sys.IoError, link.spotify.Problem } {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -188,11 +182,12 @@ pub fn main() -> u8 fails { std.sys.IoError, link.spotify.Problem } {
 
 priv fn few() -> Vec<Start> { [] }
 
+priv fn each(ns: u64, seconds: u64) -> str { tenth(ns.to_f64() / 1_000_000.0 / seconds.to_f64()).trim() }
+
 /// What playing and resting cost, without the network and the speakers.
-priv fn cost(ogg: Vec<u8>, delays: link.spotify.pretend.Delays) needs { std.sys.Stdio, std.sys.Fs } fails { link.spotify.Problem } {
+priv fn cost(ogg: Vec<u8>, delays: link.spotify.pretend.Delays) needs { std.sys.Stdio } fails { link.spotify.Problem } {
     let h = home(ogg, delays)?
     h.rest(5_000 * MS)?
-    let before = memory_kb("Private_Dirty:")
     let steps: u64 = 0
     let end = h.n.now + 3_600_000 * MS
     let began = std.perf.now_ns()
@@ -201,25 +196,24 @@ priv fn cost(ogg: Vec<u8>, delays: link.spotify.pretend.Delays) needs { std.sys.
     h.e.play_here(link.spotify.pretend.uri(60_000), 0, [])
     let smooth = server.Smoother.new()
     let pcm: Vec<f32> = []
-    let (frames, busy, bytes) = (0u64, 0u64, 0u64)
+    let (frames, decoding, turning, other, bytes) = (0u64, 0u64, 0u64, 0u64, 0u64)
     while frames < 180 * link.spotify.RATE {
         let at = std.perf.now_ns()
         pcm.clear()
         let got = h.e.pull(mut pcm)
+        decoding += std.perf.now_ns() - at
+        at = std.perf.now_ns()
         smooth.add_floats(pcm)
         while smooth.take() is .Some(c) { bytes += c.len() }
-        busy += std.perf.now_ns() - at
+        turning += std.perf.now_ns() - at
         frames += pcm.len() / 2
         if got is .Begins(b) { h.e.heard(b) }
         if got == .Wait {
             at = std.perf.now_ns()
-            let was = h.n.now
             if !h.n.step(mut h.e, h.n.now + 1_000 * MS)? { break }
-            let _ = was
-            busy += std.perf.now_ns() - at
+            other += std.perf.now_ns() - at
         }
     }
     let seconds = frames / link.spotify.RATE
-    std.sys.Stdio.eprintln("Playing: $seconds s of sound took ${busy / 1_000_000} ms (${tenth(busy.to_f64() / 10_000_000.0 / seconds.to_f64()).trim()}% of a core), with decoding, decryption and resampling to 48 kHz")
-    std.sys.Stdio.eprintln("Memory: ${memory_kb("Private_Dirty:") - std.num.min(before, memory_kb("Private_Dirty:"))} KB more than at rest")
+    std.sys.Stdio.eprintln("Playing $seconds s took, in milliseconds for each second (10 are 1 % of a core): ${each(decoding, seconds)} for decrypting and decoding, ${each(turning, seconds)} for 48 kHz, ${each(other, seconds)} for the rest, which includes the pretended servers and their encryption")
 }

@@ -427,6 +427,8 @@ pub struct Delays {
     pub file: u64 = 0
     pub key: u64 = 0
     pub other: u64 = 0
+    /// The same for a part of a file. The computers that hold them answer at once.
+    pub part: u64 = 0
     /// Bytes in a second.
     pub speed: u64 = 6_000_000
 }
@@ -485,7 +487,7 @@ pub fn Net.carry(mut n: Net, mut e: link.spotify.Engine) fails { link.spotify.Pr
             .Ask { id, ask, flows } => {
                 let l = n.line(ask.host)
                 let start = std.num.max(n.lines[l].1, n.now)
-                let think = if ask.path.contains("extended-metadata") { n.delays.song } else if ask.path.contains("storage-resolve") { n.delays.file } else { n.delays.other }
+                let think = if flows { n.delays.part } else if ask.path.contains("extended-metadata") { n.delays.song } else if ask.path.contains("storage-resolve") { n.delays.file } else { n.delays.other }
                 let (status, headers, body) = n.there.answer(ask)
                 let at = start + n.delays.trip + think
                 let sent: u64 = 0
