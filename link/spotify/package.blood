@@ -1,0 +1,20 @@
+/// `link.spotify`: plays one Spotify song with the owner's own Premium login, as the free program
+/// librespot does (https://github.com/librespot-org/librespot, version 0.8.0).
+///
+/// Unlike the rest of Emberline this is a port. From librespot, and from the `shannon` crate by the
+/// same author, come: the order of the conversation, the numbers of messages and fields, Spotify's
+/// public key, the client's name and version, the start value of the decryption, and the cipher in
+/// `shannon.blood`. They are under the MIT licence in `LICENSE-librespot`, which stays with this
+/// folder. The code around them is Emberline's.
+///
+/// It asks Spotify for a song's key and uses it only if it is given. Sound passes through memory:
+/// nothing here writes a song to a file, and nothing should.
+Package {
+    name: "link.spotify"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "link.web", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "link.tls", allow_ffi: true, caps: [.Net] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

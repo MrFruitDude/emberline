@@ -95,14 +95,13 @@ priv fn stays_open(h: http.ReplyHead) -> bool {
 /// Sends one request. Calls `on_part` with the status and no bytes as soon as the other side
 /// answers, then with each decoded piece of the body, until it returns false or the body ends.
 /// Returns whether the connection is clean and may carry another request.
-pub fn Line.ask(mut l: Line, request: str, idle_ms: u64, on_part: (u16, [u8]) -> bool) -> bool
+pub fn Line.ask(mut l: Line, request: [u8], idle_ms: u64, on_part: (u16, [u8]) -> bool) -> bool
     needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let raw = l.conn.raw_fd()
     let deadline = std.sys.Clock.now() + REPLY_MS * 1_000_000
-    let out = std.bytes.of_str(request)
     let sent: u64 = 0
-    while sent < out.len() {
-        let step = l.conn.write(out.view_of()[sent..out.len()]) catch { e => fail from_tls(e) }
+    while sent < request.len() {
+        let step = l.conn.write(request[sent..request.len()]) catch { e => fail from_tls(e) }
         match step {
             .Done(n) => { sent += n }
             .Closed => fail .Unreachable
@@ -186,6 +185,11 @@ pub fn exchange(
     idle_ms: u64,
     on_part: (u16, [u8]) -> bool,
 ) -> Vec<u8> needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    exchange_bytes(addr, trust, std.bytes.of_str(request), idle_ms, on_part)?
+}
+
+priv fn exchange_bytes(addr: std.sys.SocketAddr, trust: link.tls.Trust, request: [u8], idle_ms: u64, on_part: (u16, [u8]) -> bool) -> Vec<u8>
+    needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let l = Line.open(addr, trust)?
     defer Line.close(move l)
     let key = l.conn.peer_key() ?? fail .Untrusted

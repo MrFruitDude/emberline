@@ -1,0 +1,234 @@
+/// A make-believe Spotify for tests and rehearsals. It answers in the shapes a real one does, but
+/// its logins, tokens, keys and songs are made up. Emberline itself never uses it.
+namespace link.spotify.pretend
+
+/// Its own public key, and the private half, made for this file. They open nothing.
+pub const PUBLIC: str = "c7c8b80744ce39becb54f44032d99869029763d72cf3b74f935d1a17d7698b4e9090f258e025e3af3b364731b951e5a0c00a77b0b31fd27e7818b565c9d3228fa72667978f7a01ccf66916cc893fba6a10f53eee866e8a8ab7218a533c4dd1674a42dedde01e1b1d4287520bf90a4c6cb56e5c3af75f14b0d12b7dbd9f172122459f1cdf2dbbc868ad644e779dd33bc237207fe1d677703ed12df07a18f0df2f02dbacb2e3e9e0d2f01c111f3f0b6cfbc67e37f7f757258f434e4d74a0128884bf23ea141c76657aba029c039bfd717ddc3eab08a0c4afef40691bdc8e233f8b62fb81fb03a114e879801c8aebed85e4084163932626461749e704f97ca3980d"
+priv const PRIVATE: str = "0efdb86965e2aa4c99c9ff25f8c02bd7e8078a1e06fe7c092eea9e899ec809aeff2ebbdb5569226e44b2d6f6c68c26ff3ff473ca1636d369b00352a1425ab878da61b45b981034a5b79bbd1d389df29400ea6b80247ae8f9c307739a0ea806dd89a1fe4287385b1a7ff7d2d2992bb4fe61ed8262de55b6776a1ffefdc53bf6bd64ac14790866fb31aca49af6d936ac2a1c73c79cec2dc9d6d4c7aecf63d382d2b0136122f2e1857b63f12fac5a617586c87782af9225b64ed482879c34f0334a862ee13746d5264a754e787db2d594cf97db575ebfd0572de033f62a546f5dc3dc0bf3f21c1a536d8936740be3f02af57eb0be4a4855187dae21617176656001"
+priv const SECRET: str = "the server's half of the key exchange"
+pub const LOGIN: str = "{\"username\":\"somebody\",\"auth_type\":1,\"auth_data\":\"bWFkZSB1cA==\"}"
+pub const URI: str = "spotify:track:4GNcXTGWmnZ3ySrqvol3o4"
+priv const SONG_KEY: [u8; 16] = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6]
+/// The number of its file.
+fn file() -> Vec<u8> { Vec.filled(20, 0xf1) }
+
+pub struct Pretend {
+    /// The song as it lies on the server, encrypted.
+    song: Vec<u8>
+    port: u16
+    /// Requests for tokens so far. The first of each kind is answered with a puzzle.
+    clients: u64
+    logins: u64
+    pub ranges: u64
+}
+
+/// `ogg` is what the song decrypts to, after Spotify's own page. `port` is where `serve` listens.
+pub fn Pretend.new(ogg: [u8], port: u16) -> Pretend {
+    let song: Vec<u8> = Vec.filled(link.spotify.OWN_PAGE, 0x55)
+    song.push_bytes(ogg)
+    let lock = link.spotify.Unlock.new(SONG_KEY, link.spotify.SONG_START)
+    lock.apply(mut song)
+    Pretend { song, port, clients: 0, logins: 0, ranges: 0 }
+}
+
+priv fn hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+/// Answers the first message, and says what proof must come back.
+pub fn meet(hello: [u8]) -> (Vec<u8>, Vec<u8>, link.spotify.Cipher) fails { link.spotify.Problem } {
+    let m = link.spotify.Message.read(hello[6..hello.len()])?
+    let theirs = m.part(50)?.part(10)?.bytes(10)
+    let public = link.spotify.power([2], std.bytes.of_str(SECRET), link.spotify.prime())?
+    let signature = link.spotify.power(link.spotify.signed_form(public, 256), hex(PRIVATE), hex(PUBLIC))?
+    let w = link.spotify.Writer.new()
+    w.part(10, { mut c =>
+        c.part(10, { mut l => l.part(10, { mut d =>
+            d.bytes(10, public)
+            d.number(20, 0)
+            d.bytes(30, signature)
+        }) })
+        c.bytes(50, [1, 2, 3, 4])
+    })
+    let answer = link.spotify.framed([], link.spotify.Writer.done(move w))
+    let said = hello.to_vec()
+    said.push_bytes(answer)
+    let d = link.spotify.derive(link.spotify.power(theirs, std.bytes.of_str(SECRET), link.spotify.prime())?, said)
+    (answer, d.proof, link.spotify.Cipher.new(d.from_server, d.from_client))
+}
+
+/// What the access point answers to one packet. With `refuse`, it keeps the key of the song.
+fn hear(p: link.spotify.Packet, refuse: bool) -> Vec<link.spotify.Packet> fails { link.spotify.Problem } {
+    if p.kind == link.spotify.LOGIN {
+        let c = link.spotify.Message.read(p.body)?.part(10)?
+        if c.text(10)? != "somebody" || c.number(20) != .Some(1) || c.bytes(30) != b"made up".to_vec() {
+            let w = link.spotify.Writer.new()
+            w.number(10, 12)
+            return [link.spotify.Packet { kind: link.spotify.REFUSED, body: link.spotify.Writer.done(move w) }]
+        }
+        let w = link.spotify.Writer.new()
+        w.text(10, "somebody")
+        w.number(30, 1)
+        w.bytes(40, b"made up too")
+        return [
+            link.spotify.Packet { kind: link.spotify.WELCOME, body: link.spotify.Writer.done(move w) }
+            link.spotify.Packet { kind: link.spotify.PING, body: [0, 0, 0, 1] }
+            link.spotify.Packet { kind: link.spotify.COUNTRY, body: b"CA".to_vec() }
+            link.spotify.Packet { kind: link.spotify.PRODUCT, body: b"<products><product><type>premium</type></product></products>".to_vec() }
+        ]
+    }
+    if p.kind != link.spotify.ASK_KEY || p.body.len() != 42 || p.body.view_of()[0..20] != file() { return [] }
+    let number = p.body.view_of()[36..40].to_vec()
+    // An answer to some other question comes first.
+    let stray: Vec<u8> = [0xff, 0xff, 0xff, 0xff]
+    let body = number.clone()
+    if refuse { body.push_bytes([0, 1]) } else { body.push_bytes(SONG_KEY) }
+    stray.push_bytes(SONG_KEY)
+    [
+        link.spotify.Packet { kind: link.spotify.KEY, body: stray }
+        link.spotify.Packet { kind: if refuse { link.spotify.NO_KEY } else { link.spotify.KEY }, body }
+    ]
+}
+
+/// Serves one visitor of the access point, until either side has had enough.
+pub fn serve(listener: std.os.Fd, refuse: bool) needs { std.sys.Net } {
+    // What went wrong shows at the visitor.
+    let _ = try { serve_one(listener, refuse)? } catch { _ => () }
+}
+
+priv fn serve_one(listener: std.os.Fd, refuse: bool) needs { std.sys.Net } fails { link.spotify.Problem, std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    let cipher: Option<link.spotify.Cipher> = .None
+    let proof: Vec<u8> = []
+    while true {
+        if std.sys.Net.recv_upto(fd, mut rx, 4096)? == 0 { return }
+        if proof.is_empty() {
+            if rx.len() < 6 || rx.len() < rx.view_of()[5].to_u64() + rx.view_of()[4].to_u64() * 256 { continue }
+            let (answer, want, c) = meet(rx.view_of())?
+            rx.clear()
+            // In two parts, as a network may do.
+            std.sys.Net.send(fd, answer.view_of()[0..7])?
+            std.sys.Net.send(fd, answer.view_of()[7..answer.len()])?
+            proof = want
+            cipher = .Some(c)
+            continue
+        }
+        let .Some(c) = cipher else { return }
+        if !want_seen(mut rx, mut proof)? { continue }
+        while c.open(mut rx)? is .Some(p) { for a in hear(p, refuse)? { std.sys.Net.send(fd, c.seal(a.kind, a.body))? } }
+        cipher = .Some(c)
+    }
+}
+
+/// Takes the visitor's proof out of what arrived, once. Fails if it is wrong.
+priv fn want_seen(mut rx: std.bytes.Bytes, mut proof: Vec<u8>) -> bool fails { link.spotify.Problem } {
+    if proof.len() == 1 { return true }
+    if rx.len() < 4 || rx.len() < rx.view_of()[3].to_u64() { return false }
+    let len = rx.view_of()[3].to_u64()
+    let m = link.spotify.Message.read(rx.view_of()[4..len])?
+    if m.part(10)?.part(10)?.bytes(10) != proof || !m.has(20) || !m.has(30) { fail .Untrusted }
+    rx.consume(len)
+    proof = [1]
+    true
+}
+
+/// Whether `found` solves a puzzle.
+priv fn is_solved(found: [u8], prefix: [u8], zeros: u64) -> bool {
+    let all = prefix.to_vec()
+    all.push_bytes(found)
+    let d = std.crypto.sha1(all)
+    found.len() == 16 && (d[18].to_u64() << 8 | d[19].to_u64()) % (1u64 << zeros.to_u32()) == 0
+}
+
+/// Answers a web request. Whatever is not as it should be gets status 400.
+pub fn Pretend.answer(mut p: Pretend, ask: link.web.Ask) -> Result<link.web.Answer, link.web.Error> {
+    match (try p.reply(ask)) {
+        .Ok(a) => .Ok(a)
+        .Err(_) => .Ok(link.web.Answer { status: 400, body: [] })
+    }
+}
+
+priv fn Pretend.reply(mut p: Pretend, ask: link.web.Ask) -> link.web.Answer fails { link.spotify.Problem } {
+    let w = link.spotify.Writer.new()
+    if ask.host == "apresolve.spotify.com" {
+        return link.web.Answer { status: 200, body: std.bytes.of_str("{\"accesspoint\":[\"127.0.0.1:${p.port}\"],\"spclient\":[\"x.spotify.com:80\",\"near.spotify.com:443\"]}") }
+    }
+    if ask.host == "clienttoken.spotify.com" {
+        let m = link.spotify.Message.read(ask.bytes)?
+        p.clients += 1
+        if p.clients == 1 && m.number(1) == .Some(1) && !m.part(2)?.text(2)?.is_empty() {
+            w.number(1, 2)
+            w.part(3, { mut c =>
+                c.text(1, "remember this")
+                c.part(2, { mut one =>
+                    one.number(1, 3)
+                    one.part(4, { mut h =>
+                        h.number(1, 9)
+                        h.text(2, "0A0B0C")
+                    })
+                })
+            })
+        } else {
+            let a = m.part(3)?
+            let found = hex(a.part(2)?.part(4)?.text(1)?)
+            if a.text(1)? != "remember this" || !is_solved(found, [10, 11, 12], 9) { fail .Garbled }
+            w.number(1, 1)
+            w.part(2, { mut g => g.text(1, "client-1") })
+        }
+    } else if ask.host == "login5.spotify.com" {
+        let m = link.spotify.Message.read(ask.bytes)?
+        let c = m.part(100)?
+        if c.text(1)? != "somebody" || c.bytes(2) != b"made up too".to_vec() || ask.headers != "client-token: client-1\r\n" { fail .Garbled }
+        p.logins += 1
+        if p.logins == 1 {
+            w.part(3, { mut all => all.part(1, { mut one => one.part(1, { mut h =>
+                h.bytes(1, [1, 2])
+                h.number(2, 11)
+            }) }) })
+            w.bytes(5, b"where we were")
+        } else {
+            if m.bytes(2) != b"where we were".to_vec() || !is_solved(m.part(3)?.part(1)?.part(1)?.bytes(1), [1, 2], 11) { fail .Garbled }
+            w.part(1, { mut ok => ok.text(2, "access-1") })
+        }
+    } else if ask.host == "near.spotify.com" {
+        if ask.headers != "Authorization: Bearer access-1\r\nclient-token: client-1\r\n" || !ask.path.contains("?product=0&country=CA&salt=") { fail .Garbled }
+        if ask.path.starts_with("/storage-resolve/files/audio/interactive/${std.enc.hex_str(file())}?") {
+            w.text(2, "https://dead.example/audio/f1?1_x")
+            w.text(2, "https://files.example/audio/f1?verify=1-x%3D")
+        } else {
+            let e = link.spotify.Message.read(ask.bytes)?.part(2)?
+            if e.text(1)? != URI || e.part(2)?.number(1) != .Some(10) { fail .Garbled }
+            w.part(2, { mut all =>
+                all.number(2, 10)
+                all.part(3, { mut one => one.part(3, { mut any =>
+                    any.text(1, "type.googleapis.com/spotify.metadata.Track")
+                    any.part(2, { mut t => fill_track(mut t) })
+                }) })
+            })
+        }
+    } else if ask.host == "files.example" {
+        p.ranges += 1
+        let range = ask.headers.replace("Range: bytes=", "").replace("\r\n", "").split("-")
+        let from = std.num.parse_u64(range[0]) ?? 0
+        let to = std.num.min((std.num.parse_u64(range[1]) ?? 0) + 1, p.song.len())
+        if from >= p.song.len() { return link.web.Answer { status: 416, body: [] } }
+        return link.web.Answer { status: 206, body: p.song.view_of()[from..to].to_vec() }
+    } else { return link.web.Answer { status: 403, body: [] } }
+    link.web.Answer { status: 200, body: link.spotify.Writer.done(move w) }
+}
+
+/// A song that has files only under another number.
+priv fn fill_track(mut t: link.spotify.Writer) {
+    t.text(2, "A Made-up Song")
+    t.part(4, { mut a => a.text(2, "Nobody") })
+    t.part(4, { mut a => a.text(2, "Someone Else") })
+    t.number(7, 5_000)
+    t.part(13, { mut other =>
+        for (format, id) in [(0u64, 0xf3u8), (2, 0xf1), (4, 0xf2)] {
+            other.part(12, { mut f =>
+                f.bytes(1, [id; 20])
+                f.number(2, format)
+            })
+        }
+    })
+}

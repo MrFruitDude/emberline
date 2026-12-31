@@ -13,6 +13,17 @@ test "a connection is only kept when the other side agrees" {
 
 test "a request says whether the connection should stay" {
     let ask = Ask { method: "POST", host: "example.com", path: "/a", body: "hello" }
-    assert request_text(ask, true).contains("Connection: keep-alive\r\n") && request_text(ask, true).ends_with("Content-Length: 5\r\n\r\nhello")
-    assert request_text(ask, false).contains("Connection: close\r\n")
+    let kept = request_bytes(ask, true).to_str()?
+    assert kept.contains("Connection: keep-alive\r\n") && kept.ends_with("Content-Length: 5\r\n\r\nhello")
+    assert request_bytes(ask, false).to_str()?.contains("Connection: close\r\n")
+}
+
+test "a body can be bytes, and what it accepts can be left out" {
+    let ask = Ask { method: "POST", host: "example.com", path: "/a", accept: "", bytes: [0, 255, 10], agent: "thing/1" }
+    let sent = request_bytes(ask, true)
+    let v = sent.view_of()
+    assert v[v.len() - 7..v.len()] == [13, 10, 13, 10, 0, 255, 10]
+    let head = v[0..v.len() - 3].to_vec()
+    let text = std.text.from_utf8(head)?
+    assert text.contains("Content-Length: 3\r\n") && text.contains("User-Agent: thing/1\r\n") && !text.contains("Accept")
 }
