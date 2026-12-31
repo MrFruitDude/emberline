@@ -1,5 +1,6 @@
 /// Named sets of rooms. One always exists, "All speakers", and takes in every speaker that
-/// Emberline knows, also ones added later. It is the speaker that people pick in Spotify.
+/// Emberline knows, also ones added later, apart from those that somebody keeps out of it. A TV is
+/// kept out from the start. It is the speaker that people pick in Spotify.
 namespace server
 
 pub const EVERYONE: str = "All speakers"
@@ -44,7 +45,8 @@ pub fn load_groups() -> Vec<Group> needs { std.sys.Fs, std.sys.Env } fails { Bad
 
 /// Tells the page which rooms each group has. Repeats cost nothing.
 pub fn tell_groups() needs { State, Rooms, Groups, http.SseHub, std.sys.Clock } {
-    let now: Vec<core.Report> = [group_report(EVERYONE, Rooms.known().map { r => Rooms.called(r) })]
+    let now: Vec<core.Report> = [group_report(EVERYONE, Rooms.known().filter({ r => !Rooms.is_apart(r) }).map { r => Rooms.called(r) })]
+    for r in Rooms.known() { now.push(room_switch(r, "with_all", !Rooms.is_apart(r))) }
     for g in Groups.all() {
         now.push(group_report(g.name, g.rooms.map { r => Rooms.called(r) }))
         now.push(core.Report { id: "group.${slug(g.name)}.spotify", name: .Some(g.name.clone()), value: .Switch(g.spotify) })
@@ -56,11 +58,11 @@ priv fn group_report(name: str, rooms: Vec<str>) -> core.Report {
     core.Report { id: "group.${slug(name)}.rooms", name: .Some(name.clone()), value: .Text(std.text.join(rooms, ", ")) }
 }
 
-/// Lets exactly these rooms play along, or every room when `rooms` is `None`.
+/// Lets exactly these rooms play along, or all of "All speakers" when `rooms` is `None`.
 pub fn bring_in(rooms: Option<Vec<str>>) needs { State, Rooms, http.SseHub, std.sys.Clock } {
     let now: Vec<core.Report> = []
     for name in Rooms.known() {
-        let on = if rooms is .Some(list) { list.contains(name) } else { true }
+        let on = if rooms is .Some(list) { list.contains(name) } else { !Rooms.is_apart(name) }
         Rooms.choose(name, on)
         now.push(room_switch(name, "chosen", on))
     }

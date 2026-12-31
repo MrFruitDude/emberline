@@ -59,6 +59,25 @@ pub shareable service Rooms {
     fn names() -> Vec<RoomName>
     /// The room that somebody means by its shown name, its first name, or its address.
     fn find(text: str) -> Option<str>
+    /// Makes a room for a speaker that was just added, also when a room of that name was taken out
+    /// before. One that stands `apart` begins switched off and outside "All speakers".
+    fn settle(name: str, by_cast: bool, apart: bool)
+    /// Counts how often a room of this name was taken out, so that whoever looks after a speaker
+    /// notices, even if the name is used again.
+    fn stay(name: str) -> u64
+    /// A room that stands apart is not in "All speakers".
+    fn stand_apart(name: str, on: bool)
+    fn is_apart(name: str) -> bool
+    /// Those rooms, for storing.
+    fn apart() -> Vec<str>
+    /// A speaker has another address now.
+    fn move_to(name: str, addr: str, port: u64)
+    fn place(name: str) -> Option<(str, u64)>
+    /// The addresses that changed since the last call, for storing.
+    fn take_moved() -> Vec<str>
+    /// A speaker that connected by itself came from this address.
+    fn saw_at(name: str, addr: str)
+    fn seen() -> Vec<(str, str)>
     /// Forgets a room for good. Nothing plays on it, even if its speaker is still there.
     fn remove(name: str)
     /// From now on, speakers that nobody let in have to wait. See `door.blood`.
@@ -115,7 +134,7 @@ pub shareable service Rooms {
 @derive(std.Json, Eq, Show)
 pub struct RoomName { pub room: str, pub name: str }
 
-struct Plan { names: Vec<RoomName>, gone: Vec<str>, porch: Porch, music: bool, rooms: Vec<Room>, delays: Vec<RoomDelay>, turns: Turns, only: Option<Vec<str>>, expected: i64, signs: std.VecDeque<RoomSign>, kept: Vec<(str, SteadyTold)> }
+struct Plan { apart: Vec<str>, stays: Vec<(str, u64)>, places: Vec<(str, str, u64)>, moved: Vec<str>, seen: Vec<(str, str)>, names: Vec<RoomName>, gone: Vec<str>, porch: Porch, music: bool, rooms: Vec<Room>, delays: Vec<RoomDelay>, turns: Turns, only: Option<Vec<str>>, expected: i64, signs: std.VecDeque<RoomSign>, kept: Vec<(str, SteadyTold)> }
 
 priv fn Plan.room(mut p: Plan, name: str) -> u64 {
     for i in 0..p.rooms.len() { if p.rooms[i].name == name { return i } }
@@ -158,7 +177,7 @@ priv fn us(ms: f64) -> i64 { std.f64.round(ms * 1000.0).to_i64() }
 priv fn Plan.held_back(p: Plan) -> i64 { held_back(p.delays.map { d => us(d.ms) }) }
 
 priv fn new_plan(left_out: Vec<str>) -> Shared<Mutex<Plan>> {
-    let p = Plan { names: [], gone: [], porch: Porch.new(), music: false, rooms: [], delays: [], turns: Turns.none(), only: .None, expected: 0, signs: std.VecDeque.new(), kept: [] }
+    let p = Plan { apart: [], stays: [], places: [], moved: [], seen: [], names: [], gone: [], porch: Porch.new(), music: false, rooms: [], delays: [], turns: Turns.none(), only: .None, expected: 0, signs: std.VecDeque.new(), kept: [] }
     for n in left_out {
         let i = p.room(n)
         p.rooms[i].left_out = true
@@ -216,9 +235,66 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
             if !p.gone.contains(name) { p.gone.push(name.clone()) }
             p.names.retain { n => n.room != name }
             p.delays.retain { d => d.name != name }
+            p.rooms.retain { r => r.name != name }
+            p.apart.retain { n => n != name }
+            p.places.retain { x => x.0 != name }
+            p.seen.retain { x => x.0 != name }
+            p.kept.retain { k => k.0 != name }
+            let count: u64 = 1
+            for x in p.stays { if x.0 == name { count = x.1 + 1 } }
+            p.stays.retain { x => x.0 != name }
+            p.stays.push((name.clone(), count))
         })
         ring(ears, false)
     }
+    fn settle(name: str, by_cast: bool, apart: bool) {
+        Shared.with_mutex(plan, { mut p =>
+            p.gone.retain { n => n != name }
+            p.apart.retain { n => n != name }
+            if apart { p.apart.push(name.clone()) }
+            let i = p.room(name)
+            p.rooms[i].by_cast = by_cast
+            p.rooms[i].left_out = apart
+        })
+        ring(ears, false)
+    }
+    fn stay(name: str) -> u64 {
+        Shared.with_mutex(plan, { p =>
+            for x in p.stays { if x.0 == name { return x.1 } }
+            0u64
+        })
+    }
+    fn stand_apart(name: str, on: bool) {
+        Shared.with_mutex(plan, { mut p =>
+            p.apart.retain { n => n != name }
+            if on { p.apart.push(name.clone()) }
+        })
+    }
+    fn is_apart(name: str) -> bool { Shared.with_mutex(plan, { p => p.apart.contains(name) }) }
+    fn apart() -> Vec<str> { Shared.with_mutex(plan, { p => p.apart.clone() }) }
+    fn move_to(name: str, addr: str, port: u64) {
+        Shared.with_mutex(plan, { mut p =>
+            if p.places.any({ x => x.0 == name && x.1 == addr && x.2 == port }) { return }
+            p.places.retain { x => x.0 != name }
+            p.places.push((name.clone(), addr.clone(), port))
+            if !p.moved.contains(name) { p.moved.push(name.clone()) }
+        })
+        ring(ears, false)
+    }
+    fn place(name: str) -> Option<(str, u64)> {
+        Shared.with_mutex(plan, { p =>
+            for x in p.places { if x.0 == name { return .Some((x.1.clone(), x.2)) } }
+            Option<(str, u64)>.None
+        })
+    }
+    fn take_moved() -> Vec<str> { Shared.with_mutex(plan, { mut p => std.mem.replace(mut p.moved, []) }) }
+    fn saw_at(name: str, addr: str) {
+        Shared.with_mutex(plan, { mut p =>
+            p.seen.retain { x => x.0 != name && x.1 != addr }
+            p.seen.push((name.clone(), addr.clone()))
+        })
+    }
+    fn seen() -> Vec<(str, str)> { Shared.with_mutex(plan, { p => p.seen.clone() }) }
     fn mind_door(d: Door) {
         Shared.with_mutex(plan, { mut p =>
             p.porch.door = d.clone()
@@ -372,10 +448,10 @@ pub fn room_volume(name: str, percent: u64) -> core.Report {
 }
 
 @derive(std.Json)
-priv struct SavedRooms { left_out: Vec<str>, names: Vec<RoomName> = [] }
+priv struct SavedRooms { left_out: Vec<str>, names: Vec<RoomName> = [], apart: Vec<str> = [] }
 
 pub fn save_rooms(dir: str) -> bool needs { Rooms, std.sys.Fs } {
-    (try save_private_in(dir, "rooms.json", std.json.encode(SavedRooms { left_out: Rooms.left_out(), names: Rooms.names() }))).is_ok()
+    (try save_private_in(dir, "rooms.json", std.json.encode(SavedRooms { left_out: Rooms.left_out(), names: Rooms.names(), apart: Rooms.apart() }))).is_ok()
 }
 
 /// The rooms that were switched off before.
@@ -385,10 +461,12 @@ pub fn load_rooms() -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { BadCon
     saved.left_out
 }
 
-/// Shows the rooms under the names that people gave them.
+/// Shows the rooms under the names that people gave them, and keeps out of "All speakers" what is not
+/// to be in it.
 pub fn name_rooms(dir: str) needs { State, Rooms, std.sys.Fs } {
     let .Some(text) = read_private_in(dir, "rooms.json") else { return }
     let saved = std.json.decode<SavedRooms>(text) catch { _ => return }
+    for n in saved.apart { Rooms.stand_apart(n, true) }
     for n in saved.names {
         Rooms.call(n.room, n.name)
         State.call("room.${slug(n.room)}.", n.name)

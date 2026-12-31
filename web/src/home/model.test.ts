@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Item, Value } from '@/lib/home';
-import { blocked, byDay, canPlayList, challenge, dayInside, dayName, duration, ember, groups, heardFor, hueOf, inOrder, lamps, nowPlaying, pastedList, power, scenes, spotifyLink, screenColour, sensors, sensorState, sentence, songsHidden, songStart, speakerKind, speakers, spells, tuneResult, tuneWhy, val, xyOf } from './model';
+import { blocked, byDay, canPlayList, challenge, dayInside, dayName, duration, ember, groups, heardFor, hueOf, inOrder, lamps, newcomerWords, nowPlaying, pastedList, power, scenes, spotifyLink, screenColour, sensors, sensorState, sentence, songsHidden, songStart, speakerKind, speakers, spells, tuneResult, tuneWhy, val, xyOf } from './model';
 
 const home = (all: Record<string, [string, Value]>, asked: Record<string, Value> = {}) => ({
   items: new Map(Object.entries(all).map(([id, [name, value]]): [string, Item] => [id, { id, name, value }])),
@@ -188,4 +188,11 @@ test('the forecast is told by days, without what has passed', () => {
 test('a sensor is one thing, although each of its readings has an id of its own', () => {
   const h = home({ 'hue.m1.motion': ['Hall sensor', true], 'hue.t1.temperature': ['Hall sensor', 20.25], 'hue.p1.battery': ['Hall sensor', 64], 'hue.b1.button': ['Dimmer', null], 'hue.l1.on': ['Desk', true] });
   expect(sensors(h).map((s) => [s.name, sensorState(s)])).toEqual([['Dimmer', 'Out of reach'], ['Hall sensor', 'Sees movement, 20.3\u00B0, battery 64%']]);
+});
+
+test('a found speaker is told by its kind and model', () => {
+  const s = { id: 'google-1', name: 'Loft TV', model: 'BRAVIA 4K', kind: 'tv', way: 'google', code: false, problem: '', here: '' } as const;
+  expect(newcomerWords(s)).toBe('TV, BRAVIA 4K');
+  expect(newcomerWords({ ...s, model: 'Loft TV' })).toBe('TV');
+  expect(newcomerWords({ ...s, kind: 'speaker', model: '' })).toBe('Speaker');
 });

@@ -97,6 +97,10 @@ export function SpeakerSheet({ home, speaker: s, song }: { home: Home; speaker: 
           <Stepper label="Delay" value={s.delay ?? 0} step={5} min={-500} max={2500} say={(n) => (n ? `${Math.abs(n)} ms ${n > 0 ? 'later' : 'earlier'}` : 'With the others')} onChange={(ms) => void act.setDelay(s.id, ms)} />
           <p className="mt-3 text-[13px] leading-[18px] text-muted-foreground">Later when this room is heard too early. {timeWords(about)}</p>
         </Fold>
+        <div className="flex min-h-13 items-center justify-between gap-3 border-t border-border">
+          <span className="text-[15px] font-medium">One of “All speakers”</span>
+          <Switch on={s.withAll} onChange={(on) => void act.putWithAll(s.id, on)} label="One of All speakers" />
+        </div>
         <Fold title="Name and connection" aside={about && WAYS[about.way]}>
           <Name key={s.name} label="Name of this room" value={s.name} onSave={(name) => act.renameRoom(s.id, name)} />
           {about && about.own_name !== s.name && <p className="mt-3 text-[13px] leading-[18px] text-muted-foreground">The speaker calls itself {about.own_name}.</p>}
@@ -108,7 +112,7 @@ export function SpeakerSheet({ home, speaker: s, song }: { home: Home; speaker: 
   );
 }
 
-export function Rooms({ home }: { home: Home }) {
+export function Rooms({ home, onFind }: { home: Home; onFind: () => void }) {
   const rooms = m.speakers(home);
   const { playing } = m.song(home);
   const heard = rooms.filter((r) => r.chosen && r.volume !== null);
@@ -139,6 +143,9 @@ export function Rooms({ home }: { home: Home }) {
           </li>
         ))}
       </ul>
+      <Button variant="outline" className="press mt-4 h-11 w-full rounded-full text-[14px]" onClick={onFind}>
+        Add a speaker
+      </Button>
       {refused.length > 0 && (
         <div className="mt-4">
           <Fold title="Turned away" aside={refused.length}>

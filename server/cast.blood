@@ -24,6 +24,8 @@ pub struct CastSpeaker {
     /// Set this only after listening: opening the page makes no chime on this speaker, so it may
     /// be done before the music. See `early.blood`.
     pub opens_silently: bool = false
+    /// Its own number, by which it is found again when its address changes.
+    pub id: str = ""
 }
 
 @derive(std.Json)
@@ -232,9 +234,19 @@ priv fn look_for_screen(s: CastSpeaker) -> Option<bool> needs { std.sys.Net, std
     has_screen(found, s.addr)
 }
 
-/// Looks after one Google speaker until the program stops.
-priv fn keep_cast(s: CastSpeaker, port: u16)
+/// Where the speaker with this number is now.
+priv fn look_for_cast(id: str) -> Option<(str, u64)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    let found = link.mdns.find([CAST_KIND], 3_000_000_000, { list => list.any { x => x.fact("id") == .Some(id.clone()) } }) catch { _ => return .None }
+    for x in found { if x.fact("id") == .Some(id.clone()) { return .Some((x.addr.ip().text(), x.addr.port().to_u64())) } }
+    .None
+}
+
+/// Looks after one Google speaker until the program stops or it is taken out. `screen` is whether it
+/// has one, when that is known.
+priv fn keep_cast(given: CastSpeaker, port: u16, screen: Option<bool>)
     needs { State, http.SseHub, Programme, Relays, Rooms, Keyring, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    let s = given.clone()
+    let stay = Rooms.stay(s.name)
     let nap = Nap.new()
     defer Nap.close(move nap)
     let ear = Rooms.listen(nap.door())
@@ -246,8 +258,14 @@ priv fn keep_cast(s: CastSpeaker, port: u16)
     let taken = false
     // The hope for music that could not be followed up.
     let in_vain: i64 = 0
-    let n = Nature { streams: s.kind == "stream", screen: look_for_screen(s), silent: s.opens_silently }
+    let n = Nature { streams: s.kind == "stream", screen: if screen.is_some() { screen } else { look_for_screen(s) }, silent: s.opens_silently }
     while !std.tasks.scope_cancelled() {
+        // Somebody took it out. If the name is used again, that is another speaker.
+        if Rooms.stay(s.name) != stay { return }
+        if Rooms.place(s.name) is .Some(p) {
+            s.addr = p.0.clone()
+            s.port = p.1
+        }
         let now = steady_us()
         let music = Rooms.music() && Rooms.is_in(s.name)
         if !music {
@@ -271,6 +289,14 @@ priv fn keep_cast(s: CastSpeaker, port: u16)
                     std.sys.Stdio.eprintln("${s.name} cannot open the player page, so it gets a plain stream. Add \"kind\": \"stream\" for it to cast.json to skip this check")
                     n.streams = true
                     continue
+                }
+                // It may have moved. It is only looked for when somebody wants to hear it.
+                if e == .Unreachable && failures == 0 && !s.id.is_empty() && Rooms.is_in(s.name) {
+                    if look_for_cast(s.id) is .Some(p) && (p.0 != s.addr || p.1 != s.port) {
+                        Rooms.move_to(s.name, p.0, p.1)
+                        failures = 1
+                        continue
+                    }
                 }
                 in_vain = hope
                 failures += 1
@@ -297,5 +323,27 @@ pub fn keep_casts_on(list: Vec<CastSpeaker>, port: u16)
         Rooms.mark_cast(s.name)
         publish([room_switch(s.name, "chosen", Rooms.is_chosen(s.name))], unix_ms())
     }
-    std.tasks.for_n_unordered(list.len(), std.num.min(list.len(), 16), { i => keep_cast(list[i], port) })
+    std.tasks.for_n_unordered(list.len(), std.num.min(list.len(), 16), { i => keep_cast(list[i], port, .None) })
+}
+
+priv fn keep_new_cast(hand: std.sync.Channel<Arrival>)
+    needs { State, http.SseHub, Programme, Relays, Rooms, Keyring, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    let a = hand.recv() catch { _ => return }
+    if a is .Google { speaker, screen } { keep_cast(speaker, SPEAKER_PORT, .Some(screen)) }
+}
+
+/// The same for speakers that somebody adds while Emberline runs.
+pub fn keep_new_casts()
+    needs { State, http.SseHub, Programme, Relays, Rooms, Keyring, Newcomers, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    // Each one is handed to a task of its own.
+    let hand: std.sync.Channel<Arrival> = std.sync.Channel.new(16)
+    defer std.sync.Channel.close_drain(move hand, { move _ => () })
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !std.tasks.scope_cancelled() {
+            for a in Newcomers.take_google() { if hand.send(a.clone()).is_ok() { all.push_linear(fork { keep_new_cast(hand) }) } }
+            Newcomers.wait(3_600_000)
+        }
+        for t in move all { std.tasks.Task.cancel(move t) }
+    }
 }

@@ -29,6 +29,8 @@ priv fn serve_speaker(fd: std.os.Fd, web_port: u16)
         }
         if asked.is_some() { tell_strangers(asked) }
         asked = .None
+        // What else answers from there is the same device.
+        if (try std.os.peer_addr(fd)) is .Ok(bits) { Rooms.saw_at(s.name, std.sys.Ipv4Addr.from_bits(bits).text()) }
         // Makes the room known, also one whose speaker does not tell its volume.
         if !Rooms.known().contains(s.name) { Rooms.choose(s.name, Rooms.is_chosen(s.name)) }
         let now: Vec<core.Report> = [room_switch(s.name, "connected", true), room_switch(s.name, "chosen", Rooms.is_chosen(s.name))]

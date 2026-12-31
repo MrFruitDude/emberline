@@ -689,7 +689,7 @@ priv fn Wire.send_sync(w: Wire, a: Anchor, first: bool) needs { std.sys.Net, std
 }
 
 /// Pairs once with a speaker that shows a code. `ask_code` is called when the code is on its
-/// screen.
+/// screen, and gives up when it returns nothing.
 pub fn pair(peer: std.sys.SocketAddr, ask_code: () -> str) -> Pairing
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let r = std.sys.Random.bytes(96) catch { _ => fail Error.Unreachable }
@@ -699,6 +699,8 @@ pub fn pair(peer: std.sys.SocketAddr, ask_code: () -> str) -> Pairing
     let how: Vec<(str, str)> = [("X-Apple-HKP", "3")]
     let _ = w.must(w.asker.request("POST", "/pair-pin-start", how, "", []))?
     let code = "${ask_code().trim()}"
+    // Nobody typed one, and a wrong one would count against us.
+    if code.is_empty() { fail Error.NeedsCode }
     let c = CodeProof.new(r.view_of()[32..64].to_vec())
     let secret = r.view_of()[64..96].to_vec()
     let name = as_uuid(r.view_of()[8..24])

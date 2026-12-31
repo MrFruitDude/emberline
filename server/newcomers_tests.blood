@@ -1,0 +1,240 @@
+namespace server
+
+priv fn answers(kind: str, name: str, ip: str, port: u16, facts: Vec<(str, str)>) -> link.mdns.Service {
+    link.mdns.Service { kind: kind.clone(), name: name.clone(), addr: std.sys.SocketAddr.parse("$ip:$port") ?? std.sys.SocketAddr.unspecified(0), facts: facts.clone() }
+}
+priv fn google(id: str, name: str, model: str, ca: str, ip: str, port: u16) -> link.mdns.Service {
+    answers("_googlecast._tcp", "Thing-$id", ip, port, [("id", id.clone()), ("fn", name.clone()), ("md", model.clone()), ("ca", ca.clone())])
+}
+priv fn air(id: str, name: str, model: str, features: str, flags: str, ip: str) -> link.mdns.Service {
+    answers("_airplay._tcp", name, ip, 7000, [("deviceid", id.clone()), ("model", model.clone()), ("features", features.clone()), ("flags", flags.clone())])
+}
+
+/// A made-up home: speakers of ours, one that is new, TVs, a group and a display that we play on already.
+priv fn neighbours() -> Vec<link.mdns.Service> {
+    [
+        google("aaa1", "Kitchen speaker", "Google Home Mini", "199172", "192.0.2.10", 8009)
+        google("aaa2", "Den TV", "BRAVIA 4K", "201221", "192.0.2.11", 8009)
+        google("aaa3", "Upstairs", "Google Cast Group", "199204", "192.0.2.10", 42115)
+        google("aaa4", "Hall screen", "Google Nest Hub", "231941", "192.0.2.12", 8009)
+        air("11:22:33:44:55:66", "Den TV", "AppleTV6,2", "0x4A7FDFD5,0x3C155FDE", "0x4", "192.0.2.11")
+        air("22:33:44:55:66:77", "Bookshelf", "One", "0x445F8A00,0x1C340", "0x4", "192.0.2.13")
+        air("33:44:55:66:77:88", "Studio soundbar", "Bar", "0x445F8A00,0x1C340", "0x204", "192.0.2.14")
+        air("44:55:66:77:88:99", "Portal", "Portal", "0x445F8A01,0x1C340", "0x4", "192.0.2.15")
+        air("55:66:77:88:99:00", "Guest room", "One", "0x445F8A00,0x1C340", "0x84", "192.0.2.16")
+    ]
+}
+
+priv fn found_named(all: Vec<FoundSpeaker>, name: str) -> FoundSpeaker fails { std.NotFound } {
+    let i = all.find_index({ f => f.name == name }) ?? fail std.NotFound {}
+    all[i].clone()
+}
+
+test "each thing is what its owner would call it, and a doubt is a TV" {
+    let all = described(neighbours())
+    once_each(mut all)
+    assert all.map({ f => "${f.name}: ${f.kind}, ${f.way}" }) == [
+        "Bookshelf: speaker, airplay", "Den TV: tv, google", "Guest room: speaker, airplay", "Hall screen: display, google", "Kitchen speaker: speaker, google",
+        "Portal: display, airplay", "Studio soundbar: soundbar, airplay", "Upstairs: group, google",
+    ]
+    assert kind_of_speaker("Something", "X-100", true) == "tv" && kind_of_speaker("Smart TV 55", "", false) == "tv" && kind_of_speaker("Attic", "Chromecast Audio", false) == "speaker"
+    assert found_named(all, "Studio soundbar")?.code && !found_named(all, "Bookshelf")?.code
+    assert found_named(all, "Guest room")?.problem.contains("password") && found_named(all, "Upstairs")?.problem.contains("one by one")
+}
+
+test "what plays here already is known by its number, its address or its name" {
+    let all = described(neighbours())
+    let casts: Vec<CastSpeaker> = [CastSpeaker { name: "Kitchen", addr: "192.0.2.99", id: "aaa1" }, CastSpeaker { name: "Old hall", addr: "192.0.2.12", id: "zzz9" }]
+    let shelf: Vec<AirplaySpeaker> = [AirplaySpeaker { name: "Shelf", speaker: "223344556677" }]
+    mark_here(mut all, casts, shelf, [("Entrance", "192.0.2.15")], [])
+    assert found_named(all, "Kitchen speaker")?.here == "Kitchen" && found_named(all, "Bookshelf")?.here == "Shelf" && found_named(all, "Portal")?.here == "Entrance"
+    // Another device has the address of one that is gone, and a group is not its first member.
+    assert found_named(all, "Hall screen")?.here.is_empty() && found_named(all, "Upstairs")?.here.is_empty() && found_named(all, "Den TV")?.here.is_empty()
+    // Reached over AirPlay here, by its number or its address. It speaks the Google way too, and is not offered for that.
+    for ours in [AirplaySpeaker { name: "Den", speaker: "112233445566" }, AirplaySpeaker { name: "Den", addr: "192.0.2.11:7000" }] {
+        let both = described(neighbours())
+        mark_here(mut both, [], [ours.clone()], [], [])
+        once_each(mut both)
+        assert both.len() == 8 && found_named(both, "Den TV")?.way == "google" && found_named(both, "Den TV")?.here == "Den"
+    }
+    // A display of ours that sleeps now.
+    let later = described(neighbours())
+    mark_here(mut later, [], [], [], ["Portal"])
+    assert found_named(later, "Portal")?.here == "Portal"
+}
+
+test "a TV stays out of All speakers after a restart" {
+    provide { std.sys.Host, State.Memory, Groups.Memory([]) } {
+        let tmp = std.r#test.TempDir.with_prefix("apart")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Rooms.Memory([]) } {
+            Rooms.settle("Den TV", true, true)
+            assert save_rooms(dir)
+        }
+        provide { Rooms.Memory([]) } {
+            name_rooms(dir)
+            assert Rooms.is_apart("Den TV") && !Rooms.is_apart("Kitchen")
+        }
+    }
+}
+
+test "a speaker that moved is followed by its number" {
+    let all = described(neighbours())
+    let next = moved_casts([CastSpeaker { name: "Kitchen", addr: "192.0.2.77", id: "aaa1", late_ms: 5.0 }, CastSpeaker { name: "Hall", addr: "192.0.2.12" }], all) ?? []
+    assert next.len() == 2 && next[0].addr == "192.0.2.10" && next[0].late_ms == 5.0
+    // One that was written by hand learns its number.
+    assert next[1].addr == "192.0.2.12" && next[1].id == "aaa4"
+    assert moved_casts(next, all).is_none()
+}
+
+priv fn look_page(page: http.TestServer) -> NewcomersTold needs { http.Exchange } fails { std.json.Bad, std.Malformed } {
+    std.json.decode<NewcomersTold>(page.call(http.TestReq.get("/api/speakers/found").host("localhost")).body_text()?)?
+}
+priv fn wish(id: str, room: str) -> str { "{\"id\":\"$id\",\"room\":\"$room\"}" }
+priv fn key_of(t: NewcomersTold, name: str) -> str {
+    for f in t.found { if f.name == name { return f.id.clone() } }
+    ""
+}
+
+/// Pairs like a speaker that shows 2468.
+priv fn shows_2468(ask: () -> str) -> Result<link.airplay.Pairing, link.airplay.Error> {
+    let typed = ask()
+    if typed.is_empty() { return .Err(.NeedsCode) }
+    if typed == "2468" { .Ok(link.airplay.Pairing { us: "us", secret: "s", them: "them", key: "k" }) } else { .Err(.NotTrusted) }
+}
+
+test "a person looks, adds a speaker, and takes it out again" {
+    let page_files = Page.empty()
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("newcomers")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        save_private_in(dir, "cast.json", r#"{"speakers":[{"name":"Kitchen","addr":"192.0.2.77","id":"aaa1"}]}"#)?
+        provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Backups.Memory, Newcomers.Memory, Web("", "", dir, Access { owner: .None }, page_files), HousePages(Access { owner: .None }, dir, dir) } {
+            Rooms.choose("Kitchen", true)
+            let page = http.TestServer.new()?
+            assert page.call(http.TestReq.post("/api/speakers/look").host("localhost")).status == 403
+            assert page.call(sent("/api/speakers/look", "{}").header("X-Emberline-Display", "portal")).status == 403
+            assert !look_page(page)?.looked && page.call(sent("/api/speakers/look", "{}")).status == 202
+            assert look_page(page)?.looking && Newcomers.take() == .Some(.Look)
+            take_in(neighbours(), dir)
+            Newcomers.done()
+            let t = look_page(page)?
+            assert t.looked && !t.looking && t.found.len() == 8
+            // It moved, and the settings follow.
+            assert rooms_in_cast(dir)[0].addr == "192.0.2.10" && Rooms.place("Kitchen") == .Some(("192.0.2.10", 8009))
+            // The page never needs an address.
+            assert !std.json.encode(t).contains("192.0.2")
+
+            assert page.call(sent("/api/speakers/add", wish(key_of(t, "Kitchen speaker"), "Two"))).status == 409
+            assert page.call(sent("/api/speakers/add", wish(key_of(t, "Guest room"), "Two"))).status == 409
+            assert page.call(sent("/api/speakers/add", wish(key_of(t, "Bookshelf"), "kitchen"))).status == 400
+            assert page.call(sent("/api/speakers/add", wish("google-none", "Two"))).status == 404
+            assert page.call(sent("/api/speakers/add", wish(key_of(t, "Bookshelf"), "Library"))).status == 202
+            let came = Newcomers.take_air()
+            assert came.len() == 1 && rooms_in_airplay(dir)[0].speaker == "223344556677"
+            assert State.has_switch("room.library.chosen", true) && State.has_text("group.all-speakers.rooms", "Kitchen, Library") && key_of(look_page(page)?, "Bookshelf") != ""
+            assert look_page(page)?.found.filter({ f => f.name == "Bookshelf" })[0].here == "Library"
+
+            // A TV is quiet, and not one of "All speakers", until somebody says so.
+            assert page.call(sent("/api/speakers/add", wish(key_of(t, "Den TV"), "Den TV"))).status == 202
+            assert !Rooms.is_in("Den TV") && State.has_switch("room.den-tv.with_all", false) && State.has_text("group.all-speakers.rooms", "Kitchen, Library")
+            bring_in(.None)
+            assert !Rooms.is_in("Den TV") && Rooms.is_in("Library")
+            assert page.call(sent("/api/room/den-tv", r#"{"with_all":true}"#)).status == 202
+            bring_in(.None)
+            assert Rooms.is_in("Den TV") && State.has_text("group.all-speakers.rooms", "Kitchen, Library, Den TV")
+
+            // Out again, and in once more under the same name.
+            for r in ["library", "den-tv"] { assert page.call(sent("/api/room/$r/remove", "")).status == 202 }
+            assert rooms_in_airplay(dir).is_empty() && rooms_in_cast(dir).len() == 1 && Rooms.stay("Library") == 1 && Rooms.known() == ["Kitchen"]
+            take_in(neighbours(), dir)
+            assert page.call(sent("/api/speakers/add", wish(key_of(t, "Bookshelf"), "Library"))).status == 202
+            assert Rooms.known() == ["Kitchen", "Library"] && Rooms.is_in("Library")
+        }
+    }
+}
+
+test "a code goes from the person to the speaker, and nowhere else" {
+    let page_files = Page.empty()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("code")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Backups.Memory, Newcomers.Memory, Web("", "", dir, Access { owner: .None }, page_files), HousePages(Access { owner: .None }, dir, dir) } {
+            take_in(neighbours(), dir)
+            let page = http.TestServer.new()?
+            let bar = "{\"id\":\"${key_of(look_page(page)?, "Studio soundbar")}\",\"room\":\"Studio\"}"
+            assert page.call(sent("/api/speakers/code", r#"{"code":"2468"}"#)).status == 409
+            // Somebody who leaves before the code shows has given up already.
+            assert page.call(sent("/api/speakers/add", bar)).status == 202
+            let .Some(.Pair { who, room }) = Newcomers.take() else { assert false; return }
+            assert page.call(sent("/api/speakers/code", r#"{"code":"2468"}"#)).status == 409
+            assert page.call(sent("/api/speakers/code", r#"{"code":""}"#)).status == 202
+            pair_and_add(who, room, dir, { ask => shows_2468(ask) })
+            assert State.has_text("speakers.adding", "failed")
+            Newcomers.done()
+            // The wrong code, then nobody types, then the right one.
+            for round in [("1357", "failed"), ("", "failed"), ("24 68", "done")] {
+                assert page.call(sent("/api/speakers/add", bar)).status == 202 && State.has_text("speakers.adding", "connecting")
+                let .Some(.Pair { who, room }) = Newcomers.take() else { assert false; return }
+                scope {
+                    let work = fork { pair_and_add(who, room, dir, { ask => shows_2468(ask) }) }
+                    defer std.tasks.Task.cancel(move work)
+                    assert waits_for(10_000, { => State.has_text("speakers.adding", "code") })
+                    let odd = page.call(sent("/api/speakers/code", r#"{"code":"98x7"}"#))
+                    assert odd.status == 400 && !odd.body_text()?.contains("98")
+                    assert page.call(sent("/api/speakers/code", "{\"code\":\"${round.0}\"}")).status == 202
+                    if !waits_for(10_000, { => State.has_text("speakers.adding", round.1) }) { dbg(std.json.encode(State.snapshot())); assert false }
+                }
+                Newcomers.done()
+                assert (round.1 == "done") == Rooms.known().contains("Studio") && Newcomers.take_code().is_none()
+            }
+            assert pairings_in(dir).len() == 1 && pairings_in(dir)[0].speaker == "334455667788"
+            // Nothing in the live states has it, not even the wrong one.
+            let all = std.json.encode(State.snapshot())
+            assert !all.contains("2468") && !all.contains("1357")
+            assert page.call(sent("/api/room/studio/remove", "")).status == 202 && pairings_in(dir).is_empty()
+        }
+    }
+}
+
+// Over a real TLS connection, with a made-up speaker.
+test "a TV that was added is not even connected to before somebody switches it on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.tls.Native, link.noise.Curve, State.Memory, Programme.Memory, Relays.Memory, Rooms.Memory([]), Groups.Memory([]), Newcomers.Memory, http.SseHub.Memory(http.SseHubConfig {}), server.pretend.Stage.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("emberline-tv")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let key_dir = tmp.path()
+        let certs = tmp.path()
+        server.fake_receiver.make_certificate(certs)?
+        let keys = open_keys(dir)?
+        provide { Keyring.File(move keys, move key_dir) } {
+            let port = free_port()?
+            let (before, after, gone) = (false, false, false)
+            scope {
+                let tv = fork { let _ = server.pretend_page.serve(certs, 0, kind("Den TV", 250, 0), port, 1) catch { _ => 0u64 } }
+                defer std.tasks.Task.cancel(move tv)
+                let keeper = fork { keep_new_casts() }
+                defer std.tasks.Task.cancel(move keeper)
+                std.sys.Clock.sleep(std.time.millis(400))
+                take_in([google("aaa2", "Den TV", "BRAVIA 4K", "201221", "127.0.0.1", port)], dir)
+                assert add_speaker("google-aaa2", "", dir).status == 202
+                Rooms.expect(steady_us())
+                Rooms.set_music(true)
+                bring_in(.None)
+                std.sys.Clock.sleep(std.time.millis(1_500))
+                // It tells its volume to whoever connects.
+                before = Rooms.volume("Den TV").is_some()
+                Rooms.choose("Den TV", true)
+                after = waits_for(4_000, { => Rooms.volume("Den TV") == .Some(30) })
+                // Taken out while it plays, it is let go at once.
+                Rooms.remove("Den TV")
+                std.sys.Clock.sleep(std.time.millis(800))
+                gone = server.pretend.Stage.page(0).is_none() && Rooms.known().is_empty()
+            }
+            assert !before && after && gone
+        }
+    }
+}

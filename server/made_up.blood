@@ -163,6 +163,52 @@ fn furnish_music() needs { server.Library } {
 
 const SHOW: str = "spotify:show:0000000000000000000001"
 
+priv fn answer_from(kind: str, name: str, ip: str, facts: Vec<(str, str)>) -> link.mdns.Service {
+    link.mdns.Service { kind: kind.clone(), name: name.clone(), addr: std.sys.SocketAddr.parse("$ip:8009") ?? std.sys.SocketAddr.unspecified(0), facts: facts.clone() }
+}
+
+/// What a look around this made-up home finds.
+fn neighbours() -> Vec<link.mdns.Service> {
+    let cast = "_googlecast._tcp"
+    let air = "_airplay._tcp"
+    let open = "0x445F8A00,0x1C340"
+    [
+        answer_from(cast, "a1", "192.0.2.10", [("id", "aaa1"), ("fn", "Bathroom speaker"), ("md", "Google Home Mini"), ("ca", "199172")]),
+        answer_from(cast, "a2", "192.0.2.11", [("id", "aaa2"), ("fn", "Den TV"), ("md", "BRAVIA 4K"), ("ca", "201221")]),
+        answer_from(cast, "a3", "192.0.2.12", [("id", "aaa3"), ("fn", "Hall screen"), ("md", "Google Nest Hub"), ("ca", "231941")]),
+        answer_from(cast, "a4", "192.0.2.10", [("id", "aaa4"), ("fn", "Upstairs"), ("md", "Google Cast Group"), ("ca", "199204")]),
+        answer_from(air, "Bookshelf", "192.0.2.13", [("deviceid", "22:33:44:55:66:77"), ("model", "One"), ("features", open.clone()), ("flags", "0x4")]),
+        // It shows 2468.
+        answer_from(air, "Studio soundbar", "192.0.2.14", [("deviceid", "33:44:55:66:77:88"), ("model", "Bar"), ("features", open.clone()), ("flags", "0x204")]),
+        answer_from(air, "Guest room", "192.0.2.15", [("deviceid", "44:55:66:77:88:99"), ("model", "One"), ("features", open.clone()), ("flags", "0x84")]),
+        answer_from(air, "Office", "192.0.2.16", [("deviceid", "55:66:77:88:99:00"), ("model", "One"), ("features", open.clone()), ("flags", "0x4")]),
+    ]
+}
+
+fn shows_2468(ask: () -> str) -> Result<link.airplay.Pairing, link.airplay.Error> {
+    let typed = ask()
+    if typed.is_empty() { return .Err(.NeedsCode) }
+    if typed == "2468" { .Ok(link.airplay.Pairing { us: "us", secret: "s", them: "them", key: "k" }) } else { .Err(.NotTrusted) }
+}
+
+/// Plays the home network. Nothing leaves this machine.
+fn keep_neighbours(dir: str) needs { server.State, server.Newcomers, server.Rooms, server.Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        for a in server.Newcomers.take_google() { if a is .Google { speaker, .. } { server.publish([server.room_switch(speaker.name, "connected", true)], server.unix_ms()) } }
+        for a in server.Newcomers.take_air() { if a is .Air { speaker, .. } { server.publish([server.room_switch(speaker.name, "connected", true)], server.unix_ms()) } }
+        let .Some(w) = server.Newcomers.take() else {
+            server.Newcomers.wait(3_600_000)
+            continue
+        }
+        std.sys.Clock.sleep(std.time.millis(SLOW_MS * 3))
+        match w {
+            .Look => server.take_in(neighbours(), dir)
+            .Pair { who, room } => server.pair_and_add(who, room, dir, { ask => shows_2468(ask) })
+        }
+        server.Newcomers.done()
+    }
+}
+
 /// Plays the directories that know lyrics and artists.
 fn keep_facts() needs { server.State, server.Facts, http.SseHub, std.sys.Clock } {
     while !std.tasks.scope_cancelled() {
@@ -228,7 +274,7 @@ fn keep_heat() needs { server.State, server.HeatOrders, http.SseHub, std.sys.Clo
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
-    provide { std.sys.Host, std.tasks.PoolTasks, server.State.Memory, server.Forecast.Memory, server.Commands.Queue, server.HeatOrders.Queue, server.TvInbox.Queue, server.MusicOrders.Queue, server.Errands.Queue, server.Tuner.Memory, server.Backups.Memory, http.SseHub.Memory(http.SseHubConfig {}), server.SpotifyInbox.Queue, server.Radio.Desk(server.RadioSettings {}), http.Ticker.None, http.PipeLane.None, server.Programme.Memory, std.os.Libc, server.Relays.Memory, link.noise.Curve, server.Rooms.Memory(["Office", "Living Room"]), server.Groups.Memory([server.Group { name: "Evening", rooms: ["Kitchen", "Bedroom"] }]) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, server.State.Memory, server.Forecast.Memory, server.Commands.Queue, server.HeatOrders.Queue, server.TvInbox.Queue, server.MusicOrders.Queue, server.Errands.Queue, server.Tuner.Memory, server.Backups.Memory, server.Newcomers.Memory, http.SseHub.Memory(http.SseHubConfig {}), server.SpotifyInbox.Queue, server.Radio.Desk(server.RadioSettings {}), http.Ticker.None, http.PipeLane.None, server.Programme.Memory, std.os.Libc, server.Relays.Memory, link.noise.Curve, server.Rooms.Memory(["Office", "Living Room"]), server.Groups.Memory([server.Group { name: "Evening", rooms: ["Kitchen", "Bedroom"] }]) } {
         if std.sys.Env.arg(0) == .Some("mcp") { return server.pass_on_messages(MADE_UP_PORT)? }
         if std.sys.Env.var("EMBERLINE_CONFIG").is_none() { fail server.BadConfig { why: "set EMBERLINE_CONFIG to an empty folder first" } }
         let dir = server.config_dir()?
@@ -244,6 +290,8 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
             let _ = server.Rooms.heard_volume(s.0, s.1)
             server.publish([server.room_switch(s.0, "chosen", s.2), server.room_switch(s.0, "connected", true), server.room_volume(s.0, s.1)], now)
         }
+        // It answers like a receiver too, as many displays do.
+        server.Rooms.saw_at("Office", "192.0.2.16")
         server.tell_groups()
         let hours: Vec<sky.Hour> = []
         for i in 0..48i64 {
@@ -284,6 +332,8 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
             defer std.tasks.Task.cancel(move searches)
             let memory = fork { server.keep_records(dir, backups) }
             defer std.tasks.Task.cancel(move memory)
+            let network = fork { keep_neighbours(dir) }
+            defer std.tasks.Task.cancel(move network)
             let facts = fork { keep_facts() }
             defer std.tasks.Task.cancel(move facts)
             let own_rules = fork { server.keep_rules() }

@@ -46,7 +46,7 @@ priv fn waits_for(limit_ms: i64, is_so: () -> bool) -> bool needs { std.sys.Cloc
 
 // Over real sockets, with a made-up speaker.
 test "a new speaker plays nothing until it is let in, and nothing after it is taken out" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.noise.Curve, State.Memory, Programme.Memory, Relays.Memory, Rooms.Memory([]), Groups.Memory([]), Backups.Memory, SpotifyInbox.Queue, http.SseHub.Memory(http.SseHubConfig {}), server.pretend.Stage.Memory } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.noise.Curve, State.Memory, Programme.Memory, Relays.Memory, Rooms.Memory([]), Groups.Memory([]), Backups.Memory, Newcomers.Memory, SpotifyInbox.Queue, http.SseHub.Memory(http.SseHubConfig {}), server.pretend.Stage.Memory } {
         let tmp = std.r#test.TempDir.with_prefix("emberline-door")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path()
@@ -93,7 +93,7 @@ test "a room keeps everything when its name changes" {
         let tmp = std.r#test.TempDir.with_prefix("names")?
         let dir = tmp.path()
         defer std.r#test.TempDir.close_quiet(move tmp)
-        provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Backups.Memory, Web("", "", dir, ACCESS, page_files), HousePages(ACCESS, dir, dir) } {
+        provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Backups.Memory, Newcomers.Memory, Web("", "", dir, ACCESS, page_files), HousePages(ACCESS, dir, dir) } {
             let page = http.TestServer.new()?
             for r in ["Speaker 1", "Den"] {
                 Rooms.choose(r, true)
@@ -137,7 +137,7 @@ test "taking out a speaker takes it out of the settings, and leaves the others" 
         defer std.r#test.TempDir.close_quiet(move tmp)
         save_private_in(dir, "cast.json", r#"{"speakers":[{"name":"Kitchen","addr":"192.0.2.10"},{"name":"Bedroom","addr":"192.0.2.11","late_ms":40}]}"#)?
         save_private_in(dir, "airplay.json", r#"{"speakers":[{"name":"Bar","speaker":"001122334455"}]}"#)?
-        provide { State.Memory, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Backups.Memory } {
+        provide { State.Memory, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Backups.Memory, Newcomers.Memory } {
             for r in ["Kitchen", "Bedroom", "Bar"] { Rooms.choose(r, true) }
             assert speakers_told(dir).rooms.map({ r => r.way.clone() }) == ["google", "google", "airplay"]
             for r in ["kitchen", "bar"] { assert perform_house("rooms.remove", r, .Null, dir, dir).status == 202 }
@@ -150,7 +150,7 @@ test "taking out a speaker takes it out of the settings, and leaves the others" 
 }
 
 test "a backup is made when asked, and the page can see that it opens" {
-    provide { std.sys.Host, Backups.Memory } {
+    provide { std.sys.Host, Backups.Memory, Newcomers.Memory } {
         let tmp = std.r#test.TempDir.with_prefix("asked")?
         let base = tmp.path()
         defer std.r#test.TempDir.close_quiet(move tmp)

@@ -2,6 +2,7 @@
 //
 //     node web/studio/preview.mjs [port] [playing|quiet|signin|join|lost]
 //
+// Port 0 takes any free one, and the first line it prints says which.
 // It answers commands the way Emberline does and never leaves this machine.
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
@@ -46,6 +47,35 @@ put("group.downstairs.rooms", "Downstairs", "Kitchen, Den TV, Office"); put("gro
 const refused = [{ id: "old-tablet", name: "Old tablet" }];
 const own = new Map(); // What a speaker calls itself, when the room has another name now.
 const speakers = () => ({ rooms: rooms().map((r, i) => { const id = r.id.split(".")[1]; return { id, name: r.name, own_name: own.get(id) ?? r.name, way: ["google", "joined", "google", "joined", "airplay"][i] ?? "joined", off_ms: [1.1, .06, null, .2, null][i] ?? null, worst_ms: [3.4, .27, null, .5, null][i] ?? null, seconds_ago: [2, 1, null, 3, null][i] ?? null }; }), refused });
+// What a look around the home network finds. An address is never told.
+const near = (id, name, model, kind, way, more = {}) => ({ id, name, model, kind, way, code: false, problem: "", here: "", ...more });
+let nearby = [near("google-aaa1", "Bathroom speaker", "Google Home Mini", "speaker", "google"), near("airplay-223344556677", "Bookshelf", "One", "speaker", "airplay"), near("airplay-445566778899", "Guest room", "One", "speaker", "airplay", { problem: "It wants a password, which Emberline cannot give yet" }), near("google-aaa3", "Hall screen", "Google Nest Hub", "display", "google"), near("google-aaa4", "Kitchen", "Google Home Mini", "speaker", "google", { here: "Kitchen" }), near("google-aaa2", "Loft TV", "BRAVIA 4K", "tv", "google"), near("airplay-554433221100", "Office display", "Portal", "display", "airplay", { here: "Office" }), near("airplay-334455667788", "Studio soundbar", "Bar", "soundbar", "airplay", { code: true }), near("google-aaa5", "Upstairs", "Google Cast Group", "group", "google", { problem: "It is a group from the Google Home app. Add its speakers one by one, and they play together here" })];
+let looked = false, finds = 0, pairing = null;
+const adding = (stage, why = "") => { change("speakers.adding_why", why); change("speakers.adding", stage); };
+function takeOn(f, room) {
+  const k = `room.${room.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`, tv = f.kind === "tv";
+  put(`${k}.with_all`, room, null); change(`${k}.with_all`, !tv); put(`${k}.chosen`, room, null); change(`${k}.chosen`, !tv); put(`${k}.connected`, room, null); change(`${k}.connected`, !tv);
+  if (!tv) change("group.all-speakers.rooms", `${home.get("group.all-speakers.rooms").text}, ${room}`);
+  f.here = room; change("speakers.found", ++finds); adding("done");
+}
+function speakerCommand(what, b) {
+  if (what === "look") { change("speakers.look", "looking"); setTimeout(() => { looked = true; change("speakers.look", ""); change("speakers.found", ++finds); }, 1500); return true; }
+  if (what === "code") {
+    if (!/^[\d ]*$/.test(b.code)) return "type the digits that the speaker shows";
+    if (!pairing) return "no speaker waits for a code now";
+    const { f, room, timer } = pairing;
+    pairing = null; clearTimeout(timer);
+    if (!b.code) adding("failed", "No code was typed in"); else { adding("checking"); setTimeout(() => b.code.replaceAll(" ", "") === "2468" ? takeOn(f, room) : adding("failed", "That was not the right code. Start again, and it shows a new one"), 700); }
+    return true;
+  }
+  const f = nearby.find(x => x.id === b.id), room = (b.room || f?.name || "").trim();
+  if (!looked || !f) return "that speaker was not found. Look again";
+  if (f.here) return `it is here already, as "${f.here}"`;
+  if (f.problem) return f.problem;
+  if (rooms().some(r => r.name.toLowerCase() === room.toLowerCase())) return `another room is called "${room}". Choose another name`;
+  if (f.code) { adding("connecting"); pairing = { f, room, timer: setTimeout(() => adding("code"), 700) }; } else takeOn(f, room);
+  return true;
+}
 const kept = [0, 1, 2, 3, 7, 14, 31, 61].map(d => ({ time: new Date(Date.now() - d * 86400e3 - 5 * 3600e3).toISOString(), bytes: 1_260_000 - d * 9_000 }));
 put("backup.last", "Last backup", kept[0].time); put("backup.running", "Backup running", false); put("backup.problem", "Backup problem", mood === "quiet" ? "The disk is full" : "");
 if (mood === "playing") {
@@ -216,6 +246,7 @@ function command(path, b) {
   if (kind === "hue" && a === "scene") for (const k of home.keys()) { if (k.endsWith(".scene")) change(k, k === `hue.${c}.scene`); }
   else if (kind === "hue") {
     const g = a === "group" ? "group_" : "";
+    if ("with_all" in b) { put(`room.${a}.with_all`, home.get(`room.${a}.chosen`).name, null); change(`room.${a}.with_all`, b.with_all); change("group.all-speakers.rooms", rooms().filter(r => home.get(r.id.replace("chosen", "with_all"))?.on !== false).map(r => r.name).join(", ")); }
     if ("on" in b) change(`hue.${c}.${g}on`, b.on);
     if ("percent" in b) change(`hue.${c}.${g}brightness`, b.percent);
     if (!g && "mirek" in b) change(`hue.${c}.mirek`, b.mirek);
@@ -223,11 +254,12 @@ function command(path, b) {
   } else if (kind === "hilo") change(`hilo.${c}.target`, b.celsius);
   else if (kind === "volume") { const on = rooms().filter(r => r.on).map(r => r.id.replace("chosen", "volume")).filter(v => home.get(v).number !== undefined), top = Math.max(...on.map(v => home.get(v).number)); for (const v of on) change(v, Math.round(home.get(v).number * b.percent / top)); }
   else if (kind === "backup") { change("backup.running", true); setTimeout(() => { kept.unshift({ time: new Date().toISOString(), bytes: 1_262_000 }); change("backup.running", false); change("backup.good", true); change("backup.last", kept[0].time); }, 900); }
-  else if (kind === "room" && c === "remove") { for (const w of ["chosen", "connected", "volume", "delay"]) if (home.has(`room.${a}.${w}`)) change(`room.${a}.${w}`, null); home.delete(`room.${a}.chosen`); change("group.all-speakers.rooms", rooms().map(r => r.name).join(", ")); }
+  else if (kind === "room" && c === "remove") { for (const w of ["chosen", "connected", "volume", "delay"]) if (home.has(`room.${a}.${w}`)) change(`room.${a}.${w}`, null); for (const f of nearby) if (f.here === home.get(`room.${a}.chosen`).name) f.here = ""; home.delete(`room.${a}.chosen`); change("group.all-speakers.rooms", rooms().map(r => r.name).join(", ")); }
   else if (kind === "room") {
     if (b.name) { if (rooms().some(r => r.name.toLowerCase() === b.name.toLowerCase() && r.id !== `room.${a}.chosen`)) return `another room is called "${b.name}"`; if (!own.has(a)) own.set(a, home.get(`room.${a}.chosen`).name); for (const i of home.values()) if (i.id.startsWith(`room.${a}.`)) i.name = b.name; reload(); }
     if ("delay" in b) { if (!home.has(`room.${a}.delay`)) put(`room.${a}.delay`, home.get(`room.${a}.chosen`).name, 0); change(`room.${a}.delay`, b.delay); }
     if ("on" in b) change(`room.${a}.chosen`, b.on); if ("volume" in b) change(`room.${a}.volume`, b.volume); }
+  else if (kind === "speakers") return speakerCommand(a, b);
   else if (kind === "tune") return tuneCommand(a, b);
   else if (kind === "music") return musicCommand(a, b);
   else if (kind === "group") {
@@ -276,6 +308,7 @@ createServer(async (q, r) => {
   if (q.method === "GET" && path === "/api/list") return r.end(JSON.stringify(shopping));
   if (q.method === "GET" && path === "/api/tune") return r.end(JSON.stringify(tune));
   if (q.method === "GET" && path === "/api/speakers") return r.end(JSON.stringify(speakers()));
+  if (q.method === "GET" && path === "/api/speakers/found") return r.end(JSON.stringify({ looking: home.get("speakers.look")?.text === "looking", looked, found: looked ? nearby : [] }));
   if (q.method === "GET" && path === "/api/backups") return r.end(JSON.stringify({ folder: "/home/you/.config/emberline-backups", opens: true, files: 14, kept }));
   if (q.method === "GET" && path === "/api/rules") return r.end(JSON.stringify(rules));
   if (path === "/api/log") return r.end(JSON.stringify(log.filter(t => t.at_ms < Number(ask.get("before") ?? Infinity)).slice(0, Number(ask.get("limit") ?? 50))));
@@ -314,4 +347,4 @@ createServer(async (q, r) => {
   if (!body) { r.statusCode = 404; return r.end(); }
   r.writeHead(200, { "Content-Type": KINDS[name.split(".").at(-1)] ?? "text/plain", "Cache-Control": name.startsWith("things/") ? "max-age=31536000, immutable" : "no-cache", ...(name === "index.html" && { "Content-Security-Policy": POLICY }) });
   r.end(body);
-}).listen(port, "127.0.0.1", () => console.log(`http://localhost:${port} (${mood})`));
+}).listen(port, "127.0.0.1", function () { console.log(`http://localhost:${this.address().port} (${mood})`); });

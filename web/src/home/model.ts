@@ -226,6 +226,8 @@ export interface Speaker {
   delay: number | null;
   /** Music is coming out of it now. */
   playing: boolean;
+  /** It is one of "All speakers". A TV begins outside. */
+  withAll: boolean;
 }
 
 export const speakers = (h: View): Speaker[] =>
@@ -244,6 +246,7 @@ export const speakers = (h: View): Speaker[] =>
       volume: num(h, `room.${id}.volume`),
       delay: num(h, `room.${id}.delay`),
       playing: chosen && connected && flag(h, 'music.playing') === true,
+      withAll: flag(h, `room.${id}.with_all`) !== false,
     };
   });
 
@@ -278,7 +281,7 @@ export interface Group {
   rooms: string[];
   /** Exactly these speakers play along now. */
   chosen: boolean;
-  /** "All speakers" always exists and cannot be changed. */
+  /** "All speakers" always exists. Rooms are kept out of it one by one. */
   fixed: boolean;
   /** It is a speaker of its own in the Spotify app. */
   spotify: boolean;
@@ -680,3 +683,27 @@ export const automations = (h: View) => each(h, 'hue.', '.enabled').map((a) => (
 
 const HUES: [upTo: number, name: string][] = [[15, 'Red'], [45, 'Orange'], [70, 'Yellow'], [165, 'Green'], [200, 'Teal'], [255, 'Blue'], [290, 'Purple'], [345, 'Pink'], [361, 'Red']];
 export const colourName = (hue: number) => (HUES.find(([to]) => hue < to) ?? HUES[0])[1];
+
+// ---- speakers that were found on the home network
+
+export interface Newcomer {
+  id: string;
+  name: string;
+  model: string;
+  kind: 'speaker' | 'soundbar' | 'display' | 'tv' | 'computer' | 'group';
+  way: 'google' | 'airplay';
+  /** It shows a code that has to be typed in once. */
+  code: boolean;
+  problem: string;
+  /** The room that it plays in already. */
+  here: string;
+}
+export interface Newcomers {
+  looking: boolean;
+  looked: boolean;
+  found: Newcomer[];
+}
+export const KINDS: Record<Newcomer['kind'], string> = { speaker: 'Speaker', soundbar: 'Soundbar', display: 'Display', tv: 'TV', computer: 'Computer', group: 'Group of speakers' };
+export const pictureOf = (s: Newcomer): SpeakerKind => (s.kind === 'computer' || s.kind === 'group' ? 'speaker' : s.kind);
+/** What it is, and its model unless that is its name too. */
+export const newcomerWords = (s: Newcomer) => [KINDS[s.kind], s.model !== s.name && s.model].filter(Boolean).join(', ');

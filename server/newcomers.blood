@@ -1,0 +1,423 @@
+/// Finds Google and AirPlay speakers on the home network when somebody asks, and adds one while
+/// Emberline runs.
+///
+/// Looking only sends the question that every phone sends, and reads the answers. Nothing that was
+/// found is connected to, opened or paired with before a person adds it. A TV, or anything else with
+/// a screen that is not known to be a smart display, is added switched off and outside "All
+/// speakers", so nobody's evening is disturbed by a mistake.
+namespace server
+
+/// Something that answered, and why it cannot be added, if so.
+@derive(Eq, Show)
+pub struct FoundSpeaker {
+    /// `google-` or `airplay-` and its own number, which stays the same when its address changes.
+    pub key: str
+    pub id: str
+    pub way: str
+    pub name: str
+    pub model: str
+    /// `speaker`, `soundbar`, `display`, `tv`, `computer` or `group`.
+    pub kind: str
+    pub addr: str
+    pub port: u64
+    /// It shows a code that has to be typed in once.
+    pub code: bool
+    pub problem: str
+    /// The room that it already plays in, or empty.
+    pub here: str
+}
+
+/// The same for the page and agents, without its address.
+@derive(std.Json, Eq, Show)
+pub struct FoundTold { pub id: str, pub name: str, pub model: str, pub kind: str, pub way: str, pub code: bool, pub problem: str, pub here: str }
+
+@derive(std.Json, Eq, Show)
+pub struct NewcomersTold {
+    pub looking: bool
+    /// Whether anybody has looked since Emberline started.
+    pub looked: bool
+    pub found: Vec<FoundTold>
+}
+
+pub const LOOK_FOR: Vec<str> = ["_googlecast._tcp", "_airplay._tcp", "_raop._tcp"]
+/// Most answer at once. Some sleep for a moment.
+priv const LOOK_LONG_NS: u64 = 5_000_000_000
+/// How long somebody has to read the code and type it in.
+priv const TYPE_MS: u64 = 180_000
+priv const MOST_ANSWERS: u64 = 60
+
+priv fn has_word(text: str, words: [str]) -> bool {
+    let low = " ${std.text.lower(text).replace("-", " ").replace("_", " ")} "
+    words.any { w => low.contains(w) }
+}
+
+/// What a thing is, from its name, its model and whether it can show pictures. When in doubt it is a
+/// TV, which is the kind that stays quiet.
+pub fn kind_of_speaker(name: str, model: str, pictures: bool) -> str {
+    let both = "$name $model"
+    if has_word(both, ["soundbar", "sound bar"]) { return "soundbar" }
+    if has_word(model, ["chromecast audio"]) { return "speaker" }
+    if has_word(both, [" tv ", "tv ", "television", "bravia", "appletv", "chromecast", "shield", "projector"]) { return "tv" }
+    if has_word(model, ["macbook", "imac", "macmini", "macpro", " mac"]) { return "computer" }
+    if !pictures { return "speaker" }
+    if has_word(both, ["hub", "display", "portal"]) { "display" } else { "tv" }
+}
+
+priv const PICTURES: u64 = 1
+priv const IS_GROUP: u64 = 32
+
+/// Everything that can play, from the answers of the home network. A device that speaks both ways is in
+/// it twice, until `once_each`.
+pub fn described(found: Vec<link.mdns.Service>) -> Vec<FoundSpeaker> {
+    let out: Vec<FoundSpeaker> = []
+    for s in found {
+        if s.kind != "_googlecast._tcp" || out.len() >= MOST_ANSWERS { continue }
+        let can = std.num.parse_u64(s.fact("ca") ?? "") catch { _ => 0 }
+        let name = link.stream.clean_text(std.bytes.of_str(s.fact("fn") ?? s.name), 64)
+        let model = link.stream.clean_text(std.bytes.of_str(s.fact("md") ?? ""), 64)
+        let addr = s.addr.ip().text()
+        let id = s.fact("id") ?? ""
+        let kind = if can & IS_GROUP != 0 && has_word(model, ["group"]) { "group" } else { kind_of_speaker(name, model, can & PICTURES != 0) }
+        // It may have a TV in it, or speakers that play here already, and it does not say so.
+        let problem = if kind == "group" { "It is a group from the Google Home app. Add its speakers one by one, and they play together here" } else { "" }
+        out.push(FoundSpeaker {
+            key: "google-${slug(if id.is_empty() { "$addr-${s.addr.port()}" } else { id })}", id, way: "google", name, model, kind, addr, port: s.addr.port().to_u64(), code: false, problem, here: "",
+        })
+    }
+    for a in link.airplay.speakers(found) {
+        if out.len() >= MOST_ANSWERS { break }
+        let addr = a.addr.ip().text()
+        let name = link.stream.clean_text(std.bytes.of_str(a.name), 64)
+        let model = link.stream.clean_text(std.bytes.of_str(a.model), 64)
+        // The lowest feature stands for pictures.
+        let kind = kind_of_speaker(name, model, a.features & PICTURES != 0)
+        let lock = a.lock()
+        let problem = if a.id.is_empty() { "It does not say who it is" } else if lock == .Password { "It wants a password, which Emberline cannot give yet" } else if lock == .Open && a.ways().is_empty() { "It speaks a version that Emberline does not know" } else { "" }
+        out.push(FoundSpeaker { key: "airplay-${slug(a.id)}", id: a.id.clone(), way: "airplay", name, model, kind, addr, port: a.addr.port().to_u64(), code: lock == .Code, problem, here: "" })
+    }
+    std.sort.sort_by_key(mut out, { s => std.text.lower(s.name) })
+    out
+}
+
+/// Leaves one of each device. Many speak both ways, and the Google way is offered then, because it keeps
+/// better time here. Only after `mark_here`, which has to know both.
+pub fn once_each(mut found: Vec<FoundSpeaker>) {
+    let google: Vec<str> = []
+    for f in found { if f.way == "google" && f.kind != "group" { google.push(f.addr.clone()) } }
+    found.retain { f => f.way == "google" || !google.contains(f.addr) }
+}
+
+/// Google speakers that have another address now, or whose number was not known yet. `None` when
+/// everything is as it was.
+pub fn moved_casts(casts: Vec<CastSpeaker>, found: Vec<FoundSpeaker>) -> Option<Vec<CastSpeaker>> {
+    let next = casts.clone()
+    let changed = false
+    for i in 0..next.len() {
+        for f in found {
+            if f.way != "google" || f.id.is_empty() { continue }
+            let same = f.addr == next[i].addr && f.port == next[i].port
+            if next[i].id.is_empty() && same {
+                next[i].id = f.id.clone()
+                changed = true
+            } else if next[i].id == f.id && !same {
+                next[i].addr = f.addr.clone()
+                next[i].port = f.port
+                changed = true
+            }
+        }
+    }
+    if changed { .Some(next) } else { .None }
+}
+
+/// Marks what plays here already. `seen` are the addresses of speakers that connected by themselves,
+/// such as our displays, which often answer as AirPlay receivers too.
+pub fn mark_here(mut found: Vec<FoundSpeaker>, casts: Vec<CastSpeaker>, air: Vec<AirplaySpeaker>, seen: Vec<(str, str)>, joined: Vec<str>) {
+    // Where each device of ours is now. A number says it best, because an address may be somebody else's by now.
+    let places: Vec<(str, str)> = []
+    for i in 0..found.len() {
+        let f = found[i].clone()
+        for c in casts {
+            if f.way != "google" { continue }
+            let same = if c.id.is_empty() { c.addr == f.addr && c.port == f.port } else { c.id == f.id }
+            if same {
+                found[i].here = c.name.clone()
+                if f.kind != "group" { places.push((c.name.clone(), f.addr.clone())) }
+            }
+        }
+        for a in air {
+            if f.way != "airplay" { continue }
+            let who = if a.speaker.is_empty() { a.name.clone() } else { a.speaker.clone() }
+            if std.text.eq_ignore_ascii_case(who.replace(":", ""), f.id) || who == f.name || (!a.addr.is_empty() && a.addr == "${f.addr}:${f.port}") {
+                found[i].here = a.name.clone()
+                places.push((a.name.clone(), f.addr.clone()))
+            }
+        }
+    }
+    // One that is reached by its address does not have to answer as a receiver now.
+    for a in air { if !a.addr.is_empty() { if (try std.sys.SocketAddr.parse(a.addr)) is .Ok(p) { places.push((a.name.clone(), p.ip().text())) } } }
+    places.append_move(seen.clone())
+    for i in 0..found.len() {
+        if !found[i].here.is_empty() || found[i].kind == "group" { continue }
+        for p in places { if p.1 == found[i].addr { found[i].here = p.0.clone() } }
+        // One of ours that sleeps now is still known by its name.
+        for j in joined { if found[i].here.is_empty() && found[i].way == "airplay" && slug(j) == slug(found[i].name) { found[i].here = j.clone() } }
+    }
+}
+
+/// What the worker has to do.
+@derive(Eq, Show)
+pub enum FinderWork {
+    Look
+    /// Pair with a speaker that shows a code, and then add it to this room.
+    Pair { who: FoundSpeaker, room: str }
+}
+
+/// A speaker that was just added. Its keeper starts at once.
+pub enum Arrival {
+    Google { speaker: CastSpeaker, screen: bool }
+    Air { speaker: AirplaySpeaker, pairing: Option<AirplayPairing> }
+}
+
+struct FinderDesk { work: Option<FinderWork>, busy: bool, looked: bool, looks: u64, found: Vec<FoundSpeaker>, code: Option<str>, google: Vec<Arrival>, air: Vec<Arrival> }
+
+pub shareable service Newcomers {
+    /// Returns false while something else is going on.
+    fn give(w: FinderWork) -> bool
+    fn take() -> Option<FinderWork>
+    /// The work that was taken is over.
+    fn done()
+    fn is_busy() -> bool
+    /// Sleeps until something happens here, or the time is up. Stopping the program ends it early.
+    fn wait(limit_ms: u64)
+    /// Returns how often somebody has looked.
+    fn show(found: Vec<FoundSpeaker>, looked: bool) -> u64
+    fn found() -> Vec<FoundSpeaker>
+    fn has_looked() -> bool
+    /// The code that a person typed. It is only ever held here, and given out once. Empty gives up.
+    fn type_code(code: str)
+    fn take_code() -> Option<str>
+    fn arrive(move a: Arrival)
+    fn take_google() -> Vec<Arrival>
+    fn take_air() -> Vec<Arrival>
+}
+
+priv fn new_finder_desk() -> Shared<Mutex<FinderDesk>> { Shared.new_mutex(FinderDesk { work: .None, busy: false, looked: false, looks: 0, found: [], code: .None, google: [], air: [] }) }
+
+pub layer Newcomers.Memory: Newcomers {
+    let desk: Shared<Mutex<FinderDesk>> = new_finder_desk()
+    let bell: Shared<Mutex<StateBell>> = Shared.new_mutex(StateBell.new())
+    defer drop_bell(move bell)
+
+    fn give(w: FinderWork) -> bool {
+        let taken = Shared.with_mutex(desk, { mut d =>
+            if d.busy { return false }
+            d.busy = true
+            d.code = .None
+            d.work = .Some(w.clone())
+            true
+        })
+        if taken { ring_bell(bell) }
+        taken
+    }
+    fn take() -> Option<FinderWork> { Shared.with_mutex(desk, { mut d => std.mem.replace(mut d.work, .None) }) }
+    fn done() { Shared.with_mutex(desk, { mut d => d.busy = false; d.code = .None }) }
+    fn is_busy() -> bool { Shared.with_mutex(desk, { d => d.busy }) }
+    fn wait(limit_ms: u64) {
+        let flag = Shared.with_mutex(bell, { mut b => b.hold() })
+        let is_waiting = Shared.with_mutex(desk, { d => d.work.is_none() && d.code.is_none() && d.google.is_empty() && d.air.is_empty() })
+        if is_waiting { let _ = flag.with { f => f.wait_cancel(.Some(limit_ms * 1_000_000)) } }
+        drop_flag(move flag)
+    }
+    fn show(found: Vec<FoundSpeaker>, looked: bool) -> u64 {
+        Shared.with_mutex(desk, { mut d =>
+            d.found = found.clone()
+            if looked { d.looked = true }
+            d.looks += 1
+            d.looks
+        })
+    }
+    fn found() -> Vec<FoundSpeaker> { Shared.with_mutex(desk, { d => d.found.clone() }) }
+    fn has_looked() -> bool { Shared.with_mutex(desk, { d => d.looked }) }
+    fn type_code(code: str) {
+        Shared.with_mutex(desk, { mut d => if d.busy { d.code = .Some(code.clone()) } })
+        ring_bell(bell)
+    }
+    fn take_code() -> Option<str> { Shared.with_mutex(desk, { mut d => std.mem.replace(mut d.code, .None) }) }
+    fn arrive(move a: Arrival) {
+        let fresh = Option.Some(move a)
+        Shared.with_mutex(desk, { mut d =>
+            if std.mem.replace(mut fresh, .None) is .Some(x) { if x is .Google { .. } { d.google.push(x) } else { d.air.push(x) } }
+        })
+        ring_bell(bell)
+    }
+    fn take_google() -> Vec<Arrival> { Shared.with_mutex(desk, { mut d => std.mem.replace(mut d.google, []) }) }
+    fn take_air() -> Vec<Arrival> { Shared.with_mutex(desk, { mut d => std.mem.replace(mut d.air, []) }) }
+}
+
+priv fn note(what: str, name: str, value: str) -> core.Report { core.Report { id: "speakers.$what", name: .Some(name.clone()), value: .Text(value.clone()) } }
+
+/// Tells the page how far adding is: `connecting`, `code`, `checking`, `done` or `failed`.
+pub fn tell_adding(stage: str, why: str) needs { State, http.SseHub, std.sys.Clock } { publish([note("adding", "Adding a speaker", stage), note("adding_why", "Why not", why)], unix_ms()) }
+
+pub fn newcomers_told() -> NewcomersTold needs { Newcomers, State } {
+    NewcomersTold {
+        looking: State.has_text("speakers.look", "looking"), looked: Newcomers.has_looked()
+        found: Newcomers.found().map { f => FoundTold { id: f.key.clone(), name: f.name.clone(), model: f.model.clone(), kind: f.kind.clone(), way: f.way.clone(), code: f.code, problem: f.problem.clone(), here: f.here.clone() } }
+    }
+}
+
+/// Keeps what a look has found, and follows speakers that moved.
+pub fn take_in(answers: Vec<link.mdns.Service>, dir: str) needs { State, Newcomers, Rooms, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    let found = described(answers)
+    let casts = rooms_in_cast(dir)
+    if moved_casts(casts, found) is .Some(next) {
+        if save_casts(dir, next) {
+            for c in next { Rooms.move_to(c.name, c.addr, c.port) }
+            casts = next
+        }
+    }
+    mark_here(mut found, casts, rooms_in_airplay(dir), Rooms.seen(), Rooms.door().guests.map { g => g.name.clone() })
+    once_each(mut found)
+    for i in 0..found.len() { if !found[i].here.is_empty() { found[i].here = Rooms.called(found[i].here) } }
+    let number = Newcomers.show(found, true)
+    publish([note("look", "Looking for speakers", ""), core.Report { id: "speakers.found", name: .Some("Found speakers"), value: .Number(number.to_f64()) }], unix_ms())
+}
+
+/// Adds a speaker for good. Returns what went wrong.
+priv fn take_on(f: FoundSpeaker, room: str, pairing: Option<AirplayPairing>, dir: str) -> Option<str>
+    needs { State, Newcomers, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    if Rooms.find(room).is_some() { return .Some("another room is called \"$room\"") }
+    let unsaved = "it could not be stored, so nothing was added"
+    let is_google = f.way == "google"
+    let cast = CastSpeaker { name: room.clone(), addr: f.addr.clone(), port: f.port, id: f.id.clone() }
+    let air = AirplaySpeaker { name: room.clone(), speaker: f.id.clone() }
+    if is_google {
+        let all = rooms_in_cast(dir)
+        all.retain { c => c.name != room }
+        all.push(cast.clone())
+        if !save_casts(dir, all) { return .Some(unsaved) }
+    } else {
+        let all = rooms_in_airplay(dir)
+        all.retain { a => a.name != room }
+        all.push(air.clone())
+        if pairing is .Some(p) {
+            let keys = pairings_in(dir)
+            keys.retain { k => !std.text.eq_ignore_ascii_case(k.speaker, p.speaker) }
+            keys.push(p.clone())
+            if !save_pairings(dir, keys) { return .Some(unsaved) }
+        }
+        if !save_airplay(dir, all) { return .Some(unsaved) }
+    }
+    let quiet = f.kind == "tv"
+    Rooms.settle(room, is_google, quiet)
+    let _ = save_rooms(dir)
+    publish([room_switch(room, "chosen", !quiet)], unix_ms())
+    tell_groups()
+    if is_google { Newcomers.arrive(.Google { speaker: cast, screen: f.kind == "display" || f.kind == "tv" }) } else { Newcomers.arrive(.Air { speaker: air, pairing: pairing.clone() }) }
+    let shown = Newcomers.found()
+    for i in 0..shown.len() { if shown[i].key == f.key { shown[i].here = room.clone() } }
+    let number = Newcomers.show(shown, false)
+    publish([core.Report { id: "speakers.found", name: .Some("Found speakers"), value: .Number(number.to_f64()) }], unix_ms())
+    .None
+}
+
+/// Looks for speakers, or says why not.
+pub fn start_looking() -> Done needs { State, Newcomers, http.SseHub, std.sys.Clock } {
+    if !Newcomers.give(.Look) { return if State.has_text("speakers.look", "looking") { Done.accepted() } else { Done.refused(409, "a speaker is being added. Finish that first") } }
+    publish([note("look", "Looking for speakers", "looking")], unix_ms())
+    Done.accepted()
+}
+
+/// Adds one of the found speakers. One that shows a code is paired with first, by the worker.
+pub fn add_speaker(key: str, room: str, dir: str) -> Done needs { State, Newcomers, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    let .Some(i) = Newcomers.found().find_index({ f => f.key == key }) else { return Done.refused(404, "that speaker was not found. Look again") }
+    let f = Newcomers.found()[i].clone()
+    if !f.here.is_empty() { return Done.refused(409, "it is here already, as \"${f.here}\"") }
+    if !f.problem.is_empty() { return Done.refused(409, f.problem) }
+    let name = (if room.trim().is_empty() { f.name.clone() } else { room.clone() }).trim()
+    if slug(name).is_empty() { return Done.refused(400, "the name needs a letter or a number") }
+    if Rooms.find(name).is_some() || Rooms.known().any({ r => slug(r) == slug(name) }) { return Done.refused(400, "another room is called \"$name\". Choose another name") }
+    if f.code {
+        if !Newcomers.give(.Pair { who: f, room: name }) { return Done.refused(409, "something else is going on. Try again in a moment") }
+        tell_adding("connecting", "")
+        return Done.accepted()
+    }
+    if take_on(f, name, .None, dir) is .Some(why) { return Done.refused(500, why) }
+    tell_adding("done", "")
+    Done.accepted()
+}
+
+/// Takes the code that a person typed. Nobody else ever sees it, and an error never repeats it.
+pub fn type_code(text: str) -> Done needs { State, Newcomers, http.SseHub, std.sys.Clock } {
+    let digits = std.text.join(text.split(" "), "")
+    // Giving up counts from the start, so that nobody has to wait for the code first.
+    if !State.has_text("speakers.adding", "code") && !(digits.is_empty() && State.has_text("speakers.adding", "connecting")) { return Done.refused(409, "no speaker waits for a code now") }
+    for i in 0..digits.len() { if digits.byte(i) < '0' || digits.byte(i) > '9' { return Done.refused(400, "type the digits that the speaker shows") } }
+    if !digits.is_empty() { tell_adding("checking", "") }
+    Newcomers.type_code(digits)
+    Done.accepted()
+}
+
+/// Waits for the code, or gives up with an empty one.
+priv fn wait_for_code(limit_ms: u64) -> str needs { Newcomers, std.sys.Clock } {
+    let end = std.sys.Clock.now() + limit_ms * 1_000_000
+    while !std.tasks.scope_cancelled() {
+        if Newcomers.take_code() is .Some(c) { return c.clone() }
+        let now = std.sys.Clock.now()
+        if now >= end { break }
+        Newcomers.wait((end - now) / 1_000_000 + 1)
+    }
+    ""
+}
+
+/// What went wrong with pairing, in words for people.
+pub fn pairing_trouble(e: link.airplay.Error) -> str {
+    match e {
+        .Unreachable => "It did not answer. Check that it is on"
+        .NotTrusted => "That was not the right code. Start again, and it shows a new one"
+        .NeedsCode => "No code was typed in"
+        .NeedsPassword => "It wants a password, which Emberline cannot give yet"
+        .Garbled | .Refused { .. } => "It refused. Wait a minute before the next try"
+    }
+}
+
+/// Pairs by `how`, which calls its argument when the code is on the screen, and adds the speaker.
+pub fn pair_and_add(f: FoundSpeaker, room: str, dir: str, how: (() -> str) -> Result<link.airplay.Pairing, link.airplay.Error>)
+    needs { State, Newcomers, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    match how({ =>
+        tell_adding("code", "")
+        wait_for_code(TYPE_MS)
+    }) {
+        .Err(e) => tell_adding("failed", pairing_trouble(e))
+        .Ok(p) => match take_on(f, room, .Some(AirplayPairing { speaker: f.id.clone(), pairing: p.clone() }), dir) {
+            .Some(why) => tell_adding("failed", why)
+            .None => tell_adding("done", "")
+        }
+    }
+}
+
+/// Does what people ask for here. It sleeps in between, and never looks by itself.
+pub fn keep_finding(dir: str) needs { State, Newcomers, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    while !std.tasks.scope_cancelled() {
+        let .Some(w) = Newcomers.take() else {
+            Newcomers.wait(3_600_000)
+            continue
+        }
+        match w {
+            .Look => {
+                match (try link.mdns.find(LOOK_FOR, LOOK_LONG_NS, { _ => false })) {
+                    .Ok(answers) => take_in(answers, dir)
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("Cannot look for speakers: ${e.kind}")
+                        publish([note("look", "Looking for speakers", "failed")], unix_ms())
+                    }
+                }
+            }
+            .Pair { who, room } => {
+                let addr = std.sys.SocketAddr.parse("${who.addr}:${who.port}") ?? std.sys.SocketAddr.unspecified(0)
+                pair_and_add(who, room, dir, { ask => try link.airplay.pair(addr, ask) })
+            }
+        }
+        Newcomers.done()
+    }
+}
