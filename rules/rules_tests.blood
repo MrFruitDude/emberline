@@ -112,6 +112,37 @@ test "every press of a button counts, until it runs wild" {
     assert w.hear("b", .Text("initial_press 99"), NEW_YEAR + 200_001, WINTER).is_empty()
 }
 
+test "a part of the day may go past midnight" {
+    let r = Rule { name: "R", when: .Some(When { id: "hall", on: .Some(true) }), from: .Some("22:00"), until: .Some("06:00"), then: lamp() }
+    let w = Watch.new([r], .None, NEW_YEAR)
+    let ran: Vec<bool> = []
+    // 21:59, 22:00, 05:59 and 06:00 on the wall.
+    for at in [NEW_YEAR + 27 * HOUR - 60_000, NEW_YEAR + 27 * HOUR, NEW_YEAR + 35 * HOUR - 60_000, NEW_YEAR + 35 * HOUR] {
+        let _ = w.hear("hall", .Switch(false), at - 1, WINTER)
+        ran.push(!w.hear("hall", .Switch(true), at, WINTER).is_empty())
+    }
+    assert ran == [false, true, true, false]
+    // A sunset outside of it does not count as the next time.
+    let early = at("sunset")
+    early.from = .Some("18:00")
+    early.until = .Some("23:00")
+    assert Watch.new([early], town(), NEW_YEAR).next(0, NEW_YEAR, WINTER).is_none()
+}
+
+test "changing one rule does not disturb the others" {
+    let door = Rule { name: "Door", when: .Some(When { id: "door", on: .Some(true) }), then: lamp() }
+    let w = Watch.new([at("06:30"), door.clone()], .None, NEW_YEAR + 11 * HOUR)
+    assert w.tick(NEW_YEAR + 11 * HOUR + HOUR / 2, WINTER) == [0]
+    let _ = w.hear("door", .Switch(false), NEW_YEAR + 12 * HOUR, WINTER)
+    let cold = Rule { name: "Cold", when: .Some(When { id: "t", below: .Some(18.0) }), then: lamp() }
+    w.go_on_with([(door, .Some(1)), (cold, .None), (at("06:30"), .Some(0))], { id => if id == "t" { .Some(core.Value.Number(20.0)) } else { Option<core.Value>.None } })
+    // The door was closed before, and it was warm when the new rule was made.
+    assert w.hear("door", .Switch(true), NEW_YEAR + 13 * HOUR, WINTER) == [0]
+    assert w.hear("t", .Number(17.0), NEW_YEAR + 13 * HOUR, WINTER) == [1]
+    // This one has already run today.
+    assert w.tick(NEW_YEAR + 13 * HOUR, WINTER).is_empty()
+}
+
 test "mistakes are explained" {
     let bad = [
         r#"{"name":"","at":"06:30","then":[{"scene":"s"}]}"#,
@@ -123,6 +154,10 @@ test "mistakes are explained" {
         r#"{"name":"A","at":"06:30","when":{"id":"x","on":true},"then":[{"scene":"s"}]}"#,
         r#"{"name":"A","when":{"id":"x"},"then":[{"scene":"s"}]}"#,
         r#"{"name":"A","at":"sunset","then":[]}"#,
+        r#"{"name":"A","at":"sunset","from":"18:00","then":[{"scene":"s"}]}"#,
+        r#"{"name":"A","at":"sunset","from":"18:00","until":"18:00","then":[{"scene":"s"}]}"#,
+        r#"{"name":"A","at":"sunset","only_if":[],"then":[{"scene":"s"}]}"#,
+        r#"{"name":"A","at":"sunset","only_if":[{"id":"sun.up"}],"then":[{"scene":"s"}]}"#,
     ]
     for text in bad { assert (try std.json.decode<Rule>(text)?.check()).is_err() }
     std.json.decode<Rule>(r#"{"name":"A","at":"dusk","offset_min":-15,"days":["fri"],"then":[{"scene":"s"}]}"#)?.check() catch { _ => assert false }

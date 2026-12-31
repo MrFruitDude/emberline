@@ -17,6 +17,8 @@ pub enum Kind {
     Text
     /// A list of texts, such as names of rooms.
     Texts
+    /// An object or a list of them. `form` says how it looks, and whoever carries it out checks it.
+    Data
 }
 
 pub struct Arg {
@@ -196,6 +198,7 @@ priv fn check_arg(a: Arg, v: std.json.Value) -> Option<str> {
                 if !ok { return .Some("$name must be a list of texts") }
             }
         }
+        .Data => { if !(v.is_array() || v.is_object()) || v.encode().len() > 16_384 { return .Some("$name must be ${a.form}") } }
     }
     .None
 }

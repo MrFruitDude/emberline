@@ -36,6 +36,11 @@ pub struct Rule {
     /// Such as `["mon", "tue"]`. Every day when left out.
     pub days: Option<Vec<str>> = .None
     pub when: Option<When> = .None
+    /// It only runs from this time of the day until the other one, such as `22:00` until `06:00`.
+    pub from: Option<str> = .None
+    pub until: Option<str> = .None
+    /// It only runs while all of these are so.
+    pub only_if: Option<Vec<When>> = .None
     pub then: Vec<Act>
 }
 
@@ -79,6 +84,31 @@ pub fn Rule.moment(r: Rule) -> Option<Moment> fails { Flaw } {
     }
 }
 
+priv fn When.check(w: When, what: str) fails { Flaw } {
+    if w.id.is_empty() || w.id.len() > 200 { fail Flaw { why: "$what needs the id of something" } }
+    let kinds: u64 = 0
+    for given in [w.on.is_some(), w.above.is_some() || w.below.is_some(), w.text.is_some()] { if given { kinds += 1 } }
+    if kinds != 1 { fail Flaw { why: "$what needs one of on, above or below, or text" } }
+}
+
+/// The part of the day in which it may run, in minutes after midnight.
+priv fn Rule.hours(r: Rule) -> Option<(i64, i64)> fails { Flaw } {
+    if r.from.is_none() && r.until.is_none() { return .None }
+    let bad = "from and until are times such as 22:00, and go together"
+    let from = read_clock(r.from ?? "") ?? fail Flaw { why: bad }
+    let until = read_clock(r.until ?? "") ?? fail Flaw { why: bad }
+    if from == until { fail Flaw { why: "from and until are the same time" } }
+    .Some((from, until))
+}
+
+/// Whether it may run at this time of the day. `until` itself is no longer in it, and a night goes
+/// past midnight.
+pub fn Rule.is_in_hours(r: Rule, minute: i64) -> bool {
+    let found = r.hours() catch { _ => return false }
+    let .Some((from, until)) = found else { return true }
+    if from < until { minute >= from && minute < until } else { minute >= from || minute < until }
+}
+
 /// Finds mistakes in when the rule runs. What it does is checked by whoever carries it out.
 pub fn Rule.check(r: Rule) fails { Flaw } {
     if r.name.trim().is_empty() || r.name.len() > 60 { fail Flaw { why: "it needs a short name" } }
@@ -89,10 +119,11 @@ pub fn Rule.check(r: Rule) fails { Flaw } {
         let known: Vec<str> = [day_name(.Mon), day_name(.Tue), day_name(.Wed), day_name(.Thu), day_name(.Fri), day_name(.Sat), day_name(.Sun)]
         for d in days { if !known.contains(d) { fail Flaw { why: "days are mon, tue, wed, thu, fri, sat and sun" } } }
     }
-    if r.when is .Some(w) {
-        let kinds: u64 = 0
-        for given in [w.on.is_some(), w.above.is_some() || w.below.is_some(), w.text.is_some()] { if given { kinds += 1 } }
-        if kinds != 1 { fail Flaw { why: "when needs one of on, above or below, or text" } }
+    if r.when is .Some(w) { w.check("when")? }
+    let _ = r.hours()?
+    if r.only_if is .Some(all) {
+        if all.is_empty() || all.len() > 10 { fail Flaw { why: "only_if needs one to ten conditions" } }
+        for w in all { w.check("only_if")? }
     }
     if r.then.is_empty() || r.then.len() > 20 { fail Flaw { why: "then needs something to do" } }
 }

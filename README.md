@@ -103,21 +103,24 @@ use another folder.
 
 ## Rules
 
-Write them in `~/.config/emberline/rules.json`. They are read when Emberline starts, and one with a
-mistake is left out with a message.
+Make them on the page, under Home, or ask an agent. They are kept in `~/.config/emberline/rules.json`,
+which you can also write by hand while Emberline is stopped. A rule with a mistake is left out, and the
+page says why.
 
 ```json
 [
   {"name": "Evening", "at": "sunset", "offset_min": -20, "then": [{"scene": "SCENE"}]},
   {"name": "Night", "at": "23:30", "days": ["sun", "mon"], "then": [{"thermostat": 7, "celsius": 17}]},
-  {"name": "Hall", "when": {"id": "hue.SENSOR.motion", "on": true},
-   "then": [{"light": "LAMP", "on": true, "percent": 30}]}
+  {"name": "Hall", "when": {"id": "hue.SENSOR.motion", "on": true}, "from": "22:00", "until": "06:00",
+   "only_if": [{"id": "hue.LAMP.on", "on": false}], "then": [{"light": "LAMP", "on": true, "percent": 30}]}
 ]
 ```
 
 - `at` is a time, `sunrise`, `sunset`, `dawn` or `dusk`.
 - `when` waits for a state from `/api/home` to become `on`, `above` or `below` a number, or a `text`
   that begins in a certain way.
+- `days`, and `from` with `until`, say when it may run. `only_if` is a list of states, written as in `when`,
+  that all have to be so.
 - `then` sets a `light`, a `group` (`on`, `percent`, `mirek`), a `scene` or a `thermostat` (`celsius`).
 
 ## Looking back, and the shopping list
@@ -129,6 +132,7 @@ mistake is left out with a message.
 | `GET /api/list`, `POST /api/list` | The list, and one change to it: `{"add": "Milk"}`, `{"id": 3, "done": true}`, `{"id": 3, "name": "Tea"}`, `{"id": 3, "before": 1}`, `{"id": 3, "remove": true}` or `{"clear_done": true}` |
 | `POST /api/list/import` | Takes over Home Assistant's `.shopping_list.json` |
 | `GET /api/rules`, `POST /api/rule/ID`, `POST /api/rule/ID/run` | The rules, switching one with `{"enabled": false}`, and running one now |
+| `POST /api/rules`, `POST /api/rule/ID/change`, `POST /api/rule/ID/remove` | Makes a rule from the JSON above, replaces one, and deletes one. The first two answer `{"id"}`, which follows the name |
 
 Every `POST` needs the header `X-Emberline`.
 

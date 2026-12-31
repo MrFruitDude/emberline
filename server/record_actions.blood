@@ -31,6 +31,25 @@ pub fn record_things() -> Vec<Thing> {
 
 priv const MOST_ID: f64 = 9007199254740991.0
 
+/// How something that a rule looks at is written. The page sends ids of states as they are.
+priv const SEEN: str = "{id: string, on?: boolean, above?: number, below?: number, text?: string}"
+priv const DONE_THEN: str = "{light?: string, group?: string, scene?: string, thermostat?: string, on?: boolean, percent?: number, mirek?: number, celsius?: number}[]"
+
+/// What a rule is made of.
+priv fn rule_args() -> Vec<Arg> {
+    [
+        Arg { name: "name", kind: .Text, most: 60.0, required: true }
+        Arg { name: "at", kind: .Text, form: "\"06:30\"", about: "or sunrise, sunset, dawn, dusk. Either this or when" }
+        Arg { name: "offset_min", kind: .Whole, least: -720.0, most: 720.0, about: "minutes after the sun, or before when negative" }
+        Arg { name: "days", kind: .Texts, count: 7, most: 3.0, about: "mon, tue, wed, thu, fri, sat, sun. Every day when left out" }
+        Arg { name: "when", kind: .Data, form: SEEN, about: "runs at the moment this becomes so. The id is a thing, its name and a field, such as thermostat.Kitchen.temperature" }
+        Arg { name: "from", kind: .Text, form: "\"22:00\"", needs: "until", about: "only runs from this time of the day" }
+        Arg { name: "until", kind: .Text, form: "\"06:00\"", needs: "from" }
+        Arg { name: "only_if", kind: .Data, form: "$SEEN[]", about: "only runs while all of these are so" }
+        Arg { name: "then", kind: .Data, form: DONE_THEN, required: true, about: "what it does, in order, each with the name of one thing" }
+    ]
+}
+
 pub fn record_actions() -> Vec<Action> {
     [
         Action {
@@ -52,9 +71,12 @@ pub fn record_actions() -> Vec<Action> {
             args: [Arg { name: "enabled", kind: .Yes, required: true }]
         }
         Action { name: "rules.run", about: "Does what the rule does, now", path: "/api/rule/{id}/run", route: 47, sounds: true, words: "trigger start" }
+        Action { name: "home.addRule", about: "Makes a new rule, which is on at once", path: "/api/rules", route: 48, args: rule_args(), gives: "{id: string}", words: "automation schedule timer create new" }
+        Action { name: "rules.change", about: "Replaces what the rule is. What is left out is no longer part of it", path: "/api/rule/{id}/change", route: 49, args: rule_args(), gives: "{id: string}", words: "automation edit" }
+        Action { name: "rules.remove", about: "Deletes the rule", path: "/api/rule/{id}/remove", route: 50, effect: .Disruptive, words: "automation delete" }
         Action {
             name: "rules.details", about: "What the rule does, and when it runs next. What does not apply is missing", effect: .Read
-            gives: "{at: string, offset_min: number, days: string[], when: object, then: object[], next: string}"
+            gives: "{at: string, offset_min: number, days: string[], when: object, from: string, until: string, only_if: object[], then: object[], next: string}"
         }
         Action {
             name: "shopping.items", about: "The shopping list, in order", effect: .Read, gives: "{id: number, name: string, done: boolean}[]", words: "groceries buy list"
@@ -115,6 +137,107 @@ priv fn past_of(id: str, args: std.json.Value) -> Done needs { History, std.sys.
     Done { status: 200, data: std.json.encode(out) }
 }
 
+/// The id of a state, from the way people and agents write it: `thermostat.Kitchen.temperature`. One
+/// that is an id already stays as it is.
+priv fn state_named(id: str, now: Snapshot) -> Option<str> {
+    if now.items.any({ i => i.id == id }) { return .Some(id.clone()) }
+    let parts = id.split(".")
+    if parts.len() < 3 { return .None }
+    let field = parts[parts.len() - 1].clone()
+    let name = std.text.lower(id[parts[0].len() + 1..id.len() - field.len() - 1])
+    for t in home_things() {
+        if t.one != parts[0] && t.name != parts[0] { continue }
+        let .Some(f) = t.fields.find_index({ x => x.name == field }) else { return .None }
+        for i in now.items {
+            if !i.id.starts_with(t.prefix) || !i.id.ends_with(".${t.key}") || std.text.lower(i.name ?? "") != name { continue }
+            return .Some("${i.id[0..i.id.len() - t.key.len()]}${t.fields[f].from}")
+        }
+    }
+    .None
+}
+
+/// The id of a thing that a rule acts on, from its id or its name. `end` is what its state ends in.
+priv fn target_named(given: str, start: str, end: str, now: Snapshot) -> Option<str> {
+    if now.items.any({ i => i.id == "$start$given.$end" }) { return .Some(given.clone()) }
+    let low = std.text.lower(given)
+    for i in now.items {
+        if i.id.starts_with(start) && i.id.ends_with(".$end") && std.text.lower(i.name ?? "") == low { return .Some(i.id[start.len()..i.id.len() - end.len() - 1].clone()) }
+    }
+    .None
+}
+
+/// Reads a rule that somebody sent, with names in place of ids where they like.
+priv fn rule_of(args: std.json.Value, now: Snapshot) -> rules.Rule fails { WrongArgs } {
+    let given = as_written(args)
+    let o = std.json.object()
+    if given is .Object { keys, values } {
+        for i in 0..given.len() {
+            if std.buf.get(keys, i) != "then" { o.push(std.buf.get(keys, i), std.buf.get(values, i)) ; continue }
+            let list: Vec<str> = []
+            let then = std.buf.get(values, i)
+            for k in 0..then.len() { if then.at_view(k) is .Some(a) { list.push(act_with_ids(a.to_owned(), now)?.encode()) } }
+            o.push("then", std.json.Value.parse("[${std.text.join(list, ",")}]") ?? .Null)
+        }
+    }
+    let r = std.json.decode<rules.Rule>(o.finish().encode()) catch { _ => fail WrongArgs { why: "that is not a rule. when is {id, on or above or below or text}, only_if a list of those, and then a list such as [{light, on, percent}]" } }
+    if r.when is .Some(w) { r.when = .Some(rules.When { id: state_named(w.id, now) ?? fail WrongArgs { why: "there is no \"${w.id}\" to wait for" }, ..w.clone() }) }
+    if r.only_if is .Some(all) {
+        let found: Vec<rules.When> = []
+        for w in all { found.push(rules.When { id: state_named(w.id, now) ?? fail WrongArgs { why: "there is no \"${w.id}\" to look at" }, ..w.clone() }) }
+        r.only_if = .Some(found)
+    }
+    r
+}
+
+/// One thing to do, with the id of what it is done to.
+priv fn act_with_ids(a: std.json.Value, now: Snapshot) -> std.json.Value fails { WrongArgs } {
+    let o = std.json.object()
+    let .Object { keys, values } = a else { fail WrongArgs { why: "then is a list such as [{light, on, percent}]" } }
+    for i in 0..a.len() {
+        let key = std.buf.get(keys, i).clone()
+        let value = std.buf.get(values, i)
+        let end = match key { "light" => "on", "group" => "group_on", "scene" => "scene", "thermostat" => "target", _ => "" }
+        if end.is_empty() {
+            o.push(key, value)
+            continue
+        }
+        let word = value.as_str() ?? "${(value.as_f64() ?? 0.0).to_i64()}"
+        let id = target_named(word, if key == "thermostat" { "hilo." } else { "hue." }, end, now) ?? fail WrongArgs { why: "there is no $key \"$word\"" }
+        o.push(key, if key == "thermostat" { std.json.Value.from_i64(std.num.parse_i64(id) catch { _ => fail WrongArgs { why: "that is not a thermostat" } }) } else { std.json.Value.Str(id) })
+    }
+    o.finish()
+}
+
+@derive(std.Json)
+priv struct RuleMade { id: str }
+
+/// Says that a rule is gone, or has another name.
+priv fn retire_rule(id: str) needs { State, http.SseHub, std.sys.Clock } {
+    publish([core.Report { id: "rule.$id.on", name: .None, value: .Unknown }, core.Report { id: "rule.$id.ran", name: .None, value: .Unknown }], unix_ms())
+}
+
+priv fn put_rule(id: str, args: std.json.Value) -> Done needs { State, Rules, http.SseHub, std.sys.Clock } {
+    let now = State.snapshot()
+    let r = rule_of(args, now) catch { WrongArgs { why } => return Done.refused(400, why) }
+    let stands: Option<core.Value> = .None
+    if r.when is .Some(w) { if now.items.find_index({ i => i.id == w.id }) is .Some(i) { stands = .Some(now.items[i].value()) } }
+    match Rules.put(id, r, stands) {
+        .Err(why) => Done.refused(if why == "no such rule" { 404 } else { 400 }, why)
+        .Ok(made) => {
+            if !id.is_empty() && made != id { retire_rule(id) }
+            let at = unix_ms()
+            for i in Rules.list(at, 0) {
+                if i.id != made { continue }
+                let news: Vec<core.Report> = [rule_switch(i)]
+                if made != id { news.push(core.Report { id: "rule.$made.ran", name: .Some(i.rule.name.clone()), value: .Text("") }) }
+                publish(news, at)
+            }
+            announce_rules()
+            Done { status: 200, data: std.json.encode(RuleMade { id: made.clone() }) }
+        }
+    }
+}
+
 /// Carries out the actions of this file.
 pub fn perform_record(name: str, target: str, args: std.json.Value) -> Done
     needs { State, History, Shopping, Rules, Commands, HeatOrders, http.SseHub, std.sys.Clock } {
@@ -131,6 +254,14 @@ pub fn perform_record(name: str, target: str, args: std.json.Value) -> Done
             let order = std.json.decode<ListOrder>(args.encode()) catch { _ => return Done.refused(400, "that is not a change to the list") }
             return Done.from_answer(list_answer(Shopping.change(order)))
         }
+        "home.addRule" => return put_rule("", args)
+        "rules.change" => return put_rule(target, args)
+        "rules.remove" => {
+            if !Rules.remove(target) { return Done.refused(404, "no such rule") }
+            retire_rule(target)
+            announce_rules()
+            return Done.accepted()
+        }
         _ => {}
     }
     let all = Rules.list(now, local_offset(now))
@@ -146,8 +277,8 @@ pub fn perform_record(name: str, target: str, args: std.json.Value) -> Done
         }
         "rules.details" => {
             let shown = std.json.object()
-            let written = std.json.Value.parse(std.json.encode(all[i].rule)) ?? .Null
-            if written is .Object { keys, values } { for k in 0..written.len() { if !std.buf.get(values, k).is_null() { shown.push(std.buf.get(keys, k), std.buf.get(values, k)) } } }
+            let written = written_rule(all[i].rule)
+            if written is .Object { keys, values } { for k in 0..written.len() { shown.push(std.buf.get(keys, k), std.buf.get(values, k)) } }
             shown.push("next", if all[i].next_ms is .Some(ms) { std.json.Value.Str(local_ms(ms)) } else { std.json.Value.Null })
             Done { status: 200, data: shown.finish().encode() }
         }
