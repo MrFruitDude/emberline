@@ -159,6 +159,24 @@ test "the next song is ready before anyone asks, and others start in three trips
     assert time_to_sound(mut e, mut n)? < 10.0
 }
 
+test "when music seems near, lines are opened and nothing is asked, once a minute" {
+    let (e, n) = home(1, 20)?
+    e.play_here(pretend.uri(3), 0, [])
+    let (pcm, begun): (Vec<f32>, Vec<Begun>) = ([], [])
+    listen(mut e, mut n, RATE, mut pcm, mut begun)?
+    e.stop()
+    let _ = n.until(mut e, n.now + 600 * SECOND, { _x, _n => false })?
+    e.tick(n.now)
+    e.near()
+    e.near()
+    let hosts: u64 = 0
+    while e.out.pop_front() is .Some(o) {
+        assert o is .Warm(_)
+        hosts += 1
+    }
+    assert hosts == 2
+}
+
 test "going to a place lands on the exact frame, with one or two questions" {
     let (e, n) = home(1, 120)?
     e.play_here(pretend.uri(1), 0, [])

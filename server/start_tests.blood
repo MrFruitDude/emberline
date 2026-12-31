@@ -1,0 +1,129 @@
+namespace server
+
+/// The first moment after `from` at which speaker `who` did this, or 0.
+priv fn when(who: u64, from: i64, is_it: (server.pretend.What) -> bool) -> i64 needs { server.pretend.Stage } {
+    for m in server.pretend.Stage.since(0) { if m.who == who && m.at >= from && is_it(m.what) { return m.at } }
+    0
+}
+
+/// Waits until both speakers did it. Returns how long after `from` each one did, in milliseconds.
+priv fn both(from: i64, is_it: (server.pretend.What) -> bool) -> (i64, i64) needs { server.pretend.Stage, std.sys.Clock } {
+    while steady_us() - from < 8_000_000 {
+        let a = when(0, from, is_it)
+        let b = when(1, from, is_it)
+        if a != 0 && b != 0 && steady_us() > std.num.max(a, b) { return ((a - from) / 1_000, (b - from) / 1_000) }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    (0, 0)
+}
+
+priv fn kind(name: str, lead_ms: u64, open_us: i64) -> server.pretend.Kind {
+    server.pretend.Kind { name: name.clone(), lead_ms, buffer_ms: 500, least_us: 500, most_us: 10_000, open_us, output_us: 50_000, slower: 20.0 }
+}
+
+priv struct Times { start: (i64, i64), skip: (i64, i64), pause: (i64, i64), volume: (i64, i64), opened: bool }
+
+/// Fills the programme with numbered chunks.
+priv fn make_chunks(count: u64) needs { Programme } { for n in 0..count { Programme.add(Vec.filled(CHUNK_BYTES, (n % 200).to_u8())) } }
+
+priv fn play_both() -> Times needs { server.pretend.Stage, Programme, Rooms, std.sys.Clock } {
+    let t = Times { start: (0, 0), skip: (0, 0), pause: (0, 0), volume: (0, 0), opened: false }
+    let _ = both(steady_us(), { w => w == .Joined })
+    std.sys.Clock.sleep(std.time.millis(100))
+    let press = steady_us()
+    let _ = Programme.begin(press + Programme.lead())
+    make_chunks(200)
+    t.start = both(press, { w => w == .Heard })
+    std.sys.Clock.sleep(std.time.millis(200))
+    press = steady_us()
+    for name in ["Quick", "Slow"] { Rooms.set_volume(name, 33) }
+    t.volume = both(press, { w => w == .Volume(33) })
+    press = steady_us()
+    Programme.end()
+    let _ = Programme.begin(press + Programme.lead())
+    make_chunks(200)
+    t.skip = both(press, { w => w == .Heard })
+    std.sys.Clock.sleep(std.time.millis(200))
+    press = steady_us()
+    Programme.pause(press)
+    t.pause = both(press, { w => w == .Silent })
+    t
+}
+
+// Over real sockets and in real time, with made-up speakers.
+test "a start waits for the quick speakers, and the slow one joins in the right place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.noise.Curve, State.Memory, Programme.Memory, Relays.Memory, Rooms.Memory([]), Groups.Memory([]), http.SseHub.Memory(http.SseHubConfig {}), server.pretend.Stage.Memory } {
+        let dir = std.r#test.TempDir.with_prefix("emberline-start")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        let keys = open_keys(path)?
+        provide { Keyring.File(move keys, move path) } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let port = std.sys.Net.local_port(listener)?
+            let t = scope {
+                let serving = fork { serve_speakers(listener) }
+                defer std.tasks.Task.cancel(move serving)
+                let quick = fork { server.pretend.play(0, kind("Quick", 150, 50_000), port, false) catch { _ => {} } }
+                defer std.tasks.Task.cancel(move quick)
+                let slow = fork { server.pretend.play(1, kind("Slow", 900, 700_000), port, false) catch { _ => {} } }
+                defer std.tasks.Task.cancel(move slow)
+                play_both()
+            }
+            // 150 ms and what there is to spare. The slow one opens its output for 700 ms meanwhile.
+            assert t.start.0 >= 180 && t.start.0 < 330
+            assert t.start.1 >= 700 && t.start.1 < 1_000
+            // Its output still runs after a skip, so it is as quick as the others.
+            assert t.skip.0 >= 180 && t.skip.0 < 400 && std.num.max(t.skip.1 - t.skip.0, t.skip.0 - t.skip.1) < 10
+            assert t.pause.0 < 150 && t.pause.1 < 150 && t.volume.0 < 150 && t.volume.1 < 150
+            for m in server.pretend.Stage.since(0) { assert !(m.what is .Dropout(_)) && m.what != .Differs && std.f64.abs(m.off.to_f64()) < 6_000.0 }
+        }
+    }
+}
+
+/// Whether the made-up Google speaker's page was sent to us within `us`.
+priv fn page_opens(us: i64) -> bool needs { server.pretend.Stage, std.sys.Clock } {
+    let from = steady_us()
+    while steady_us() - from < us {
+        if server.pretend.Stage.page(0).is_some() { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+// Over a real TLS connection, with a made-up speaker.
+test "a Google speaker is only connected to when music seems near, and opened when it plays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.tls.Native, link.noise.Curve, State.Memory, Programme.Memory, Relays.Memory, Rooms.Memory([]), http.SseHub.Memory(http.SseHubConfig {}), server.pretend.Stage.Memory } {
+        let dir = std.r#test.TempDir.with_prefix("emberline-near")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        let certs = dir.path()
+        server.fake_receiver.make_certificate(certs)?
+        let keys = open_keys(path)?
+        provide { Keyring.File(move keys, move path) } {
+            let port = free_port()?
+            let hall = CastSpeaker { name: "Hall", addr: "127.0.0.1", port: port.to_u64(), kind: "page" }
+            let (near, early, open, gone) = (false, false, false, false)
+            scope {
+                let page = fork { let _ = server.pretend_page.serve(certs, 0, kind("Hall", 250, 0), port, 1) catch { _ => 0u64 } }
+                defer std.tasks.Task.cancel(move page)
+                let keeper = fork { keep_casts_on([hall.clone()], 1) }
+                defer std.tasks.Task.cancel(move keeper)
+                std.sys.Clock.sleep(std.time.millis(500))
+                assert Rooms.volume("Hall").is_none()
+                Rooms.expect(steady_us())
+                std.sys.Clock.sleep(std.time.millis(1_500))
+                // It told us its volume, so we are connected.
+                near = Rooms.volume("Hall") == .Some(30)
+                early = page_opens(server.pretend_page.LAUNCH_US + 500_000)
+                Rooms.set_music(true)
+                open = page_opens(server.pretend_page.LAUNCH_US + 1_500_000)
+                // Switching the room off lets go of it at once.
+                Rooms.choose("Hall", false)
+                std.sys.Clock.sleep(std.time.millis(500))
+                gone = server.pretend.Stage.page(0).is_none()
+            }
+            assert near && !early && open && gone
+        }
+    }
+}

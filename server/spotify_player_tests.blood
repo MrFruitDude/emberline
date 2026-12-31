@@ -1,7 +1,7 @@
 namespace server
 
 /// Emberline's own Spotify speaker with a make-believe Spotify at the other end, in pretended time.
-priv struct Theatre { stage: Stage, engine: link.spotify.Engine, net: link.spotify.pretend.Net, deck: Deck, heard: Vec<u8>, next: u64, run: u64, wake: i64 }
+priv struct Theatre { stage: Turntable, engine: link.spotify.Engine, net: link.spotify.pretend.Net, deck: Deck, heard: Vec<u8>, next: u64, run: u64, wake: i64, deaf: bool = false }
 
 priv fn theatre(seconds: u64) -> Theatre fails { link.spotify.Problem } {
     let sample = std.enc.base64_decode_vec(std.bytes.of_str(link.spotify.pretend.SAMPLE), .Standard) ?? []
@@ -11,7 +11,7 @@ priv fn theatre(seconds: u64) -> Theatre fails { link.spotify.Problem } {
     there.lists.insert("spotify:playlist:one", (songs, []))
     let speakers = [speaker_of("All speakers"), speaker_of("Upstairs")]
     let e = link.spotify.Engine.new(link.spotify.Login.read(link.spotify.pretend.LOGIN)?, speakers.to_vec(), 20_000, 9)
-    Theatre { stage: Stage.new([.None, .Some(["Bedroom"])]), engine: e, net: link.spotify.pretend.Net.new(there, link.spotify.pretend.Delays {}), deck: Deck.new(0), heard: [], next: 0, run: 0, wake: 0 }
+    Theatre { stage: Turntable.new([.None, .Some(["Bedroom"])]), engine: e, net: link.spotify.pretend.Net.new(there, link.spotify.pretend.Delays {}), deck: Deck.new(0), heard: [], next: 0, run: 0, wake: 0 }
 }
 
 /// Lets `ms` pass, as `run_player` and `keep_music` would, and keeps what the speakers get.
@@ -37,6 +37,8 @@ priv fn Theatre.play(mut t: Theatre, ms: u64)
 }
 
 priv fn Theatre.gather(mut t: Theatre) needs { Programme } {
+    // No speaker is there to take it.
+    if t.deaf { return }
     let run = Programme.current()
     if run == 0 { return }
     if run != t.run {
@@ -183,5 +185,43 @@ test "a refused key is told on the page, and it stays quiet" {
         t.deck.obey(.Start)
         t.play(3_000)?
         assert t.deck.doing == .Nothing && Programme.current() == 0 && !Rooms.music()
+    }
+}
+
+test "what is picked while paused opens no speaker, and choosing a song then does" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        let t = theatre(60)?
+        t.play(1_000)?
+        t.net.app(0, t.net.there.command(from_app(1).replace("\"options\":{", "\"options\":{\"initially_paused\":true,")))
+        t.play(2_000)?
+        // They are only connected, so that they are quick later.
+        assert t.engine.shown.active && Rooms.is_in("Kitchen") && Rooms.expected() != 0 && !Rooms.music() && Programme.current() == 0
+        t.net.app(0, t.net.there.command(from_app(2)))
+        t.play(1_000)?
+        assert Rooms.music() && State.has_switch("music.playing", true) && Programme.current() != 0
+        t.net.app(0, t.net.there.command("{\"endpoint\":\"pause\"}"))
+        t.play(500)?
+        assert !Rooms.music()
+        t.net.app(0, t.net.there.command(from_app(3)))
+        t.play(1_000)?
+        assert Rooms.music() && State.has_text("music.title", name_of(3))
+    }
+}
+
+test "when the first speaker is ready late, the page and the app hear since when it really plays" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        let t = theatre(60)?
+        t.play(1_000)?
+        t.deaf = true
+        t.net.app(0, t.net.there.command(from_app(1)))
+        t.play(3_000)?
+        assert t.stage.place_ms() > 1_500
+        let now = steady_us()
+        assert Programme.rewind(Programme.current(), now, now + 300_000) != 0
+        t.play(1_300)?
+        let place = t.stage.place_ms()
+        assert place > 800 && place < 1_100
+        assert t.engine.shown.playing && t.engine.shown.ms < 100
+        assert t.stage.told_run == Programme.current()
     }
 }

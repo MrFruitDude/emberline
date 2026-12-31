@@ -27,6 +27,10 @@ pub enum News {
     Opened
     /// The speaker's volume, from 0 to 100.
     Volume { percent: u64 }
+    /// Whether somebody else plays on the speaker.
+    Busy { on: bool }
+    /// The player page says that it plays, or that it does not.
+    Plays { on: bool }
     /// How far the speaker is from the shared time, in milliseconds.
     Timing { off_ms: f64 }
     /// How much of the stream has been heard. `asked` is what `Talk.ask_position` was given, or 0
@@ -57,13 +61,16 @@ pub struct Talk {
     priv question: u64
     priv question_at: u64
     priv playing: bool
+    /// Not to open anything yet, and whether the speaker has told us how it is.
+    priv held: bool
+    priv met: bool
     priv can_mute: bool
     /// The whole speaker is muted, not only our stream, so it must be undone at the end.
     priv muted_all: bool
 }
 
 priv fn talk_to(app: str, topic: str) -> Talk {
-    Talk { app: app.clone(), topic: topic.clone(), asked: 0, launched: false, page: "", session: "", loading: 0, url: "", media: .None, question: 0, question_at: 0, playing: false, can_mute: false, muted_all: false }
+    Talk { app: app.clone(), topic: topic.clone(), asked: 0, launched: false, page: "", session: "", loading: 0, url: "", media: .None, question: 0, question_at: 0, playing: false, held: false, met: false, can_mute: false, muted_all: false }
 }
 
 /// For the page that keeps time by itself.
@@ -84,6 +91,18 @@ priv fn Talk.request(mut t: Talk, kind: str, more: str) -> Message {
 priv fn Talk.ask_media(mut t: Talk, kind: str, more: str) -> Message {
     t.asked += 1
     to(t.page, MEDIA, "{\"type\":\"$kind\",\"requestId\":${t.asked}$more}")
+}
+
+/// Only gets to know the speaker, until `Talk.go_ahead`. It shows and does nothing meanwhile.
+pub fn Talk.hold(mut t: Talk) { t.held = true }
+
+/// Opens the page, or the receiver, that was held back.
+pub fn Talk.go_ahead(mut t: Talk) -> Vec<Message> {
+    if !t.held { return [] }
+    t.held = false
+    // Its answer to `Talk.open` is still on its way, and then opens it.
+    if !t.met { return [] }
+    [t.request("GET_STATUS", "")]
 }
 
 /// What to say first.
@@ -184,11 +203,16 @@ priv fn on_page(body: str) -> Vec<News> fails { std.json.Bad } {
     match c.field("type")?.as_str()? {
         "identity" => [.Token(c.field("pairingToken")?.as_str()?)]
         "status" => {
-            let .Some(info) = c.opt_field("syncInfo")? else { return [] }
-            let .Some(off) = info.opt_field("syncErrorMs")? else { return [] }
+            let news: Vec<News> = []
+            if c.opt_field("state")? is .Some(state) {
+                match state.as_str()? { "playing" => news.push(.Plays(true)), "stopped" => news.push(.Plays(false)), _ => {} }
+            }
+            let .Some(info) = c.opt_field("syncInfo")? else { return news }
+            let .Some(off) = info.opt_field("syncErrorMs")? else { return news }
             // The page sends null until it has measured.
-            let ms = off.as_f64() catch { _ => return [] }
-            [.Timing(ms)]
+            let ms = off.as_f64() catch { _ => return news }
+            news.push(.Timing(ms))
+            news
         }
         _ => []
     }
@@ -251,7 +275,7 @@ priv fn Talk.on_media(mut t: Talk, body: str) -> Vec<News> fails { Error, std.js
     news
 }
 
-priv struct App { id: str, session: str, page: str, plays: bool }
+priv struct App { id: str, session: str, page: str, plays: bool, idle: bool }
 
 priv fn read_app(a: std.json.Cursor, topic: str) -> App fails { std.json.Bad } {
     let plays = false
@@ -259,7 +283,8 @@ priv fn read_app(a: std.json.Cursor, topic: str) -> App fails { std.json.Bad } {
         let list = found
         while list.next_elem()? is .Some(n) { if n.field("name")?.as_str()? == topic { plays = true } }
     }
-    App { id: a.field("appId")?.as_str()?, session: a.field("sessionId")?.as_str()?, page: a.field("transportId")?.as_str()?, plays }
+    // The clock or the pictures that a speaker shows when nobody uses it are an app too.
+    App { idle: a.bool_or("isIdleScreen", false)?, id: a.field("appId")?.as_str()?, session: a.field("sessionId")?.as_str()?, page: a.field("transportId")?.as_str()?, plays }
 }
 
 priv fn Talk.on_status(mut t: Talk, body: str) -> (Vec<Message>, Vec<News>) fails { Error, std.json.Bad } {
@@ -276,13 +301,20 @@ priv fn Talk.on_status(mut t: Talk, body: str) -> (Vec<Message>, Vec<News>) fail
             news.push(.Volume((level.as_f64()? * 100.0 + 0.5).to_u64()))
         }
     }
+    t.met = true
     let ours: Option<App> = .None
+    let busy = false
     if s.opt_field("applications")? is .Some(found) {
         let list = found
         while list.next_elem()? is .Some(a) {
             let app = read_app(a, t.topic)?
-            if app.id == t.app { ours = .Some(app) }
+            if app.id == t.app { ours = .Some(app) } else if !app.idle { busy = true }
         }
+    }
+    if t.held {
+        // The same page may be open for somebody else.
+        news.push(.Busy(busy || ours.is_some()))
+        return ([], news)
     }
     let .Some(app) = ours else {
         if !t.launched {

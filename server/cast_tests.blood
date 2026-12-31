@@ -9,7 +9,7 @@ fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
 
 /// Plays the test sound to one speaker for a while, then switches its room off.
 fn play_to(s: CastSpeaker, listener: std.os.Fd, seconds: i64)
-    needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     let port = std.sys.Net.local_port(listener)?
     scope {
         let serving = fork { serve_speakers(listener) }

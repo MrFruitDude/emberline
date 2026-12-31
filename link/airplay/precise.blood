@@ -103,7 +103,7 @@ pub shareable service PreciseClock {
     fn followers() -> Vec<std.sys.Ipv4Addr>
     fn set_phase(on: bool)
     fn id() -> u64
-    /// Waits until there is somebody to serve, for a few seconds at most.
+    /// Waits until there may be somebody to serve, or the program ends.
     fn wait()
 }
 
@@ -151,7 +151,7 @@ pub layer PreciseClock.Memory: PreciseClock needs { std.sys.Clock } {
     fn followers() -> Vec<std.sys.Ipv4Addr> { Shared.with_mutex(held, { f => f.list.clone() }) }
     fn set_phase(on: bool) { Shared.with_mutex(held, { mut f => if !f.list.is_empty() { f.phase = if on { .On } else { .Failed } } }) }
     fn id() -> u64 { Shared.with_mutex(held, { f => f.id }) }
-    fn wait() { let _ = bell.recv_timeout(2_000_000_000) }
+    fn wait() { let _ = bell.recv_timeout(3_600_000_000_000) }
 }
 
 /// For programs that do without it.

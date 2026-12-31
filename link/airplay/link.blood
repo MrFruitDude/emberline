@@ -5,6 +5,8 @@ namespace link.airplay
 @derive(Copy, Eq, Show)
 pub enum Order {
     Nothing
+    /// Nothing now, and look again after this long, if nothing else happens before.
+    Later { ns: u64 }
     /// From 0 to 100.
     Volume { percent: u64 }
     /// Let the speaker go and end.
@@ -46,14 +48,16 @@ priv const COMMANDS: std.sys.Token = std.sys.Token { raw: 1 }
 priv const CONTROL: std.sys.Token = std.sys.Token { raw: 2 }
 priv const CLOCK: std.sys.Token = std.sys.Token { raw: 3 }
 priv const EVENTS: std.sys.Token = std.sys.Token { raw: 4 }
+priv const BELL: std.sys.Token = std.sys.Token { raw: 5 }
 
 priv const CONNECT_S: i64 = 5
 priv const ANSWER_US: i64 = 8_000_000
 /// A speaker that has answered nothing for this long is gone.
 priv const SILENT_US: i64 = 20_000_000
-/// How often to send sound while playing, and to look for orders while quiet.
-priv const PLAYING_NS: u64 = 40_000_000
-priv const QUIET_NS: u64 = 250_000_000
+/// How often to send sound while playing. While quiet, only what arrives or a call ends a wait.
+priv const PLAYING_NS: u64 = 100_000_000
+/// How often to open the way for the speaker's clock questions while waiting for an answer.
+priv const ASK_NS: u64 = 250_000_000
 priv const SYNC_US: i64 = 1_000_000
 /// Speakers of the second generation leave when they hear nothing for half a minute.
 priv const ALIVE_US: i64 = 2_000_000
@@ -206,6 +210,7 @@ priv fn Wire.wait(mut w: Wire, ns: u64) needs { std.sys.Net, std.sys.Poll, std.s
             }
             t if t == CLOCK => w.tell_time(now)
             t if t == CONTROL => w.send_again()
+            t if t == BELL => {}
             _ => w.on_events()?
         }
     }
@@ -274,7 +279,7 @@ priv fn Wire.ask(mut w: Wire, request: Vec<u8>) -> Message
         }
         w.flush()?
         w.open_way()
-        w.wait(QUIET_NS)?
+        w.wait(ASK_NS)?
     }
     fail .Unreachable
 }
@@ -479,7 +484,8 @@ priv fn new_asker(us: str, session: str, r: [u8]) -> Asker {
 /// Connects to a speaker and plays until `next_order` says to stop, the speaker leaves, or the
 /// program ends. `next_order` is given the steady time in nanoseconds. `next_sound` is given the
 /// time in microseconds up to which sound should leave now, and is called until it has no more.
-pub fn run(peer: std.sys.SocketAddr, plan: Plan, on_news: (News) -> (), next_order: (u64) -> Order, next_sound: (i64) -> Sound)
+/// Both are asked again whenever somebody uses the waker that `on_start` is given.
+pub fn run(peer: std.sys.SocketAddr, plan: Plan, on_start: (std.sys.Waker) -> (), on_news: (News) -> (), next_order: (u64) -> Order, next_sound: (i64) -> Sound)
     needs { PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let r = std.sys.Random.bytes(64) catch { _ => fail Error.Unreachable }
     let session = "${number(r, 8)}"
@@ -488,6 +494,9 @@ pub fn run(peer: std.sys.SocketAddr, plan: Plan, on_news: (News) -> (), next_ord
     let packer = Packer.new(if plan.way == .Modern { .Alac } else { plan.codec }, if plan.way == .Modern { .Some(fixed32(key)?) } else { .None }, number(r, 12), (number(r, 16) & 0xffff).to_u16(), number(r, 20))
     let w = open_wire(peer, new_asker(us, session, r), packer) catch { _ => fail Error.Unreachable }
     defer Wire.close(move w)
+    let bell = w.poller.waker(BELL) catch { _ => fail Error.Unreachable }
+    defer std.sys.Waker.release(move bell)
+    on_start(bell)
     if plan.way == .Modern && plan.precise && peer is .V4 { ip, .. } { w.precise = PreciseClock.follow(ip) }
     defer { if w.precise.is_some() && peer is .V4 { ip, .. } { PreciseClock.leave(ip) } }
     match plan.way {
@@ -526,8 +535,10 @@ priv fn Wire.play(mut w: Wire, way: Way, on_news: (News) -> (), next_order: (u64
     let alive: i64 = now_us()
     let told: u64 = 0
     while true {
+        let nap = ALIVE_US.to_u64() * 1_000
         match if std.tasks.scope_cancelled() { Order.Stop } else { next_order(std.sys.Clock.now()) } {
             .Nothing => {}
+            .Later(ns) => { nap = std.num.min(nap, ns) }
             .Volume(percent) => w.say(volume_request(mut w.asker, percent))?
             .Stop => return
         }
@@ -586,7 +597,7 @@ priv fn Wire.play(mut w: Wire, way: Way, on_news: (News) -> (), next_order: (u64
             on_news(.Lost { asked: w.lost, sent: w.resent })
         }
         w.flush()?
-        w.wait(if sent || anchor.is_some() { PLAYING_NS } else { QUIET_NS })?
+        w.wait(if sent || anchor.is_some() { PLAYING_NS } else { nap })?
     }
 }
 

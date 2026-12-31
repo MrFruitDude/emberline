@@ -108,7 +108,7 @@ pub fn main() -> u8 fails { std.sys.IoError, link.spotify.Problem } {
 
         let h = home(ogg.clone(), delays)?
         h.rest(5_000 * MS)?
-        let (rested, others, found, skips, queued, again, seeks) = (few(), few(), few(), few(), few(), few(), few())
+        let (rested, hoped, others, found, skips, queued, again, seeks) = (few(), few(), few(), few(), few(), few(), few(), few())
         for i in 0..runs {
             // An hour in which nothing plays.
             h.e.stop()
@@ -117,6 +117,16 @@ pub fn main() -> u8 fails { std.sys.IoError, link.spotify.Problem } {
             h.e.tick(h.n.now)
             h.e.play_here(h.new_song(), 0, [])
             rested.push(h.start(from)?)
+            h.e.stop()
+            h.rest(3_600_000 * MS)?
+            // Someone opens the page, and chooses a song two seconds later.
+            h.e.tick(h.n.now)
+            h.e.near()
+            h.rest(2_000 * MS)?
+            from = h.n.now
+            h.e.tick(h.n.now)
+            h.e.play_here(h.new_song(), 0, [])
+            hoped.push(h.start(from)?)
             h.rest(3_000 * MS)?
 
             from = h.n.now
@@ -169,6 +179,7 @@ pub fn main() -> u8 fails { std.sys.IoError, link.spotify.Problem } {
             queued.push(h.start(from)?)
         }
         tell("the first song after an hour of rest", rested)
+        tell("the same, with the page opened before", hoped)
         tell("any other song", others)
         tell("a song that was just found by searching", found)
         tell("a skip to the next song", skips)

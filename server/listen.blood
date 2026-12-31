@@ -4,8 +4,8 @@ namespace server
 /// Open to the home network, unlike the web page. A speaker can only listen here: nothing it sends
 /// reaches the lights, the heating or the page.
 pub const SPEAKER_PORT: u16 = 8929
-/// Speakers served at once. Each waiting place is an idle thread.
-priv const PLACES: u64 = 12
+/// Connections served at once. Each one costs a thread, but only while it is there.
+priv const PLACES: u64 = 32
 
 priv fn why(e: link.speaker.Ended) -> str {
     match e {
@@ -16,25 +16,8 @@ priv fn why(e: link.speaker.Ended) -> str {
     }
 }
 
-/// Serves one speaker after another.
-priv fn serve_place(listener: std.os.Fd)
-    needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    while !std.tasks.scope_cancelled() {
-        let fd = std.sys.Net.accept(listener) catch {
-            _ => {
-                if std.tasks.scope_cancelled() { return }
-                // Too many open files, or a caller that hung up at once.
-                std.sys.Clock.sleep(std.time.millis(200))
-                continue
-            }
-        }
-        serve_speaker(fd)
-        std.sys.Net.close(move fd) ?? ()
-    }
-}
-
 priv fn serve_speaker(fd: std.os.Fd)
-    needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let who: Option<str> = .None
     let end = run_speaker_with(fd, "Emberline", { s =>
         let now: Vec<core.Report> = [room_switch(s.name, "connected", true), room_switch(s.name, "chosen", Rooms.is_chosen(s.name))]
@@ -60,7 +43,7 @@ priv fn serve_speaker(fd: std.os.Fd)
 }
 
 pub fn keep_speakers()
-    needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(SPEAKER_PORT), .{}) catch {
         _ => {
             std.sys.Stdio.eprintln("Speakers cannot connect: port $SPEAKER_PORT is in use")
@@ -73,6 +56,49 @@ pub fn keep_speakers()
 
 /// Serves whoever connects to `listener` until the program ends.
 pub fn serve_speakers(listener: std.os.Fd)
-    needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-    std.tasks.for_n_unordered(PLACES, PLACES, { _ => serve_place(listener) })
+    needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    // One place answers the door, and everyone who comes in gets a task of their own.
+    let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move door, { move fd => std.sys.Net.close_quiet(move fd) })
+    scope {
+        let guests: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !std.tasks.scope_cancelled() {
+            let came = try std.sys.Net.accept(listener)
+            guests = see_out(move guests)
+            match move came {
+                .Ok(fd) => {
+                    if guests.len_linear() >= PLACES { std.sys.Net.close(move fd) ?? () } else {
+                        guests.push_linear(fork { serve_guest(door) })
+                        if door.send(move fd) is .Err(e) { turn_away(move e) }
+                    }
+                }
+                // Too many open files, or a caller that hung up at once.
+                .Err(_) => { if !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(200)) } }
+            }
+        }
+        for g in move guests { std.tasks.Task.cancel(move g) }
+    }
+}
+
+/// The program ends just now.
+priv fn turn_away(move e: std.sync.SendError<std.os.Fd>) needs { std.sys.Net } {
+    match move e {
+        .Full { item } => std.sys.Net.close_quiet(move item)
+        .Closed { item } => std.sys.Net.close_quiet(move item)
+    }
+}
+
+/// Takes over whoever just came through the door.
+priv fn serve_guest(door: std.sync.Channel<std.os.Fd>)
+    needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    let fd = door.recv() catch { _ => return }
+    serve_speaker(fd)
+    std.sys.Net.close(move fd) ?? ()
+}
+
+/// Forgets the tasks of those who have left.
+priv fn see_out(move all: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let still = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    for g in move all { if g.is_finished() { std.tasks.Task.join_ok(move g) } else { still.push_linear(move g) } }
+    move still
 }

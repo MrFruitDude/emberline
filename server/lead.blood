@@ -1,0 +1,95 @@
+/// Decides how soon after a press the sound begins.
+///
+/// Every speaker says how long before the first sound it needs to have it. The quickest one that
+/// is ready sets the pace, and the rule is: wait for the others for up to 300 ms, and not longer.
+/// A speaker that needs more than that joins by itself a moment later. Every piece of sound says
+/// when it is to be heard, so a late one starts in the right place, in time with the rest.
+///
+/// Why 300 ms: a room that comes in later than the next one by less than that would be noticed as
+/// a stumble, and waiting for it is hardly noticed. It also covers the speakers this is made for:
+/// the Google page asks for 250 ms and our own speakers for 400. The older Google speakers are at
+/// least a second behind, and an AirPlay speaker on a bad day too. Nobody should wait for those.
+///
+/// Only the first piece leaves this late. The rest follows as fast as the network takes it, so
+/// within a blink every speaker again holds seconds of sound and a hiccup does no harm.
+namespace server
+
+/// How long the quickest speaker waits for the others, in microseconds.
+pub const PATIENCE_US: i64 = 300_000
+/// From choosing the time until the first piece leaves for every speaker.
+pub const SPARE_US: i64 = 40_000
+/// While no speaker is ready. The first one that is starts the sound afresh: see `Programme.rewind`.
+priv const NOBODY_US: i64 = 500_000
+/// Never less, whatever a speaker says of itself.
+priv const LEAST_US: i64 = 100_000
+/// Never more: that much sound is not kept in hand.
+priv const MOST_US: i64 = 2_000_000
+
+/// What a speaker needs to play. `us` is how long before the first sound it must have it, and 0
+/// means that it cannot play now. `shift` is how much later than the others its room plays, or
+/// earlier when negative: see `timing.blood`.
+@derive(Copy, Eq, Show)
+pub struct HeadStart { pub us: i64, pub shift: i64 }
+
+pub fn HeadStart.none() -> HeadStart { HeadStart { us: 0, shift: 0 } }
+
+/// From a press to the first sound, for speakers with these needs.
+///
+/// A room that plays early is not a slow one. Its sound takes longer to come out, every time, so
+/// everybody gives it that head start. Who is waited for depends only on what the speakers need.
+pub fn lead_for(needs: [HeadStart]) -> i64 {
+    if needs.len() == 0 { return NOBODY_US }
+    let quickest = needs[0].us
+    for n in needs { quickest = std.num.min(quickest, n.us) }
+    let most: i64 = 0
+    for n in needs { if n.us <= quickest + PATIENCE_US { most = std.num.max(most, n.us - n.shift) } }
+    std.num.clamp(most + SPARE_US, LEAST_US, MOST_US)
+}
+
+/// Sound that would be heard sooner than this cannot reach every speaker any more. The source is
+/// then too slow, and everybody starts afresh together.
+pub fn too_late_for(needs: [HeadStart]) -> i64 {
+    let first: i64 = 0
+    for n in needs { first = std.num.min(first, n.shift) }
+    TOO_LATE_US - first
+}
+priv const TOO_LATE_US: i64 = 60_000
+
+/// A speaker whose output still runs needs less than it says for a new start, because what it says
+/// covers opening the output.
+priv const RUNNING_US: i64 = 250_000
+/// What a good home network takes there and back, at its worst. Speakers count on that much, and
+/// only what the way takes beyond it is added.
+priv const USUAL_WAY_US: i64 = 110_000
+
+/// What one speaker needs, by what it says and by how long messages have taken lately.
+///
+/// `min_buffer_ms` is left out. It is for sound that comes in no faster than it is played, and
+/// there `sound_in_hand` sees to it.
+pub fn need_of(s: link.speaker.Speaker, running: bool, way_us: i64) -> i64 {
+    let says = s.lead_ms.to_i64() * 1_000
+    let own = if running { std.num.min(says, RUNNING_US) } else { says }
+    std.num.max(own + s.delay_ms.to_i64() * 1_000 + std.num.max(way_us - USUAL_WAY_US, 0), 1)
+}
+
+/// How long messages take to a speaker and back: the worst of the last few.
+pub struct Way { priv last: Vec<i64>, priv next: u64 }
+priv const TRIPS: u64 = 24
+pub fn Way.new() -> Way { Way { last: [], next: 0 } }
+pub fn Way.took(mut w: Way, us: i64) {
+    if w.last.len() < TRIPS { w.last.push(us) } else { w.last[w.next % TRIPS] = us }
+    w.next += 1
+}
+pub fn Way.worst(w: Way) -> i64 {
+    let most: i64 = 0
+    for t in w.last { most = std.num.max(most, t) }
+    most
+}
+
+/// A live station sends no faster than it plays, so what is in hand at the start is all there will
+/// ever be for hiccups. Many send a few seconds at once when someone tunes in, and then the sound
+/// starts at once too.
+pub const LIVE_HAND_US: i64 = 2_500_000
+
+/// Whether a live station can start with `in_hand` of sound and this lead.
+pub fn can_start_live(in_hand: i64, lead: i64) -> bool { in_hand + lead >= LIVE_HAND_US }

@@ -17,7 +17,7 @@ priv const REST_US: i64 = 1_000_000
 /// A song that begins at this place in the sound.
 priv struct Begin { at: i64, begun: link.spotify.Begun }
 
-struct Stage {
+struct Turntable {
     mode: Mode
     /// Someone paused it, though nothing may be playing yet.
     paused: bool
@@ -41,19 +41,21 @@ struct Stage {
     broke_us: i64
     /// The first song of a series was announced early, and its place has to be put right here.
     fix_at: Option<i64>
+    /// The programme whose place the page was last told.
+    told_run: u64
 }
 
-fn Stage.new(rooms: Vec<Option<Vec<str>>>) -> Stage {
-    Stage {
+fn Turntable.new(rooms: Vec<Option<Vec<str>>>) -> Turntable {
+    Turntable {
         mode: .Quiet, paused: false, smooth: Smoother.new(), pcm: [], taken: 0, song_from: 0, marks: std.VecDeque.new(), held: 0, song: .None, uri: "", at_end: .None
-        rooms: rooms.clone(), asked_us: 0, broke_us: 0, fix_at: .None
+        rooms: rooms.clone(), asked_us: 0, broke_us: 0, fix_at: .None, told_run: 0
     }
 }
 
-priv fn Stage.taken_us(s: Stage) -> i64 { (s.taken * 1_000_000 / link.spotify.RATE).to_i64() }
+priv fn Turntable.taken_us(s: Turntable) -> i64 { (s.taken * 1_000_000 / link.spotify.RATE).to_i64() }
 
 /// How long until the sound taken last is heard.
-priv fn Stage.ahead(s: Stage) -> i64 needs { Programme, Rooms, std.sys.Clock } {
+priv fn Turntable.ahead(s: Turntable) -> i64 needs { Programme, Rooms, std.sys.Clock } {
     match s.mode {
         .Paused => s.held
         .Quiet => 0
@@ -62,11 +64,11 @@ priv fn Stage.ahead(s: Stage) -> i64 needs { Programme, Rooms, std.sys.Clock } {
 }
 
 /// Where in the song the rooms are, in milliseconds. Below zero, it is about to begin.
-priv fn Stage.place(s: Stage) -> i64 needs { Programme, Rooms, std.sys.Clock } { (s.taken_us() - s.ahead() - s.song_from) / 1000 }
-fn Stage.place_ms(s: Stage) -> u64 needs { Programme, Rooms, std.sys.Clock } { std.num.max(s.place(), 0).to_u64() }
+priv fn Turntable.place(s: Turntable) -> i64 needs { Programme, Rooms, std.sys.Clock } { (s.taken_us() - s.ahead() - s.song_from) / 1000 }
+fn Turntable.place_ms(s: Turntable) -> u64 needs { Programme, Rooms, std.sys.Clock } { std.num.max(s.place(), 0).to_u64() }
 
 /// Stops our sound at once. Spotify keeps the programme, so that the page still controls it.
-priv fn Stage.silence(mut s: Stage) needs { Programme } {
+priv fn Turntable.silence(mut s: Turntable) needs { Programme } {
     // While quiet, what may be in the programme is not ours to stop: our sound is to follow it.
     if s.mode != .Quiet && Programme.holder() == .Spotify { Programme.end() }
     s.smooth.reset()
@@ -83,7 +85,8 @@ priv fn tell_music(on: bool) needs { State, http.SseHub, Rooms, std.sys.Clock } 
 }
 
 /// The page counts from the moment the song began, so nobody has to send the time every second.
-priv fn Stage.tell_place(s: Stage) needs { State, http.SseHub, Programme, Rooms, std.sys.Clock } {
+priv fn Turntable.tell_place(mut s: Turntable) needs { State, http.SseHub, Programme, Rooms, std.sys.Clock } {
+    s.told_run = Programme.current()
     let ms = s.place()
     publish([
         if s.mode == .Paused {
@@ -106,7 +109,7 @@ priv fn tell_title(s: link.spotify.Song) needs { State, http.SseHub, std.sys.Clo
 }
 
 /// A song is heard from now on. The first of a series is announced a moment early.
-priv fn Stage.announce(mut s: Stage, mut e: link.spotify.Engine, m: Begin) needs { State, http.SseHub, Programme, Rooms, Library, MusicOrders, std.sys.Clock } {
+priv fn Turntable.announce(mut s: Turntable, mut e: link.spotify.Engine, m: Begin) needs { State, http.SseHub, Programme, Rooms, Library, MusicOrders, std.sys.Clock } {
     e.heard(m.begun)
     s.song = .Some(m.begun.song.clone())
     s.uri = m.begun.uri.clone()
@@ -153,7 +156,7 @@ fn spotify_problem(p: link.spotify.Problem, title: str) -> str {
 }
 
 /// Does what the page or our queue asks for.
-fn Stage.obey(mut s: Stage, mut e: link.spotify.Engine, v: SpotifyEvent) needs { State, http.SseHub, Programme, Rooms, Library, std.sys.Clock } {
+fn Turntable.obey(mut s: Turntable, mut e: link.spotify.Engine, v: SpotifyEvent) needs { State, http.SseHub, Programme, Rooms, Library, std.sys.Clock } {
     match v.kind {
         "play" => {
             if v.uris.is_empty() { return }
@@ -176,7 +179,7 @@ fn Stage.obey(mut s: Stage, mut e: link.spotify.Engine, v: SpotifyEvent) needs {
     }
 }
 
-priv fn Stage.pause(mut s: Stage, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, std.sys.Clock } {
+priv fn Turntable.pause(mut s: Turntable, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, std.sys.Clock } {
     if s.paused { return }
     s.paused = true
     if s.mode == .Playing {
@@ -192,13 +195,13 @@ priv fn Stage.pause(mut s: Stage, mut e: link.spotify.Engine) needs { State, htt
     s.tell_place()
 }
 
-priv fn Stage.resume(mut s: Stage, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, std.sys.Clock } {
+priv fn Turntable.resume(mut s: Turntable, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, std.sys.Clock } {
     if !s.paused { return }
     s.paused = false
     tell_music(true)
     if s.mode == .Paused {
         let at = s.place_ms()
-        if Programme.resume_for(.Spotify, steady_us() + START_US) { s.mode = .Playing } else {
+        if Programme.resume_for(.Spotify, steady_us() + Programme.lead()) { s.mode = .Playing } else {
             // Someone else played in the meantime, and our sound is gone.
             s.mode = .Quiet
             e.seek(at)
@@ -209,14 +212,16 @@ priv fn Stage.resume(mut s: Stage, mut e: link.spotify.Engine) needs { State, ht
     s.tell_place()
 }
 
-fn Stage.on_news(mut s: Stage, mut e: link.spotify.Engine, n: link.spotify.News) needs { State, http.SseHub, Programme, Rooms, MusicOrders, std.sys.Clock } {
+fn Turntable.on_news(mut s: Turntable, mut e: link.spotify.Engine, n: link.spotify.News) needs { State, http.SseHub, Programme, Rooms, MusicOrders, std.sys.Clock } {
     match n {
         .Taken { speaker, here } => {
             // Someone picked the speaker in the app, so all its rooms play. They can still be
             // switched off on the page. A song started on the page keeps the rooms chosen there.
             if !here { bring_in(s.rooms[speaker]) }
-            s.paused = false
-            tell_music(true)
+            // Music is near, though what was picked may still be paused.
+            Rooms.expect(steady_us())
+            s.paused = e.shown.paused
+            if !s.paused { tell_music(true) }
         }
         .Left => {
             s.silence()
@@ -226,6 +231,8 @@ fn Stage.on_news(mut s: Stage, mut e: link.spotify.Engine, n: link.spotify.News)
         }
         .Cut => {
             s.silence()
+            // Another song may be chosen while this one is paused, or after the last one.
+            if s.paused && !e.shown.paused { tell_music(true) }
             s.paused = e.shown.paused
             if s.asked_us == 0 { s.asked_us = steady_us() }
         }
@@ -257,7 +264,7 @@ fn Stage.on_news(mut s: Stage, mut e: link.spotify.Engine, n: link.spotify.News)
 }
 
 /// Moves sound on, and says when it wants to be called again, on the steady clock.
-fn Stage.play(mut s: Stage, mut e: link.spotify.Engine) -> i64 needs { State, http.SseHub, Programme, Rooms, Library, MusicOrders, std.sys.Clock } {
+fn Turntable.play(mut s: Turntable, mut e: link.spotify.Engine) -> i64 needs { State, http.SseHub, Programme, Rooms, Library, MusicOrders, std.sys.Clock } {
     let now = steady_us()
     let later = now + 3_600_000_000
     let holder = Programme.holder()
@@ -270,6 +277,11 @@ fn Stage.play(mut s: Stage, mut e: link.spotify.Engine) -> i64 needs { State, ht
     // Another source took over.
     if s.mode != .Quiet && holder != .Spotify { s.step_back(mut e); return later }
     if s.mode == .Paused || s.paused { return later }
+    // It began again when the first speaker was ready, so it plays since later than was said.
+    if s.mode == .Playing && s.song.is_some() && Programme.current() != s.told_run {
+        s.tell_place()
+        if s.fix_at.is_none() { e.told(true, s.place_ms()) }
+    }
     let wake = later
     let made: u64 = 0
     while true {
@@ -312,7 +324,7 @@ fn Stage.play(mut s: Stage, mut e: link.spotify.Engine) -> i64 needs { State, ht
     wake
 }
 
-priv fn Stage.tell_heard(mut s: Stage, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, Library, MusicOrders, std.sys.Clock } {
+priv fn Turntable.tell_heard(mut s: Turntable, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, Library, MusicOrders, std.sys.Clock } {
     if s.mode != .Playing { return }
     if s.fix_at is .Some(f) && s.taken_us() - s.ahead() >= f {
         s.fix_at = .None
@@ -343,12 +355,12 @@ priv fn Stage.tell_heard(mut s: Stage, mut e: link.spotify.Engine) needs { State
 priv fn step_ms(asked: u64, done: u64) -> str { if done <= asked { "0" } else { "${(done - asked) / 100_000 / 10}.${(done - asked) / 100_000 % 10}" } }
 
 /// Moves whole chunks into the programme, starting or restarting it when needed.
-priv fn Stage.deliver(mut s: Stage) needs { Programme, std.sys.Clock } {
+priv fn Turntable.deliver(mut s: Turntable) needs { Programme, std.sys.Clock } {
     while s.smooth.take() is .Some(chunk) {
         let now = steady_us()
         // While quiet, the programme is only ours when the queue passed it on, to follow what is in it.
-        if Programme.holder() != .Spotify || Programme.current() == 0 || Programme.end_at() < now + 200_000 {
-            let _ = Programme.begin_for(.Spotify, now + START_US)
+        if Programme.holder() != .Spotify || Programme.current() == 0 || Programme.end_at() < now + Programme.too_late() {
+            let _ = Programme.begin_for(.Spotify, now + Programme.lead())
         }
         s.mode = .Playing
         let _ = Programme.add_for(.Spotify, move chunk)
@@ -356,7 +368,7 @@ priv fn Stage.deliver(mut s: Stage) needs { Programme, std.sys.Clock } {
 }
 
 /// Another source plays now, or nothing is wanted anymore. The programme is not ours to stop.
-priv fn Stage.step_back(mut s: Stage, mut e: link.spotify.Engine) {
+priv fn Turntable.step_back(mut s: Turntable, mut e: link.spotify.Engine) {
     s.mode = .Quiet
     s.smooth.reset()
     s.marks.clear()
@@ -401,13 +413,20 @@ priv fn run_player(setup: SpotifySetup, move login: link.spotify.Login, is_new: 
     let seed: u64 = 0
     for b in std.sys.Random.bytes(8) catch { _ => fail .Stopped } { seed = seed << 8 | b.to_u64() }
     let e = link.spotify.Engine.new(move login, speakers, (Rooms.loudest() ?? 30) * 65_535 / 100, seed)
-    let s = Stage.new(rooms)
+    let s = Turntable.new(rooms)
     provide { link.spotify.Names.Queue } {
         let w = link.spotify.Wires.new(speakers.len(), std.enc.hex_decode_vec(spotify) ?? [])?
         defer link.spotify.Wires.release(move w)
         let bell = w.bell()
         defer std.sys.Waker.release(move bell)
         SpotifyInbox.wake_with(bell)
+        // Another source may take over, or a speaker that is ready late may start the sound again.
+        let ear = Programme.listen(.Waker(bell.share()))
+        defer Programme.leave(ear)
+        // Or someone may look for music, or open the page.
+        let rooms_ear = Rooms.listen(.Waker(bell.share()))
+        defer Rooms.leave(rooms_ear)
+        let hoped: i64 = 0
         SpotifyInbox.set_takes_songs(true)
         defer SpotifyInbox.set_takes_songs(false)
         scope {
@@ -422,6 +441,10 @@ priv fn run_player(setup: SpotifySetup, move login: link.spotify.Login, is_new: 
             let renew = false
             while !std.tasks.scope_cancelled() {
                 e.tick(std.sys.Clock.now())
+                if Rooms.expected() != hoped {
+                    hoped = Rooms.expected()
+                    e.near()
+                }
                 while SpotifyInbox.take(0) is .Some(v) {
                     if v.kind == "stop" { return .Stopped }
                     if v.kind == "speakers" { renew = true }

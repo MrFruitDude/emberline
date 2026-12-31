@@ -1,0 +1,202 @@
+/// The same measurement with real speakers, from what they say themselves. See `start_check`.
+///
+/// Speakers cannot say when a sound left them, but this much can be known without hearing it:
+/// when the first sound is due, how long before that the speaker had it, when a Google speaker
+/// says that it plays, and how far it says it is from the shared time. If the first sound comes in
+/// well before it is due, the speaker plays it on time. For the last millimetre there is
+/// `tune_check`, which listens with a microphone.
+namespace server.start_real
+
+/// One speaker to try.
+pub enum Guest {
+    /// Google, with the page that keeps time by itself.
+    Page { addr: str }
+    /// Google, older.
+    Stream { addr: str }
+    /// AirPlay, by its name or its address and port.
+    Air { place: str }
+}
+
+pub struct Trial {
+    pub guests: Vec<Guest>
+    /// How many more speakers will connect by themselves.
+    pub joining: u64
+    pub rounds: u64
+    /// `None` for silence, or how loud the notes are to be.
+    pub percent: Option<u64>
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+priv shareable service Tape {
+    /// Whether sound is to be made.
+    fn set(on: bool)
+    fn on() -> bool
+}
+priv layer Tape.Memory: Tape {
+    let rolling: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn set(on: bool) { rolling.store(on, .SeqCst) }
+    fn on() -> bool { rolling.load(.SeqCst) }
+}
+
+/// Keeps four seconds of sound in hand while there is a programme.
+priv fn make_sound(notes: bool) needs { server.Programme, Tape, std.sys.Clock } {
+    let n: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        while Tape.on() && server.Programme.end_at() < server.steady_us() + 4_000_000 {
+            // Silence is made of zeros, so nothing can be heard at any volume.
+            server.Programme.add(if notes { server.speaker_check.sound(n, true) } else { Vec.filled(server.CHUNK_BYTES, 0u8) })
+            n += 1
+        }
+        std.sys.Clock.sleep(std.time.millis(if Tape.on() { 100 } else { 1 }))
+    }
+}
+
+priv struct Line { what: str, name: str, ms: f64 }
+
+/// Notes everything the speakers said in the time after a press.
+priv fn collect(mut all: Vec<Line>, what: str, press: i64) needs { server.Rooms } {
+    let had: Vec<str> = []
+    for s in server.Rooms.signs(press) {
+        match s.sign {
+            .Arrived(spare) => {
+                if had.contains(s.name) { continue }
+                had.push(s.name.clone())
+                all.push(Line { what: "$what: had the first sound this long before it was due", name: s.name.clone(), ms: spare.to_f64() / 1_000.0 })
+            }
+            .Plays => all.push(Line { what: "$what: said that it plays, after the press", name: s.name.clone(), ms: (s.at - press).to_f64() / 1_000.0 })
+            .Off(us) => all.push(Line { what: "off the shared time, as it says itself", name: s.name.clone(), ms: std.f64.abs(us.to_f64()) / 1_000.0 })
+        }
+    }
+}
+
+priv fn report(all: Vec<Line>) needs { std.sys.Stdio } {
+    let done: Vec<str> = []
+    say("milliseconds: median, least, most (how many)")
+    for l in all {
+        let key = "${l.what}\t${l.name}"
+        if done.contains(key) { continue }
+        let list: Vec<i64> = []
+        for o in all { if o.what == l.what && o.name == l.name { list.push((o.ms * 100.0).to_i64()) } }
+        list.sort()
+        say("RESULT\t$key\t${list[list.len() / 2].to_f64() / 100.0}, ${list[0].to_f64() / 100.0}, ${list[list.len() - 1].to_f64() / 100.0} (${list.len()})")
+        done.push(key)
+    }
+}
+
+/// Plays the rounds. The rooms must be connected and quiet.
+priv fn rounds(t: Trial) needs { server.Programme, server.Rooms, Tape, std.sys.Clock, std.sys.Stdio } {
+    let all: Vec<Line> = []
+    for n in 0..t.rounds {
+        for what in ["start", "skip", "resume"] {
+            let press = server.steady_us()
+            let lead = server.Programme.lead()
+            if what == "resume" { let _ = server.Programme.resume(press + lead) } else {
+                if what == "skip" { server.Programme.end() }
+                let _ = server.Programme.begin(press + lead)
+            }
+            Tape.set(true)
+            all.push(Line { what: "$what: the first sound was due, after the press", name: "everybody", ms: lead.to_f64() / 1_000.0 })
+            std.sys.Clock.sleep(std.time.millis(2_500))
+            collect(mut all, what, press)
+            if what != "start" {
+                Tape.set(false)
+                server.Programme.pause(server.steady_us())
+                std.sys.Clock.sleep(std.time.millis(if what == "skip" { 1_000 } else { 500 }))
+            }
+        }
+        server.Programme.end()
+        // Every third time their outputs have closed again.
+        std.sys.Clock.sleep(std.time.millis(if n % 3 == 2 { 7_000 } else { 1_000 }))
+        say("round ${n + 1} of ${t.rounds}")
+    }
+    report(all)
+}
+
+/// Runs the whole trial with the speakers fetching their sound from `port`. Afterwards every
+/// speaker has its old volume again.
+pub fn perform(t: Trial, port: u16)
+    needs { server.State, http.SseHub, server.Programme, server.CdRate, server.Relays, server.Rooms, server.Groups, server.Keyring, link.noise.Curve, link.tls.Native, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(port), .{})?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let casts: Vec<server.CastSpeaker> = []
+    let airs: Vec<server.AirplaySpeaker> = []
+    for g in t.guests {
+        let n = casts.len() + airs.len() + 1
+        match g {
+            .Page(addr) => casts.push(server.CastSpeaker { name: "Google $n", addr: addr.clone(), kind: "page" })
+            .Stream(addr) => casts.push(server.CastSpeaker { name: "Older $n", addr: addr.clone(), kind: "stream" })
+            .Air(place) => {
+                let known = (try std.sys.SocketAddr.parse(place)).is_ok()
+                airs.push(server.AirplaySpeaker { name: "AirPlay $n", speaker: if known { "" } else { place.clone() }, addr: if known { place.clone() } else { "" } })
+            }
+        }
+    }
+    let before: Vec<Option<u64>> = casts.map { _ => Option<u64>.None }
+    provide { Tape.Memory } {
+        scope {
+            let serving = fork { server.serve_speakers(listener) }
+            defer std.tasks.Task.cancel(move serving)
+            let google = fork { server.keep_casts_on(casts, port) }
+            defer std.tasks.Task.cancel(move google)
+            let air = fork { server.keep_airplay(airs, []) }
+            defer std.tasks.Task.cancel(move air)
+            let maker = fork { make_sound(t.percent.is_some()) }
+            defer std.tasks.Task.cancel(move maker)
+
+            // First only connect. The volume is known and set before anything opens, because opening
+            // the page may chime.
+            server.Rooms.expect(server.steady_us())
+            let began = server.steady_us()
+            for i in 0..casts.len() {
+                while server.Rooms.volume(casts[i].name).is_none() && server.steady_us() - began < 20_000_000 { std.sys.Clock.sleep(std.time.millis(50)) }
+                before[i] = server.Rooms.volume(casts[i].name)
+                if before[i].is_none() {
+                    say("${casts[i].name} does not answer. Nothing was changed on it, but the others get their volume back")
+                    give_back(casts, before)
+                    return
+                }
+                server.Rooms.set_volume(casts[i].name, t.percent ?? 0)
+            }
+            std.sys.Clock.sleep(std.time.seconds(2))
+            server.Rooms.set_music(true)
+            let wanted = t.joining
+            for c in casts { if c.kind == "page" { wanted += 1 } }
+            while count_ready() < wanted && server.steady_us() - began < 60_000_000 { std.sys.Clock.sleep(std.time.millis(100)) }
+            say("${count_ready()} of $wanted speakers that keep time by themselves are ready after ${(server.steady_us() - began) / 1_000} ms")
+            std.sys.Clock.sleep(std.time.seconds(8))
+            // The others stay as they are for silence, and are made just as soft for the notes.
+            let others: Vec<(str, u64)> = []
+            if t.percent is .Some(p) {
+                for name in server.Rooms.known() {
+                    if casts.any({ c => c.name == name }) { continue }
+                    if server.Rooms.volume(name) is .Some(v) {
+                        others.push((name.clone(), v))
+                        server.Rooms.set_volume(name, p)
+                    }
+                }
+                std.sys.Clock.sleep(std.time.seconds(1))
+            }
+            rounds(t)
+            for o in others.view_of() { server.Rooms.set_volume(o.0, o.1) }
+            for a in airs.view_of() { say("${a.name}: AirPlay speakers do not say when they play. Connected: ${server.State.has_switch("room.${server.slug(a.name)}.connected", true)}") }
+            for g in t.guests { if g is .Stream(addr) { if server.Relays.account(addr) is .Some(a) { say("RESULT\tolder Google speaker: ${server.tell_account_of(a)}") } } }
+            give_back(casts, before)
+        }
+    }
+}
+
+/// Speakers that are connected to us by themselves, or by their page.
+priv fn count_ready() -> u64 needs { server.State } {
+    let n: u64 = 0
+    for i in server.State.snapshot().items { if i.id.starts_with("room.") && i.id.ends_with(".connected") && i.on == .Some(true) && !i.id.starts_with("room.airplay-") && !i.id.starts_with("room.older-") { n += 1 } }
+    n
+}
+
+priv fn give_back(casts: Vec<server.CastSpeaker>, before: Vec<Option<u64>>) needs { server.Rooms, std.sys.Clock } {
+    server.Rooms.set_music(false)
+    for i in 0..casts.len() { if before[i] is .Some(v) { server.Rooms.set_volume(casts[i].name, v) } }
+    std.sys.Clock.sleep(std.time.seconds(2))
+    for c in casts { server.Rooms.choose(c.name, false) }
+    std.sys.Clock.sleep(std.time.seconds(2))
+}

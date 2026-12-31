@@ -177,6 +177,8 @@ pub struct Engine {
     priv list_wanted: str
     /// The server that songs came from last.
     priv store: str
+    /// Until then, `near` has nothing more to do.
+    priv near_until: u64
     /// Songs that played lately, without what they need while they play. They can begin again at once.
     priv parked: std.VecDeque<Track>
     priv slot: Option<Slot>
@@ -211,7 +213,7 @@ pub fn Engine.new(move login: Login, speakers: Vec<Speaker>, volume: u64, seed: 
         login, out: std.VecDeque.new(), news: std.VecDeque.new(), next_id: 1, asked: Map.new(), underway: Set.new(), later: Map.new(), places: .None, turn: 0
         point: .Down, point_since: 0, pong_at: .None, point_heard: 0, who: .None, account: .None, client: .None, access: .None, client_until: 0, access_until: 0
         pass: .None, signed_in: false, dead: false, seats, active: .None, shown: Shown { volume }, rows: Rows.new(), pending: .None, rest: std.VecDeque.new()
-        more_asked: "", list_wanted: "", store: "", parked: std.VecDeque.new(), slot: .None, ahead: .None, hint: "", serial: 0, unheard: std.VecDeque.new(), songs: Map.new(), keys: Map.new(), files: Map.new()
+        more_asked: "", list_wanted: "", store: "", near_until: 0, parked: std.VecDeque.new(), slot: .None, ahead: .None, hint: "", serial: 0, unheard: std.VecDeque.new(), songs: Map.new(), keys: Map.new(), files: Map.new()
         key_number: 0, key_asked: Map.new(), wishes: std.VecDeque.new(), wishes_left: MOST_WISHES, wishes_until: 0, failed: 0, is_lost: false, seed: seed | 1, now: 0, wall_ms: 0
         times: Times {}
     }
@@ -1080,6 +1082,13 @@ priv fn Engine.begin(mut e: Engine, ms: u64, follows: bool) {
     e.move_slots()
     e.warm_up()
     e.changed()
+}
+
+/// Someone may want music soon. Opens the lines that a song needs, and asks for nothing.
+pub fn Engine.near(mut e: Engine) {
+    if e.now < e.near_until { return }
+    e.near_until = e.now + 60 * SECOND
+    e.warm_up()
 }
 
 /// Opens the lines that a song needs while its first question is still under way.
