@@ -295,7 +295,7 @@ pub fn read_song(body: [u8], uri: str) -> Song fails { Problem } {
     // Numbers that may be negative are sent zigzag: 2 means 1.
     let length_ms = (track.number(7) ?? 0) >> 1
     // Longer than a day is a mistake.
-    if length_ms > 86_400_000 { fail .Garbled }
+    if length_ms > LONGEST_MS { fail .Garbled }
     Song { id, title: track.text(2)?, artists: std.text.join(artists, ", "), length_ms, file: found.0, quality: found.1, picture }
 }
 
@@ -340,7 +340,9 @@ pub fn header(lines: str, name: str) -> str {
 pub fn whole_size(headers: str) -> Option<u64> {
     let r = header(headers, "content-range")
     let slash = r.find("/") catch { _ => return .None }
-    .Some(std.num.parse_u64(r[slash + 1..r.len()]) catch { _ => return .None })
+    let size = std.num.parse_u64(r[slash + 1..r.len()]) catch { _ => return .None }
+    // A song of a day at the best quality is not larger.
+    if size < 1u64 << 32 { .Some(size) } else { .None }
 }
 
 // Playlists and other lists of songs, and what this speaker does.

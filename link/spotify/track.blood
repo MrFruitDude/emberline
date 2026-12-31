@@ -108,7 +108,7 @@ pub fn Track.place_ms(t: Track) -> u64 { std.num.max(t.at ?? t.from, t.from) * 1
 /// Goes to another place. If `jumps` changes, bytes still on their way are of no use anymore.
 pub fn Track.go(mut t: Track, ms: u64) {
     t.over = false
-    t.from = ms * RATE / 1000
+    t.from = std.num.min(ms, LONGEST_MS) * RATE / 1000
     // The search begins once the headers and the size of the file are here.
     if t.decoder.is_none() || t.size.is_none() { return }
     if t.from > RATE / 2 { t.search(); return }

@@ -86,3 +86,30 @@ test "a damaged file is refused or skipped, wherever one goes in it" (seed: u64)
         }
     }
 }
+
+test "numbers that are far too large do no harm" {
+    let most = std.u64.MAX
+    let t = Track.new(Song { id: [0; 16], title: "", artists: "", length_ms: 6_000, file: [], quality: 320 })
+    t.open([0; 16])
+    t.go(most)
+    assert whole_size("Content-Range: bytes 0-1/$most") == .None && whole_size("content-range: bytes 0-1/700") == .Some(700)
+    let w = Writer.new()
+    w.part(2, { mut p =>
+        p.number(1, most)
+        p.number(2, most)
+        p.part(5, { mut s => s.text(1, pretend.uri(1)) })
+    })
+    assert read_transfer(Writer.done(move w), 1_700_000_000_000)?.ms <= LONGEST_MS
+    // A page that claims to end at an impossible place.
+    let p = Pages.new()
+    let page = std.bytes.Bytes.new()
+    page.push_str("OggS")
+    page.push_bytes([0, 0])
+    page.push_u64_le(most - 5)
+    page.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 42])
+    let sum = p.sum(page)
+    let good = page.view_of().to_vec()
+    for i in 0..4u64 { good[22 + i] = (sum >> (8 * i).to_u32() & 0xff).to_u8() }
+    p.rx.push_bytes(good)
+    assert p.next()? is .Here { .. } && p.granule == .None
+}

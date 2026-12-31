@@ -49,6 +49,9 @@ pub struct Given { command: Command, number: u64, by: str }
 
 // JSON.
 
+/// No song is longer than a day. Larger numbers are mistakes, and must not get into sums.
+const LONGEST_MS: u64 = 86_400_000
+
 
 
 fn word(v: std.json.Value, key: str) -> str {
@@ -134,7 +137,7 @@ priv fn read_play(c: std.json.Value) -> Option<Wanted> {
             w.song = word(s, "track_uri")
             w.place = count(s, "track_index")
         }
-        w.ms = count(o, "seek_to") ?? 0
+        w.ms = std.num.min(count(o, "seek_to") ?? 0, LONGEST_MS)
         w.paused = flag(o, "initially_paused") ?? false
         if o.get_view("player_options_override") is .Some(p) {
             w.shuffled = flag(p, "shuffling_context") ?? false
@@ -152,7 +155,7 @@ priv fn read_command(c: std.json.Value, now_ms: i64) -> Command fails { Problem 
         "pause" => .Pause
         "resume" => .Resume
         // The place is in `value`, whatever `position` says.
-        "seek_to" => .Seek(count(c, "value") ?? count(c, "position") ?? 0)
+        "seek_to" => .Seek(std.num.min(count(c, "value") ?? count(c, "position") ?? 0, LONGEST_MS))
         "skip_next" => if c.get_view("track") is .Some(t) { .Next { uri: word(t, "uri"), uid: word(t, "uid") } } else { .Next { uri: "", uid: "" } }
         "skip_prev" => .Back
         "set_shuffling_context" => .Shuffle(flag(c, "value") ?? false)
@@ -250,8 +253,8 @@ pub fn read_transfer(data: [u8], now_ms: i64) -> Wanted fails { Problem } {
     if w.from_queue { w.uid = session.text(3)? }
     for p in context.parts(5)? { for t in p.parts(4)? { if row_in(t, .List)? is .Some(r) { w.rows.push(r) } } }
     // It went on playing on its way to us.
-    let since = now_ms - (play.number(1) ?? 0).to_i64()
-    w.ms = play.number(2) ?? 0
+    let since = now_ms - std.num.min(play.number(1) ?? 0, 1u64 << 50).to_i64()
+    w.ms = std.num.min(play.number(2) ?? 0, LONGEST_MS)
     if !w.paused && w.ms > 0 && since > 0 && since < 60_000 { w.ms += since.to_u64() }
     let origin = session.part(1)?
     for i in 1..7u64 { w.origin.push((i, origin.text(i)?)) }

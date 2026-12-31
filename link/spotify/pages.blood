@@ -98,7 +98,8 @@ fn Pages.turn(mut p: Pages) -> bool fails { Problem } {
         let granule = std.bytes.load_u64_le(v, 6)
         let goes_on = v[5] & 1 == 1
         p.ends_song = v[5] & 4 != 0
-        p.granule = if granule == std.u64.MAX { .None } else { .Some(granule) }
+        // `MAX` says that no packet ends here. Others that are too large make no sense.
+        p.granule = if granule < 1u64 << 40 { .Some(granule) } else { .None }
         p.lost = goes_on && !p.in_part
         if !goes_on {
             p.part.clear()
