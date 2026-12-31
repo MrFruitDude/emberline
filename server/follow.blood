@@ -35,29 +35,46 @@ pub struct Hearing {
     priv odd: Vec<Report>
     /// Since the line was last begun.
     priv count: u64
+    /// How far off the last few reports were on average.
+    priv lean: f64
+    /// Questions to ask soon, because something may have happened.
+    priv wary: u64
 }
 
 /// The reports that count. At one in four seconds they span six minutes.
 priv const REMEMBERED: u64 = 90
 /// Reports needed before sound is played by them.
 priv const ENOUGH: u64 = 8
-/// Reports jump about by this much, in microseconds, even on a perfect network.
-priv const JUMPY: f64 = 10_000.0
+/// Reports jump about by this much, in microseconds, even on a perfect network. A real speaker
+/// moved its position in steps of 5120 samples, so a report is up to 107 ms old.
+priv const JUMPY: f64 = 30_000.0
 /// A report this far off means the speaker stopped for a moment. Fewer than three may be chance.
-priv const ODD: f64 = 70_000.0
-/// Clocks of such devices differ by about this much. Keeps early lines from tilting wildly.
-priv const USUAL_DRIFT: f64 = 0.00004
+priv const ODD: f64 = 110_000.0
+/// So does this much on average over the last few.
+priv const LEAN: f64 = 40_000.0
+/// How long to wait between questions. Each is some steps and an eighth, so that eight questions
+/// see every part of a step, and their average is right.
+priv const ASK_SOON: i64 = 120_000
+priv const ASK_OFTEN: i64 = 973_000
+priv const ASK_RARELY: i64 = 3_960_000
+/// Clocks of such devices differ by less than this. Keeps early lines from tilting wildly.
+priv const USUAL_DRIFT: f64 = 0.00008
 /// An answer that took longer than this says too little about when it was true.
 priv const SLOW_ANSWER: f64 = 400_000.0
 
-pub fn Hearing.new() -> Hearing { Hearing { reports: [], line: .None, odd: [], count: 0 } }
+pub fn Hearing.new() -> Hearing { Hearing { reports: [], line: .None, odd: [], count: 0, lean: 0.0, wary: 0 } }
 
-/// The speaker ran out of sound, so everything it plays from now on is later than before.
+/// Something may have happened to the speaker. Ask it soon, a few times.
+pub fn Hearing.doubt(mut h: Hearing) { h.wary = 4 }
+
+/// The speaker plays another stream, or stopped, so what it said before is worth nothing.
 pub fn Hearing.restart(mut h: Hearing) {
     h.reports = []
     h.odd = []
     h.line = .None
     h.count = 0
+    h.lean = 0.0
+    h.wary = 0
 }
 
 /// Takes one report: at a moment between `asked` and `answered`, `at_us` of the stream had been
@@ -68,10 +85,20 @@ pub fn Hearing.heard(mut h: Hearing, asked: f64, answered: f64, at_us: f64) -> b
     // The truth lies anywhere in the round trip, so a slow answer counts for less.
     let blur = trip / 2.0
     let r = Report { at: at_us, zero: (asked + answered) / 2.0 - at_us, weight: 1.0 / (JUMPY * JUMPY + blur * blur) }
+    h.wary -= std.num.min(h.wary, 1)
     let stopped = false
     if h.line is .Some(l) {
         let off = r.zero - (l.zero + l.slower * at_us)
-        if std.f64.abs(off) > ODD + blur && h.count >= ENOUGH {
+        if h.count >= ENOUGH {
+            // One answer that was late for a reason of its own must not weigh too much.
+            h.lean += (std.num.clamp(off, -2.0 * ODD, 2.0 * ODD) - h.lean) / 8.0
+        }
+        if h.count >= ENOUGH && std.f64.abs(h.lean) > LEAN {
+            h.restart()
+            h.reports.push(r)
+            h.count = 1
+            stopped = true
+        } else if std.f64.abs(off) > ODD + blur && h.count >= ENOUGH {
             h.odd.push(r)
             if h.odd.len() < 3 { return false }
             let kept = std.mem.take(mut h.odd)
@@ -93,7 +120,13 @@ pub fn Hearing.heard(mut h: Hearing, asked: f64, answered: f64, at_us: f64) -> b
 
 /// How long to wait before asking again: often at first, or when something seems wrong.
 pub fn Hearing.ask_again_us(h: Hearing) -> i64 {
-    if h.count < ENOUGH + 4 || h.odd.len() > 0 { 200_000 } else if h.count < 30 { 1_000_000 } else { 4_000_000 }
+    if h.count < 2 * ENOUGH || h.odd.len() > 0 || h.wary > 0 {
+        ASK_SOON
+    } else if h.count < 40 || std.f64.abs(h.lean) > LEAN / 2.0 {
+        ASK_OFTEN
+    } else {
+        ASK_RARELY
+    }
 }
 
 /// Draws the straight line that fits the reports best. Reports far from the last line count less,
@@ -177,6 +210,10 @@ pub struct Feed {
     pub slid: u64
     /// How often sound was placed afresh.
     pub places: u64
+    /// Where the present programme, or the silence after one, took over.
+    pub since: u64
+    /// Twenty milliseconds of the softest noise there is.
+    priv faint: Vec<u8>
 }
 
 @derive(Copy)
@@ -189,11 +226,14 @@ priv const FAR_FRAMES: f64 = 2_400.0
 priv const NOTICE_FRAMES: f64 = 24.0
 /// At most this many samples are inserted or dropped in 20 ms: 0.2%, which no one hears.
 priv const MOST_FRAMES: i64 = 2
+/// Off by more than this, 5 ms, sound fades over to the right place at once. That happens when the
+/// speaker did not start when it was expected to.
+priv const HOP_FRAMES: f64 = 240.0
 /// Sound that begins in the middle of a song fades in over 5 ms, so that it does not click.
 priv const FADE_FRAMES: u64 = 240
 
 pub fn Feed.new() -> Feed {
-    Feed { room: "", made: 0, loud: 0, stale: 0, run: 0, placed: false, chunk: 0, chunk_at: 0, frame: 0, before: SILENT, faded: FADE_FRAMES, sliding: false, off_us: 0.0, slid: 0, places: 0 }
+    Feed { room: "", made: 0, loud: 0, stale: 0, run: 0, placed: false, chunk: 0, chunk_at: 0, frame: 0, before: SILENT, faded: FADE_FRAMES, sliding: false, off_us: 0.0, slid: 0, places: 0, since: 0, faint: faint_noise() }
 }
 
 pub fn frames_us(frames: u64) -> f64 { frames.to_f64() * US_A_FRAME }
@@ -221,10 +261,22 @@ priv fn Feed.lose_place(mut f: Feed) {
     f.stale = f.loud
 }
 
+/// Noise of one step out of 32,768, up or down. Nobody hears it, but a speaker that got nothing but
+/// zeros for a minute did not keep time any more.
+priv fn faint_noise() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    let random: u64 = 7
+    for _ in 0..CHUNK_BYTES / 2 {
+        random = (random * 1_103_515_245 + 12_345) % 2_147_483_648
+        out.push_u16_le(match random / 65_536 % 3 { 0 => 0, 1 => 1, _ => 65_535 })
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
 /// Twenty milliseconds of silence. The stream's clock goes on.
 priv fn Feed.silence(mut f: Feed) -> Vec<u8> {
     f.made += CHUNK_FRAMES
-    Vec.filled(CHUNK_BYTES, 0)
+    f.faint.clone()
 }
 
 /// The next 20 ms of the stream, or `None` if the programme is not ready that far. With `hurry`
@@ -235,6 +287,7 @@ pub fn Feed.next(mut f: Feed, line: Option<Line>, late_us: f64, hurry: bool) -> 
     if run != f.run {
         f.lose_place()
         f.run = run
+        f.since = f.made
     }
     let l = line ?? Line { zero: 0.0, slower: 0.0, sure: false }
     if !l.sure {
@@ -253,7 +306,11 @@ pub fn Feed.next(mut f: Feed, line: Option<Line>, late_us: f64, hurry: bool) -> 
         } else {
             if std.f64.abs(off) >= NOTICE_FRAMES { f.sliding = true }
             if std.f64.abs(off) < 1.0 { f.sliding = false }
-            if f.sliding { slide = std.num.clamp(off.to_i64(), -MOST_FRAMES, MOST_FRAMES) }
+            if std.f64.abs(off) > HOP_FRAMES {
+                if f.hop(off.to_i64()) is .Some(sound) { return .Some(sound) }
+            } else if f.sliding {
+                slide = std.num.clamp(off.to_i64(), -MOST_FRAMES, MOST_FRAMES)
+            }
         }
     }
     if !f.placed {
@@ -314,12 +371,48 @@ pub fn Feed.next(mut f: Feed, line: Option<Line>, late_us: f64, hurry: bool) -> 
     }
     f.before = got[use_frames - 1]
     f.slid += std.num.max(slide, -slide).to_u64()
-    f.frame += use_frames
-    while f.frame >= CHUNK_FRAMES {
-        f.frame -= CHUNK_FRAMES
-        f.chunk += 1
-        f.chunk_at += CHUNK_US
+    f.go(use_frames.to_i64())
+    f.made += CHUNK_FRAMES
+    f.loud = f.made
+    // Music can be perfectly silent too, and a room is while another one is measured.
+    if out.view_of().all({ b => b == 0 }) { return .Some(f.faint.clone()) }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Goes on by `by` samples, or back if negative.
+priv fn Feed.go(mut f: Feed, by: i64) {
+    let to = f.frame.to_i64() + by
+    // Rounded down, also below zero.
+    let chunks = if to >= 0 { to / CHUNK_FRAMES.to_i64() } else { -((-to + CHUNK_FRAMES.to_i64() - 1) / CHUNK_FRAMES.to_i64()) }
+    f.frame = (to - chunks * CHUNK_FRAMES.to_i64()).to_u64()
+    f.chunk = std.num.max(f.chunk.to_i64() + chunks, 0).to_u64()
+    f.chunk_at += chunks * CHUNK_US
+}
+
+/// The next 20 ms, which fade over from the present place to the one `by` samples on. `None` if not
+/// all of that sound is there.
+priv fn Feed.hop(mut f: Feed, by: i64) -> Option<Vec<u8>> needs { Programme, Rooms } {
+    if f.chunk == 0 && f.frame.to_i64() + by < 0 { return .None }
+    let old = f.read(CHUNK_FRAMES)
+    let (chunk, chunk_at, frame) = (f.chunk, f.chunk_at, f.frame)
+    f.go(by)
+    let new = f.read(CHUNK_FRAMES)
+    if old.len() < CHUNK_FRAMES || new.len() < CHUNK_FRAMES {
+        f.chunk = chunk
+        f.chunk_at = chunk_at
+        f.frame = frame
+        return .None
     }
+    let out = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    for i in 0..CHUNK_FRAMES {
+        let t = i.to_f64() / CHUNK_FRAMES.to_f64()
+        put(mut out, old[i].l + (new[i].l - old[i].l) * t)
+        put(mut out, old[i].r + (new[i].r - old[i].r) * t)
+    }
+    f.before = new[CHUNK_FRAMES - 1]
+    f.go(CHUNK_FRAMES.to_i64())
+    f.sliding = false
+    f.off_us = 0.0
     f.made += CHUNK_FRAMES
     f.loud = f.made
     .Some(std.bytes.Bytes.into_vec(move out))

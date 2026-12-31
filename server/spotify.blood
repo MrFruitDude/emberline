@@ -246,8 +246,6 @@ pub fn Smoother.take(mut s: Smoother) -> Option<Vec<u8>> {
     .Some(out)
 }
 
-/// How far ahead the sound is prepared, which is how long a network hiccup may last.
-priv const AHEAD_US: i64 = 4_000_000
 priv const SECOND_NS: u64 = 1_000_000_000
 
 /// Spotify answers a song that was started here within seconds.
@@ -477,7 +475,7 @@ priv fn run_spotify(cmd: std.sys.RawCommand)
         if (p.mode == .Playing || p.held) && Programme.holder() != .Spotify { return true }
         // With enough sound in hand, or while paused, librespot waits for us to read again. Then
         // events are all there is.
-        let full = p.mode == .Playing && Programme.end_at() - steady_us() > AHEAD_US
+        let full = p.mode == .Playing && Programme.end_at() - steady_us() > Programme.store()
         let patience = if p.mode == .Paused { SECOND_NS } else if full { 100_000_000 } else { 0 }
         while SpotifyInbox.take(patience) is .Some(e) {
             if e.kind == "end_of_track" { ending = .Some(e.clone()) }

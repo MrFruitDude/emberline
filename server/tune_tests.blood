@@ -242,7 +242,10 @@ test "AirPlay and older speakers also wait for their turn, and follow a measured
             f.room = who.clone()
             let line = Line { zero: (now + 1_100_000).to_f64(), slower: 0.0, sure: true }
             let sound = f.next(.Some(line), 0.0, false) ?? fail std.NotFound {}
-            assert sound.all({ b => b == 0 }) == silent
+            // An older speaker gets the softest noise there is instead of zeros: one step up or down.
+            let loudest: u64 = 0
+            for i in 0..sound.len() / 2 { if sound[i * 2 + 1] != 0 && sound[i * 2 + 1] != 255 { loudest += 1 } }
+            assert (loudest == 0) == silent
         }
     }
 }

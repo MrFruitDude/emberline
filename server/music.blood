@@ -1,7 +1,7 @@
 /// Plays the queue: stations, recordings and ambient sounds itself, and songs through Spotify.
 ///
-/// It decodes about four seconds ahead of what is heard. Everything that depends on the moment
-/// something is heard, such as the title on the page, waits in `marks` until that moment.
+/// It decodes some seconds ahead of what is heard (see `Programme.store`). Everything that depends on
+/// the moment something is heard, such as the title on the page, waits in `marks` until that moment.
 namespace server
 
 pub enum MusicOrder {
@@ -377,9 +377,10 @@ fn Deck.step(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library,
     // It began again when the first speaker was ready, so it plays since later than the page thinks.
     if d.begun && d.heard.is_some() && Programme.current() != d.told { d.tell_playing(true) }
     let ahead = if d.begun { Programme.end_at() - steady_us() } else { 0 }
-    if d.over || ahead > AHEAD_US {
+    let store = Programme.store()
+    if d.over || ahead > store {
         // Fill up once a second, or be back when there is something to say.
-        let nap = if d.over { std.num.max(ahead, 20_000) } else { ahead - AHEAD_US + 1_000_000 }
+        let nap = if d.over { std.num.max(ahead, 20_000) } else { ahead - store + 1_000_000 }
         if d.marks.front() is .Some(m) {
             nap = std.num.min(nap, std.num.max(ahead - (d.made - std.num.min(m.chunk, d.made)).to_i64() * CHUNK_US, 20_000))
         }

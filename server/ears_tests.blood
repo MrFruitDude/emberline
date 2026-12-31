@@ -86,3 +86,17 @@ test "thirty waiting tasks are all woken, every time" {
         assert slowest.load(.SeqCst) < 1_000_000_000
     }
 }
+
+test "more sound is made ahead only while a speaker that needs it is there" {
+    provide { std.sys.Host, Programme.Memory } {
+        let nap = Nap.new()
+        defer Nap.close(move nap)
+        let usual = Programme.store()
+        let id = Programme.listen(nap.door())
+        assert Programme.store() == usual
+        Programme.want_store(id)
+        assert Programme.store() > usual + 4_000_000
+        Programme.leave(id)
+        assert Programme.store() == usual
+    }
+}

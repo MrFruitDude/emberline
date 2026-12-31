@@ -33,8 +33,8 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
   screen reader, on a phone of 320 px and on a display on the wall. A page that nobody sees does nothing.
 - **Synchronised sound:** a test chime has played on two Google Home speakers together, within a few
   milliseconds of each other by their own reports. Older Google speakers cannot keep time by
-  themselves, so Emberline steers a plain stream for them. That has only run against a made-up
-  speaker so far.
+  themselves, so Emberline steers a plain stream for them. By its own reports a real one stayed
+  within 5 milliseconds, for a few minutes so far.
 - **AirPlay speakers:** they play along with all other rooms. Tested against an independent receiver
   program, sample by sample, and not yet on a real speaker.
 - **Spotify:** "All speakers" is a speaker in the Spotify app, and a group can be one of its own.

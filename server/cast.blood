@@ -3,10 +3,10 @@
 ///
 /// Newer speakers open a page that keeps time by itself. Older ones get a plain stream, and
 /// `Relays` steers it so that they keep time too. While the music is paused the stream goes on
-/// in silence, because starting it again would take several seconds.
+/// in silence.
 ///
-/// No room waits for another. An older speaker needs about six seconds to start, and up to a
-/// second more than the others after a skip. It joins in the right place, muted until then.
+/// No room waits for another. An older speaker needs about three seconds to start, and about two
+/// after a skip or a pause. It joins in the right place, muted until then.
 /// Waiting would make every start and every skip slower in all rooms, to please one.
 namespace server
 
@@ -33,8 +33,8 @@ priv struct SavedCasts { speakers: Vec<CastSpeaker> }
 /// start and find out, also after it ran dry.
 priv const TELL_NS: u64 = 60_000_000_000
 
-/// How often to see whether an older speaker has to be asked how far it is.
-priv const ASK_NS: u64 = 200_000_000
+/// How often to look after an older speaker when nothing happens.
+priv const GLANCE_NS: u64 = 1_000_000_000
 
 pub fn load_casts() -> Vec<CastSpeaker> needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
     let .Some(text) = load_private("cast.json")? else { return [] }
@@ -67,12 +67,14 @@ priv struct Watch {
     open: bool
     played: i64
     muted: bool
+    /// The stream was loaded afresh, and it may have forgotten that it was muted.
+    unsure: bool
     /// It ended because we let go, not because somebody else took over.
     let_go: bool
 }
 
 priv fn Watch.new(n: Nature) -> Watch {
-    Watch { nature: n, open: false, played: 0, muted: false, let_go: false }
+    Watch { nature: n, open: false, played: 0, muted: false, unsure: false, let_go: false }
 }
 
 /// `says_busy` is 0 until the speaker has said so, 1 when nobody else plays on it and 2 when
@@ -165,7 +167,7 @@ priv fn stream_once(s: CastSpeaker, port: u16, n: Nature) -> bool needs { State,
                     publish([room_switch(s.name, "connected", true), room_switch(s.name, "chosen", Rooms.is_in(s.name))], unix_ms())
                 }
             }
-            .Waiting => Relays.stalled(token)
+            .Waiting => Relays.doubt(token)
             _ => {}
         }
     }, { now =>
@@ -178,18 +180,30 @@ priv fn stream_once(s: CastSpeaker, port: u16, n: Nature) -> bool needs { State,
             return link.cast.Order.Stop
         }
         if !w.open { told = now }
-        let quiet = Relays.quiet(token, us_now, Programme.current())
-        if quiet != w.muted {
-            w.muted = quiet
-            link.cast.Order.Mute(quiet)
-        } else {
-            match w.next(s, busy.get(), us_now) {
-                .Nothing | .Later { .. } => {
-                    if Relays.ask(token, us_now) { return link.cast.Order.Ask }
-                    // What was skipped or paused is muted, and that must end on time.
-                    link.cast.Order.Later(if quiet && Programme.current() != 0 { 20_000_000 } else { ASK_NS })
+        match w.next(s, busy.get(), us_now) {
+            .Nothing | .Later { .. } => {
+                let run = Programme.current()
+                // This also silences what was skipped.
+                if Relays.renew(token, us_now, run) {
+                    w.unsure = w.unsure || w.muted
+                    return link.cast.Order.Again
                 }
-                o => o
+                let quiet = Relays.quiet(token, us_now, run)
+                // Before the new stream plays, a mute would be for the whole speaker.
+                if (quiet != w.muted || w.unsure) && Relays.is_heard(token) {
+                    w.muted = quiet
+                    w.unsure = false
+                    return link.cast.Order.Mute(quiet)
+                }
+                let wait = Relays.ask(token, us_now)
+                if wait <= 0 { return link.cast.Order.Ask }
+                // What was skipped or paused is muted, and that must end on time.
+                link.cast.Order.Later(if quiet && run != 0 { 20_000_000 } else { std.num.min(wait.to_u64() * 1_000, GLANCE_NS) })
+            }
+            o => {
+                // Opening takes a second. By then there is more sound than others need.
+                if o == .Open { Programme.want_store(music_ear.get()) }
+                o
             }
         }
     })?
@@ -199,7 +213,7 @@ priv fn stream_once(s: CastSpeaker, port: u16, n: Nature) -> bool needs { State,
 /// A short report of a session.
 pub fn tell_account_of(a: Account) -> str {
     let l = a.line ?? Line { zero: 0.0, slower: 0.0, sure: false }
-    "steered to ${(a.off_us / 1000.0).to_i64()} ms, at worst ${(a.worst_us / 1000.0).to_i64()} ms. Its reports jump by ${(a.jumpy_us / 1000.0).to_i64()} ms, its clock is ${(l.slower * 1_000_000.0).to_i64()} millionths slower, ${a.slid} samples were slipped in or out, it was placed ${a.places} times and ran dry ${a.stalls} times"
+    "steered to ${(a.off_us / 1000.0).to_i64()} ms, at worst ${(a.worst_us / 1000.0).to_i64()} ms. Its reports jump by ${(a.jumpy_us / 1000.0).to_i64()} ms, its clock is ${(l.slower * 1_000_000.0).to_i64()} millionths slower, ${a.slid} samples were slipped in or out, it was placed ${a.places} times, lost its time ${a.stalls} times and got the stream afresh ${a.renewals} times"
 }
 
 /// What Google speakers announce themselves as.

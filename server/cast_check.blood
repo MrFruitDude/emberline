@@ -6,6 +6,9 @@
 /// the sound from PORT on this machine. Afterwards every speaker has its old volume again.
 /// Halfway, the notes pause for five seconds.
 ///
+/// `cast_check silent PORT SECONDS ADDRESS [ADDRESS…]` does the same with silence, and leaves the
+/// volume alone. The speakers' own reports show how well they keep time.
+///
 /// `cast_check fake PORT SLOWER SECONDS` is a make-believe speaker on this machine, whose clock is
 /// SLOWER millionths slow, and `cast_check drive PORT SECONDS [COUNT]` plays a test sound to it.
 /// With COUNT, there is one at PORT, one at the next port and so on. 0 shows what the rest costs.
@@ -13,9 +16,12 @@ namespace server.cast_check
 
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
 
-/// Makes sound up to four seconds ahead, as Spotify does.
-priv fn make_sound(until: i64, is_chime: bool, pause_at: i64)
-    needs { server.Programme, std.sys.Clock } {
+@derive(Copy, Eq)
+priv enum What { Notes, Silence, Test }
+
+/// Makes sound nine seconds ahead, as Spotify does.
+priv fn make_sound(until: i64, what: What, pause_at: i64)
+    needs { server.Programme, std.sys.Clock, std.sys.Stdio } {
     let paused = false
     let n: u64 = 0
     let _ = server.Programme.begin((server.steady_us() / 1_000 + 1_200) * 1_000)
@@ -24,11 +30,16 @@ priv fn make_sound(until: i64, is_chime: bool, pause_at: i64)
         if !paused && pause_at != 0 && now > pause_at {
             paused = true
             server.Programme.pause(now)
+            say("Paused for five seconds")
             std.sys.Clock.sleep(std.time.seconds(5))
             let _ = server.Programme.resume(server.steady_us() + 1_200_000)
         }
-        while server.Programme.end_at() < server.steady_us() + 4_000_000 {
-            server.Programme.add(if is_chime { server.speaker_check.sound(n, true) } else { server.fake_speaker.test_chunk(server.Programme.end_at()) })
+        while server.Programme.end_at() < server.steady_us() + 9_500_000 {
+            server.Programme.add(match what {
+                .Notes => server.speaker_check.sound(n, true)
+                .Silence => Vec.filled(server.CHUNK_BYTES, 0)
+                .Test => server.fake_speaker.test_chunk(server.Programme.end_at())
+            })
             n += 1
         }
         std.sys.Clock.sleep(std.time.millis(100))
@@ -54,10 +65,10 @@ priv fn watch(addr: str, began: i64, until: i64) needs { server.Relays, std.sys.
 }
 
 /// Plays to `casts` until `until`. With `percent`, first sets every speaker to that volume, and
-/// at the end back to what it was.
-priv fn perform(casts: Vec<server.CastSpeaker>, port: u16, seconds: i64, percent: Option<u64>)
+/// at the end back to what it was. The test sound stays on this machine.
+priv fn perform(casts: Vec<server.CastSpeaker>, port: u16, seconds: i64, percent: Option<u64>, what: What)
     needs { server.State, http.SseHub, server.Programme, server.Relays, server.Rooms, server.Groups, server.Keyring, link.noise.Curve, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
-    let local = percent.is_none()
+    let local = what == .Test
     let listener = std.sys.Net.listen(if local { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.unspecified(port) }, .{})?
     defer { std.sys.Net.close(move listener) ?? () }
     let began = server.steady_us()
@@ -87,7 +98,7 @@ priv fn perform(casts: Vec<server.CastSpeaker>, port: u16, seconds: i64, percent
         let from = server.steady_us()
         let until = from + seconds * 1_000_000
         let halfway = if local { 0 } else { from + seconds * 500_000 }
-        std.tasks.for_n_unordered(2, 2, { i => if i == 0 { make_sound(until, !local, halfway) } else { watch(first, began, until) } })
+        std.tasks.for_n_unordered(2, 2, { i => if i == 0 { make_sound(until, what, halfway) } else { watch(first, began, until) } })
         for i in 0..casts.len() { if before[i] is .Some(v) { server.Rooms.set_volume(casts[i].name, v) } }
         std.sys.Clock.sleep(std.time.seconds(2))
         for c in casts { server.Rooms.choose(c.name, false) }
@@ -112,17 +123,23 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std
                 let count = if args.len() > 3 { std.num.min(std.num.parse_u64(args[3])?, 8) } else { 1 }
                 let fakes: Vec<server.CastSpeaker> = []
                 for i in 0..count { fakes.push(server.CastSpeaker { name: "Fake $i", addr: "127.0.0.1", port: port.to_u64() + i, kind: "stream" }) }
-                perform(fakes, port + 100, std.num.parse_u64(args[2])?.to_i64(), .None)?
+                perform(fakes, port + 100, std.num.parse_u64(args[2])?.to_i64(), .None, .Test)?
                 return 0
             }
-            if args[0] != "play" || args.len() < 5 { return 2 }
+            let silent = args[0] == "silent"
+            let from: u64 = if silent { 3 } else { 4 }
+            if (args[0] != "play" && !silent) || args.len() <= from { return 2 }
             let casts: Vec<server.CastSpeaker> = []
-            for i in 4..args.len() {
-                casts.push(server.CastSpeaker { name: "Check ${i - 3}", addr: args[i].clone(), kind: if i == 4 { "stream" } else { "page" } })
+            for i in from..args.len() {
+                casts.push(server.CastSpeaker { name: "Check ${i - from + 1}", addr: args[i].clone(), kind: if i == from { "stream" } else { "page" } })
+            }
+            if silent {
+                perform(casts, port, std.num.parse_u64(args[2])?.to_i64(), .None, .Silence)?
+                return 0
             }
             // Never louder than a quiet conversation.
             let percent = std.num.min(std.num.parse_u64(args[2])?, 30)
-            perform(casts, port, std.num.parse_u64(args[3])?.to_i64(), .Some(percent))?
+            perform(casts, port, std.num.parse_u64(args[3])?.to_i64(), .Some(percent), .Notes)?
         }
         0
     }

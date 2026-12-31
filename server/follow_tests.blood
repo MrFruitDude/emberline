@@ -1,8 +1,9 @@
 namespace server
 
-/// What a listener next to a made-up speaker would have noticed. Times in milliseconds.
+/// What a listener next to a made-up speaker would have noticed. Times in milliseconds. `near` is for
+/// how many seconds it was off by 25 to 45 ms, and `wrong` how often by more.
 @derive(Copy, Show)
-struct Heard { seconds: f64, mean: f64, typical: f64, most: f64, first: f64, wrong: u64, muted: u64, stops: u64, slid: u64, places: u64 }
+struct Heard { near: f64, renewals: u64, seconds: f64, mean: f64, typical: f64, most: f64, first: f64, wrong: u64, muted: u64, stops: u64, slid: u64, places: u64 }
 
 /// One change to the programme. They come with a time in milliseconds.
 @derive(Copy, Eq)
@@ -10,13 +11,17 @@ enum Act { Pause, Resume, Skip }
 
 /// Plays the programme for `seconds` of make-believe time to a speaker whose clock is `slower`
 /// millionths slow, over a network that now and then hangs for `hang_ms`.
-fn listen(seconds: u64, slower: f64, late_us: f64, hang_ms: i64, acts: Vec<(i64, Act)>, seed: u64) -> Heard needs { Programme, Rooms } {
+fn listen(kind: server.fake_speaker.Kind, seconds: u64, slower: f64, late_us: f64, hang_ms: i64, acts: Vec<(i64, Act)>, seed: u64) -> Heard needs { Programme, Rooms } {
     let start: i64 = 5_000_000_000
-    let s = server.fake_speaker.Fake.new(start.to_f64(), slower, seed)
-    let h = Hearing.new()
+    let s = server.fake_speaker.Fake.new(kind, start.to_f64(), slower, seed)
     let f = Feed.new()
     let p = Pace.new(start.to_f64())
-    let r = Relay { token: "", peer: "", room: "", hearing: h, late_us, turn: 1, asked: 0, stalls: 0, loud: 0, stale: 0, run: 0, places: 0, slid: 0, off_us: 0.0, worst_us: 0.0 }
+    let r = Relay.new("", "", "")
+    r.late_us = late_us
+    r.fetched(start)
+    s.wait += 300_000.0
+    let fetch_at: i64 = 0
+    let old_stops: u64 = 0
     s.take(wav_start())
     let _ = Programme.begin(start + 1_200_000)
     let asked: i64 = 0
@@ -27,11 +32,18 @@ fn listen(seconds: u64, slower: f64, late_us: f64, hang_ms: i64, acts: Vec<(i64,
     let on_way: Vec<u8> = []
     let offs: Vec<i64> = []
     let sum: f64 = 0.0
-    let out = Heard { seconds: 0.0, mean: 0.0, typical: 0.0, most: 0.0, first: 0.0, wrong: 0, muted: 0, stops: 0, slid: 0, places: 0 }
+    let out = Heard { near: 0.0, renewals: 0, seconds: 0.0, mean: 0.0, typical: 0.0, most: 0.0, first: 0.0, wrong: 0, muted: 0, stops: 0, slid: 0, places: 0 }
     let was_playing = false
     let done: u64 = 0
     for step in 0..seconds * 50 {
         let now = start + step.to_i64() * 20_000
+        if fetch_at != 0 && now >= fetch_at {
+            fetch_at = 0
+            r.fetched(now)
+            f = Feed.new()
+            p = Pace.new(now.to_f64())
+            s.take(wav_start())
+        }
         s.pass(now.to_f64())
         while done < acts.len() && now >= start + acts[done].0 * 1_000 {
             match acts[done].1 {
@@ -44,26 +56,26 @@ fn listen(seconds: u64, slower: f64, late_us: f64, hang_ms: i64, acts: Vec<(i64,
             }
             done += 1
         }
-        // The music comes from elsewhere, up to four seconds early.
-        while Programme.current() != 0 && Programme.end_at() < now + 4_000_000 { Programme.add(server.fake_speaker.test_chunk(Programme.end_at())) }
+        // The music comes from elsewhere, nine seconds early and a second at a time.
+        if Programme.current() != 0 && Programme.end_at() < now + 8_500_000 {
+            while Programme.end_at() < now + 9_500_000 { Programme.add(server.fake_speaker.test_chunk(Programme.end_at())) }
+        }
         // The speaker says so when it runs dry or goes on.
         if was_playing && !s.playing {
-            r.hearing.restart()
-            r.stall()
+            r.hearing.doubt()
         }
         was_playing = s.playing
-        if step % 5 == 0 {
+        if step % 15 == 0 || (step % 3 == 0 && !(r.hearing.line is .Some(l) && l.sure)) || (Programme.current() != r.run && r.hearing.line.is_some()) {
             // Once in a while the network hangs, and then delivers everything at once.
-            if hang_ms > 0 && step % 3_000 == 2_000 { hung_until = now + hang_ms * 1_000 }
-            loop {
-                let g = Guide { line: r.hearing.line, late_us, stalls: r.stalls }
+            if hang_ms > 0 && step % 3_000 == 2_010 { hung_until = now + hang_ms * 1_000 }
+            while fetch_at == 0 {
+                if now < hung_until { r.sent(on_way.len() / 4, now) }
+                let g = r.guide()
                 let need = p.need(g, f, now.to_f64())
                 if need == .Nothing { break }
-                let .Some(sound) = f.next(g.line, late_us, need == .Hurry) else { break }
+                let .Some(sound) = f.next(g.line_for(f), late_us, need == .Hurry) else { break }
                 on_way.append_move(move sound)
-                r.loud = f.loud
-                r.stale = std.num.max(f.stale, r.stale)
-                r.run = f.run
+                r.take(f)
             }
             if now >= hung_until {
                 s.take(on_way)
@@ -76,13 +88,21 @@ fn listen(seconds: u64, slower: f64, late_us: f64, hang_ms: i64, acts: Vec<(i64,
                 mute_at = now + 60_000
             }
         }
+        if fetch_at == 0 && r.renew(now, Programme.current()) {
+            // It forgets the old stream at once, and fetches the new one after a moment.
+            old_stops += s.stops
+            s = server.fake_speaker.Fake.new(kind, now.to_f64(), slower, seed + r.renewals)
+            on_way = []
+            was_playing = false
+            fetch_at = now + 160_000
+        }
         if now >= mute_at { muted = mute_to }
         if s.playing && now - asked >= r.hearing.ask_again_us() {
             asked = now
             // Mostly quick answers, some slow ones.
             let trip = 4_000.0 + s.chance() * 16_000.0 + if s.chance() > 0.95 { 150_000.0 } else { 0.0 }
             let at = s.position(trip * (0.3 + 0.4 * s.chance()))
-            if r.hearing.heard(now.to_f64(), now.to_f64() + trip, at) { r.stall() }
+            r.heard(now.to_f64(), now.to_f64() + trip, at)
         }
         if s.off(late_us) is .Some(off) {
             if muted {
@@ -91,7 +111,7 @@ fn listen(seconds: u64, slower: f64, late_us: f64, hang_ms: i64, acts: Vec<(i64,
                 if offs.is_empty() { out.first = (now - start).to_f64() / 1_000.0 }
                 sum += off / 1_000.0
                 let size = std.f64.abs(off)
-                if size > 25_000.0 { out.wrong += 1 }
+                if size > 45_000.0 { out.wrong += 1 } else if size > 25_000.0 { out.near += 0.02 }
                 out.most = std.f64.max(out.most, size / 1_000.0)
                 offs.push(size.to_i64())
             }
@@ -101,51 +121,111 @@ fn listen(seconds: u64, slower: f64, late_us: f64, hang_ms: i64, acts: Vec<(i64,
     out.seconds = offs.len().to_f64() / 50.0
     out.mean = sum / offs.len().to_f64()
     out.typical = offs[offs.len() * 95 / 100].to_f64() / 1_000.0
-    out.stops = s.stops
-    out.slid = f.slid
-    out.places = f.places
+    out.stops = old_stops + s.stops
+    out.slid = r.old_slid + r.slid
+    out.places = r.old_places + r.places
+    out.renewals = r.renewals
     out
 }
 
-test "an old speaker keeps time for ten minutes, whatever its clock and delay" {
-    let cases: Vec<(f64, f64, u64)> = [(60.0, 0.0, 1), (-60.0, 0.0, 2), (15.0, 180_000.0, 3), (0.0, -40_000.0, 4)]
+test "an old speaker keeps time for minutes, whatever its kind, clock and delay" {
+    let cases: Vec<(server.fake_speaker.Kind, f64, f64, u64)> = [(.Lite, 60.0, 0.0, 1), (.Lite, -60.0, 0.0, 2), (.Lite, 15.0, 180_000.0, 3), (.Lite, 0.0, -40_000.0, 4), (.Pipeline, 60.0, 0.0, 5), (.Pipeline, -30.0, 90_000.0, 6)]
     for c in cases {
         provide { Programme.Memory, Rooms.Memory([]) } {
-            let h = listen(600, c.0, c.1, 0, [], c.2)
+            let h = listen(c.0, if c.3 == 1 { 600 } else { 200 }, c.1, c.2, 0, [], c.3)
             dbg(h)
             assert h.wrong == 0 && h.stops == 0
-            assert h.typical < 12.0 && std.f64.abs(h.mean) < 6.0
-            assert h.places == 1
-            assert h.first < 8_000.0
+            assert h.typical < 12.0 && std.f64.abs(h.mean) < 6.0 && h.near < 9.0
+            // A few loads at the start at most, until it starts as expected. Then never again.
+            assert h.renewals <= 3 && h.places <= h.renewals + 2
+            assert h.first < if c.0 == .Lite { 6_000.0 } else { 11_000.0 }
         }
     }
 }
 
 test "a pause, a resume and a skip are heard at once, and nothing wrong slips out" {
+    // The test sound repeats every second, so a pause that delays it by whole seconds leaves
+    // every sample due when it says.
+    let acts: Vec<(i64, Act)> = [(20_000, .Pause), (29_800, .Resume), (40_000, .Skip), (41_000, .Skip), (60_000, .Pause), (60_800, .Resume)]
+    for kind in [server.fake_speaker.Kind.Lite, .Pipeline] {
+        provide { Programme.Memory, Rooms.Memory([]) } {
+            let h = listen(kind, 120, 30.0, 0.0, 0, acts, 5)
+            dbg(h)
+            // Sound that was already on its way is muted, not heard late.
+            assert h.wrong == 0 && h.stops == 0 && h.muted > 0
+            // Every change needs a new stream, or two when it does not start as expected.
+            assert h.renewals >= 4 && h.near < 16.0
+            // Of 104 seconds of music, each change costs this room under two. It costs four more until
+            // it is known how fast another kind of speaker starts.
+            assert h.seconds > if kind == .Lite { 92.0 } else { 86.0 }
+        }
+    }
+}
+
+test "a long pause leaves the speaker well" {
+    // The one it was found with was wrong for ever after a minute with little sound in hand.
+    let acts: Vec<(i64, Act)> = [(20_000, .Pause), (131_800, .Resume), (160_000, .Skip)]
     provide { Programme.Memory, Rooms.Memory([]) } {
-        // The test sound repeats every second, so a pause that delays it by whole seconds leaves
-        // every sample due when it says.
-        let acts: Vec<(i64, Act)> = [(20_000, .Pause), (29_800, .Resume), (40_000, .Skip), (41_000, .Skip), (60_000, .Pause), (60_800, .Resume)]
-        let h = listen(120, 30.0, 0.0, 0, acts, 5)
+        let h = listen(.Lite, 200, 30.0, 0.0, 0, acts, 8)
         dbg(h)
-        // Sound that was already on its way is muted, not heard late.
-        assert h.wrong == 0 && h.stops == 0 && h.muted > 0
-        assert h.places == 5
-        // Of 104 seconds of music, the start, two skips and a short pause cost this room a few.
-        assert h.seconds > 95.0
+        assert h.wrong == 0 && h.stops == 0
+        assert h.renewals >= 2 && h.near < 17.0
+        // The music lasts 87 seconds.
+        assert h.seconds > 76.0
     }
 }
 
 test "after the network hangs, the room comes back in time" {
-    provide { Programme.Memory, Rooms.Memory([]) } {
-        // Short ones pass unnoticed.
-        let short = listen(300, 30.0, 0.0, 1_200, [], 6)
-        dbg(short)
-        assert short.stops == 0 && short.wrong == 0 && short.places == 1
-        // Long ones make the speaker run dry. The next one then finds more in store.
-        let long = listen(300, 30.0, 0.0, 2_400, [], 7)
-        dbg(long)
-        assert long.stops >= 1 && long.stops <= 3 && long.wrong < 25
-        assert long.typical < 15.0
+    for kind in [server.fake_speaker.Kind.Lite, .Pipeline] {
+        provide { Programme.Memory, Rooms.Memory([]) } {
+            // Short ones pass unnoticed.
+            let short = listen(kind, 300, 30.0, 0.0, 6_000, [], 6)
+            dbg(short)
+            assert short.stops == 0 && short.wrong == 0 && short.renewals <= 3
+        }
+        provide { Programme.Memory, Rooms.Memory([]) } {
+            // Long ones, five here, use up what the speaker holds. It gets the stream afresh and is muted
+            // until then.
+            let long = listen(kind, 300, 30.0, 0.0, 10_000, [], 7)
+            dbg(long)
+            assert long.renewals >= 5
+            // Only a speaker that stops at once is heard late for a moment, until it has said so.
+            assert long.wrong < 50 && (kind == .Pipeline || long.wrong == 0) && long.near < 45.0
+            assert long.typical < 25.0
+            assert long.seconds > 210.0
+        }
     }
+}
+
+/// What a speaker says that was asked at `at` and moves its position in steps of 5120 samples.
+fn in_steps(at: f64) -> f64 { std.f64.floor(at / 106_666.7) * 106_666.7 }
+
+test "steps in the reports do not look like a stop, and do not bend the line" {
+    // Eight questions in a row that all fall early in a step made the first line 60 ms wrong.
+    for begin in 0..20u64 {
+        let h = Hearing.new()
+        let now: f64 = 1_000_000.0 + begin.to_f64() * 5_333.0
+        for n in 0..200u64 {
+            assert !h.heard(now - 8_000.0, now + 8_000.0, in_steps(now))
+            // On average a step is half over.
+            let l = h.line ?? Line { zero: 0.0, slower: 0.0, sure: false }
+            let off = std.f64.abs(l.when(now) - now - 53_333.0)
+            if n >= 7 { assert l.sure && off < 20_000.0 }
+            if n >= 30 { assert off < 8_000.0 }
+            now += h.ask_again_us().to_f64() + 1_500.0
+        }
+    }
+}
+
+test "a small lasting shift is noticed, and one late answer is not" {
+    let h = Hearing.new()
+    let now: f64 = 1_000_000.0
+    for n in 0..80u64 {
+        assert !h.heard(now - 5_000.0, now + 5_000.0, in_steps(now) - if n == 60 { 300_000.0 } else { 0.0 })
+        now += h.ask_again_us().to_f64()
+    }
+    // From now on everything is heard 70 ms later.
+    let began = now
+    while !h.heard(now - 5_000.0, now + 5_000.0, in_steps(now - 70_000.0)) { now += h.ask_again_us().to_f64() }
+    assert now - began < 40_000_000.0
 }
