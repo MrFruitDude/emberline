@@ -9,6 +9,8 @@ priv const APP_KEY: str = "20eeaedcb86945afa3fe792cea89b8bf"
 priv const EARLY_S: u64 = 300
 /// How many answers to read while waiting for the device list. It normally comes in the first two.
 priv const LIST_TRIES: u64 = 8
+/// Challenges are announced a day or two ahead, so there are never many.
+priv const MOST_ASKED: u64 = 4
 
 @derive(Copy, Eq, Show)
 pub enum Error {
@@ -26,14 +28,13 @@ pub enum Error {
 pub struct Account {
     priv tokens: Tokens
     priv renew_at_ns: u64
-    priv location: u64
-    priv location_urn: str
+    priv place: Place
     pub devices: Vec<Device>
 }
 
 /// Starts from a stored login. It is renewed on first use, since we cannot know its age.
 pub fn Account.from_tokens(tokens: Tokens) -> Account {
-    Account { tokens: tokens.clone(), renew_at_ns: 0, location: 0, location_urn: "", devices: [] }
+    Account { tokens: tokens.clone(), renew_at_ns: 0, place: Place { id: 0, urn: "", rate: "" }, devices: [] }
 }
 
 priv fn from_web(e: link.web.Error) -> Error {
@@ -86,71 +87,144 @@ priv fn Account.api(a: Account, method: str, path: str, body: str) -> Vec<u8>
 }
 
 @derive(std.Json)
-priv struct Location { id: u64, locationHiloId: str }
-
-@derive(std.Json)
-priv struct Hub { url: str, accessToken: str }
+priv struct HubPlace { url: str, accessToken: str }
 
 @derive(std.Json)
 priv struct Joined { connectionId: str, connectionToken: Option<str> }
 
-/// Finds the home and lists its devices.
-pub fn Account.load(mut a: Account)
-    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    let found_homes = a.api("GET", "/Automation/v1/api/Locations", "")?
-    let homes = std.json.decode_bytes<Vec<Location>>(found_homes) catch { _ => fail .Garbled }
-    if homes.is_empty() { fail .Garbled }
-    a.location = homes[0].id
-    a.location_urn = homes[0].locationHiloId.clone()
+/// A conversation over one of Hilo's hubs. Long polling: each request is answered as soon as Hilo
+/// has something to say. Hilo's event stream never opens for plain clients.
+priv struct Hub { ask: link.web.Ask }
 
-    // Hilo lists devices only over its device connection: ask where it is, join it, listen, and
-    // subscribe once it is open.
-    let where_to = a.api("POST", "/DeviceHub/negotiate", "")?
-    let hub = std.json.decode_bytes<Hub>(where_to) catch { _ => fail .Garbled }
-    let url = std.url.parse(hub.url) catch { _ => fail .Garbled }
+/// Asks where a hub is, joins it and says hello. Hilo refuses the app's key on its challenge hub.
+priv fn Account.join(a: Account, hub: str, with_key: bool) -> Hub
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let where_to = if with_key { a.api("POST", "/$hub/negotiate", "")? } else {
+        ask(link.web.Ask { method: "POST", host: API, path: "/$hub/negotiate", headers: bearer(a.tokens.access_token)? })?
+    }
+    let found = std.json.decode_bytes<HubPlace>(where_to) catch { _ => fail .Garbled }
+    let url = std.url.parse(found.url) catch { _ => fail .Garbled }
     let host = url.host.clone()
     // Our login only ever goes to Hilo itself.
     if !host.ends_with(".hiloenergie.com") { fail .Garbled }
     let base = url.path.clone()
     let slash = if base.ends_with("/") { "" } else { "/" }
     let query = url.query.clone() ?? ""
-    let headers = bearer(hub.accessToken)?
+    let headers = bearer(found.accessToken)?
     let reply = ask(link.web.Ask { method: "POST", host: host.clone(), path: "$base${slash}negotiate?$query", headers: headers.clone() })?
     let joined = std.json.decode_bytes<Joined>(reply) catch { _ => fail .Garbled }
     let id = ""
     std.url.encode_component(mut id, joined.connectionToken ?? joined.connectionId)
-    let path = "$base?$query&id=$id"
-    let poll = link.web.Ask { host: host.clone(), path: path.clone(), headers: headers.clone() }
+    let h = Hub { ask: link.web.Ask { host, path: "$base?$query&id=$id", headers } }
+    // The first request only opens the connection.
+    let _ = ask(h.ask.clone())?
+    h.say("{\"protocol\":\"json\",\"version\":1}")?
+    h
+}
 
-    // Long polling: each request is answered as soon as Hilo has something to say. The first one
-    // only opens the connection. Hilo's event stream never opens for plain clients.
-    let _ = ask(poll.clone())?
-    let hello = "{\"protocol\":\"json\",\"version\":1}\u{1e}"
-    let subscribe = "{\"type\":1,\"target\":\"SubscribeToLocation\",\"arguments\":[${a.location}],\"invocationId\":\"1\"}\u{1e}"
-    for text in [hello, subscribe] {
-        let _ = ask(link.web.Ask { method: "POST", host: host.clone(), path: path.clone(), headers: headers.clone(), kind: "text/plain;charset=UTF-8", body: text.clone() })?
-    }
+priv fn Hub.say(h: Hub, text: str) needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let _ = ask(link.web.Ask { method: "POST", kind: "text/plain;charset=UTF-8", body: "$text\u{1e}", ..h.ask.clone() })?
+}
+
+priv fn Hub.hear(h: Hub) -> str needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    std.bytes.to_str(ask(h.ask.clone())?) catch { _ => fail .Garbled }
+}
+
+/// Closing is a courtesy, and Hilo drops the connection by itself if this fails.
+priv fn Hub.leave(h: Hub) needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if (try ask(link.web.Ask { method: "DELETE", ..h.ask.clone() })).is_err() {}
+}
+
+/// Finds the home and lists its devices.
+pub fn Account.load(mut a: Account)
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    a.place = read_place(a.api("GET", "/Automation/v1/api/Locations", "")?) catch { _ => fail .Garbled }
+    let h = a.join("DeviceHub", true)?
+    h.say("{\"type\":1,\"target\":\"SubscribeToLocation\",\"arguments\":[${a.place.id}],\"invocationId\":\"1\"}")?
     let found: Option<Vec<Device>> = .None
     for _ in 0..LIST_TRIES {
-        let body = ask(poll.clone())?
-        let text = std.bytes.to_str(body) catch { _ => fail .Garbled }
-        found = read_list(text) catch { _ => fail .Garbled }
+        found = read_list(h.hear()?) catch { _ => fail .Garbled }
         if found.is_some() { break }
     }
-    // Closing is a courtesy, and Hilo drops the connection by itself if this fails.
-    if (try ask(link.web.Ask { method: "DELETE", ..poll.clone() })).is_err() {}
+    h.leave()
     let .Some(list) = found else { fail .Offline }
     a.devices = list
 }
 
+/// Asks for the challenges ahead, with the times of their phases.
+pub fn Account.challenges(a: Account) -> Vec<Challenge>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let h = a.join("ChallengeHub", false)?
+    let got = try a.hear_challenges(h)
+    h.leave()
+    match got {
+        .Ok(all) => all
+        .Err(e) => fail e
+    }
+}
+
+priv fn Account.hear_challenges(a: Account, h: Hub) -> Vec<Challenge>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let urn = std.json.encode(a.place.urn)
+    let one = if std.text.ascii_lower_str(a.place.rate).contains("flex") { "SubscribeToEventFlex" } else { "SubscribeToEventCH" }
+    let known: Vec<Challenge> = []
+    let listed = false
+    let asked: Vec<u64> = []
+    h.say("{\"type\":1,\"target\":\"SubscribeToEventList\",\"arguments\":[{\"locationHiloId\":$urn}],\"invocationId\":\"1\"}")?
+    for _ in 0..LIST_TRIES {
+        // Once the list is there, silence means that the details do not come.
+        let text = h.hear() catch { e => if listed && e != .Stopped { break } else { fail e } }
+        let heard = read_challenges(text, mut known) catch { _ => fail .Garbled }
+        if heard.refused && !listed { fail .Refused(400) }
+        listed = listed || heard.list
+        if !listed { continue }
+        let missing = false
+        for c in known {
+            if c.closed || c.reduction.is_some() { continue }
+            missing = true
+            if asked.contains(c.id) || asked.len() >= MOST_ASKED { continue }
+            asked.push(c.id)
+            h.say("{\"type\":1,\"target\":\"$one\",\"arguments\":[{\"locationHiloId\":$urn,\"eventId\":${c.id}}],\"invocationId\":\"${asked.len() + 1}\"}")?
+        }
+        if !missing { break }
+    }
+    if !listed { fail .Offline }
+    known
+}
+
+/// Asks for the weather Hilo uses.
+pub fn Account.weather(a: Account) -> Vec<core.Report>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    read_weather(a.api("GET", "/Automation/v1/api/Locations/${a.place.id}/Weather", "")?) catch { _ => fail .Garbled }
+}
+
+/// Asks what this season has earned. Nothing comes back before the first season.
+pub fn Account.savings(a: Account) -> Vec<core.Report>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let place = ""
+    std.url.encode_component(mut place, a.place.urn)
+    let base = "/challenge/v1/api/Locations/$place"
+    let found = read_seasons(a.api("GET", "$base/seasonssummary", "")?) catch { _ => fail .Garbled }
+    let .Some(s) = found else { return [] }
+    let period = ""
+    std.url.encode_component(mut period, s.period)
+    let rate = ""
+    std.url.encode_component(mut rate, std.text.ascii_lower_str(s.rate))
+    let earned = read_savings(a.api("GET", "$base/rates/$rate/seasons/${s.year}/events?periodId=$period", "")?) catch { _ => fail .Garbled }
+    [
+        core.Report { id: "hilo.season.savings", name: .Some("Earned this season"), value: .Number(earned) },
+        core.Report { id: "hilo.season.year", name: .Some("Hilo season"), value: .Number(s.year.to_f64()) },
+    ]
+}
+
 /// Whether the home itself was found, which is the first step of `load`.
-pub fn Account.has_home(a: Account) -> bool { a.location != 0 }
+pub fn Account.has_home(a: Account) -> bool { a.place.id != 0 }
 
 /// Reads every thermostat and the meter.
 pub fn Account.read(a: Account) -> Vec<core.Report>
     needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let q = std.json.encode(READING_QUERY.clone())
-    let id = std.json.encode(a.location_urn)
+    let id = std.json.encode(a.place.urn)
     let body = ask(link.web.Ask {
         method: "POST", host: TWIN, path: "/api/digital-twin/v3/graphql", headers: bearer(a.tokens.access_token)?,
         kind: "application/json", body: "{\"query\":$q,\"variables\":{\"id\":$id}}",
@@ -163,5 +237,5 @@ pub fn Account.set_target(a: Account, device: u64, celsius: f64)
     needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let .Some(body) = target_body(celsius) else { fail .OutOfRange }
     if !a.devices.any({ d => d.id == device && d.kind == "Thermostat" }) { fail .Refused(404) }
-    let _ = a.api("PUT", "/Automation/v1/api/Locations/${a.location}/Devices/$device/Attributes", body)?
+    let _ = a.api("PUT", "/Automation/v1/api/Locations/${a.place.id}/Devices/$device/Attributes", body)?
 }

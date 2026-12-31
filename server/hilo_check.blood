@@ -1,5 +1,7 @@
 /// Reads the real Hilo home once: `hilo_check`. With `keep`, it also sets each thermostat to the
-/// target it already has, which proves that commands work without changing the heating.
+/// target it already has, which proves that commands work without changing the heating. With `more`,
+/// it also asks for challenges, savings and Hilo's weather. Stop Emberline first: two programs that
+/// renew the same login could sign each other out.
 namespace server.hilo_check
 
 pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig, std.json.Bad, link.hilo.Error } {
@@ -21,6 +23,30 @@ pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig, std.json.Bad, lin
         let reports = a.read()?
         for r in reports { std.sys.Stdio.eprintln("${r.name ?? "?"} ${r.id} ${r.value}") }
         let args = std.os.args()
+        if args.len() == 1 && args[0] == "more" {
+            let good = true
+            match (try a.challenges()) {
+                .Ok(all) => {
+                    std.sys.Stdio.eprintln("challenges: ${all.len()}")
+                    for c in all { std.sys.Stdio.eprintln("  $c") }
+                    for r in link.hilo.challenge_reports(all, server.unix_ms()) { std.sys.Stdio.eprintln("${r.name ?? "?"} ${r.id} ${r.value}") }
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("challenges: $e")
+                    good = false
+                }
+            }
+            for (what, got) in [("weather", try a.weather()), ("savings", try a.savings())] {
+                match got {
+                    .Ok(all) => { for r in all { std.sys.Stdio.eprintln("${r.name ?? "?"} ${r.id} ${r.value}") } }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("$what: $e")
+                        good = false
+                    }
+                }
+            }
+            return if good { 0 } else { 1 }
+        }
         if args.len() == 1 && args[0] == "keep" {
             for d in a.devices {
                 for r in reports {
