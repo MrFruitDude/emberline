@@ -14,6 +14,8 @@ await mkdir(folder, { recursive: true });
 const tap = css => p => p.tap(css);
 const press = words => async p => { await p.run(`[...document.querySelectorAll("dialog button, dialog summary, dialog label")].find(e => e.textContent.trim().startsWith(${JSON.stringify(words)}))?.setAttribute("data-shot", "")`); await p.tap("[data-shot]"); await p.run(`document.querySelector("[data-shot]")?.removeAttribute("data-shot")`); };
 const down = n => p => p.run(`document.querySelector("dialog .overflow-y-auto").scrollTop = ${n}`).then(() => wait(200));
+/** The home remembers from picture to picture what was switched on. */
+const radioOn = async p => { if (await p.run(`!!document.querySelector("dialog [aria-label='Play My Radio']")`)) await p.tap("dialog [aria-label='Play My Radio']"); };
 /** Each view, and the touches that lead to it. */
 const VIEWS = {
   page: [],
@@ -31,21 +33,36 @@ const VIEWS = {
   group: [tap("#room-group0 button")],
   thermostat: [tap("#heat-2 button")],
   "thermostat-history": [tap("#heat-2 button"), down(900)],
+  sensor: [tap("#sensor-hallway-sensor button")],
   power: [tap("#power button")],
   weather: [tap("#weather")],
   "weather-history": [tap("#weather"), down(900)],
   speaker: [tap("#speaker-den-tv button")],
   "speaker-timing": [tap("#speaker-den-tv button"), press("Timing"), press("Name and connection"), down(900)],
   rooms: [tap("#open-music"), tap("#tab-Rooms")],
+  radio: [tap("#open-music"), tap("#tab-Library")],
+  "radio-on": [tap("#open-music"), tap("#tab-Library"), radioOn],
+  "radio-queue": [tap("#open-music"), tap("#tab-Library"), radioOn, tap("#tab-Queue")],
+  between: [tap("#open-music"), tap("#tab-Queue"), press("Between songs"), down(2000)],
+  playing: [tap("#open-music")],
+  lyrics: [tap("#open-music"), tap("dialog [aria-label=Lyrics]"), () => wait(1500)],
+  artist: [tap("#open-music"), tap("dialog [aria-label^='About']"), () => wait(1500)],
+  lists: [tap("#open-music"), tap("#tab-Library"), press("Lists")],
+  list: [tap("#open-music"), tap("#tab-Library"), press("Lists"), tap("#music-place li:nth-child(5) button")],
+  podcasts: [tap("#open-music"), tap("#tab-Library"), press("Podcasts")],
+  podcast: [tap("#open-music"), tap("#tab-Library"), press("Podcasts"), tap("#music-place li button")],
+  songs: [tap("#open-music"), tap("#tab-Library"), press("Songs")],
+  match: [tap("#open-music"), tap("#tab-Library"), press("Songs"), tap("#music-place [data-blocked=apple] [aria-label^=More]"), press("Find it in Spotify"), () => wait(900)],
+  playlist: [tap("#open-music"), tap("#tab-Library"), tap("#music-place li[data-from=''] button")],
   "group-change": [tap("#open-music"), tap("#tab-Rooms"), tap("dialog [data-group=downstairs]"), press("Change the group")],
 };
 
 const b = await browser();
 try {
-  for (const [device, size] of [["phone", { width: 390, height: 844 }], ["display", { width: 1280, height: 800, scale: 1.5, touch: true }]]) {
+  for (const [device, size] of only.includes("small") ? [["small", { width: 320, height: 640 }]] : [["phone", { width: 390, height: 844 }], ["display", { width: 1280, height: 800, scale: 1.5, touch: true }]]) {
     for (const theme of ["light", "dark"]) {
       for (const [name, steps] of Object.entries(VIEWS)) {
-        if (only && !new RegExp(`^(${only})$`).test(`${name}`)) continue;
+        if (only && !new RegExp(`^(${only.replace(/^small\|?/, "") || ".*"})$`).test(`${name}`)) continue;
         const p = await b.page(address, { ...size, theme });
         try {
           for (const step of steps) await step(p);

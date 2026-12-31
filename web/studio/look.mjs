@@ -41,7 +41,8 @@ export async function browser() {
       await c("Page.navigate", { url: address });
       await wait(1800);
       const run = async code => { const r = await c("Runtime.evaluate", { expression: code, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? "failed"); return r.result.value; };
-      const middle = css => run(`(() => { const e = document.querySelector(${JSON.stringify(css)}); e.scrollIntoView({ block: "center" }); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2, r.width, r.height]; })()`);
+      // Rows that were off the screen get their real height once they are near it, so it scrolls twice.
+      const middle = css => run(`(async () => { const e = document.querySelector(${JSON.stringify(css)}); if (!e) throw new Error("not on the page: " + ${JSON.stringify(css)}); for (const _ of [1, 2]) { e.scrollIntoView({ block: "center" }); await new Promise(done => setTimeout(done, 40)); } const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2, r.width, r.height]; })()`);
       const mouse = (type, x, y, more = {}) => c("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1, ...more });
       return {
         call: c, run, problems, loaded, middle,

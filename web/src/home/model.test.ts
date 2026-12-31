@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Item, Value } from '@/lib/home';
-import { blocked, byDay, canPlayList, challenge, dayName, duration, ember, groups, heardFor, hueOf, inOrder, lamps, nowPlaying, pastedList, power, scenes, spotifyLink, screenColour, sentence, songsHidden, songStart, speakerKind, speakers, spells, tuneResult, tuneWhy, val, xyOf } from './model';
+import { blocked, byDay, canPlayList, challenge, dayName, duration, ember, groups, heardFor, hueOf, inOrder, lamps, nowPlaying, pastedList, power, scenes, spotifyLink, screenColour, sensors, sensorState, sentence, songsHidden, songStart, speakerKind, speakers, spells, tuneResult, tuneWhy, val, xyOf } from './model';
 
 const home = (all: Record<string, [string, Value]>, asked: Record<string, Value> = {}) => ({
   items: new Map(Object.entries(all).map(([id, [name, value]]): [string, Item] => [id, { id, name, value }])),
@@ -105,10 +105,14 @@ test('days have the names people use', () => {
 });
 
 test('songs that cannot start here are known by their address', () => {
-  expect(blocked('apple:track:1', 'ready')).toBe('apple');
-  expect(blocked('spotify:track:1', 'none')).toBe('spotify');
-  expect(blocked('spotify:track:1', 'ready')).toBeNull();
-  expect(blocked('stream:https://radio.example/a', 'none')).toBeNull();
+  expect(blocked({ uri: 'apple:track:1' }, 'ready')).toBe('apple');
+  // Found in Spotify, still looked for, and found while nobody is signed in.
+  expect(blocked({ uri: 'apple:track:1', note: '' }, 'ready')).toBeNull();
+  expect(blocked({ uri: 'apple:track:1', note: 'Not looked for yet' }, 'ready')).toBe('apple');
+  expect(blocked({ uri: 'apple:track:1', note: '' }, 'none')).toBe('apple');
+  expect(blocked({ uri: 'spotify:track:1' }, 'none')).toBe('spotify');
+  expect(blocked({ uri: 'spotify:track:1' }, 'ready')).toBeNull();
+  expect(blocked({ uri: 'stream:https://radio.example/a' }, 'none')).toBeNull();
   const ready = { 'music.library_account': ['', 'ready'] } satisfies Record<string, [string, Value]>;
   expect(songStart(home(ready))).toBe('none');
   expect(songStart(home({ ...ready, 'music.can_start_spotify': ['', true] }))).toBe('ready');
@@ -144,9 +148,9 @@ test('a measured room is late, early, in time or not heard', () => {
 test('playlists that can be played come before those that cannot', () => {
   const list = (name: string, from: 'spotify' | 'apple' | '', favourite = false) => ({ name, from, favourite });
   const all = [list('A', 'apple', true), list('S', 'spotify'), list('F', 'spotify', true), list('Own', '')];
-  expect(inOrder(all, 'ready').map((p) => p.name)).toEqual(['F', 'Own', 'S', 'A']);
+  expect(inOrder(all, 'ready').map((p) => p.name)).toEqual(['A', 'F', 'Own', 'S']);
   expect(inOrder(all, 'none').map((p) => p.name)).toEqual(['Own', 'A', 'F', 'S']);
-  expect(canPlayList('apple', 'ready')).toBe(false);
+  expect(canPlayList('apple', 'none')).toBe(false);
 });
 
 test('that a playlist hides its songs is not a problem of the music', () => {
@@ -177,4 +181,9 @@ test('the forecast is told by days, without what has passed', () => {
   const hour = (day: number, h: number, temperature: number, symbol: string, rain = 0) => ({ time: new Date(2027, 0, day, h).toISOString(), temperature, symbol, rain });
   const days = byDay([hour(5, 20, -20, 'fog'), hour(5, 22, -4, 'snow', 0.5), hour(5, 23, -5, 'snow', 0.5), hour(6, 0, -6, 'cloudy'), hour(6, 1, -8, 'cloudy'), hour(6, 2, -7, 'fog')], now);
   expect(days).toEqual([{ day: 'Today', sky: 'Snow', low: -5, high: -4, wet: 1 }, { day: 'Tomorrow', sky: 'Cloudy', low: -8, high: -6, wet: 0 }]);
+});
+
+test('a sensor is one thing, although each of its readings has an id of its own', () => {
+  const h = home({ 'hue.m1.motion': ['Hall sensor', true], 'hue.t1.temperature': ['Hall sensor', 20.25], 'hue.p1.battery': ['Hall sensor', 64], 'hue.b1.button': ['Dimmer', null], 'hue.l1.on': ['Desk', true] });
+  expect(sensors(h).map((s) => [s.name, sensorState(s)])).toEqual([['Dimmer', 'Out of reach'], ['Hall sensor', 'Sees movement, 20.3\u00B0, battery 64%']]);
 });

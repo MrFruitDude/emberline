@@ -1,5 +1,5 @@
 import NumberFlow from '@number-flow/react';
-import { ChevronRight, SkipForward } from 'lucide-react';
+import { ChevronRight, Radio, SkipForward } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Button } from '@/components/obsidian/button';
 import { Skeleton } from '@/components/obsidian/skeleton';
@@ -14,6 +14,7 @@ import * as act from './actions';
 import { CHIP, GroupChips } from './GroupChips';
 import { Art } from './music/Art';
 import { PlayButton } from './music/PlayButton';
+import { useRadio } from './music/useRadio';
 import * as m from './model';
 import { useFetched } from '@/lib/useFetched';
 
@@ -22,7 +23,7 @@ const OpenSheet = lazy(loadSheets);
 const Weather = lazy(() => import('./Weather'));
 
 export type Open =
-  | { kind: 'light' | 'group' | 'speaker' | 'thermostat' | 'join' | 'power' | /** An empty id is a new one. */ 'rule'; id: string }
+  | { kind: 'light' | 'group' | 'speaker' | 'thermostat' | /** By its name. */ 'sensor' | 'join' | 'power' | /** An empty id is a new one. */ 'rule'; id: string }
   | { kind: 'music' | 'sign-in' | 'library-sign-in' | 'shopping' | 'log' | 'rules' | 'tune' | 'backup' | 'weather' };
 
 export function App() {
@@ -66,9 +67,10 @@ export function App() {
       <main className="mx-auto flex w-full max-w-[560px] flex-col gap-9 px-4 pt-12 pb-[max(3rem,env(safe-area-inset-bottom))] lg:px-0 lg:pt-16">
         {known ? (
           <>
-            <Music now={m.nowPlaying(home)} speakers={speakers} groups={m.groups(home, speakers)} song={song} onOpen={setOpen} />
+            <Music home={home} now={m.nowPlaying(home)} speakers={speakers} groups={m.groups(home, speakers)} song={song} onOpen={setOpen} />
             <Lights lamps={lamps} rooms={m.lightRooms(home)} scenes={m.scenes(home)} onOpen={setOpen} />
             <Heating home={home} onOpen={setOpen} />
+            <Sensors home={home} onOpen={setOpen} />
             <Outdoors home={home} onOpen={setOpen} />
             <House home={home} onOpen={setOpen} />
           </>
@@ -207,7 +209,8 @@ function Meter({ value, on }: { value: number; on: boolean }) {
   );
 }
 
-function Music({ now, speakers, groups, song, onOpen }: { now: m.Now; speakers: m.Speaker[]; groups: m.Group[]; song: ReturnType<typeof m.song>; onOpen: (o: Open) => void }) {
+function Music({ home, now, speakers, groups, song, onOpen }: { home: Home; now: m.Now; speakers: m.Speaker[]; groups: m.Group[]; song: ReturnType<typeof m.song>; onOpen: (o: Open) => void }) {
+  const hasRadio = useRadio() !== null;
   if (!speakers.length && !song.account) return null;
   const chosen = speakers.filter((s) => s.chosen).length;
   return (
@@ -239,6 +242,17 @@ function Music({ now, speakers, groups, song, onOpen }: { now: m.Now; speakers: 
             </span>
           )}
         </div>
+        {hasRadio && (
+          <button type="button" id="my-radio" onClick={() => void act.playRadio(m.radio(home).station ? '' : 'any')} aria-pressed={m.radio(home).station !== ''} className={cn(ROW, 'w-full border-t border-border py-3 pr-4')}>
+            <span className={cn('grid size-11 shrink-0 place-items-center rounded-full transition-colors duration-200', m.radio(home).station ? 'bg-foreground text-background' : 'bg-secondary')}>
+              <Radio className="size-5" strokeWidth={1.8} aria-hidden />
+            </span>
+            <span className="grid min-w-0 flex-1 gap-0.5">
+              <span className="text-[15px] leading-5 font-medium">My Radio</span>
+              <span className="text-[13px] leading-[18px] text-muted-foreground">{m.radio(home).station ? 'On. Touch to end it, the music goes on' : 'Songs you like, with clips between them'}</span>
+            </span>
+          </button>
+        )}
         {now.problem && <p className="border-t border-border px-4 py-3 text-[13px] leading-[18px] text-status-down">{now.problem}</p>}
         {speakers.length > 0 && (
           <ul className="border-t border-border">
@@ -412,6 +426,20 @@ function Heating({ home, onOpen }: { home: Home; onOpen: (o: Open) => void }) {
           </ul>
         )}
       </div>
+    </Section>
+  );
+}
+
+function Sensors({ home, onOpen }: { home: Home; onOpen: (o: Open) => void }) {
+  const all = m.sensors(home);
+  if (!all.length) return null;
+  return (
+    <Section title="Sensors">
+      <ul className={CARD}>
+        {all.map((s) => (
+          <Row key={s.name} id={`sensor-${s.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`} name={s.name} state={m.sensorState(s)} tone={!s.reachable ? 'down' : s.motion?.on ? 'up' : 'none'} dim={!s.reachable} onOpen={() => onOpen({ kind: 'sensor', id: s.name })} />
+        ))}
+      </ul>
     </Section>
   );
 }

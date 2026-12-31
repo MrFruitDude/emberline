@@ -6,6 +6,7 @@
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { more } from "./preview_music.mjs";
 
 const root = join(import.meta.dirname, "../../page");
 const port = Number(process.argv[2] ?? 8150), mood = process.argv[3] ?? "playing";
@@ -64,11 +65,12 @@ const rules = mood === "signin" ? [] : [
   { id: "broken", rule: fullRule({ name: "Too hot", at: "08:00", then: [{ thermostat: 2, celsius: 45 }] }), on: true, next_ms: null, problem: "celsius must be from 5 to 30" },
 ];
 put("list.rules", "Rules", 1);
-put("hue.sensor.motion", "Hallway sensor", false);
+put("hue.sensor.motion", "Hallway sensor", false); put("hue.warmth.temperature", "Hallway sensor", 19.4); put("hue.cell.battery", "Hallway sensor", 81);
 for (const r of rules) if (!r.problem) { put(`rule.${r.id}.on`, r.rule.name, r.on); put(`rule.${r.id}.ran`, r.rule.name, ""); }
 const told = ["Reading lamp, Hallway and Bookshelf turned on", "Scene Evening chosen", "Rule Evening ran", "Living room set to 21 \u00b0C", "Music started", "Hallway sensor saw movement", "The sun set", "Porch out of reach", "Studio set to 20 \u00b0C", "Bedside left turned off", "The sun rose", "Rule Night ran"];
 const log = Array.from({ length: 60 }, (_, i) => ({ at_ms: Date.now() - 600e3 - i * 47 * 60e3, text: told[i % told.length], ids: [["hue.lamp0.on"], ["hue.scene0.scene"], ["rule.evening.ran"], ["hilo.2.target"], ["music.playing"], ["hue.sensor.motion"], ["sun.up"], ["hue.lamp9.on"], ["hilo.4.target"], ["hue.lamp5.on"], ["sun.up"], ["rule.night.ran"]][i % told.length] }));
 const PAST = [
+  [/\.motion$/, (h, i) => ({ on: h > 7 && h < 23 && i % 7 < 2 })],
   [/\.on$/, (h, i) => ({ on: h >= 17.5 || h < .5 || (h > 7 && h < 8.5) })],
   [/\.brightness$/, h => ({ number: h >= 21 || h < 1 ? 28 : h > 17 ? 72 : 100 })],
   [/\.target$/, h => ({ number: h > 6 && h < 22 ? 21 : 18 })],
@@ -92,7 +94,7 @@ const ambient = ["Rain", "Ocean", "Brown noise", "Fan"].map(n => music(`ambient:
 const recordings = ["Grandmother's stories", "Piano, March"].map(n => music(`file:${n}.m4a`, "recording", n));
 const playlists = Array.from({ length: 516 }, (_, i) => ({ id: i + 1, name: i < 2 ? ["Dinner", "Sunday"][i] : `${pick(WORDS_B, i)} ${pick(["mix", "nights", "drive", "sessions", "favourites"], i >> 1)} ${i}`, favourite: i === 1 || i === 7, spotify: i > 1, from: i < 2 ? "" : i % 9 === 4 ? "apple" : "spotify", uris: i % 11 === 5 ? [] : songs.slice(i, i + 12 + i % 20).map(s => s.uri) }));
 Object.assign(playlists[515], { name: "Made by Spotify", from: "spotify", hidden: true, uris: [] });
-Object.assign(playlists[4], { name: "Old Apple favourites", from: "apple", uris: [] });
+Object.assign(playlists[4], { name: "Old Apple favourites", from: "apple", uris: songs.filter(s => s.uri.startsWith("apple")).slice(0, 14).map(s => s.uri) });
 playlists[0].uris = [songs[3], stations[1], recordings[1], songs[0]].map(s => s.uri);
 const shelf = new Map([...songs, ...stations, ...ambient, ...recordings].map(i => [i.uri, i]));
 const queue = { rows: [], now: 0, shuffled: false, repeat: "off" };
@@ -110,7 +112,11 @@ function heard(playing) {
 }
 if (mood !== "signin") for (const [id, v] of Object.entries(heard(playing))) put(id, id, v);
 
+const extra = more({ songs, music, shelf, put, change: (id, v) => change(id, v), home, heard, queue, playlists, radio: local === "ready" });
 function musicCommand(what, b) {
+  const done = extra.command(what, b);
+  if (done !== undefined) return done;
+  if (what === "control" && b.op === "stop") { for (const [id, v] of Object.entries({ "music.playing": null, "music.title": "", "music.station": "" })) change(id, v); return true; }
   const tell = playing => { for (const [id, v] of Object.entries(heard(playing))) change(id, v); };
   const touched = what => change(`music.${what}`, ++changes);
   if (what === "control") {
@@ -137,7 +143,7 @@ function musicCommand(what, b) {
     }
     if (b.address) shelf.set(`stream:${b.address}`, music(`stream:${b.address}`, "station", new URL(b.address).host));
     const uris = b.uris ?? [`stream:${b.address}`];
-    if (uris.some(u => u.startsWith("apple:") || (u.startsWith("spotify:") && local !== "ready"))) return false;
+    if (uris.some(u => (u.startsWith("apple:") && shelf.get(u).note !== "") || (u.startsWith("spotify:") && local !== "ready"))) return false;
     if (b.when === "next") queue.rows.splice(queue.now + 1, 0, ...rows(uris)); else if (b.when === "last") queue.rows.push(...rows(uris));
     else { queue.rows = rows(uris); queue.now = b.first ?? 0; tell(true); }
     touched("queue");
@@ -157,6 +163,8 @@ function musicCommand(what, b) {
 }
 function musicAnswer(path, ask) {
   const [place, id] = path.split("/").slice(3);
+  const found = extra.answer(place, id, ask);
+  if (found !== undefined) return found;
   if (place === "library") {
     const words = (ask.get("text") ?? "").toLowerCase(), kind = ask.get("kind");
     const items = [...shelf.values()].filter(i => (!kind || i.kind === kind) && (!ask.get("favourites") || i.favourite) && `${i.title} ${i.artists}`.toLowerCase().includes(words)).slice(0, 500);
@@ -288,6 +296,7 @@ createServer(async (q, r) => {
     console.log(path, text);
     if (path === "/api/music/look") {
       const b = JSON.parse(text), id = ++look;
+      if (b.place === "spotify") { looks.set(id, { items: songs.filter(s => s.uri.startsWith("spotify")).slice(20, 24), folders: [], problem: "" }); setTimeout(() => change("music.found", id), 300); r.statusCode = 202; return r.end(JSON.stringify({ look: id })); }
       looks.set(id, { items: [`${b.text} FM`, `Radio ${b.text}`].map((t, i) => { const s = music(`stream:https://far.example/${id}/${i}`, "station", t); shelf.set(s.uri, s); return s; }), folders: [], problem: "" });
       setTimeout(() => change("music.found", id), 300);
       r.statusCode = 202;

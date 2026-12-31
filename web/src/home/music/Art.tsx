@@ -1,8 +1,8 @@
-import { AudioLines, Mic, Music2, Radio, type LucideIcon } from 'lucide-react';
+import { AudioLines, Megaphone, Mic, Music2, Podcast, Radio, type LucideIcon } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 
-const ICONS: Record<string, LucideIcon> = { track: Music2, spotify: Music2, station: Radio, recording: Mic, ambient: AudioLines };
+const ICONS: Record<string, LucideIcon> = { track: Music2, spotify: Music2, station: Radio, recording: Mic, ambient: AudioLines, episode: Podcast, podcast: Podcast, clip: Megaphone };
 
 /** The picture of a song or station, or a quiet sign of what it is. */
 export function Art({ src, kind, className, children }: { src: string; kind: string; className?: string; children?: ReactNode }) {

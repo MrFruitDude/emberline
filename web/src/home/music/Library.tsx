@@ -1,5 +1,6 @@
-import { ChevronLeft, ChevronRight, Folder, Heart, ListMusic, Play, Search, X } from 'lucide-react';
+import { ChevronRight, Folder, Heart, ListMusic, Search, X } from 'lucide-react';
 import { useDeferredValue, useEffect, useState } from 'react';
+import { Note, Sure, Unread, Waiting } from '@/components/bits';
 import { Button } from '@/components/obsidian/button';
 import type { Home } from '@/lib/home';
 import { useFetched } from '@/lib/useFetched';
@@ -7,9 +8,11 @@ import { cn } from '@/lib/utils';
 import * as act from '../actions';
 import { CHIP } from '../GroupChips';
 import * as m from '../model';
-import { GONE, Items, Note, Waiting, type PlaylistRow } from './parts';
+import { Items, type PlaylistRow } from './Items';
+import { Artist, Back, BUTTON_ROW, List, Lists, OnePodcast, PlayAll, Podcasts } from './Places';
+import { RadioCard } from './Radio';
 
-const PLACES = ['Playlists', 'Songs', 'Favourites', 'Radio', 'Recordings', 'Ambient', 'Recent'] as const;
+const PLACES = ['Playlists', 'Songs', 'Favourites', 'Lists', 'Podcasts', 'Stations', 'Recordings', 'Ambient', 'Recent'] as const;
 export type Place = (typeof PLACES)[number];
 
 /** Where someone is in the library. The sheet keeps it, so a look at the queue does not lose it. */
@@ -18,21 +21,29 @@ export interface Where {
   text: string;
   playlist: number | null;
   path: string;
+  /** What is open: an artist by name, a list that makes itself, or a podcast. */
+  artist?: string | null;
+  list?: string | null;
+  podcast?: string | null;
 }
 export const START: Where = { place: 'Playlists', text: '', playlist: null, path: '' };
 
-const HINT: Partial<Record<Place, string>> = { Playlists: 'Find a playlist', Songs: 'Find a song or artist', Favourites: 'Find a favourite', Radio: 'Find a station' };
-const BUTTON_ROW =
-  'flex min-h-[60px] w-full items-center gap-3 rounded-lg py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-foreground';
+const HINT: Partial<Record<Place, string>> = { Playlists: 'Find a playlist', Songs: 'Find a song or artist', Favourites: 'Find a favourite', Stations: 'Find a station, or paste its TuneIn page' };
 
 export function Library({ home, where, go, onSignIn }: { home: Home; where: Where; go: (to: Partial<Where>) => void; onSignIn: () => void }) {
   const account = m.songStart(home);
   const signedIn = m.libraryAccount(home) === 'ready';
-  if (where.playlist !== null) return <Playlist home={home} id={where.playlist} back={() => go({ playlist: null })} />;
+  const artist = (name: string) => go({ artist: name });
+  if (where.artist) return <Artist key={where.artist} home={home} name={where.artist} back={() => go({ artist: null })} open={artist} />;
+  if (where.list) return <List home={home} id={where.list} back={() => go({ list: null })} open={artist} />;
+  if (where.podcast) return <OnePodcast home={home} uri={where.podcast} back={() => go({ podcast: null })} />;
+  if (where.playlist !== null) return <Playlist home={home} id={where.playlist} back={() => go({ playlist: null })} onArtist={artist} />;
   const { place } = where;
+  const left = m.toMatch(home);
   const hint = HINT[place];
   return (
     <>
+      {place === 'Playlists' && !where.text && <RadioCard home={home} />}
       <div role="group" aria-label="Library" className="scroll-quiet -mx-6 flex gap-2 overflow-x-auto px-6 py-1">
         {PLACES.map((p) => (
           <Button key={p} variant="outline" aria-pressed={p === place} className={CHIP} onClick={() => go({ place: p, text: '', path: '' })}>
@@ -64,11 +75,18 @@ export function Library({ home, where, go, onSignIn }: { home: Home; where: Wher
           )}
         </label>
       )}
+      {left > 0 && (place === 'Songs' || place === 'Playlists') && (
+        <p className="mt-3 rounded-xl bg-[var(--bg-quinary)] px-4 py-3 text-[13px] leading-[18px] text-muted-foreground">
+          Emberline still looks for {left} {left === 1 ? 'song' : 'songs'} from Apple Music in Spotify. They play as soon as they are found.
+        </p>
+      )}
       <div className="mt-3">
+        {place === 'Lists' && <Lists home={home} open={(list) => go({ list })} />}
+        {place === 'Podcasts' && <Podcasts home={home} open={(podcast) => go({ podcast })} />}
         {place === 'Playlists' && <Playlists home={home} text={where.text} open={(playlist) => go({ playlist })} />}
-        {place === 'Songs' && <Found home={home} query="kind=track" text={where.text} account={account} onSignIn={onSignIn} elsewhere={signedIn ? 'spotify' : undefined} spotify />}
-        {place === 'Favourites' && <Found home={home} query="favourites=1" text={where.text} account={account} onSignIn={onSignIn} spotify />}
-        {place === 'Radio' && <Found home={home} query="kind=station" text={where.text} account={account} onSignIn={onSignIn} elsewhere="stations" />}
+        {place === 'Songs' && <Found home={home} query="kind=track" text={where.text} account={account} onSignIn={onSignIn} onArtist={artist} elsewhere={signedIn ? 'spotify' : undefined} spotify />}
+        {place === 'Favourites' && <Found home={home} query="favourites=1" text={where.text} account={account} onSignIn={onSignIn} onArtist={artist} spotify />}
+        {place === 'Stations' && <Found home={home} query="kind=station" text={where.text} account={account} onSignIn={onSignIn} elsewhere="stations" />}
         {place === 'Recordings' && <Browse place="recordings" path={where.path} go={go} account={account} />}
         {place === 'Ambient' && <Browse place="ambient" path={where.path} go={go} account={account} />}
         {place === 'Recent' && <Recent home={home} account={account} />}
@@ -110,6 +128,7 @@ function Found({
   elsewhere,
   spotify,
   onSignIn,
+  onArtist,
 }: {
   home: Home;
   query: string;
@@ -118,20 +137,24 @@ function Found({
   elsewhere?: 'stations' | 'spotify';
   spotify?: boolean;
   onSignIn: () => void;
+  onArtist?: (name: string) => void;
 }) {
   const words = useDeferredValue(text.trim());
-  const { data, failed } = useFetched<Answer>(`/api/music/library?${query}&text=${encodeURIComponent(words)}`, m.val(home, 'music.library'));
+  const mine = useFetched<Answer>(`/api/music/library?${query}&text=${encodeURIComponent(words)}`, m.val(home, 'music.library'));
+  const { data } = mine;
   const [asked, setAsked] = useState<{ look: number; words: string } | null>(null);
   const ready = asked && m.val(home, 'music.found') === asked.look;
-  const { data: far, failed: farFailed } = useFetched<Answer>(ready ? `/api/music/found/${asked.look}` : null);
+  const away = useFetched<Answer>(ready ? `/api/music/found/${asked.look}` : null);
+  // The answer of an earlier search is not one for this.
+  const far = ready ? away.data : null;
   useEffect(() => setAsked(null), [words]);
-  const address = elsewhere === 'stations' && /^https?:\/\/\S+$/i.test(words);
-  if (!data) return failed ? <Note>{GONE}</Note> : <Waiting />;
+  const address = elsewhere === 'stations' && /^https?:\/\/\S+$/i.test(words) && !/^https?:\/\/([\w-]+\.)*tunein\.com\//i.test(words);
+  if (!data) return <Unread of={mine} pictures />;
   return (
     <>
-      {spotify && data.items.some((i) => m.blocked(i.uri, account) === 'spotify') && <SpotifyNote account={account} onSignIn={onSignIn} />}
+      {spotify && data.items.some((i) => m.blocked(i, account) === 'spotify') && <SpotifyNote account={account} onSignIn={onSignIn} />}
       {data.items.length > 0 ? (
-        <Items items={data.items} account={account} />
+        <Items items={data.items} account={account} shelf="in" onArtist={onArtist} />
       ) : (
         !words && <Note>{query.startsWith('fav') ? 'No favourites yet. Touch the three dots beside a song to make it one.' : 'Nothing here yet.'}</Note>
       )}
@@ -156,12 +179,12 @@ function Found({
           {far ? (
             <>
               {far.problem && <p className="py-3 text-[14px] text-status-down">{far.problem}</p>}
-              {far.items.length ? <Items items={far.items} account={account} /> : !far.problem && <Note>Nothing was found.</Note>}
+              {far.items.length ? <Items items={far.items} account={account} shelf="out" onArtist={onArtist} /> : !far.problem && <Note>Nothing was found.</Note>}
             </>
-          ) : farFailed ? (
-            <Note>{GONE}</Note>
+          ) : ready ? (
+            <Unread of={away} pictures />
           ) : (
-            <Waiting />
+            <Waiting pictures />
           )}
         </section>
       )}
@@ -170,9 +193,10 @@ function Found({
 }
 
 function Playlists({ home, text, open }: { home: Home; text: string; open: (id: number) => void }) {
-  const { data, failed } = useFetched<{ playlists: PlaylistRow[] }>('/api/music/playlists', m.val(home, 'music.library'));
+  const lists = useFetched<{ playlists: PlaylistRow[] }>('/api/music/playlists', m.val(home, 'music.library'));
+  const { data } = lists;
   const words = useDeferredValue(text.trim().toLowerCase());
-  if (!data) return failed ? <Note>{GONE}</Note> : <Waiting />;
+  if (!data) return <Unread of={lists} pictures />;
   const start = m.songStart(home);
   const all = m.inOrder(
     data.playlists.filter((p) => p.name.toLowerCase().includes(words)),
@@ -188,9 +212,9 @@ function Playlists({ home, text, open }: { home: Home; text: string; open: (id: 
               <ListMusic className="size-[18px]" strokeWidth={1.7} aria-hidden />
             </span>
             <span className="grid min-w-0 flex-1 gap-0.5">
-              <span className={cn('truncate text-[15px] leading-5 font-medium', p.from === 'apple' && 'text-muted-foreground')}>{p.name}</span>
+              <span className={cn('truncate text-[15px] leading-5 font-medium', !m.canPlayList(p.from, start) && 'text-muted-foreground')}>{p.name}</span>
               <span className="text-[13px] leading-[18px] text-muted-foreground">
-                {p.from === 'apple' ? 'From Apple Music' : p.items ? `${p.items} ${p.items === 1 ? 'song' : 'songs'}` : p.from === 'spotify' ? 'From Spotify' : 'Empty'}
+                {p.from === 'apple' && !p.items ? 'From Apple Music' : p.items ? `${p.items} ${p.items === 1 ? 'song' : 'songs'}` : p.from === 'spotify' ? 'From Spotify' : 'Empty'}
               </span>
             </span>
             {p.favourite && <Heart className="size-4 shrink-0 text-muted-foreground" fill="currentColor" aria-label="Favourite" />}
@@ -211,25 +235,19 @@ interface PlaylistAnswer {
   items: m.MusicItem[];
 }
 
-function Playlist({ home, id, back }: { home: Home; id: number; back: () => void }) {
+function Playlist({ home, id, back, onArtist }: { home: Home; id: number; back: () => void; onArtist?: (name: string) => void }) {
   const account = m.songStart(home);
-  const { data, failed } = useFetched<PlaylistAnswer>(`/api/music/playlist/${id}`, m.val(home, 'music.library'));
+  const list = useFetched<PlaylistAnswer>(`/api/music/playlist/${id}`, m.val(home, 'music.library'));
+  const { data } = list;
   const [name, setName] = useState<string | null>(null);
-  const can = data?.items.filter((i) => !m.blocked(i.uri, account)) ?? [];
-  const apple = data?.from === 'apple';
+  const can = data?.items.filter((i) => !m.blocked(i, account)) ?? [];
+  const apple = data?.from === 'apple' && !can.length;
   const only = data && !apple && data.items.length > 0 && !can.length;
   return (
     <>
-      <Button variant="ghost" className="-ml-3 h-11 px-3 text-[15px]" onClick={back}>
-        <ChevronLeft aria-hidden />
-        Playlists
-      </Button>
+      <Back to="Playlists" onClick={back} />
       {!data ? (
-        failed ? (
-          <Note>{GONE}</Note>
-        ) : (
-          <Waiting />
-        )
+        <Unread of={list} pictures />
       ) : (
         <>
           <div className="mt-2 mb-4 flex items-start justify-between gap-3">
@@ -254,13 +272,15 @@ function Playlist({ home, id, back }: { home: Home; id: number; back: () => void
             </Button>
           </div>
           {can.length > 0 && (
-            <Button className="press mb-4 h-12 w-full rounded-full text-[16px]" onClick={() => void act.play({ uris: can.map((i) => i.uri) })}>
-              <Play fill="currentColor" strokeWidth={0} aria-hidden />
-              Play{can.length < data.items.length ? ` the ${can.length} that can play here` : ''}
-            </Button>
+            <>
+              <PlayAll onClick={() => void act.play({ uris: can.map((i) => i.uri) })}>Play{can.length < data.items.length ? ` the ${can.length} that can play here` : ''}</PlayAll>
+              <Button variant="outline" className="press -mt-1 mb-3 h-11 w-full rounded-full text-[14px]" onClick={() => void act.play({ uris: can.map((i) => i.uri) }, 'last')}>
+                Add to queue
+              </Button>
+            </>
           )}
           {apple && (
-            <p className="mb-3 rounded-xl bg-[var(--bg-quinary)] px-4 py-3 text-[14px] leading-5">This playlist is from Apple Music. Emberline cannot play Apple Music yet.</p>
+            <p className="mb-3 rounded-xl bg-[var(--bg-quinary)] px-4 py-3 text-[14px] leading-5">This playlist is from Apple Music. None of its songs was found in Spotify yet.</p>
           )}
           {only && (
             <p className="mb-3 rounded-xl bg-[var(--bg-quinary)] px-4 py-3 text-[13px] leading-[18px]">
@@ -270,7 +290,7 @@ function Playlist({ home, id, back }: { home: Home; id: number; back: () => void
             </p>
           )}
           {data.items.length ? (
-            <Items items={data.items} account={account} playlist={data.spotify ? undefined : { id, uris: data.items.map((i) => i.uri) }} />
+            <Items items={data.items} account={account} onArtist={onArtist} playlist={data.spotify ? undefined : { id, uris: data.items.map((i) => i.uri) }} />
           ) : (
             !apple && <Songless home={home} id={id} from={data.from} />
           )}
@@ -279,7 +299,7 @@ function Playlist({ home, id, back }: { home: Home; id: number; back: () => void
               <Button variant="ghost" className="-ml-3 h-11 px-3" onClick={() => setName(name === null ? data.name : null)}>
                 {name === null ? 'Rename' : 'Keep the name'}
               </Button>
-              <Remove name={data.name} onRemove={async () => (await act.changePlaylist({ id, remove: true })) && back()} />
+              <Sure className="-mr-3" text="Remove playlist" sure={`Yes, remove ${data.name}`} onSure={async () => (await act.changePlaylist({ id, remove: true })) && back()} />
             </div>
           )}
         </>
@@ -298,41 +318,22 @@ function Songless({ home, id, from }: { home: Home; id: number; from: m.Playlist
       <p className="mx-auto max-w-[32ch] text-center text-[14px] leading-5 text-balance text-muted-foreground">
         Spotify does not show the songs of this playlist. It can still be played as a whole.
       </p>
-      <Button className="press h-12 w-full rounded-full text-[16px]" onClick={() => void act.playList(id)}>
-        <Play fill="currentColor" strokeWidth={0} aria-hidden />
-        Play
-      </Button>
+      <PlayAll onClick={() => void act.playList(id)}>Play</PlayAll>
     </div>
   );
 }
 
-/** A playlist cannot be brought back, so it asks a second time. */
-function Remove({ name, onRemove }: { name: string; onRemove: () => void }) {
-  const [sure, setSure] = useState(false);
-  return (
-    <Button variant="ghost" className={cn('-mr-3 h-11 px-3', sure && 'text-status-down')} onBlur={() => setSure(false)} onClick={() => (sure ? onRemove() : setSure(true))}>
-      <span className="max-w-[12rem] truncate">{sure ? `Yes, remove ${name}` : 'Remove playlist'}</span>
-    </Button>
-  );
-}
-
 function Browse({ place, path, go, account }: { place: 'recordings' | 'ambient'; path: string; go: (to: Partial<Where>) => void; account: m.LibraryAccount }) {
-  const { data, failed } = useFetched<Answer>(`/api/music/browse?place=${place}&path=${encodeURIComponent(path)}`);
+  const answer = useFetched<Answer>(`/api/music/browse?place=${place}&path=${encodeURIComponent(path)}`);
+  const { data } = answer;
   const last = (p: string) => p.split('/').at(-1) as string;
   return (
     <>
       {path && (
-        <Button variant="ghost" className="-ml-3 h-11 px-3 text-[15px]" onClick={() => go({ path: path.split('/').slice(0, -1).join('/') })}>
-          <ChevronLeft aria-hidden />
-          <span className="truncate">{last(path)}</span>
-        </Button>
+        <Back to={last(path)} onClick={() => go({ path: path.split('/').slice(0, -1).join('/') })} />
       )}
       {!data ? (
-        failed ? (
-          <Note>{GONE}</Note>
-        ) : (
-          <Waiting />
-        )
+        <Unread of={answer} pictures />
       ) : (
         <>
           <ul>
@@ -359,8 +360,9 @@ function Browse({ place, path, go, account }: { place: 'recordings' | 'ambient';
 }
 
 function Recent({ home, account }: { home: Home; account: m.LibraryAccount }) {
-  const { data, failed } = useFetched<{ plays: { at: number; item: m.MusicItem }[] }>('/api/music/history', m.val(home, 'music.title'));
-  if (!data) return failed ? <Note>{GONE}</Note> : <Waiting />;
+  const heard = useFetched<{ plays: { at: number; item: m.MusicItem }[] }>('/api/music/history', m.val(home, 'music.title'));
+  const { data } = heard;
+  if (!data) return <Unread of={heard} pictures />;
   // What was heard several times shows once, where it was heard last.
   const items = data.plays.map((p) => p.item).filter((i, at, all) => all.findIndex((o) => o.uri === i.uri) === at);
   return items.length ? <Items items={items} account={account} /> : <Note>Nothing was played here yet.</Note>;

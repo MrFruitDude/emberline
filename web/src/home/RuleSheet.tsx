@@ -1,5 +1,5 @@
 /** Makes or changes one rule, read from top to bottom like a sentence: when, only if, then. */
-import { Minus, Plus, X } from 'lucide-react';
+import { Plus, X } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import { Choice, FIELD, LABEL, PILL, Sure } from '@/components/bits';
 import { Button } from '@/components/obsidian/button';
@@ -10,6 +10,7 @@ import { cn } from '@/lib/utils';
 import * as act from './actions';
 import * as m from './model';
 import * as r from './rules';
+import { Stepper } from './Stepper';
 
 const SELECT = cn(FIELD, 'picker w-full appearance-none pr-10');
 
@@ -33,23 +34,6 @@ function Pick({ label, all, value, onChange, empty }: { label: string; all: { ke
         </optgroup>
       ))}
     </select>
-  );
-}
-
-export function Stepper({ label, value, step, min, max, say, onChange }: { label: string; value: number; step: number; min: number; max: number; say: (n: number) => string; onChange: (n: number) => void }) {
-  const to = (n: number) => onChange(Math.min(max, Math.max(min, Math.round(n / step) * step)));
-  return (
-    <div role="group" aria-label={label} className="flex items-center justify-between gap-2">
-      <Button type="button" variant="secondary" size="icon" className="press size-11" aria-label={`${label}: less`} disabled={value <= min} onClick={() => to(value - step)}>
-        <Minus aria-hidden />
-      </Button>
-      <output aria-live="polite" className="min-w-0 text-center text-[16px] font-medium tabular-nums">
-        {say(value)}
-      </output>
-      <Button type="button" variant="secondary" size="icon" className="press size-11" aria-label={`${label}: more`} disabled={value >= max} onClick={() => to(value + step)}>
-        <Plus aria-hidden />
-      </Button>
-    </div>
   );
 }
 
@@ -249,7 +233,7 @@ export function RuleSheet({ home, item, back }: { home: Home; /** Nothing for a 
       </Part>
 
       <Part title="Only">
-        <div role="group" aria-label="Days" className="grid grid-cols-7 gap-1">
+        <div role="group" aria-label="Days" className="grid grid-cols-4 gap-1 min-[360px]:grid-cols-7">
           {r.DAYS.map(([d, name]) => (
             <button
               key={d}

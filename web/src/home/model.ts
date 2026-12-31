@@ -160,6 +160,49 @@ export const lampState = (l: Lamp) =>
 /** How strongly its picture glows. Even a dimmed lamp is plainly on. */
 export const lampLight = (l: Lamp) => (l.on ? 0.62 + (0.38 * (l.level ?? 100)) / 100 : 0);
 
+// ---- sensors and buttons of the light bridge
+
+export interface Sensor {
+  /** The device's name also joins what it measures, because each reading has an id of its own. */
+  name: string;
+  motion: { id: string; on: boolean | null } | null;
+  temperature: { id: string; now: number | null } | null;
+  battery: number | null;
+  button: string | null;
+  reachable: boolean;
+}
+
+export function sensors(h: View): Sensor[] {
+  const all = new Map<string, Sensor>();
+  for (const [key, item] of h.items) {
+    const [family, id, what] = key.split('.');
+    if (family !== 'hue' || item.name.startsWith('hue.') || !['motion', 'temperature', 'button', 'battery'].includes(what)) continue;
+    const s = all.get(item.name) ?? { name: item.name, motion: null, temperature: null, battery: null, button: null, reachable: false };
+    if (what === 'motion') s.motion = { id, on: flag(h, key) };
+    if (what === 'temperature') s.temperature = { id, now: num(h, key) };
+    if (what === 'battery') s.battery = num(h, key);
+    if (what === 'button') s.button = text(h, key) ?? s.button;
+    if (val(h, key) !== null) s.reachable = true;
+    all.set(item.name, s);
+  }
+  return [...all.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+}
+
+export function sensorState(s: Sensor) {
+  if (!s.reachable) return 'Out of reach';
+  // The bridge adds the moment of the press, in UTC.
+  const pressed = s.button?.split(' ')[1];
+  return [
+    s.motion && s.motion.on !== null && (s.motion.on ? 'Sees movement' : 'No movement'),
+    s.temperature && s.temperature.now !== null && degrees(s.temperature.now),
+    pressed && !Number.isNaN(Date.parse(pressed)) && `Pressed ${dayName(pressed).toLowerCase()} at ${clock(pressed)}`,
+    s.battery !== null && `battery ${Math.round(s.battery)}%`,
+  ]
+    .filter(Boolean)
+    .join(', ')
+    .replace(/^./, (c) => c.toUpperCase());
+}
+
 // ---- music
 
 export type SpeakerKind = 'speaker' | 'display' | 'tv' | 'soundbar';
@@ -453,13 +496,38 @@ export function ember(link: Home['link'], all: Speaker[]) {
 
 export interface MusicItem {
   uri: string;
-  kind: 'track' | 'station' | 'recording' | 'ambient';
+  kind: 'track' | 'station' | 'recording' | 'ambient' | 'episode' | 'podcast' | 'clip';
   title: string;
   artists: string;
   album: string;
   seconds: number;
   art: string;
   favourite: boolean;
+  /** Why it cannot be played, in a few words. Empty when it can, and missing on an older server. */
+  note?: string;
+  /** Where somebody stopped in an episode, in seconds, and whether they heard it to its end. */
+  resume?: number;
+  done?: boolean;
+}
+export interface Episode extends MusicItem {
+  about?: string;
+  date?: string;
+}
+
+// ---- the home's own radio
+
+export function radio(h: View) {
+  const station = text(h, 'music.radio');
+  return {
+    /** Empty while it is off, and `any` for My Radio. */
+    station: station ?? '',
+    /** The station whose clip was heard last. */
+    onAir: text(h, 'music.on_air') ?? '',
+    every: num(h, 'music.clip_every'),
+    blend: flag(h, 'music.blend'),
+    levelClips: flag(h, 'music.level_clips'),
+    levelSongs: flag(h, 'music.level_songs'),
+  };
 }
 
 export type LibraryAccount = 'none' | 'signed_out' | 'waiting' | 'ready';
@@ -472,15 +540,21 @@ export const songStart = (h: View): LibraryAccount => {
   return account === 'ready' && flag(h, 'music.can_start_spotify') !== true ? 'none' : account;
 };
 
-/** Why an item cannot be started here, or `null` when it can. */
-export function blocked(uri: string, account: LibraryAccount): 'apple' | 'spotify' | null {
-  if (uri.startsWith('apple:')) return 'apple';
-  return uri.startsWith('spotify:') && account !== 'ready' ? 'spotify' : null;
+/** Why an item cannot be started here, or `null` when it can. Songs of another service say so in their
+ * `note`. An older server has none, and cannot play them at all. */
+export function blocked(i: Pick<MusicItem, 'uri' | 'note'>, account: LibraryAccount): 'apple' | 'spotify' | null {
+  if (i.uri.startsWith('apple:')) return i.note === '' && account === 'ready' ? null : 'apple';
+  if (i.note) return 'apple';
+  return i.uri.startsWith('spotify:') && account !== 'ready' ? 'spotify' : null;
 }
+
+/** The names in an item's artists. */
+export const artistsOf = (i: { artists: string }) => i.artists.split(', ').filter(Boolean);
+export const toMatch = (h: View) => num(h, 'music.to_match') ?? 0;
 
 /** Where a playlist lives. Empty for one made here. */
 export type PlaylistHome = 'spotify' | 'apple' | '';
-export const canPlayList = (from: PlaylistHome, start: LibraryAccount) => from === '' || (from === 'spotify' && start === 'ready');
+export const canPlayList = (from: PlaylistHome, start: LibraryAccount) => from === '' || start === 'ready';
 
 /** Playlists that can be played come first, then favourites, then the ones made here. */
 export const inOrder = <T extends { from: PlaylistHome; favourite: boolean }>(all: T[], start: LibraryAccount) =>
@@ -518,7 +592,9 @@ export function nowPlaying(h: View) {
   const title = playing === null ? '' : song || station;
   return {
     title: title || null,
-    about: [artists, song && station ? station : ''].filter(Boolean).join(', '),
+    about: source === 'clip' ? 'Between songs' : [artists, song && station ? station : ''].filter(Boolean).join(', '),
+    artists: source === 'clip' ? '' : artists,
+    canSeek: source === 'recording' || source === 'episode',
     art: text(h, 'music.art') ?? '',
     source,
     playing: playing === true,

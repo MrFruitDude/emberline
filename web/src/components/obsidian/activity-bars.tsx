@@ -9,7 +9,6 @@
  * being read.
  */
 
-import { animate, useMotionValue, useReducedMotion, useTransform, motion } from 'motion/react';
 import { useEffect, useId, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { cn } from '@/lib/utils';
@@ -23,8 +22,6 @@ export interface ActivitySlot {
   /** How much of the strip's height the bar fills, from 0 to 1. */
   size?: number;
 }
-
-const TOOLTIP_SPRING = { type: 'spring', stiffness: 520, damping: 42, mass: 0.6 } as const;
 
 const BAR: Record<ActivityLevel, string> = {
   up: 'bg-status-up/75',
@@ -45,14 +42,12 @@ export interface ActivityBarsProps {
 }
 
 export function ActivityBars({ slots, label, className, height = 18 }: ActivityBarsProps) {
-  const reduce = useReducedMotion();
   const uid = useId();
   const wrap = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [active, setActive] = useState<number | null>(null);
   const [pinned, setPinned] = useState(false);
   const [keyboard, setKeyboard] = useState(false);
-  const visible = useRef(false);
   const gap = 2;
 
   useEffect(() => {
@@ -63,21 +58,12 @@ export function ActivityBars({ slots, label, className, height = 18 }: ActivityB
     return () => observer.disconnect();
   }, []);
 
-  const tooltipX = useMotionValue(0);
-  const tooltipShift = useTransform(
-    tooltipX,
-    (x) => `${-Math.min(1, Math.max(0, x / (width || 1))) * 100}%`
-  );
+  // Near the ends the tooltip leans inwards, so it never leaves the strip.
+  const tooltipX = active === null ? 0 : ((active + 0.5) * (width + gap)) / slots.length - gap / 2;
+  const lean = Math.min(1, Math.max(0, tooltipX / (width || 1)));
 
-  const point = (index: number, instant: boolean) => {
-    const x = ((index + 0.5) * (width + gap)) / slots.length - gap / 2;
-    if (instant || !visible.current || reduce) tooltipX.jump(x);
-    else animate(tooltipX, x, TOOLTIP_SPRING);
-    visible.current = true;
-    setActive(index);
-  };
+  const point = (index: number) => setActive(index);
   const hide = () => {
-    visible.current = false;
     setActive(null);
     setPinned(false);
     setKeyboard(false);
@@ -94,7 +80,6 @@ export function ActivityBars({ slots, label, className, height = 18 }: ActivityB
     if (!pinned) return;
     const away = (event: PointerEvent) => {
       if (!wrap.current?.contains(event.target as Node)) {
-        visible.current = false;
         setActive(null);
         setPinned(false);
       }
@@ -125,19 +110,19 @@ export function ActivityBars({ slots, label, className, height = 18 }: ActivityB
         onPointerMove={(event) => {
           if (event.pointerType !== 'mouse' || pinned) return;
           const index = indexAt(event);
-          if (index !== active) point(index, false);
+          if (index !== active) point(index);
         }}
         onPointerDown={(event) => {
           if (event.pointerType === 'mouse') return;
           const index = indexAt(event);
           if (pinned && index === active) return hide();
-          point(index, true);
+          point(index);
           setPinned(true);
         }}
         onFocus={(event) => {
           if (!event.currentTarget.matches(':focus-visible')) return;
           setKeyboard(true);
-          point(active ?? slots.length - 1, true);
+          point(active ?? slots.length - 1);
         }}
         onBlur={hide}
         onKeyDown={(event) => {
@@ -157,7 +142,7 @@ export function ActivityBars({ slots, label, className, height = 18 }: ActivityB
           if (to === null) return;
           event.preventDefault();
           setKeyboard(true);
-          point(to, true);
+          point(to);
         }}
         className={cn(
           'group/strip flex rounded-[3px] outline-none',
@@ -185,16 +170,13 @@ export function ActivityBars({ slots, label, className, height = 18 }: ActivityB
       </div>
 
       {tip && (
-        <motion.div
+        <div
           aria-hidden
-          className="pointer-events-none absolute bottom-full z-20 mb-2 whitespace-nowrap rounded-md border border-border bg-popover px-2 py-1 text-[11.5px] leading-4 text-popover-foreground shadow-[var(--floating-shadow)]"
-          style={{ left: tooltipX, x: tooltipShift }}
-          initial={reduce ? false : { opacity: 0, y: 2 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.12 }}
+          className="pointer-events-none absolute bottom-full z-20 mb-2 whitespace-nowrap rounded-md border border-border bg-popover px-2 py-1 text-[11.5px] leading-4 text-popover-foreground shadow-[var(--floating-shadow)] transition-[left,transform] duration-150 ease-out"
+          style={{ left: tooltipX, transform: `translateX(${-lean * 100}%)` }}
         >
           {tip.description}
-        </motion.div>
+        </div>
       )}
     </div>
   );
