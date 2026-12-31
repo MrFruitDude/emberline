@@ -143,7 +143,7 @@ priv fn put_songs(from: u64, count: u64, when: str) needs { State, http.SseHub, 
 
 test "clips also come between songs that the Spotify app plays" {
     provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 2, blend: true }), Errands.Queue, Forecast.Memory } {
-        let s = studio(24, 0)?
+        let s = studio(16, 0)?
         SpotifyInbox.set_takes_songs(true)
         Radio.set_stations([RadioStation { id: "rock-fm", name: "Rock FM", clips: 30 }, RadioStation { id: "soul-fm", name: "Soul FM", clips: 30 }])
         s.play(1_000)?
@@ -156,7 +156,7 @@ test "clips also come between songs that the Spotify app plays" {
         // Put next while the song after this one has begun to come. The app is told of songs only.
         s.t.net.app(0, s.t.net.there.command("{\"endpoint\":\"add_to_queue\",\"track\":{\"uri\":\"${link.spotify.pretend.uri(30)}\",\"provider\":\"queue\"}}"))
         s.until(9)?
-        assert s.story() == "1 2 * 3 4 * 5 30 *" && State.has_text("music.source", "clip") && s.t.engine.shown.ms <= 25_000
+        assert s.story() == "1 2 * 3 4 * 5 30 *" && State.has_text("music.source", "clip") && s.t.engine.shown.ms <= 17_000
         // It has no name, no heart and no places, and the app still leads.
         assert State.has_text("music.uri", "") && State.has_switch("music.can_seek", false) && State.has_switch("music.favourite", false) && State.has_text("music.led_by", "spotify")
         // The app's button for the next song works while a clip is heard.
@@ -233,22 +233,27 @@ test "a stop wins over a radio that is still looking for its first song" {
 }
 
 test "a song that is taken out when it has begun to mix is heard once, and the queue goes on behind it" {
-    for early in [3_000u64, 9_000] {
-        provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 0, blend: true }), Errands.Queue, Forecast.Memory } {
-            let s = studio(24, 0)?
-            SpotifyInbox.set_takes_songs(true)
-            s.play(1_000)?
-            put_songs(1, 4, "now")
-            s.t.deck.obey(.Start)
-            s.play(24_000 - early)?
-            // It may still have been in time.
-            let _ = Library.edit(.Remove(Library.queue().rows[1].id))
-            queue_changed()
-            s.until(if s.log.len() == 2 { 4 } else { 3 })?
-            s.play(2_000)?
-            assert s.story() == "1 2 3 4" || s.story() == "1 3 4" || s.story() == "1 2 3"
-            assert Library.queue().now >= 1 && !Library.queue().rows.is_empty()
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 0, blend: true }), Errands.Queue, Forecast.Memory } {
+        let s = studio(12, 0)?
+        SpotifyInbox.set_takes_songs(true)
+        s.play(1_000)?
+        put_songs(1, 3, "now")
+        s.t.deck.obey(.Start)
+        let second = Library.queue().rows[1].id
+        // To the moment when the second song is mixed in, though the first is still the one that is heard.
+        let is_mixed = false
+        while !is_mixed && s.steps < 200 {
+            s.play(100)?
+            is_mixed = s.t.stage.air.current() is .Some(n) && s.t.stage.cues.any({ c => c.number == n && c.row == second })
         }
+        assert is_mixed && s.story() == "1"
+        let _ = Library.edit(.Remove(second))
+        queue_changed()
+        s.until(3)?
+        // It is back while it is heard, and nothing comes twice.
+        assert s.story() == "1 2 3" && s.steps < 400
+        let q = Library.queue()
+        assert q.rows.len() == 3 && q.rows[1].id == second && q.now == 2
     }
 }
 
