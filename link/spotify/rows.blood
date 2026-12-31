@@ -17,6 +17,8 @@ pub struct Row {
     pub source: From = From.List
     /// What Spotify says about it, which we hand back unread.
     pub notes: Vec<(str, str)> = []
+    /// It cannot be played, and is left out of every order.
+    gone: bool = false
 }
 
 /// The apps cannot deal with more.
@@ -57,9 +59,21 @@ pub fn Rows.replace(mut r: Rows, uri: str, move all: Vec<Row>) {
 
 priv fn Rows.set_all(mut r: Rows, move all: Vec<Row>) {
     all.truncate(MOST_ROWS)
-    r.order.clear()
-    for i in 0..all.len() { r.order.push(i.to_u32()) }
     r.all = all
+    r.order = r.as_it_came()
+}
+
+/// The list's own order, without what cannot be played.
+priv fn Rows.as_it_came(r: Rows) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..r.all.len() { if !r.all[i].gone { out.push(i.to_u32()) } }
+    out
+}
+
+/// Whether every place that is stored exists. Nothing may ever break this.
+fn Rows.is_sound(r: Rows) -> bool {
+    for o in r.order { if o.to_u64() >= r.all.len() { return false } }
+    r.at < std.num.max(r.order.len(), 1)
 }
 
 /// More songs for the end of the list. If it is shuffled, they are mixed with what is to come.
@@ -120,8 +134,7 @@ priv fn step(s: u64) -> u64 {
 priv fn Rows.mix(mut r: Rows, seed: u64) {
     if r.order.is_empty() { return }
     let first = r.order[r.at]
-    r.order.clear()
-    for i in 0..r.all.len() { r.order.push(i.to_u32()) }
+    r.order = r.as_it_came()
     let s = seed | 1
     for k in 0..r.order.len() {
         let i = r.order.len() - 1 - k
@@ -144,9 +157,11 @@ priv fn Rows.mix(mut r: Rows, seed: u64) {
 pub fn Rows.shuffle(mut r: Rows, on: bool, seed: u64) {
     r.shuffled = on
     if on { r.mix(seed); return }
-    let place: u64 = if r.at < r.order.len() { r.order[r.at].to_u64() } else { 0 }
-    for i in 0..r.order.len() { r.order[i] = i.to_u32() }
-    r.at = place
+    if r.order.is_empty() { return }
+    let place = r.order[r.at]
+    r.order = r.as_it_came()
+    r.at = 0
+    for i in 0..r.order.len() { if r.order[i] == place { r.at = i } }
 }
 
 /// Whether `now` is where `at` says. A song from the queue leaves the list where it was.
@@ -227,15 +242,20 @@ pub fn Rows.set_next(mut r: Rows, move rows: Vec<Row>) {
     }
     // The app only knew the first ones. The rest follows as before.
     for i in std.num.min(after + known, r.order.len())..r.order.len() { places.push(r.order[i]) }
+    // Even an app that repeats itself for ever must not fill the memory.
+    places.truncate(2 * MOST_ROWS)
     r.order = places
+    r.at = std.num.min(r.at, std.num.max(r.order.len(), 1) - 1)
 }
 
 /// Leaves out a song that cannot be played.
 pub fn Rows.drop(mut r: Rows, uri: str) {
+    for x in mut r.all { if x.uri == uri { x.gone = true } }
     let places: Vec<u32> = []
     let at = r.at
     for i in 0..r.order.len() {
-        if r.all[r.order[i].to_u64()].uri == uri && i != r.at { if i < r.at { at -= 1 } } else { places.push(r.order[i]) }
+        // The song that plays keeps its place, so that the next one can be told from it.
+        if r.all[r.order[i].to_u64()].gone && i != r.at { if i < r.at { at -= 1 } } else { places.push(r.order[i]) }
     }
     r.at = at
     r.order = places

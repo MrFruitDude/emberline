@@ -357,6 +357,7 @@ test "fuzz: whatever arrives, the engine stays on its feet" (seed: u64, mut t: s
         if t.pick(8) == 0 { e.dealer_lost(0) }
         pcm.clear()
         listen(mut e, mut n, t.pick(6) * RATE, mut pcm, mut begun)?
+        assert e.rows.is_sound()
         let _ = news_of(mut e)
     }
 }
