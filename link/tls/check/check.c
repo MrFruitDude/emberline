@@ -15,6 +15,7 @@ int ember_tls_handshake(ember_tls *);
 int64_t ember_tls_read(ember_tls *, unsigned char *, size_t);
 int64_t ember_tls_write(ember_tls *, const unsigned char *, size_t);
 int ember_tls_peer_key(const ember_tls *, unsigned char *, size_t);
+int ember_tls_resumed(const ember_tls *);
 void ember_tls_free(ember_tls *);
 
 enum { CLOUD, PINNED, LAN };
@@ -59,6 +60,7 @@ static void run(const char *what, const char *host, const char *port, int trust,
         expect("      refused link carries no data", (int)ember_tls_write(t, (unsigned char *)"x", 1), -5);
     } else if (t) {
         if (key && !ember_tls_peer_key(t, key, 32)) failures++;
+        printf("              %s\n", ember_tls_resumed(t) ? "picked up an earlier session" : "full handshake");
         if (path) {
             char req[512], reply[1024] = {0};
             int n = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path, host);
@@ -78,6 +80,11 @@ int main(int argc, char **argv) {
 
     run("Hilo, normal checks", "api.hiloenergie.com", "443", CLOUD, NULL, 0, "/", NULL);
     run("Weather, normal checks", "api.met.no", "443", CLOUD, NULL, 0, "/", NULL);
+    run("Hilo readings", "platform.hiloenergie.com", "443", CLOUD, NULL, 0, "/", NULL);
+    run("Hilo readings again", "platform.hiloenergie.com", "443", CLOUD, NULL, 0, "/", NULL);
+    run("Hilo readings a third time", "platform.hiloenergie.com", "443", CLOUD, NULL, 0, "/", NULL);
+    run("Hilo again", "api.hiloenergie.com", "443", CLOUD, NULL, 0, "/", NULL);
+    run("Weather again", "api.met.no", "443", CLOUD, NULL, 0, "/", NULL);
     run("wrong hostname is refused", "wrong.host.badssl.com", "443", CLOUD, NULL, -4, NULL, NULL);
     run("expired is refused", "expired.badssl.com", "443", CLOUD, NULL, -4, NULL, NULL);
     run("self-signed is refused", "self-signed.badssl.com", "443", CLOUD, NULL, -4, NULL, NULL);
@@ -85,6 +92,8 @@ int main(int argc, char **argv) {
 
     run("Hue bridge, pairing", argv[1], "443", PINNED, NULL, 0, "/api/0/config", key);
     run("Hue bridge, remembered key", argv[1], "443", PINNED, key, 0, NULL, NULL);
+    run("Hue bridge, remembered key again", argv[1], "443", PINNED, key, 0, "/api/0/config", NULL);
+    run("Hue bridge, remembered key a third time", argv[1], "443", PINNED, key, 0, "/api/0/config", NULL);
     run("Hue bridge, different key is refused", argv[1], "443", PINNED, wrong, -4, NULL, NULL);
 
     if (argc > 2) {

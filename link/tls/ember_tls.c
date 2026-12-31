@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -31,7 +32,56 @@ typedef struct {
     int have_pin;
     unsigned char pin[SHA256_DIGEST_LENGTH];
     unsigned char key[SHA256_DIGEST_LENGTH];
+    /* Names the peer and how it is trusted. Empty when nothing may be remembered. */
+    char peer[256];
 } ember_tls;
+
+/* Sessions to pick up again, so a repeat connection skips the certificate work. A session is only
+ * ever offered to the same peer under the same trust. */
+enum { REMEMBERED = 16 };
+static struct {
+    char peer[256];
+    SSL_SESSION *session;
+    unsigned long age;
+} memory[REMEMBERED];
+static unsigned long memory_clock;
+static pthread_mutex_t memory_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static SSL_SESSION *recall(const char *peer) {
+    SSL_SESSION *found = NULL;
+    pthread_mutex_lock(&memory_lock);
+    for (int i = 0; i < REMEMBERED && !found; i++) {
+        if (memory[i].session && strcmp(memory[i].peer, peer) == 0) {
+            found = memory[i].session;
+            /* TLS 1.3 sessions are for one use. TLS 1.2 ones stay good until the peer forgets. */
+            if (SSL_SESSION_get_protocol_version(found) < TLS1_3_VERSION) SSL_SESSION_up_ref(found);
+            else memory[i].session = NULL;
+        }
+    }
+    pthread_mutex_unlock(&memory_lock);
+    return found;
+}
+
+/* OpenSSL calls this when the peer hands out a session. Returning 1 keeps it. */
+static int remember(SSL *ssl, SSL_SESSION *session) {
+    const ember_tls *t = SSL_get_app_data(ssl);
+    /* Before the trust check has passed, the peer is still a stranger. */
+    if (!t || !t->peer[0] || t->dead || !SSL_SESSION_is_resumable(session)) return 0;
+    if (t->trust == TRUST_CLOUD && SSL_get_verify_result(ssl) != X509_V_OK) return 0;
+    pthread_mutex_lock(&memory_lock);
+    int slot = 0;
+    for (int i = 0; i < REMEMBERED; i++) {
+        if (memory[i].session && strcmp(memory[i].peer, t->peer) == 0) { slot = i; break; }
+        if (!memory[i].session || (memory[slot].session && memory[i].age < memory[slot].age)) slot = i;
+    }
+    SSL_SESSION *old = memory[slot].session;
+    memcpy(memory[slot].peer, t->peer, sizeof t->peer);
+    memory[slot].session = session;
+    memory[slot].age = ++memory_clock;
+    pthread_mutex_unlock(&memory_lock);
+    SSL_SESSION_free(old);
+    return 1;
+}
 
 static SSL_CTX *cloud_ctx, *device_ctx;
 static pthread_once_t cloud_once = PTHREAD_ONCE_INIT, device_once = PTHREAD_ONCE_INIT;
@@ -49,7 +99,8 @@ static SSL_CTX *new_ctx(void) {
     SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
                               SSL_MODE_RELEASE_BUFFERS);
     SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
-    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL);
+    SSL_CTX_sess_set_new_cb(ctx, remember);
     return ctx;
 }
 
@@ -102,6 +153,20 @@ ember_tls *ember_tls_new(int fd, int trust, const char *host, size_t host_len,
     if (trust == TRUST_CLOUD &&
         (!SSL_set1_dnsname(t->ssl, name) ||!SSL_set_tlsext_host_name(t->ssl, name)))
         goto fail;
+    SSL_set_app_data(t->ssl, t);
+    if (trust == TRUST_CLOUD) {
+        snprintf(t->peer, sizeof t->peer, "c%s", name);
+    } else if (t->have_pin) {
+        t->peer[0] = 'p';
+        for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) snprintf(t->peer + 1 + 2 * i, 3, "%02x", t->pin[i]);
+    }
+    if (t->peer[0]) {
+        SSL_SESSION *before = recall(t->peer);
+        if (before) {
+            SSL_set_session(t->ssl, before);
+            SSL_SESSION_free(before);
+        }
+    }
     SSL_set_connect_state(t->ssl);
     return t;
 fail:
@@ -169,6 +234,9 @@ int64_t ember_tls_write(ember_tls *t, const unsigned char *buf, size_t len) {
     int rc = SSL_write_ex(t->ssl, buf, len, &put);
     return rc == 1 ? (int64_t)put : settle(t, rc);
 }
+
+/* Whether this connection picked up an earlier session. For tests and measurements. */
+int ember_tls_resumed(const ember_tls *t) { return t->ready && SSL_session_reused(t->ssl); }
 
 /* Bytes already decrypted. Poll will not report these, so read them before waiting. */
 size_t ember_tls_pending(const ember_tls *t) { return (size_t)SSL_pending(t->ssl); }

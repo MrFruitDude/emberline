@@ -118,6 +118,13 @@ priv const SILENT_US: i64 = 40_000_000
 pub fn run_speaker(fd: std.os.Fd, name: str) -> str
     needs { Programme, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { link.speaker.Ended, std.sys.IoError } {
+    run_speaker_with(fd, name, { _, _ => () })?
+}
+
+/// The same, and calls `on_ready` with the speaker's id and name once it can play.
+pub fn run_speaker_with(fd: std.os.Fd, name: str, on_ready: (str, str) -> ()) -> str
+    needs { Programme, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { link.speaker.Ended, std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
@@ -183,6 +190,7 @@ pub fn run_speaker(fd: std.os.Fd, name: str) -> str
                         queue(mut tx, s.confirm_pairing()?)
                     }
                     if event == .Some(.Ready) {
+                        on_ready(s.speaker.id, s.speaker.name)
                         std.sys.Stdio.eprintln("Speaker joined: ${s.speaker.name}, free: ${s.speaker.available}, holds ${s.speaker.capacity} bytes")
                     }
                 }

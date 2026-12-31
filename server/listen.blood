@@ -1,0 +1,69 @@
+/// Waits for speakers on the home network and serves each one until it leaves.
+namespace server
+
+/// Open to the home network, unlike the web page. A speaker can only listen here: nothing it sends
+/// reaches the lights, the heating or the page.
+pub const SPEAKER_PORT: u16 = 8929
+/// Speakers served at once. Each waiting place is an idle thread.
+priv const PLACES: u64 = 12
+
+priv fn why(e: link.speaker.Ended) -> str {
+    match e {
+        .Broken => "it broke the protocol"
+        .Unsupported => "it speaks another version"
+        .Goodbye => "it said goodbye"
+        .NeedsPairing => "it needs pairing"
+    }
+}
+
+priv fn speaker_report(id: str, name: str, on: bool) -> core.Report {
+    core.Report { id: "speaker.$id.connected", name: .Some(name.clone()), value: .Switch(on) }
+}
+
+/// Serves one speaker after another.
+priv fn serve_place(listener: std.os.Fd)
+    needs { State, http.SseHub, Programme, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    while !std.tasks.scope_cancelled() {
+        let fd = std.sys.Net.accept(listener) catch {
+            _ => {
+                if std.tasks.scope_cancelled() { return }
+                // Too many open files, or a caller that hung up at once.
+                std.sys.Clock.sleep(std.time.millis(200))
+                continue
+            }
+        }
+        serve_speaker(fd)
+        std.sys.Net.close(move fd) ?? ()
+    }
+}
+
+priv fn serve_speaker(fd: std.os.Fd)
+    needs { State, http.SseHub, Programme, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let who: Option<(str, str)> = .None
+    let end = run_speaker_with(fd, "Emberline", { id, name =>
+        who = .Some((id.clone(), name.clone()))
+        publish([speaker_report(id, name, true)], unix_ms())
+    }) catch {
+        link.speaker.Ended.Broken => why(.Broken)
+        link.speaker.Ended.Unsupported => why(.Unsupported)
+        link.speaker.Ended.Goodbye => why(.Goodbye)
+        link.speaker.Ended.NeedsPairing => why(.NeedsPairing)
+        std.sys.IoError { .. } => "the connection was lost"
+    }
+    if who is .Some(w) {
+        publish([speaker_report(w.0, w.1, false)], unix_ms())
+        std.sys.Stdio.eprintln("Speaker left: ${w.1}, $end")
+    }
+}
+
+pub fn keep_speakers()
+    needs { State, http.SseHub, Programme, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(SPEAKER_PORT), .{}) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Speakers cannot connect: port $SPEAKER_PORT is in use")
+            return
+        }
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.tasks.for_n_unordered(PLACES, PLACES, { _ => serve_place(listener) })
+}
