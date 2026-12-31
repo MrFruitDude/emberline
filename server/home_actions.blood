@@ -40,17 +40,17 @@ pub fn home_things() -> Vec<Thing> {
             fields: [Field { name: "watts", from: "power", about: "Power the whole home draws now" }]
         }
         Thing {
-            name: "rooms", one: "room", about: "A room's speaker", prefix: "room.", key: "chosen", words: "speaker sound music audio"
+            name: "rooms", one: "room", about: "A room's speaker", prefix: "room.", key: "chosen", goes: true, words: "speaker sound music audio"
             fields: [
                 Field { name: "chosen", from: "chosen", kind: .Yes, about: "Whether it plays along when music plays" }
                 Field { name: "volume", from: "volume", about: "0 to 100" }
-                Field { name: "connected", from: "connected", kind: .Yes }
+                Field { name: "connected", from: "connected", kind: .Yes, about: "Speakers that are only woken for music are not, until then" }
                 Field { name: "delay", from: "delay", about: "Milliseconds it plays later than others, so that all are heard at once" }
             ]
         }
         Thing {
             name: "speakerGroups", one: "speakerGroup", about: "A named set of rooms. \"$EVERYONE\" always has them all", prefix: "group.", key: "rooms", goes: true, words: "speaker music set"
-            fields: [Field { name: "rooms", from: "rooms", look: .Names, kind: .Texts }]
+            fields: [Field { name: "rooms", from: "rooms", look: .Names, kind: .Texts }, Field { name: "spotify", from: "spotify", kind: .Yes, about: "Whether it is a speaker of its own in the Spotify app" }]
         }
         Thing {
             name: "music", about: "What is playing. An Item is {uri, kind, title, artists, album, seconds, favourite}, with kind track, station, recording or ambient", prefix: "music.", words: "song track artist spotify play"
@@ -127,20 +127,24 @@ pub fn home_actions() -> Vec<Action> {
             args: [Arg { name: "celsius", kind: .Number, least: 5.0, most: 30.0, required: true, sets: "target" }]
         }
         Action {
-            name: "rooms.set", about: "Lets a room play along or not, and sets its volume", path: "/api/room/{name}", route: 15, words: "speaker loud quiet mute"
+            name: "rooms.set", about: "Lets a room play along or not, sets its volume, and its name and timing", path: "/api/room/{name}", route: 15, words: "speaker loud quiet mute"
             args: [
                 Arg { name: "chosen", also: "on", kind: .Yes, about: "whether it plays along" }
                 Arg { name: "volume", kind: .Whole, most: 100.0 }
+                Arg { name: "delay", kind: .Number, least: -500.0, most: 2500.0, about: "milliseconds it plays later than the others, or earlier when negative" }
+                Arg { name: "name", kind: .Text, most: 64.0, about: "another name for it" }
             ]
-            shorts: [Short { name: "setVolume", args: ["volume"] }, Short { name: "choose", fixed: r#"{"chosen":true}"# }, Short { name: "leaveOut", fixed: r#"{"chosen":false}"# }]
+            shorts: [Short { name: "rename", args: ["name"] }, Short { name: "setDelay", args: ["delay"] }, Short { name: "setVolume", args: ["volume"] }, Short { name: "choose", fixed: r#"{"chosen":true}"# }, Short { name: "leaveOut", fixed: r#"{"chosen":false}"# }]
         }
         Action {
             name: "speakerGroups.set", about: "Changes which rooms are in a group, or lets exactly this group play", path: "/api/group/{name}", route: 17
             args: [
                 Arg { name: "rooms", kind: .Texts, about: "names of rooms. An empty list removes the group" }
                 Arg { name: "choose", kind: .Yes, about: "true: from now on exactly these rooms play along" }
+                Arg { name: "spotify", kind: .Yes, about: "whether it is a speaker of its own in the Spotify app" }
+                Arg { name: "name", kind: .Text, most: 64.0, about: "another name for it" }
             ]
-            shorts: [Short { name: "choose", fixed: r#"{"choose":true}"# }, Short { name: "setRooms", args: ["rooms"] }, Short { name: "remove", fixed: r#"{"rooms":[]}"# }]
+            shorts: [Short { name: "choose", fixed: r#"{"choose":true}"# }, Short { name: "setRooms", args: ["rooms"] }, Short { name: "rename", args: ["name"] }, Short { name: "remove", fixed: r#"{"rooms":[]}"# }]
         }
         Action {
             name: "home.addSpeakerGroup", about: "Makes a new named set of rooms"
@@ -219,11 +223,32 @@ priv fn give_hue(c: link.hue.Command) -> Done needs { Commands } {
     if Commands.give(c.clone()) { Done.accepted() } else { Done.refused(503, "too many commands are waiting") }
 }
 
+priv fn word_in(v: std.json.Value, name: str) -> Option<str> { if v.get_view(name) is .Some(x) { x.as_str() } else { .None } }
+
 /// Changes one room, by the name in its address.
-priv fn set_room(place: str, args: std.json.Value, dir: str) -> Done needs { State, Rooms, http.SseHub, std.sys.Fs, std.sys.Clock } {
+priv fn set_room(place: str, args: std.json.Value, dir: str) -> Done needs { State, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
     let found: Option<str> = .None
-    for i in State.snapshot().items { if i.id == "room.$place.chosen" { found = i.name.clone() } }
+    for r in Rooms.known() { if slug(r) == place { found = .Some(r.clone()) } }
+    // One that is only in the state is a speaker that was never told apart from its name.
+    if found.is_none() { for i in State.snapshot().items { if i.id == "room.$place.chosen" && i.on.is_some() { found = i.name.clone() } } }
     let .Some(name) = found else { return Done.refused(404, "no such room") }
+    if word_in(args, "name") is .Some(shown) {
+        let called = shown.trim()
+        if slug(called).is_empty() { return Done.refused(400, "the name needs a letter or a number") }
+        if Rooms.find(called) is .Some(other) && other != name { return Done.refused(400, "another room is called \"$called\"") }
+        Rooms.call(name, called)
+        State.call("room.$place.", called)
+        tell_groups()
+        ask_to_reload()
+        if !save_rooms(dir) { return Done.refused(500, "the name works now, but could not be stored") }
+    }
+    if number_of(args, "delay") is .Some(ms) {
+        let old = Rooms.delays()
+        let next = old.filter { d => d.name != name }
+        next.push(RoomDelay { name: name.clone(), ms })
+        if spread(next) > WIDEST_MS { return Done.refused(400, "the rooms would be too far apart to play together") }
+        if !use_delays(SavedDelays { now: next, before: .Some(old) }, dir) { return Done.refused(500, "the timing could not be stored") }
+    }
     if number_of(args, "volume") is .Some(v) {
         Rooms.set_volume(name, v.to_u64())
         publish([room_volume(name, v.to_u64())], unix_ms())
@@ -243,8 +268,7 @@ priv fn set_group(place: str, args: std.json.Value, dir: str) -> Done needs { St
     for g in Groups.all() { if slug(g.name) == slug(place) { name = g.name.clone() } }
     // "kitchen" is the Kitchen.
     if want.rooms is .Some(rooms) {
-        let known = Rooms.known()
-        want.rooms = .Some(rooms.map { r => if known.find_index({ k => slug(k) == slug(r) }) is .Some(i) { known[i].clone() } else { r.clone() } })
+        want.rooms = .Some(rooms.map { r => Rooms.find(r) ?? r.clone() })
     }
     Done.from_answer(change_group(name, want, dir))
 }
@@ -271,7 +295,10 @@ pub fn perform_home(name: str, target: str, args: std.json.Value, dir: str) -> D
         "home.addSpeakerGroup" => {
             let place = if args.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
             for g in Groups.all() { if slug(g.name) == slug(place) { return Done.refused(400, "there already is a group \"${g.name}\". Use its setRooms(...)") } }
-            set_group(place, args, dir)
+            // Its own name is where it goes, not a change of name.
+            let rooms = std.json.object()
+            if args.get_view("rooms") is .Some(r) { rooms.push("rooms", r.to_owned()) }
+            set_group(place, rooms.finish(), dir)
         }
         "music.setVolume" => {
             let all = Rooms.set_all((number_of(args, "percent") ?? 0.0).to_u64())

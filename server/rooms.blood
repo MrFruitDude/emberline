@@ -51,6 +51,24 @@ pub shareable service Rooms {
     fn known() -> Vec<str>
     /// The rooms that were switched off, for storing.
     fn left_out() -> Vec<str>
+    /// Shows a room under another name. Everything else goes on using the first one, so its volume,
+    /// timing, groups and history stay with it.
+    fn call(name: str, shown: str)
+    fn called(name: str) -> str
+    /// The rooms that are shown under another name, for storing.
+    fn names() -> Vec<RoomName>
+    /// The room that somebody means by its shown name, its first name, or its address.
+    fn find(text: str) -> Option<str>
+    /// Forgets a room for good. Nothing plays on it, even if its speaker is still there.
+    fn remove(name: str)
+    /// From now on, speakers that nobody let in have to wait. See `door.blood`.
+    fn mind_door(d: Door)
+    fn door() -> Door
+    fn knock(who: Stranger) -> Knock
+    fn hang_up(id: str)
+    fn strangers() -> Vec<Stranger>
+    /// Lets a speaker in to this room, or turns it away.
+    fn answer(id: str, room: Option<str>) -> bool
     fn mark_cast(name: str)
     /// What the speaker says its volume is. Returns whether that is new.
     fn heard_volume(name: str, percent: u64) -> bool
@@ -88,7 +106,11 @@ pub shareable service Rooms {
     fn leave(id: u64)
 }
 
-struct Plan { music: bool, rooms: Vec<Room>, delays: Vec<RoomDelay>, turns: Turns, only: Option<Vec<str>>, expected: i64, signs: std.VecDeque<RoomSign> }
+/// A room that is shown under another name than its speaker gave it.
+@derive(std.Json, Eq, Show)
+pub struct RoomName { pub room: str, pub name: str }
+
+struct Plan { names: Vec<RoomName>, gone: Vec<str>, porch: Porch, music: bool, rooms: Vec<Room>, delays: Vec<RoomDelay>, turns: Turns, only: Option<Vec<str>>, expected: i64, signs: std.VecDeque<RoomSign> }
 
 priv fn Plan.room(mut p: Plan, name: str) -> u64 {
     for i in 0..p.rooms.len() { if p.rooms[i].name == name { return i } }
@@ -96,10 +118,25 @@ priv fn Plan.room(mut p: Plan, name: str) -> u64 {
     p.rooms.len() - 1
 }
 
+priv fn Plan.called(p: Plan, name: str) -> str {
+    for n in p.names { if n.room == name { return n.name.clone() } }
+    name.clone()
+}
+
+priv fn Plan.known(p: Plan) -> Vec<str> { p.rooms.filter({ r => !p.gone.contains(r.name) }).map { r => r.name.clone() } }
+
+priv fn Plan.find(p: Plan, text: str) -> Option<str> {
+    let all = p.known()
+    let low = std.text.lower(text)
+    for r in all { if std.text.lower(p.called(r)) == low { return .Some(r.clone()) } }
+    for r in all { if std.text.lower(r) == low || slug(r) == slug(text) { return .Some(r.clone()) } }
+    .None
+}
+
 priv fn Plan.loudest(p: Plan) -> Option<u64> {
     let top: Option<u64> = .None
     for r in p.rooms {
-        if r.left_out { continue }
+        if r.left_out || p.gone.contains(r.name) { continue }
         if r.volume is .Some(v) { top = .Some(std.num.max(v, top ?? 0)) }
     }
     top
@@ -116,7 +153,7 @@ priv fn us(ms: f64) -> i64 { std.f64.round(ms * 1000.0).to_i64() }
 priv fn Plan.held_back(p: Plan) -> i64 { held_back(p.delays.map { d => us(d.ms) }) }
 
 priv fn new_plan(left_out: Vec<str>) -> Shared<Mutex<Plan>> {
-    let p = Plan { music: false, rooms: [], delays: [], turns: Turns.none(), only: .None, expected: 0, signs: std.VecDeque.new() }
+    let p = Plan { names: [], gone: [], porch: Porch.new(), music: false, rooms: [], delays: [], turns: Turns.none(), only: .None, expected: 0, signs: std.VecDeque.new() }
     for n in left_out {
         let i = p.room(n)
         p.rooms[i].left_out = true
@@ -137,10 +174,10 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
     fn is_in(name: str) -> bool {
         Shared.with_mutex(plan, { p =>
             let named = if p.only is .Some(list) { list.contains(name) } else { true }
-            named && !p.rooms.any({ r => r.name == name && r.left_out })
+            named && !p.gone.contains(name) && !p.rooms.any({ r => r.name == name && r.left_out })
         })
     }
-    fn is_chosen(name: str) -> bool { Shared.with_mutex(plan, { p => !p.rooms.any({ r => r.name == name && r.left_out }) }) }
+    fn is_chosen(name: str) -> bool { Shared.with_mutex(plan, { p => !p.gone.contains(name) && !p.rooms.any({ r => r.name == name && r.left_out }) }) }
     fn only(names: Option<Vec<str>>) {
         Shared.with_mutex(plan, { mut p => p.only = names.clone() })
         ring(ears, false)
@@ -152,13 +189,49 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
         })
         ring(ears, false)
     }
-    fn known() -> Vec<str> { Shared.with_mutex(plan, { p => p.rooms.map { r => r.name.clone() } }) }
+    fn known() -> Vec<str> { Shared.with_mutex(plan, { p => p.known() }) }
     fn left_out() -> Vec<str> {
         Shared.with_mutex(plan, { p =>
             let out: Vec<str> = []
-            for r in p.rooms { if r.left_out { out.push(r.name.clone()) } }
+            for r in p.rooms { if r.left_out && !p.gone.contains(r.name) { out.push(r.name.clone()) } }
             out
         })
+    }
+    fn call(name: str, shown: str) {
+        Shared.with_mutex(plan, { mut p =>
+            p.names.retain { n => n.room != name }
+            if shown != name { p.names.push(RoomName { room: name.clone(), name: shown.clone() }) }
+        })
+    }
+    fn called(name: str) -> str { Shared.with_mutex(plan, { p => p.called(name) }) }
+    fn names() -> Vec<RoomName> { Shared.with_mutex(plan, { p => p.names.clone() }) }
+    fn find(text: str) -> Option<str> { Shared.with_mutex(plan, { p => p.find(text) }) }
+    fn remove(name: str) {
+        Shared.with_mutex(plan, { mut p =>
+            if !p.gone.contains(name) { p.gone.push(name.clone()) }
+            p.names.retain { n => n.room != name }
+            p.delays.retain { d => d.name != name }
+        })
+        ring(ears, false)
+    }
+    fn mind_door(d: Door) {
+        Shared.with_mutex(plan, { mut p =>
+            p.porch.door = d.clone()
+            p.porch.strict = true
+        })
+    }
+    fn door() -> Door { Shared.with_mutex(plan, { p => p.porch.door.clone() }) }
+    fn knock(who: Stranger) -> Knock { Shared.with_mutex(plan, { mut p => p.porch.knock(who) }) }
+    fn hang_up(id: str) { Shared.with_mutex(plan, { mut p => p.porch.leave(id) }) }
+    fn strangers() -> Vec<Stranger> { Shared.with_mutex(plan, { p => p.porch.waiting.clone() }) }
+    fn answer(id: str, room: Option<str>) -> bool {
+        let known = Shared.with_mutex(plan, { mut p =>
+            // Whoever comes back is no longer gone.
+            if room is .Some(r) { p.gone.retain { n => n != r } }
+            p.porch.answer(id, room)
+        })
+        ring(ears, false)
+        known
     }
     fn mark_cast(name: str) {
         Shared.with_mutex(plan, { mut p =>
@@ -186,7 +259,7 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
             let out: Vec<(str, u64)> = []
             let top = p.loudest() ?? 0
             for i in 0..p.rooms.len() {
-                if p.rooms[i].left_out { continue }
+                if p.rooms[i].left_out || p.gone.contains(p.rooms[i].name) { continue }
                 let now = p.rooms[i].volume ?? percent
                 p.ask(i, if top == 0 { percent } else { (now * percent + top / 2) / top })
                 out.push((p.rooms[i].name.clone(), p.rooms[i].order.percent))
@@ -281,10 +354,10 @@ pub fn room_volume(name: str, percent: u64) -> core.Report {
 }
 
 @derive(std.Json)
-priv struct SavedRooms { left_out: Vec<str> }
+priv struct SavedRooms { left_out: Vec<str>, names: Vec<RoomName> = [] }
 
 pub fn save_rooms(dir: str) -> bool needs { Rooms, std.sys.Fs } {
-    (try save_private_in(dir, "rooms.json", std.json.encode(SavedRooms { left_out: Rooms.left_out() }))).is_ok()
+    (try save_private_in(dir, "rooms.json", std.json.encode(SavedRooms { left_out: Rooms.left_out(), names: Rooms.names() }))).is_ok()
 }
 
 /// The rooms that were switched off before.
@@ -292,4 +365,14 @@ pub fn load_rooms() -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { BadCon
     let .Some(text) = load_private("rooms.json")? else { return [] }
     let saved = std.json.decode<SavedRooms>(text) catch { _ => fail BadConfig { why: "rooms.json is damaged" } }
     saved.left_out
+}
+
+/// Shows the rooms under the names that people gave them.
+pub fn name_rooms(dir: str) needs { State, Rooms, std.sys.Fs } {
+    let .Some(text) = read_private_in(dir, "rooms.json") else { return }
+    let saved = std.json.decode<SavedRooms>(text) catch { _ => return }
+    for n in saved.names {
+        Rooms.call(n.room, n.name)
+        State.call("room.${slug(n.room)}.", n.name)
+    }
 }

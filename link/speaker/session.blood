@@ -23,6 +23,8 @@ pub struct Speaker {
     pub lead_ms: u64
     pub buffer_ms: u64
     pub playing: Option<Format>
+    /// Six digits that the speaker shows too, while it waits to be let in. Empty when it shows none.
+    pub code: str = ""
 }
 
 /// Why a connection ended. The peer is told nothing beyond what the protocol asks for.
@@ -149,6 +151,19 @@ pub fn Session.new(me: link.noise.Identity, again: link.noise.Identity, secrets:
 }
 
 pub fn Session.is_ready(s: Session) -> bool { s.stage is .Ready }
+/// Whether it proved itself with a key that only it and we have. Others only proved that they are the
+/// same one as last time.
+pub fn Session.is_paired(s: Session) -> bool { s.proof == .Lasting }
+
+/// Both sides work this out from their encrypted connection. Someone in between has two connections,
+/// and so two different codes. A speaker that shows it says `"shows_join_code": true` in its greeting.
+pub fn join_code(f: link.noise.Family, handshake_hash: [u8]) -> str {
+    let d = labelled(f, "emberline-join-code-v1", handshake_hash)
+    let n: u64 = 0
+    for i in 0..4u64 { n = n * 256 + d[i].to_u64() }
+    let six = "${1_000_000 + n % 1_000_000}"
+    "${six[1..4]} ${six[4..7]}"
+}
 
 /// A cleartext message. Only the two handshake messages are ever sent this way. `once` must be a
 /// fresh identity for this connection.
@@ -381,6 +396,7 @@ pub fn read_token(token: str) -> Option<Secret> {
 priv fn Session.meet(mut s: Session, p: std.json.Cursor) fails { Ended, std.json.Bad } {
     s.speaker.name = p.field("name")?.as_str()?
     if s.speaker.name.len() > 64 { fail .Broken }
+    if p.bool_or("shows_join_code", false)? { if s.channel is .Some(c) { s.speaker.code = join_code(s.family, c.handshake_hash()) } }
     let roles = p.field("supported_roles")?
     let plays = false
     while roles.next_elem()? is .Some(r) { if r.as_str()? == "player@v1" { plays = true } }

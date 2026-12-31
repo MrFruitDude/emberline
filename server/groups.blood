@@ -44,8 +44,11 @@ pub fn load_groups() -> Vec<Group> needs { std.sys.Fs, std.sys.Env } fails { Bad
 
 /// Tells the page which rooms each group has. Repeats cost nothing.
 pub fn tell_groups() needs { State, Rooms, Groups, http.SseHub, std.sys.Clock } {
-    let now: Vec<core.Report> = [group_report(EVERYONE, Rooms.known())]
-    for g in Groups.all() { now.push(group_report(g.name, g.rooms)) }
+    let now: Vec<core.Report> = [group_report(EVERYONE, Rooms.known().map { r => Rooms.called(r) })]
+    for g in Groups.all() {
+        now.push(group_report(g.name, g.rooms.map { r => Rooms.called(r) }))
+        now.push(core.Report { id: "group.${slug(g.name)}.spotify", name: .Some(g.name.clone()), value: .Switch(g.spotify) })
+    }
     publish(now, unix_ms())
 }
 
@@ -72,6 +75,13 @@ pub struct GroupWant {
     pub choose: bool = false
     /// Whether it is a speaker of its own in the Spotify app.
     pub spotify: Option<bool> = .None
+    /// Another name for it.
+    pub name: Option<str> = .None
+}
+
+/// Tells pages that a group is gone.
+priv fn retire_group(place: str) needs { State, http.SseHub, std.sys.Clock } {
+    publish([core.Report { id: "group.$place.rooms", name: .None, value: .Unknown }, core.Report { id: "group.$place.spotify", name: .None, value: .Unknown }], unix_ms())
 }
 
 priv fn store_groups(dir: str) -> bool needs { Groups, std.sys.Fs } { (try save_private_in(dir, "groups.json", std.json.encode(SavedGroups { groups: Groups.all() }))).is_ok() }
@@ -92,7 +102,7 @@ pub fn change_group(name: str, want: GroupWant, dir: str) -> http.Response
         Groups.put(Group { name: name.clone(), rooms: rooms.clone(), spotify: shown })
         if !store_groups(dir) { return http.Response.text(500, "the group works now, but could not be stored\n") }
         if shown || (!was.is_empty() && was[0].spotify) { let _ = SpotifyInbox.give(SpotifyEvent { kind: "speakers" }) }
-        if rooms.is_empty() { publish([core.Report { id: "group.$place.rooms", name: .None, value: .Unknown }], unix_ms()) }
+        if rooms.is_empty() { retire_group(place) }
         tell_groups()
     }
     if want.spotify is .Some(on) && want.rooms.is_none() {
@@ -102,6 +112,22 @@ pub fn change_group(name: str, want: GroupWant, dir: str) -> http.Response
         Groups.put(Group { name: found[0].name.clone(), rooms: found[0].rooms.clone(), spotify: on })
         if !store_groups(dir) { return http.Response.text(500, "the group works now, but could not be stored\n") }
         let _ = SpotifyInbox.give(SpotifyEvent { kind: "speakers" })
+        tell_groups()
+    }
+    if want.name is .Some(called) {
+        let found = Groups.all().filter { g => slug(g.name) == place }
+        if is_everyone || found.is_empty() { return http.Response.text(400, "\"${if is_everyone { EVERYONE } else { name }}\" cannot be renamed\n") }
+        let fresh = slug(called)
+        if fresh.is_empty() || called.len() > 64 { return http.Response.text(400, "a group needs a name of at most 64 letters\n") }
+        if fresh != place && (fresh == slug(EVERYONE) || Groups.all().any({ g => slug(g.name) == fresh })) { return http.Response.text(400, "another group has that name\n") }
+        Groups.put(Group { name: found[0].name.clone(), rooms: [] })
+        Groups.put(Group { name: called.clone(), rooms: found[0].rooms.clone(), spotify: found[0].spotify })
+        if !store_groups(dir) { return http.Response.text(500, "the group works now, but could not be stored\n") }
+        if found[0].spotify { let _ = SpotifyInbox.give(SpotifyEvent { kind: "speakers" }) }
+        if fresh != place { retire_group(place) }
+        tell_groups()
+        ask_to_reload()
+        place = fresh
     }
     if want.choose {
         let chosen: Option<Vec<str>> = .None

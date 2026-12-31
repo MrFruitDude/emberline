@@ -19,6 +19,9 @@ pub fn publish(reports: Vec<core.Report>, now_ms: i64) needs { State, http.SseHu
     }
 }
 
+/// Lets every open page read everything afresh, for what a change cannot say, such as a new name.
+pub fn ask_to_reload() needs { State, http.SseHub } { let _ = http.SseHub.publish(TOPIC, frame(Snapshot { seq: State.snapshot().seq, items: [] })) }
+
 /// Starts a sign-in, or finishes one with the address where it ended.
 @derive(std.Json)
 priv struct SignIn { address: Option<str> }

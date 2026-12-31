@@ -200,35 +200,114 @@ pub fn restore_backup(archive: str, dir: str, now_ms: i64) -> Restored needs { s
     Restored { files: files.len(), days, aside: if moved { .Some(aside) } else { .None } }
 }
 
+/// Asks for a backup now, and lets `keep_records` sleep until somebody does.
+pub shareable service Backups {
+    fn ask()
+    /// Whether somebody asked since the last call.
+    fn take() -> bool
+    /// Sleeps until somebody asks, or the time is up. Stopping the program ends it early.
+    fn wait(limit_ms: u64)
+}
+
+priv struct Asked { yes: bool }
+
+pub layer Backups.Memory: Backups {
+    let asked: Shared<Mutex<Asked>> = Shared.new_mutex(Asked { yes: false })
+    let bell: Shared<Mutex<StateBell>> = Shared.new_mutex(StateBell.new())
+    defer drop_bell(move bell)
+
+    fn ask() {
+        Shared.with_mutex(asked, { mut a => a.yes = true })
+        ring_bell(bell)
+    }
+    fn take() -> bool { Shared.with_mutex(asked, { mut a => std.mem.replace(mut a.yes, false) }) }
+    fn wait(limit_ms: u64) {
+        // Take hold of the bell before looking, so that nobody is missed in between.
+        let flag = Shared.with_mutex(bell, { mut b => b.hold() })
+        if !Shared.with_mutex(asked, { a => a.yes }) { let _ = flag.with { f => f.wait_cancel(.Some(limit_ms * 1_000_000)) } }
+        drop_flag(move flag)
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KeptBackup { pub time: str, pub bytes: u64 }
+
+@derive(std.Json, Eq, Show)
+pub struct BackupsTold {
+    pub folder: str
+    /// Whether the newest one was just opened and every file in it is whole.
+    pub opens: bool
+    pub files: u64
+    pub kept: Vec<KeptBackup>
+}
+
+priv fn at_text(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }) }
+
+/// Looks at the backups that are there now, and opens the newest one.
+pub fn backups_told(folder: str) -> BackupsTold needs { std.sys.Fs } {
+    let out = BackupsTold { folder: folder.clone(), opens: false, files: 0, kept: [] }
+    let times = archives(folder)
+    for i in 0..times.len() {
+        let t = times[times.len() - 1 - i]
+        let path = std.path.join(folder, archive_name(t))
+        out.kept.push(KeptBackup { time: at_text(t), bytes: (std.sys.Fs.stat(path) catch { _ => continue }).len })
+        if i > 0 { continue }
+        let files = open_archive(path) catch { _ => continue }
+        out.opens = !files.is_empty()
+        out.files = files.len()
+    }
+    out
+}
+
 /// Makes a backup when the last one is a day old, and says how it went.
-pub struct Nightly { priv dir: str, priv folder: str, priv next_ms: i64 }
+pub struct Nightly { priv dir: str, priv folder: str, priv next_ms: i64, priv problem: str }
 
 pub fn Nightly.new(dir: str, folder: str) -> Nightly needs { std.sys.Fs } {
     let times = archives(folder)
-    Nightly { dir: dir.clone(), folder: folder.clone(), next_ms: if times.is_empty() { 0 } else { times[times.len() - 1] + DAY_MS } }
+    Nightly { dir: dir.clone(), folder: folder.clone(), next_ms: if times.is_empty() { 0 } else { times[times.len() - 1] + DAY_MS }, problem: "" }
 }
 
-priv fn Nightly.back_up(n: Nightly, now_ms: i64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+/// When the newest one was made, for the page.
+pub fn Nightly.last(n: Nightly) -> core.Report needs { std.sys.Fs } {
+    let times = archives(n.folder)
+    core.Report { id: "backup.last", name: .Some("Last backup"), value: .Text(if times.is_empty() { "" } else { at_text(times[times.len() - 1]) }) }
+}
+
+priv fn Nightly.back_up(mut n: Nightly, now_ms: i64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let made = make_backup(n.dir, n.folder, now_ms) catch {
         std.sys.IoError { path: _, kind } => {
             std.sys.Stdio.eprintln("Backup failed: $kind. Trying again in an hour.")
+            n.problem = if kind == .Other(28) { "The disk is full" } else { "The folder could not be written" }
             return false
         }
         BadArchive { why } => {
             std.sys.Stdio.eprintln("Backup failed: $why. Trying again in an hour.")
+            n.problem = "What was written could not be read again"
             return false
         }
     }
+    n.problem = ""
     for name in made.left_out { std.sys.Stdio.eprintln("Backup: $name is too large and was left out") }
     true
 }
 
+/// Whether one is due. A clock that was wrong when the last one was made must not stop backups for
+/// years.
+pub fn Nightly.is_due(n: Nightly, now_ms: i64) -> bool { !(now_ms < n.next_ms && n.next_ms - now_ms <= DAY_MS) }
+
 pub fn Nightly.tick(mut n: Nightly, now_ms: i64) -> Option<core.Report> needs { std.sys.Fs, std.sys.Stdio } {
-    // A clock that was wrong when the last one was made must not stop backups for years.
-    if now_ms < n.next_ms && n.next_ms - now_ms <= DAY_MS { return .None }
+    if !n.is_due(now_ms) { return .None }
+    .Some(n.make(now_ms))
+}
+
+/// What went wrong the last time, in words for people, or nothing.
+pub fn Nightly.told_problem(n: Nightly) -> core.Report { core.Report { id: "backup.problem", name: .Some("Backup problem"), value: .Text(n.problem.clone()) } }
+
+/// Makes one now, due or not.
+pub fn Nightly.make(mut n: Nightly, now_ms: i64) -> core.Report needs { std.sys.Fs, std.sys.Stdio } {
     let good = n.back_up(now_ms)
     n.next_ms = now_ms + (if good { DAY_MS } else { TRY_AGAIN_MS })
-    .Some(core.Report { id: "backup.good", name: .Some("Daily backup"), value: .Switch(good) })
+    core.Report { id: "backup.good", name: .Some("Daily backup"), value: .Switch(good) }
 }
 
 priv fn is_running() -> bool needs { std.sys.Net } {

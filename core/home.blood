@@ -53,11 +53,13 @@ pub struct Home {
     priv recent: Vec<Change>
     priv keep: u64
     priv last_seq: u64
+    /// Names that people chose here, for everything whose id begins with the first text.
+    priv called: Vec<(str, str)>
 }
 
 /// Remembers the newest `keep` changes for readers that reconnect.
 pub fn Home.new(keep: u64) -> Home requires keep > 0 {
-    Home { entities: std.OrderedMap.new<str, Entity>(), recent: [], keep, last_seq: 0 }
+    Home { entities: std.OrderedMap.new<str, Entity>(), recent: [], keep, last_seq: 0, called: [] }
 }
 
 pub fn Home.len(h: Home) -> u64 { h.entities.len() }
@@ -67,8 +69,19 @@ pub fn Home.get(h: Home, id: str) -> Option<Entity> { h.entities.get_cloned(id) 
 /// Every entity, in the order they were declared.
 pub fn Home.all(h: Home) -> Vec<Entity> { h.entities.values() }
 
+/// Shows everything whose id begins with `start` under this name from now on, whatever its device
+/// says. An empty name leaves it to the device again.
+pub fn Home.call(mut h: Home, start: str, name: str) {
+    h.called.retain { c => c.0 != start }
+    if name.is_empty() { return }
+    h.called.push((start.clone(), name.clone()))
+    for e in h.entities.values() { if e.id.starts_with(start) { h.entities.insert(e.id.clone(), Entity { name: name.clone(), ..e.clone() }) } }
+}
+
 /// Adds an entity, or renames one that exists. Its value stays as it was.
-pub fn Home.declare(mut h: Home, id: str, name: str) {
+pub fn Home.declare(mut h: Home, id: str, given: str) {
+    let name = given.clone()
+    for c in h.called { if id.starts_with(c.0) { name = c.1.clone() } }
     let entity = match h.entities.get_cloned(id) {
         .Some(old) => Entity { name: name.clone(), ..old }
         .None => Entity { id: id.clone(), name: name.clone(), value: .Unknown, changed_ms: 0 }

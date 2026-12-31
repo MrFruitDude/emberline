@@ -41,6 +41,8 @@ pub fn load_casts() -> Vec<CastSpeaker> needs { std.sys.Fs, std.sys.Env } fails 
     read_casts(text)?
 }
 
+pub fn save_casts(dir: str, list: Vec<CastSpeaker>) -> bool needs { std.sys.Fs } { (try save_private_in(dir, "cast.json", std.json.encode(SavedCasts { speakers: list.clone() }))).is_ok() }
+
 pub fn read_casts(text: str) -> Vec<CastSpeaker> fails { BadConfig } {
     let saved = std.json.decode<SavedCasts>(text) catch { _ => fail BadConfig { why: "cast.json is damaged" } }
     for s in saved.speakers {
@@ -153,7 +155,10 @@ priv fn stream_once(s: CastSpeaker, port: u16, n: Nature) -> bool needs { State,
         match news {
             .Busy(on) => busy.put(if on { 2 } else { 1 })
             .Volume(percent) => { if Rooms.heard_volume(s.name, percent) { publish([room_volume(s.name, percent)], unix_ms()) } }
-            .Position { seconds, asked } => { if asked != 0 { Relays.heard(token, (asked / 1000).to_i64(), steady_us(), seconds * 1_000_000.0) } }
+            .Position { seconds, asked } => {
+                if asked != 0 { Relays.heard(token, (asked / 1000).to_i64(), steady_us(), seconds * 1_000_000.0) }
+                if Relays.is_sure(token) && Programme.current() != 0 { if Relays.account(token) is .Some(a) { Rooms.note(s.name, .Off(a.off_us.to_i64()), steady_us()) } }
+            }
             .Playing => {
                 if !playing {
                     playing = true

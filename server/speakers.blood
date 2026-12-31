@@ -295,6 +295,14 @@ pub fn run_speaker(fd: std.os.Fd, name: str) -> str
 pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker) -> ()) -> str
     needs { Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { link.speaker.Ended, std.sys.IoError } {
+    run_guest(fd, name, { s, is_in => if is_in { on_news(s) } })?
+}
+
+/// The same, and also calls `on_news` with `false` when the speaker has to wait until somebody lets
+/// it in.
+pub fn run_guest(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker, bool) -> ()) -> str
+    needs { Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    fails { link.speaker.Ended, std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
@@ -314,6 +322,10 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
     let rx = std.bytes.Bytes.new()
     let tx = std.bytes.Bytes.new()
     let joined = false
+    // Whether it may play here, and whether that was already asked.
+    let welcome = false
+    let knocked = false
+    defer { if knocked && !welcome { Rooms.hang_up(s.speaker.id) } }
     let run: u64 = 0
     let next: u64 = 0
     let shift: i64 = 0
@@ -395,11 +407,6 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
                         std.sys.Stdio.eprintln("Paired with ${s.speaker.name}")
                         queue(mut tx, s.confirm_pairing()?)
                     }
-                    if event == .Some(.Ready) {
-                        told = s.speaker.volume
-                        on_news(s.speaker)
-                        std.sys.Stdio.eprintln("Speaker joined: ${s.speaker.name}, free: ${s.speaker.available}, holds ${s.speaker.capacity} bytes")
-                    }
                 }
                 http.WS_OPCODE_PONG => {
                     if frame.payload == std.bytes.of_str("$pings") && measured != 0 {
@@ -417,10 +424,33 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
         let now = steady_us()
         if now - heard > SILENT_US || (!s.is_ready() && now - opened > JOIN_US) { return s.speaker.name.clone() }
         wake_at = if s.is_ready() { heard + SILENT_US } else { opened + JOIN_US }
-        if s.is_ready() {
+        if s.is_ready() && !welcome {
+            let own = s.speaker.name.clone()
+            match if s.is_paired() { Knock.Welcome(own) } else { Rooms.knock(Stranger { id: s.speaker.id.clone(), name: own, code: s.speaker.code.clone() }) } {
+                .Welcome(room) => {
+                    welcome = true
+                    s.speaker.name = room.clone()
+                    told = s.speaker.volume
+                    on_news(s.speaker, true)
+                    std.sys.Stdio.eprintln("Speaker joined: ${s.speaker.name}, free: ${s.speaker.available}, holds ${s.speaker.capacity} bytes")
+                }
+                // The answer rings `rooms_ear`.
+                .Wait => {
+                    if !knocked {
+                        knocked = true
+                        on_news(s.speaker, false)
+                        std.sys.Stdio.eprintln("A new speaker asks to join: ${s.speaker.name}")
+                    }
+                }
+                .Refused => return s.speaker.name.clone()
+            }
+        }
+        if welcome {
+            // Taken out while it was here.
+            if !s.is_paired() && !(Rooms.knock(Stranger { id: s.speaker.id.clone(), name: s.speaker.name.clone(), code: "" }) is .Welcome { .. }) { return s.speaker.name.clone() }
             if s.speaker.volume != told {
                 told = s.speaker.volume
-                on_news(s.speaker)
+                on_news(s.speaker, true)
             }
             if Rooms.new_volume(s.speaker.name, false) is .Some(percent) { queue(mut tx, s.set_volume(percent)?) }
             let plays = Rooms.is_in(s.speaker.name) && s.speaker.available && s.speaker.formats.contains(PLAY)

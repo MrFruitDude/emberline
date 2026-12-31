@@ -258,14 +258,29 @@ pub layer History.Files(dir: str): History needs { State, std.sys.Fs, std.sys.St
     }
 }
 
+priv fn backup_runs(on: bool) -> core.Report { core.Report { id: "backup.running", name: .Some("Backup running"), value: .Switch(on) } }
+
 /// Collects changes once a minute, and makes the daily backup, until the program stops. `main`
 /// writes the rest.
-pub fn keep_records(dir: str, backups: str) needs { State, History, Shopping, http.SseHub, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+pub fn keep_records(dir: str, backups: str) needs { State, History, Shopping, Rooms, Backups, http.SseHub, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     announce_list()
     let nightly = Nightly.new(dir, backups)
+    let door = Rooms.door()
+    publish([nightly.last(), backup_runs(false)], unix_ms())
     while !std.tasks.scope_cancelled() {
         History.catch_up(unix_ms(), false)
-        if nightly.tick(unix_ms()) is .Some(r) { publish([r], unix_ms()) }
-        std.tasks.sleep(std.time.seconds(60)) catch { std.tasks.Cancelled { .. } => return }
+        if Backups.take() || nightly.is_due(unix_ms()) {
+            // What happened until now belongs in it.
+            History.catch_up(unix_ms(), true)
+            publish([backup_runs(true)], unix_ms())
+            let r = nightly.make(unix_ms())
+            publish([r, nightly.last(), nightly.told_problem(), backup_runs(false)], unix_ms())
+        }
+        // A speaker that was let in by its name is stored with its key.
+        if Rooms.door() != door {
+            door = Rooms.door()
+            let _ = save_door(dir)
+        }
+        Backups.wait(60_000)
     }
 }
