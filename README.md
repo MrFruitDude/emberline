@@ -22,13 +22,15 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
   between 5 and 30 °C. It also shows the gateway, challenges, savings and Hilo's weather.
 - **Sun and weather:** sun times are calculated locally. Forecasts come from MET Norway.
 - **Looking back:** charts of any reading over the last 13 months, and a log in plain words.
-- **Your own rules:** at a time, by the sun, or when something changes.
-- **A shopping list** that all open pages share.
-- **Daily backups** of settings and history, on the same machine.
+- **Your own rules:** at a time, by the sun, or when something changes, only on some days, between two times
+  or while something else is so. Make them on the page, in plain words.
+- **A shopping list** that all open pages share. Paste a whole list into it.
+- **Daily backups** of settings and history, on the same machine. The page says whether the last one is good.
 - **The page:** made for phones first. The things in your home are its pictures, and they show their
   real state: a lamp glows in its own colour, and a thermostat carries the temperature on its face.
   The station at the top is an imagined object, not a product. Drag it to turn it. Its ember rests low
-  and wakes with music.
+  and wakes with music. Everything Emberline can do has its place here, and works with a keyboard, a
+  screen reader, on a phone of 320 px and on a display on the wall. A page that nobody sees does nothing.
 - **Synchronised sound:** a test chime has played on two Google Home speakers together, within a few
   milliseconds of each other by their own reports. Older Google speakers cannot keep time by
   themselves, so Emberline steers a plain stream for them. That has only run against a made-up
@@ -96,7 +98,8 @@ changes in `page`.
 
 To see the page without a real home, run `node web/studio/preview.mjs` and open
 <http://localhost:8150>. `node web/studio/check.mjs` uses the page like a person would. Both need Node
-22, and the second needs Chromium. The pictures come from Blender: see `web/studio/scene.py`.
+22, and the second needs Chromium. With `DEV=1` it checks the source without a build, and
+`node web/studio/pictures.mjs FOLDER` takes a picture of every card. The pictures of things come from Blender: see `web/studio/scene.py`.
 
 Settings and keys are kept in `~/.config/emberline`, readable only by you. Set `EMBERLINE_CONFIG` to
 use another folder.
