@@ -11,7 +11,6 @@ CLI Proxy API Management Center, MIT, Copyright (c) 2026 Router-For.ME
   Colours, type, rows, switch and the behaviour of the sheet.
 
 React and React DOM, MIT, Copyright (c) Meta Platforms, Inc. and affiliates
-Motion, MIT, Copyright (c) 2024 Motion B.V.
 NumberFlow, MIT, Copyright (c) 2024 Maxwell Barvian
 Radix UI Slot, MIT, Copyright (c) 2022 WorkOS
 Class Variance Authority, Apache 2.0, Copyright Joe Bell
