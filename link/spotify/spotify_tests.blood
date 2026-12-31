@@ -1,0 +1,129 @@
+namespace link.spotify
+
+priv fn hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+// Made with the original cipher in Rust: key 0 to 31, packets numbered from 0.
+test "Shannon packets are the same as librespot's, in both directions" {
+    let key: Vec<u8> = []
+    for i in 0..32u8 { key.push(i) }
+    let long: Vec<u8> = []
+    for i in 0..100u8 { long.push(i) }
+    let c = Cipher.new(key, key)
+    let rx = std.bytes.Bytes.new()
+    let all: [(u8, Vec<u8>, str); 4] = [
+        (0xab, b"hello access point".to_vec(), "617dfb43e622afbbe93684def7f7b6ff8e51442812746162ab")
+        (0x0c, [], "b79726dacc2b68")
+        (0x49, [0, 0, 0, 0], "860b41f65cec6275724d33")
+        (0x0d, long, "29d886b5c41547270ae8114dcdca2637da97cb5ed03f96069ab2be19024fa2a80fa5fe3e2984b982abd94c0933cf3c00230f91ba97c6ce38b3be431725ff94eda2566263fc604a6a08c8172815e7c09370639cbaf5a525db3d64055cccf950264e5a07b2f3ee1e21c9e87b")
+    ]
+    for (kind, body, want) in all {
+        assert std.enc.hex_str(c.seal(kind, body)) == want
+        // Arrives byte by byte.
+        let got: Option<Packet> = .None
+        for b in hex(want) {
+            assert got.is_none()
+            rx.push_byte(b)
+            got = c.open(mut rx)?
+        }
+        assert got == .Some(Packet { kind, body: body.clone() })
+    }
+    let bad = c.seal(4, [1, 2, 3])
+    bad[4] = bad[4] ^ 1
+    rx.push_bytes(bad)
+    assert (try c.open(mut rx)) == .Err(.Untrusted)
+}
+
+// Made with openssl.
+test "keys are derived from the secret and what was said" {
+    let d = derive(hex("0102030405060708090a0b0c0d0e0f10"), b"the hello, then the answer")
+    assert std.enc.hex_str(d.proof) == "27b24a3d580b6a3e32d418e1c6bc8ef3e102f27b"
+    assert std.enc.hex_str(d.from_client) == "195716abc316ebf22889cb13dbf16539c9313f75dbe59c71f6a0854879dceed0"
+    assert std.enc.hex_str(d.from_server) == "c2ae1bc889b1e98d7dff76c8e0cb8eb71a1117c80e8e7857e7d63b20d7b94bd4"
+}
+
+test "a signature by openssl is accepted, and nothing else" {
+    let key = hex(pretend.PUBLIC)
+    let s = hex("287178ec76fa2c417ece42509d7fcde75da1c7c4feffda1329089f53e81c121fe7247b126affac5777306be487cf110a5fe72de3ff66d49c2b7c74e7654fde7703a536ca2342bd22b84b6783cec7a625a2811c573e8db9b816882896b673176e14abe7e0c7b0352f8da950c85dc796c3e9771bb3970be6ce3760ecf545ef04fdbe7741950417b1e1034d7ee92f65c286b2b3734cdf2c4c1e7655c2b8af811f570fa5fc73ae91af9c2205891c5ffefd543a720f32769d4ecbd2a84f314fd7e6e97020938ee5e9bfa37e0a5ab3130e6437bdc888e63663d644e46e65fcdc70e71155ff5eb399faf79a7e392119c9650e25c0d84d83cb937b5df26302356f07a43b")
+    assert is_signed(b"a public value", s, key)
+    assert !is_signed(b"another value", s, key)
+    assert !is_signed(b"a public value", s, hex(SPOTIFY_KEY))
+    s[100] = s[100] ^ 1
+    assert !is_signed(b"a public value", s, key)
+}
+
+// NIST SP 800-38A, section F.5.1, and a counter that runs over.
+test "songs are decrypted with AES-128 in counter mode" {
+    let key: [u8; 16] = [0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c]
+    let start: [u8; 16] = [0; 16]
+    for i in 0..16u64 { start[i] = 0xf0 + i.to_u8() }
+    let plain = hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710")
+    let want = hex("874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff5ae4df3edbd5d35e5b4f09020db03eab1e031dda2fbe03d1792170a0f3009cee")
+    for step in [1u64, 7, 16, 64] {
+        let u = Unlock.new(key, start)
+        let at: u64 = 0
+        let got: Vec<u8> = []
+        while at < plain.len() {
+            let piece = plain.view_of()[at..std.num.min(at + step, plain.len())].to_vec()
+            at += piece.len()
+            u.apply(mut piece)
+            got.append_move(move piece)
+        }
+        assert got == want
+    }
+    // The second block starts from zero.
+    let over: [u8; 16] = [0xff; 16]
+    let zero: [u8; 16] = [0; 16]
+    let long: Vec<u8> = Vec.filled(32, 0)
+    let first: Vec<u8> = Vec.filled(16, 0)
+    let a = Unlock.new(key, over)
+    a.apply(mut long)
+    let b = Unlock.new(key, zero)
+    b.apply(mut first)
+    assert long.view_of()[16..32] == first.view_of()
+}
+
+// From librespot's own tests.
+test "a song's address becomes 16 bytes" {
+    assert std.enc.hex_str(song_id("spotify:track:5sWHDYs0csV6RS48xBl0tH")?) == "b39fe8081e1f4c54be38e8d6f9f12bb9"
+    assert std.enc.hex_str(song_id("spotify:track:4GNcXTGWmnZ3ySrqvol3o4")?) == "9a1b1cfbc6f244569ae0356c77bbe9d8"
+    for bad in ["spotify:track:!!!!!Ys0csV6RS48xBl0tH", "spotify:track:ZZZZZZZZZZZZZZZZZZZZZZ", "spotify:album:5sWHDYs0csV6RS48xBl0tH", ""] {
+        assert (try song_id(bad)) == .Err(.BadInput)
+    }
+}
+
+test "messages are read back, and broken ones are refused" {
+    let w = Writer.new()
+    w.number(1, 300)
+    w.part(16, { mut p => p.text(2, "hi") })
+    w.text(3, "a")
+    w.text(3, "b")
+    let bytes = Writer.done(move w)
+    // Worked out by hand from the format's description.
+    assert std.enc.hex_str(bytes) == "08ac02820104120268691a01611a0162"
+    let m = Message.read(bytes)?
+    assert m.number(1) == .Some(300) && m.part(16)?.text(2)? == "hi" && m.texts(3)? == ["a", "b"] && !m.has(4)
+    for n in [1u64, 2, 4, 9, 11, 15] { assert (try Message.read(bytes.view_of()[0..n])).is_err() }
+}
+
+test "fuzz: nonsense from the other side is refused, not believed" (seed: u64, mut t: std.Tape) {
+    let bytes: Vec<u8> = []
+    for _ in 0..t.pick(60) { bytes.push(t.pick(256).to_u8()) }
+    let _ = try Message.read(bytes)
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(bytes)
+    let c = Cipher.new([1, 2], [3, 4])
+    assert (try c.open(mut rx)) == .Err(.Untrusted) || rx.len() <= bytes.len()
+}
+
+test "librespot's login file is read, and others are not" {
+    let l = Login.read(pretend.LOGIN)?
+    assert l.user == "somebody" && l.kind == 1 && l.secret == b"made up".to_vec()
+    assert Login.read("{\"username\":null,\"auth_type\":1,\"auth_data\":\"YQ==\"}")?.user == ""
+    for bad in ["", "{}", "{\"auth_type\":1,\"auth_data\":\"\"}", "{\"auth_type\":1,\"auth_data\":\"***\"}"] {
+        assert (try Login.read(bad)).is_err()
+    }
+}
+
+test "a puzzle too hard to be meant is not tried" {
+    assert (try solve([], [1], 40)) == .Err(.Garbled)
+}

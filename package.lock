@@ -39,6 +39,13 @@ Lock {
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }
     LockedDep {
+      name: "korotkoff"
+      url: "https://github.com/sithtoast/korotkoff.git"
+      version: "0.4.0"
+      commit: "74a31bdc8fef8cc3ad9e19e5a5a8922b964d40f8"
+      hash: "blake3:5bd207e3d5697149e2456dc7484fae57846b9e7caf40f6cfa603f7732b0c7522"
+    }
+    LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

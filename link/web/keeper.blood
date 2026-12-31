@@ -37,7 +37,7 @@ priv fn dial(host: str) -> Line needs { link.tls.Native, std.sys.Dns, std.sys.Ne
 /// that may safely run twice belong here.
 pub fn Keeper.fetch(mut k: Keeper, ask: Ask) -> Answer
     needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } requires ask.host == k.host {
-    let request = request_text(ask, true)
+    let request = request_bytes(ask, true)
     if k.line is .Some(l) {
         if std.sys.Clock.now() - k.used_ns > LONGEST_REST_NS || !l.is_quiet() { k.hang_up() }
     }

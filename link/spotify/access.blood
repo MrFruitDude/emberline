@@ -1,0 +1,162 @@
+/// The conversation with an access point: who are you, here is my login, may I have this key.
+namespace link.spotify
+
+/// What librespot says it is. A new version of it may need new numbers here.
+priv const CLIENT_VERSION: u64 = 124_200_290
+priv const LINUX_X86_64: u64 = 8
+
+// Kinds of packets.
+const PING: u8 = 0x04
+const ASK_KEY: u8 = 0x0c
+const KEY: u8 = 0x0d
+const NO_KEY: u8 = 0x0e
+const COUNTRY: u8 = 0x1b
+const PRODUCT: u8 = 0x50
+const PONG: u8 = 0x49
+const LOGIN: u8 = 0xab
+const WELCOME: u8 = 0xac
+const REFUSED: u8 = 0xad
+
+@derive(Eq, Show)
+pub struct Packet { pub kind: u8, pub body: Vec<u8> }
+
+/// Encrypts one direction and decrypts the other.
+pub struct Cipher { priv sending: Shannon, priv receiving: Shannon, priv sent: u32, priv got: u32, priv head: Option<(u8, u64)> }
+
+pub fn Cipher.new(sending: [u8], receiving: [u8]) -> Cipher {
+    Cipher { sending: Shannon.new(sending), receiving: Shannon.new(receiving), sent: 0, got: 0, head: .None }
+}
+
+pub fn Cipher.seal(mut c: Cipher, kind: u8, body: [u8]) -> Vec<u8> requires body.len() < 65_536 {
+    let plain: Vec<u8> = [kind, (body.len() >> 8).to_u8(), (body.len() & 0xff).to_u8()]
+    plain.push_bytes(body)
+    c.sending.begin(c.sent)
+    c.sent += 1
+    let out = c.sending.pass(plain, false)
+    let mac = c.sending.end()
+    out.push_bytes(mac)
+    out
+}
+
+/// Takes the next whole packet out of what has arrived.
+pub fn Cipher.open(mut c: Cipher, mut rx: std.bytes.Bytes) -> Option<Packet> fails { Problem } {
+    if c.head.is_none() {
+        if rx.len() < 3 { return .None }
+        c.receiving.begin(c.got)
+        c.got += 1
+        let h = c.receiving.pass(rx.view_of()[0..3], true)
+        rx.consume(3)
+        c.head = .Some((h[0], h[1].to_u64() << 8 | h[2].to_u64()))
+    }
+    let .Some(head) = c.head else { return .None }
+    let (kind, len) = head
+    if rx.len() < len + 4 { return .None }
+    let body = c.receiving.pass(rx.view_of()[0..len], true)
+    let mac = c.receiving.end()
+    if !std.crypto.ct_eq(mac, rx.view_of()[len..len + 4]) { fail .Untrusted }
+    rx.consume(len + 4)
+    c.head = .None
+    .Some(Packet { kind, body })
+}
+
+/// Puts the length in front, which counts itself and what stands before it.
+pub fn framed(before: [u8], body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(before)
+    out.push_u32_be((before.len() + 4 + body.len()).to_u32())
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The first message, and the secret behind it.
+pub struct Hello { priv secret: Vec<u8>, pub bytes: Vec<u8> }
+
+/// Both arguments must be fresh random bytes: 95 for the secret, 16 for `once`.
+pub fn Hello.new(secret: [u8], once: [u8]) -> Hello fails { Problem } {
+    let public = power([2], secret, prime())?
+    let w = Writer.new()
+    w.part(10, { mut b =>
+        b.number(10, 0)
+        b.number(20, 0)
+        b.number(30, LINUX_X86_64)
+        b.number(40, CLIENT_VERSION)
+    })
+    // The only cipher we know.
+    w.number(30, 0)
+    w.part(50, { mut l => l.part(10, { mut d =>
+        d.bytes(10, public)
+        d.number(20, 1)
+    }) })
+    w.bytes(60, once)
+    w.bytes(70, [0x1e])
+    Hello { secret: secret.to_vec(), bytes: framed([0, 4], Writer.done(move w)) }
+}
+
+/// Checks the access point's answer, which includes its length. Returns our proof, to be sent
+/// without encryption, and the cipher for all that follows. `spotify` is the key it must hold.
+pub fn Hello.finish(h: Hello, answer: [u8], spotify: [u8]) -> (Vec<u8>, Cipher) fails { Problem } {
+    if answer.len() < 4 { fail .Garbled }
+    let m = Message.read(answer[4..answer.len()])?
+    if m.has(30) { fail .LoginRefused(m.part(30)?.number(10) ?? 0) }
+    let theirs = m.part(10)?.part(10)?.part(10)?
+    let public = theirs.bytes(10)
+    if public.is_empty() || !is_signed(public, theirs.bytes(30), spotify) { fail .Untrusted }
+    let said = h.bytes.clone()
+    said.push_bytes(answer)
+    let d = derive(power(public, h.secret, prime())?, said)
+    let w = Writer.new()
+    w.part(10, { mut l => l.part(10, { mut p => p.bytes(10, d.proof) }) })
+    w.part(20, { mut _ => () })
+    w.part(30, { mut _ => () })
+    (framed([], Writer.done(move w)), Cipher.new(d.from_client, d.from_server))
+}
+
+/// A login as librespot stores it. It has no `Show`, so it cannot be printed by mistake.
+pub struct Login { user: str, kind: u64, secret: Vec<u8> }
+
+@derive(std.Json)
+priv struct Stored { username: Option<str> = .None, auth_type: u64, auth_data: str }
+
+/// Reads librespot's `credentials.json`.
+pub fn Login.read(text: str) -> Login fails { Problem } {
+    let s: Stored = std.json.decode<Stored>(text) catch { _ => fail .BadInput }
+    let secret = std.enc.base64_decode_vec(std.bytes.of_str(s.auth_data), .Standard) catch { _ => fail .BadInput }
+    if secret.is_empty() { fail .BadInput }
+    Login { user: s.username ?? "", kind: s.auth_type, secret }
+}
+
+fn Login.message(l: Login, device: str) -> Vec<u8> {
+    let w = Writer.new()
+    w.part(10, { mut c =>
+        if !l.user.is_empty() { c.text(10, l.user) }
+        c.number(20, l.kind)
+        c.bytes(30, l.secret)
+    })
+    w.part(50, { mut s =>
+        // An x86-64 processor, and Linux.
+        s.number(10, 2)
+        s.number(60, 5)
+        s.text(90, "librespot")
+        s.text(100, device)
+    })
+    w.text(70, "librespot 0.8.0")
+    Writer.done(move w)
+}
+
+/// Who we are to Spotify from now on. The web services take these as a login.
+pub struct Welcome { user: str, secret: Vec<u8> }
+
+fn Welcome.read(body: [u8]) -> Welcome fails { Problem } {
+    let m = Message.read(body)?
+    Welcome { user: m.text(10)?, secret: m.bytes(40) }
+}
+
+/// What the access point tells about the account.
+@derive(Eq, Show)
+pub struct Account {
+    pub country: str
+    pub premium: bool
+    /// The person lets Spotify go on with songs that fit, once a list is over.
+    pub goes_on: bool
+}
+

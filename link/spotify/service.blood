@@ -1,0 +1,416 @@
+/// Spotify's web services: tokens, what a song is, where its file lies, and what plays in a
+/// playlist. Each question comes as a request and the reading of its answer, and nothing is sent
+/// from here.
+namespace link.spotify
+
+/// The public name of the desktop client, which librespot uses on Linux.
+priv const CLIENT: str = "65b708073fc0480ea92a077233ca87bd"
+priv const CLIENT_VERSION_TEXT: str = "1.2.52.442"
+priv const AGENT: str = "Spotify/124200290 Linux/0 (librespot)"
+priv const PROTOBUF: str = "application/x-protobuf"
+const LOGIN_HOST: str = "login5.spotify.com"
+
+/// Where the services are for us: names with ports.
+@derive(std.Json, Eq, Show)
+pub struct Places { pub accesspoint: Vec<str>, pub dealer: Vec<str>, pub spclient: Vec<str> }
+
+pub fn ask_places() -> link.web.Ask {
+    link.web.Ask { host: "apresolve.spotify.com", path: "/?type=accesspoint&type=dealer&type=spclient", agent: AGENT }
+}
+
+pub fn read_places(body: [u8]) -> Places fails { Problem } {
+    let text = std.text.from_utf8_slice(body) catch { _ => fail .Garbled }
+    let p = std.json.decode<Places>(text) catch { _ => fail .Garbled }
+    if p.accesspoint.is_empty() { fail .Garbled }
+    p
+}
+
+/// Splits `name:port`.
+pub fn split_place(text: str) -> (str, u16) fails { Problem } {
+    let at = text.rfind(":") catch { _ => fail .Garbled }
+    let port = std.num.parse_u64(text[at + 1..text.len()]) catch { _ => fail .Garbled }
+    if port == 0 || port > 65_535 { fail .Garbled }
+    ("${text[0..at]}", port.to_u16())
+}
+
+/// The first of Spotify's own that speaks HTTPS on its usual port. It gets our tokens.
+priv fn own_place(all: Vec<str>, otherwise: str) -> str {
+    for s in all { if s.ends_with(".spotify.com:443") { return "${s[0..s.len() - 4]}" } }
+    otherwise.clone()
+}
+
+pub fn Places.service(p: Places) -> str { own_place(p.spclient, "spclient.wg.spotify.com") }
+pub fn Places.dealer(p: Places) -> str { own_place(p.dealer, "dealer.spotify.com") }
+
+/// Whether a text can go into a header or an address without ending it.
+fn is_plain(t: str) -> bool {
+    for b in std.bytes.of_str(t) { if b <= ' ' || b > '~' { return false } }
+    !t.is_empty()
+}
+
+priv fn token_text(m: Message, field: u64) -> str fails { Problem } {
+    let t = m.text(field)?
+    if !is_plain(t) { fail .Garbled }
+    t
+}
+
+@overflow(wrap)
+priv fn add(a: u64, b: u64) -> u64 { a + b }
+
+priv fn last_eight(digest: [u8; 20]) -> u64 {
+    let v: u64 = 0
+    for i in 12..20u64 { v = v << 8 | digest[i].to_u64() }
+    v
+}
+
+/// Finds the 16 bytes that, after `prefix`, give a SHA-1 ending in `zeros` zero bits. Spotify asks
+/// for this now and then to make logging in cost something.
+pub fn solve(context: [u8], prefix: [u8], zeros: u64) -> Vec<u8> fails { Problem } {
+    // More would take minutes, so it is a mistake.
+    if zeros > 22 { fail .Garbled }
+    let first = last_eight(std.crypto.sha1(context))
+    let mask = (1u64 << zeros.to_u32()) - 1
+    let text = std.bytes.Bytes.new()
+    for n in 0..1u64 << 26 {
+        text.clear()
+        text.push_bytes(prefix)
+        text.push_u64_be(add(first, n))
+        text.push_u64_be(n)
+        if last_eight(std.crypto.sha1(text)) & mask == 0 { return text.view_of()[prefix.len()..text.len()].to_vec() }
+    }
+    fail .Garbled
+}
+
+/// A token, and for how many seconds it is good.
+pub struct Token { text: str, seconds: u64 }
+
+/// What a service answered to a request for a token.
+pub enum Granted {
+    Yes { token: Token }
+    /// It wants this puzzle solved first. The request to send is ready.
+    Again { ask: link.web.Ask }
+}
+
+priv fn client_request(move bytes: Vec<u8>) -> link.web.Ask {
+    link.web.Ask { method: "POST", host: "clienttoken.spotify.com", path: "/v1/clienttoken", accept: PROTOBUF, bytes, agent: AGENT }
+}
+
+/// Asks for the token that names this program, which the other services want to see.
+pub fn ask_client_token(device: str) -> link.web.Ask {
+    let w = Writer.new()
+    w.number(1, 1)
+    w.part(2, { mut c =>
+        c.text(1, CLIENT_VERSION_TEXT)
+        c.text(2, CLIENT)
+        c.part(3, { mut s =>
+            s.part(1, { mut p => p.part(5, { mut l =>
+                l.text(1, "Linux")
+                // Versions of the system. librespot sends 0 when it does not know them.
+                l.text(2, "0")
+                l.text(3, "0")
+                l.text(4, "x86_64")
+            }) })
+            s.text(2, device)
+        })
+    })
+    client_request(Writer.done(move w))
+}
+
+pub fn read_client_token(body: [u8]) -> Granted fails { Problem } {
+    let m = Message.read(body)?
+    if m.number(1) == .Some(1) {
+        let g = m.part(2)?
+        return .Yes(Token { text: token_text(g, 1)?, seconds: g.number(3) ?? 7_200 })
+    }
+    if m.number(1) != .Some(2) { fail .TokenRefused(m.number(1) ?? 0) }
+    let puzzle = m.part(3)?
+    let first = puzzle.part(2)?
+    // Any other kind is meant for browsers.
+    if first.number(1) != .Some(3) { fail .TokenRefused(first.number(1) ?? 0) }
+    let prefix = std.enc.hex_decode_vec(first.part(4)?.text(2)?) catch { _ => fail .Garbled }
+    let found = solve([], prefix, first.part(4)?.number(1) ?? 0)?
+    let state = puzzle.text(1)?
+    let a = Writer.new()
+    a.number(1, 2)
+    a.part(3, { mut s =>
+        s.text(1, state)
+        s.part(2, { mut one =>
+            one.number(1, 3)
+            one.part(4, { mut h => h.text(1, std.enc.hex_str_in(found, .Upper)) })
+        })
+    })
+    .Again(client_request(Writer.done(move a)))
+}
+
+/// Asks for the token that opens the web services. `solved` holds what a puzzle asked for: its
+/// context, and each solution with the nanoseconds it took.
+pub fn ask_access_token(who: Welcome, device: str, client: str, solved: (Vec<u8>, Vec<(Vec<u8>, u64)>)) -> link.web.Ask {
+    let w = Writer.new()
+    w.part(1, { mut c =>
+        c.text(1, CLIENT)
+        c.text(2, device)
+    })
+    if !solved.0.is_empty() { w.bytes(2, solved.0) }
+    if !solved.1.is_empty() {
+        w.part(3, { mut all => for a in solved.1 {
+            all.part(1, { mut s => s.part(1, { mut h =>
+                h.bytes(1, a.0)
+                h.part(2, { mut took =>
+                    took.number(1, a.1 / 1_000_000_000)
+                    took.number(2, a.1 % 1_000_000_000)
+                })
+            }) })
+        } })
+    }
+    w.part(100, { mut c =>
+        c.text(1, who.user)
+        c.bytes(2, who.secret)
+    })
+    link.web.Ask {
+        method: "POST", host: LOGIN_HOST, path: "/v3/login", accept: PROTOBUF, headers: "client-token: $client\r\n", bytes: Writer.done(move w), agent: AGENT,
+    }
+}
+
+pub fn read_access_token(body: [u8], who: Welcome, device: str, client: str) -> Granted fails { Problem } {
+    let m = Message.read(body)?
+    if m.has(1) { return .Yes(Token { text: token_text(m.part(1)?, 2)?, seconds: m.part(1)?.number(4) ?? 3_600 }) }
+    if !m.has(3) { fail .TokenRefused(m.number(2) ?? 0) }
+    let context = m.bytes(5)
+    let solutions: Vec<(Vec<u8>, u64)> = []
+    for c in m.part(3)?.parts(1)? {
+        // The other kind sends a code to a person.
+        if !c.has(1) { fail .TokenRefused(0) }
+        let began = std.perf.now_ns()
+        let found = solve(context, c.part(1)?.bytes(1), c.part(1)?.number(2) ?? 0)?
+        solutions.push((found, std.perf.now_ns() - began))
+    }
+    .Again(ask_access_token(who, device, client, (context, solutions)))
+}
+
+/// What the web services want with each request. It has no `Show`, as it is as good as a login.
+pub struct Pass { access: str, client: str, country: str, service: str }
+
+/// A request to the main service. `more` are extra header lines.
+priv fn Pass.ask(p: Pass, method: str, path: str, move bytes: Vec<u8>, more: str) -> link.web.Ask {
+    link.web.Ask {
+        method: method.clone(), host: p.service.clone(), path: path.clone(), accept: "", agent: AGENT,
+        kind: if bytes.is_empty() { "" } else { PROTOBUF }, bytes: move bytes,
+        headers: "Authorization: Bearer ${p.access}\r\nclient-token: ${p.client}\r\n$more",
+    }
+}
+
+/// What librespot adds to most addresses. `salt` keeps a cache from answering.
+priv fn Pass.tail(p: Pass, salt: u64) -> str { "?product=0&country=${p.country}&salt=$salt" }
+
+/// One song, and the file of it to play.
+@derive(Eq, Show)
+pub struct Song {
+    pub id: [u8; 16]
+    pub title: str
+    pub artists: str
+    pub length_ms: u64
+    pub file: Vec<u8>
+    /// In kbit/s.
+    pub quality: u64
+    /// The number of its album's picture, or empty.
+    pub picture: str = ""
+}
+
+/// The 16 bytes behind `spotify:track:` and 22 letters and digits.
+pub fn song_id(uri: str) -> [u8; 16] fails { Problem } {
+    if !uri.starts_with("spotify:track:") || uri.len() != 36 { fail .BadInput }
+    let id: [u8; 16] = [0; 16]
+    for c in std.bytes.of_str(uri).view_of()[14..36] {
+        let carry = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() + 36 } else { fail .BadInput }
+        for i in 0..16u64 {
+            let v = id[15 - i].to_u64() * 62 + carry
+            id[15 - i] = (v & 0xff).to_u8()
+            carry = v >> 8
+        }
+        if carry != 0 { fail .BadInput }
+    }
+    id
+}
+
+/// The other way around.
+pub fn song_uri(id: [u8]) -> str requires id.len() == 16 {
+    let letters = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let rest = id.to_vec()
+    let out: Vec<u8> = Vec.filled(22, '0')
+    for k in 0..22u64 {
+        let r: u64 = 0
+        for i in 0..16u64 {
+            let v = r << 8 | rest[i].to_u64()
+            rest[i] = (v / 62).to_u8()
+            r = v % 62
+        }
+        out[21 - k] = letters.byte(r)
+    }
+    "spotify:track:${std.text.from_utf8(out) ?? ""}"
+}
+
+pub fn Pass.ask_song(p: Pass, uri: str, salt: u64) -> link.web.Ask {
+    let w = Writer.new()
+    w.part(2, { mut e =>
+        e.text(1, uri)
+        // The kind of answer: a whole track.
+        e.part(2, { mut q => q.number(1, 10) })
+    })
+    p.ask("POST", "/extended-metadata/v0/extended-metadata${p.tail(salt)}", Writer.done(move w), "")
+}
+
+/// The best Ogg Vorbis file among a song's files.
+priv fn best_file(track: Message) -> Option<(Vec<u8>, u64)> fails { Problem } {
+    let files = track.parts(12)?
+    for (format, quality) in [(2u64, 320u64), (1, 160), (0, 96)] {
+        for f in files { if (f.number(2) ?? 0) == format && f.bytes(1).len() == 20 { return .Some((f.bytes(1), quality)) } }
+    }
+    .None
+}
+
+/// Reads what a song is. If Spotify has it under another number in this country, takes that file.
+pub fn read_song(body: [u8], uri: str) -> Song fails { Problem } {
+    let id = song_id(uri)?
+    let data = Message.read(body)?.part(2)?.part(3)?
+    let status = data.part(1)?.number(1) ?? 200
+    if status != 200 && status != 0 { fail .Status(std.num.min(status, 999).to_u16()) }
+    let track = data.part(3)?.part(2)?
+    let file = best_file(track)?
+    if file.is_none() {
+        for other in track.parts(13)? { if file.is_none() { file = best_file(other)? } }
+    }
+    let .Some(found) = file else { fail .NoFile }
+    let artists: Vec<str> = []
+    for a in track.parts(4)? { artists.push(a.text(2)?) }
+    let picture = ""
+    let size: u64 = 0
+    for i in track.part(3)?.part(17)?.parts(1)? {
+        // The largest one, which is 640 points wide.
+        let w = (i.number(3) ?? 0) >> 1
+        if i.bytes(1).len() == 20 && (picture.is_empty() || w > size) {
+            picture = std.enc.hex_str(i.bytes(1))
+            size = w
+        }
+    }
+    // Numbers that may be negative are sent zigzag: 2 means 1.
+    let length_ms = (track.number(7) ?? 0) >> 1
+    // Longer than a day is a mistake.
+    if length_ms > LONGEST_MS { fail .Garbled }
+    Song { id, title: track.text(2)?, artists: std.text.join(artists, ", "), length_ms, file: found.0, quality: found.1, picture }
+}
+
+/// The address of a song's picture.
+pub fn Song.art(s: Song) -> str { if s.picture.is_empty() { "" } else { "https://i.scdn.co/image/${s.picture}" } }
+
+pub fn Pass.ask_file(p: Pass, file: Vec<u8>, salt: u64) -> link.web.Ask {
+    p.ask("GET", "/storage-resolve/files/audio/interactive/${std.enc.hex_str(file)}${p.tail(salt)}", [], "")
+}
+
+/// Where a file can be fetched, for a few hours. Such an address is a secret: whoever has it needs
+/// no login.
+pub fn read_file(body: [u8]) -> Vec<std.url.Url> fails { Problem } {
+    let m = Message.read(body)?
+    let result = m.number(1) ?? 0
+    if result != 0 { fail .NotStored(result) }
+    let all: Vec<std.url.Url> = []
+    for t in m.texts(2)? {
+        let u = std.url.parse(t) catch { _ => continue }
+        if is_plain(t) && u.scheme == "https" && u.port.is_none() && u.userinfo.is_empty() && !u.host.is_empty() { all.push(move u) }
+    }
+    if all.is_empty() { fail .NotStored(0) }
+    all
+}
+
+/// Asks for part of a file, from `from` to before `to`.
+pub fn ask_part(u: std.url.Url, from: u64, to: u64) -> link.web.Ask requires to > from {
+    let query = if u.query is .Some(q) { "?$q" } else { "" }
+    link.web.Ask { host: u.host.clone(), path: "${u.path}$query", accept: "", agent: AGENT, headers: "Range: bytes=$from-${to - 1}\r\n" }
+}
+
+/// The value of a header, or an empty text.
+pub fn header(lines: str, name: str) -> str {
+    for l in lines.lines() {
+        let colon = l.find(":") catch { _ => continue }
+        if std.text.eq_ignore_ascii_case("${l[0..colon]}", name) { return "${l[colon + 1..l.len()].trim()}" }
+    }
+    ""
+}
+
+/// The whole size of a file, from an answer with part of it.
+pub fn whole_size(headers: str) -> Option<u64> {
+    let r = header(headers, "content-range")
+    let slash = r.find("/") catch { _ => return .None }
+    let size = std.num.parse_u64(r[slash + 1..r.len()]) catch { _ => return .None }
+    // A song of a day at the best quality is not larger.
+    if size < 1u64 << 32 { .Some(size) } else { .None }
+}
+
+// Playlists and other lists of songs, and what this speaker does.
+
+/// Only what an address of Spotify's own consists of.
+fn is_list_uri(uri: str) -> bool { uri.starts_with("spotify:") && is_plain(uri) && !uri.contains("?") && !uri.contains("#") && uri.len() < 500 }
+
+pub fn Pass.ask_list(p: Pass, uri: str) -> link.web.Ask { p.ask("GET", "/context-resolve/v1/$uri", [], "") }
+
+/// Asks for songs that go with a list, to play after it.
+pub fn Pass.ask_more(p: Pass, uri: str, recent: Vec<str>) -> link.web.Ask {
+    let w = Writer.new()
+    w.text(1, uri)
+    for r in recent { w.text(2, r) }
+    p.ask("POST", "/context-resolve/v1/autoplay", Writer.done(move w), "")
+}
+
+pub fn Pass.put_state(p: Pass, device: str, connection: str, move state: Vec<u8>, salt: u64) -> link.web.Ask {
+    p.ask("PUT", "/connect-state/v1/devices/$device${p.tail(salt)}", move state, "X-Spotify-Connection-Id: $connection\r\n")
+}
+
+/// Says that this speaker does not play anymore.
+pub fn Pass.put_inactive(p: Pass, device: str, connection: str, salt: u64) -> link.web.Ask {
+    p.ask("PUT", "/connect-state/v1/devices/$device/inactive?notify=false${"&${p.tail(salt)[1..p.tail(salt).len()]}"}", [], "X-Spotify-Connection-Id: $connection\r\n")
+}
+
+/// Takes this speaker out of the app's list.
+pub fn Pass.delete_device(p: Pass, device: str, salt: u64) -> link.web.Ask { p.ask("DELETE", "/connect-state/v1/devices/$device${p.tail(salt)}", [], "") }
+
+// Signing in, once, on Spotify's own page.
+
+/// Where that page ends. Nothing listens there: the person copies the address.
+priv const RETURN: str = "http://127.0.0.1:5588/login"
+/// What librespot asks for. The page shows it to the person.
+priv const SCOPES: str = "app-remote-control playlist-modify playlist-modify-private playlist-modify-public playlist-read playlist-read-collaborative playlist-read-private streaming ugc-image-upload user-follow-modify user-follow-read user-library-modify user-library-read user-modify user-modify-playback-state user-modify-private user-personalized user-read-birthdate user-read-currently-playing user-read-email user-read-play-history user-read-playback-position user-read-playback-state user-read-private user-read-recently-played user-top-read"
+
+/// The page to sign in on. `secret` must be random, and is needed again for `ask_login` (RFC 7636).
+pub fn sign_in_page(secret: str) -> str {
+    let page = "https://accounts.spotify.com/authorize?response_type=code&code_challenge_method=S256&client_id=$CLIENT"
+    let shown = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(secret)), .UrlNoPad)
+    for pair in [("redirect_uri", RETURN.clone()), ("scope", SCOPES.clone()), ("code_challenge", shown)] {
+        page.push("&")
+        std.url.push_query(mut page, pair.0, pair.1, .Percent)
+    }
+    page
+}
+
+/// Turns the code from the end of that page into a login. `code` is already fit for an address.
+pub fn ask_login(code: str, secret: str) -> link.web.Ask {
+    let form = "grant_type=authorization_code&client_id=$CLIENT&code=$code"
+    for pair in [("redirect_uri", RETURN.clone()), ("code_verifier", secret.clone())] {
+        form.push("&")
+        std.url.push_query(mut form, pair.0, pair.1)
+    }
+    link.web.Ask { method: "POST", host: "accounts.spotify.com", path: "/api/token", kind: "application/x-www-form-urlencoded", body: form, agent: AGENT }
+}
+
+@derive(std.Json)
+priv struct Fresh { access_token: str }
+
+/// A login that works once. The access point answers it with one to keep.
+pub fn read_login(body: [u8]) -> Login fails { Problem } {
+    let f = std.json.decode<Fresh>(std.text.from_utf8_slice(body) catch { _ => fail .Garbled }) catch { _ => fail .Garbled }
+    if !is_plain(f.access_token) { fail .Garbled }
+    Login { user: "", kind: 3, secret: std.bytes.of_str(f.access_token) }
+}
+
+/// The login to keep, in librespot's own form, so that librespot can use it too.
+pub fn Welcome.to_keep(w: Welcome) -> str {
+    std.json.encode(Stored { username: .Some(w.user.clone()), auth_type: 1, auth_data: std.enc.base64_str(w.secret, .Standard) })
+}

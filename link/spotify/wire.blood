@@ -1,0 +1,167 @@
+/// Protocol Buffers by hand: just enough to write and read the few messages used here.
+namespace link.spotify
+
+/// Why a song does not play. The numbers are Spotify's own.
+@derive(Copy, Eq, Show)
+pub enum Problem {
+    /// No connection, or no answer in time.
+    Unreachable
+    /// The other side could not prove that it is Spotify.
+    Untrusted
+    /// The answer made no sense.
+    Garbled
+    /// The access point turned the login down.
+    LoginRefused { code: u64 }
+    /// The same from the service that hands out tokens.
+    TokenRefused { code: u64 }
+    /// A web request failed with this HTTP status.
+    Status { code: u16 }
+    /// Spotify does not hand out the key for this song. This is final: there is nothing to try next.
+    KeyRefused { a: u8, b: u8 }
+    /// The song has no Ogg Vorbis file for this account.
+    NoFile
+    /// Spotify keeps the file to itself, with its own word for why.
+    NotStored { result: u64 }
+    /// Not a stored login, or not the address of a song.
+    BadInput
+    /// The program is shutting down.
+    Stopped
+}
+
+pub struct Writer { priv out: std.bytes.Bytes }
+
+pub fn Writer.new() -> Writer { Writer { out: std.bytes.Bytes.new() } }
+
+priv fn Writer.varint(mut w: Writer, value: u64) {
+    let v = value
+    while v >= 0x80 {
+        w.out.push_byte((v & 0x7f | 0x80).to_u8())
+        v = v >> 7
+    }
+    w.out.push_byte(v.to_u8())
+}
+
+pub fn Writer.number(mut w: Writer, field: u64, value: u64) {
+    w.varint(field << 3)
+    w.varint(value)
+}
+
+pub fn Writer.bytes(mut w: Writer, field: u64, value: [u8]) {
+    w.varint(field << 3 | 2)
+    w.varint(value.len())
+    w.out.push_bytes(value)
+}
+
+pub fn Writer.text(mut w: Writer, field: u64, value: str) { w.bytes(field, std.bytes.of_str(value)) }
+
+/// A message inside this one, filled in by `fill`.
+pub fn Writer.part(mut w: Writer, field: u64, fill: (mut Writer) -> ()) {
+    let inner = Writer.new()
+    fill(mut inner)
+    w.bytes(field, inner.out)
+}
+
+pub fn Writer.done(move w: Writer) -> Vec<u8> {
+    let Writer { out } = move w
+    std.bytes.Bytes.into_vec(move out)
+}
+
+struct Field { number: u64, value: u64, body: Vec<u8> }
+
+/// A message that was received. What is missing in it reads as empty.
+pub struct Message { priv fields: Vec<Field> }
+
+/// The number at `at`, which moves past it.
+priv fn varint_at(bytes: [u8], mut at: u64) -> u64 fails { Problem } {
+    let v: u64 = 0
+    for i in 0..10u64 {
+        if at >= bytes.len() { fail .Garbled }
+        let b = bytes[at].to_u64()
+        at += 1
+        v = v | (b & 0x7f) << (7 * i)
+        if b < 0x80 { return v }
+    }
+    fail .Garbled
+}
+
+pub fn Message.read(bytes: [u8]) -> Message fails { Problem } {
+    let fields: Vec<Field> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let tag = varint_at(bytes, mut at)?
+        let f = Field { number: tag >> 3, value: 0, body: [] }
+        let len = match tag & 7 {
+            0 => {
+                f.value = varint_at(bytes, mut at)?
+                0u64
+            }
+            1 => 8
+            2 => varint_at(bytes, mut at)?
+            5 => 4
+            _ => fail .Garbled
+        }
+        if len > bytes.len() - at { fail .Garbled }
+        f.body = bytes[at..at + len].to_vec()
+        at += len
+        fields.push(move f)
+    }
+    Message { fields }
+}
+
+/// The value of a number, or `None` if it was not sent.
+pub fn Message.number(m: Message, field: u64) -> Option<u64> {
+    for f in m.fields { if f.number == field { return .Some(f.value) } }
+    .None
+}
+
+pub fn Message.bytes(m: Message, field: u64) -> Vec<u8> {
+    for f in m.fields { if f.number == field { return f.body.clone() } }
+    []
+}
+
+pub fn Message.text(m: Message, field: u64) -> str fails { Problem } {
+    std.text.from_utf8(m.bytes(field)) catch { _ => fail .Garbled }
+}
+
+pub fn Message.part(m: Message, field: u64) -> Message fails { Problem } { Message.read(m.bytes(field))? }
+
+pub fn Message.has(m: Message, field: u64) -> bool { m.number(field).is_some() }
+
+/// Every message with this number, in order.
+pub fn Message.parts(m: Message, field: u64) -> Vec<Message> fails { Problem } {
+    let all: Vec<Message> = []
+    for f in m.fields { if f.number == field { all.push(Message.read(f.body)?) } }
+    all
+}
+
+pub fn Message.texts(m: Message, field: u64) -> Vec<str> fails { Problem } {
+    let all: Vec<str> = []
+    for f in m.fields { if f.number == field { all.push(std.text.from_utf8(f.body) catch { _ => fail .Garbled }) } }
+    all
+}
+
+// What the web services leave out when it is empty, as newer messages do.
+
+pub fn Writer.some(mut w: Writer, field: u64, value: u64) { if value != 0 { w.number(field, value) } }
+pub fn Writer.flag(mut w: Writer, field: u64, on: bool) { if on { w.number(field, 1) } }
+pub fn Writer.word(mut w: Writer, field: u64, value: str) { if !value.is_empty() { w.text(field, value) } }
+
+pub fn Writer.fraction(mut w: Writer, field: u64, value: f64) {
+    if value == 0.0 { return }
+    w.varint(field << 3 | 1)
+    w.out.push_u64_le(value.to_bits())
+}
+
+/// One entry of a table of texts.
+pub fn Writer.pair(mut w: Writer, field: u64, name: str, value: str) {
+    w.part(field, { mut e =>
+        e.word(1, name)
+        e.word(2, value)
+    })
+}
+
+pub fn Message.pairs(m: Message, field: u64) -> Vec<(str, str)> fails { Problem } {
+    let all: Vec<(str, str)> = []
+    for e in m.parts(field)? { all.push((e.text(1)?, e.text(2)?)) }
+    all
+}

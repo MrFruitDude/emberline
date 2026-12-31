@@ -1,13 +1,18 @@
 /// Makes "All speakers" a speaker in the Spotify app, and plays what it sends in every room.
 ///
+/// Emberline does this itself, see `spotify_player.blood`. With `"engine": "librespot"` in
+/// `spotify.json`, the program librespot does it instead, which the rest of this file is about.
+///
 /// The free program librespot signs in, fetches and decodes the music. It runs as a child, hands
 /// us plain sound through a pipe, and calls Emberline back when something changes.
 namespace server
 
 @derive(std.Json)
 priv struct SavedSpotify {
+    /// `blood` or `librespot`.
+    engine: str = "librespot"
     /// Where librespot is.
-    program: str
+    program: str = ""
     name: str = "All speakers"
     /// The person's own app in Spotify's developer dashboard, for their library and for playing
     /// from here. Without it, only the Spotify app can start music.
@@ -15,9 +20,11 @@ priv struct SavedSpotify {
 }
 
 pub struct SpotifySetup {
+    /// Emberline plays by itself, without librespot.
+    pub is_own: bool
     program: str
     name: str
-    /// Where librespot keeps its login.
+    /// Where the login is, in librespot's own form.
     store: str
     /// Emberline itself, which librespot runs to report an event.
     me: str
@@ -38,21 +45,52 @@ pub struct SpotifyEvent {
     pub length_ms: u64 = 0
     /// The address of its picture.
     pub art: str = ""
+    /// Songs to play or to get ready, in this order.
+    pub uris: Vec<str> = []
 }
 
 pub shareable service SpotifyInbox {
     fn give(move e: SpotifyEvent) -> bool
     fn take(wait_ns: u64) -> Option<SpotifyEvent>
+    /// Whoever waits for something else than this inbox is woken when something is given.
+    fn wake_with(w: std.sys.Waker)
+    /// Whether the player takes songs, skips and seeks from here. If not, Spotify's Web API has to
+    /// pass them on.
+    fn takes_songs() -> bool
+    fn set_takes_songs(on: bool)
 }
 
 priv fn new_events() -> std.sync.Channel<SpotifyEvent> { std.sync.Channel.new(64) }
 priv fn drop_events(move q: std.sync.Channel<SpotifyEvent>) { std.sync.Channel.release(move q) }
 
+priv struct Bell { waker: Option<std.sys.Waker>, takes_songs: bool }
+priv fn new_bell_rope() -> Shared<Mutex<Bell>> { Shared.new_mutex(Bell { waker: .None, takes_songs: false }) }
+priv fn drop_bell_rope(move b: Shared<Mutex<Bell>>) {
+    Shared.release_mutex_with(move b) { move x =>
+        let Bell { waker, .. } = move x
+        if move waker is .Some(w) { std.sys.Waker.release(move w) }
+    }
+}
+
 pub layer SpotifyInbox.Queue: SpotifyInbox {
     let waiting: std.sync.Channel<SpotifyEvent> = new_events()
     defer drop_events(move waiting)
+    let bell: Shared<Mutex<Bell>> = new_bell_rope()
+    defer drop_bell_rope(move bell)
 
-    fn give(move e: SpotifyEvent) -> bool { waiting.try_send(move e).is_ok() }
+    fn give(move e: SpotifyEvent) -> bool {
+        let there = waiting.try_send(move e).is_ok()
+        Shared.with_mutex(bell, { b => if b.waker is .Some(w) { w.wake() } })
+        there
+    }
+    fn wake_with(w: std.sys.Waker) {
+        let fresh = Option.Some(w.share())
+        let old = Shared.with_mutex(bell, { mut b => std.mem.replace(mut b.waker, std.mem.replace(mut fresh, .None)) })
+        if move old is .Some(o) { std.sys.Waker.release(move o) }
+        if move fresh is .Some(f) { std.sys.Waker.release(move f) }
+    }
+    fn takes_songs() -> bool { Shared.with_mutex(bell, { b => b.takes_songs }) }
+    fn set_takes_songs(on: bool) { Shared.with_mutex(bell, { mut b => b.takes_songs = on }) }
     fn take(wait_ns: u64) -> Option<SpotifyEvent> { waiting.recv_timeout(wait_ns).ok() }
 }
 
@@ -61,7 +99,9 @@ pub fn load_spotify(key: str) -> Option<SpotifySetup> needs { std.sys.Fs, std.sy
     let .Some(text) = load_private("spotify.json")? else { return .None }
     let saved = std.json.decode<SavedSpotify>(text) catch { _ => fail BadConfig { why: "spotify.json is damaged" } }
     let store = std.path.join(config_dir()?, "spotify")
-    .Some(SpotifySetup { program: saved.program.clone(), name: saved.name.clone(), store, me: std.sys.Process.self_path()?, key: key.clone(), client_id: saved.client_id.clone() })
+    if saved.engine != "blood" && saved.engine != "librespot" { fail BadConfig { why: "the engine in spotify.json must be blood or librespot" } }
+    if saved.engine == "librespot" && saved.program.is_empty() { fail BadConfig { why: "spotify.json does not say where librespot is" } }
+    .Some(SpotifySetup { is_own: saved.engine == "blood", program: saved.program.clone(), name: saved.name.clone(), store, me: std.sys.Process.self_path()?, key: key.clone(), client_id: saved.client_id.clone() })
 }
 
 /// Reports one event from librespot's child to the running Emberline.
@@ -77,24 +117,43 @@ pub fn pass_on_event() needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.C
     let _ = try link.web.post_home(std.sys.SocketAddr.localhost(PORT), "/api/spotify/$key", "", std.json.encode(e), 2_000)
 }
 
-/// Turns Spotify's 44.1 kHz into the 48 kHz chunks that every speaker plays.
+/// Turns Spotify's 44.1 kHz into the 48 kHz chunks that every speaker plays. 160 samples come out
+/// for every 147 that go in, so 160 filters are all it takes. Both channels run through them in one
+/// go, eight samples at a time.
 pub struct Smoother {
-    priv left: audio.MonoResampler
-    priv right: audio.MonoResampler
+    priv filters: audio.PolyphaseResampler
     /// Bytes of a frame that has only partly arrived.
     priv rest: std.bytes.Bytes
     priv ready: std.bytes.Bytes
+    /// What came in and is still needed, `held` samples of it.
+    priv left: Vec<f32> = []
+    priv right: Vec<f32> = []
+    priv held: u64 = 0
+    /// Which filter makes the next sample.
+    priv phase: u64 = 0
 }
 
+/// A filter looks at this many samples, half of them ahead.
+priv const TAPS: u64 = 64
+
 pub fn Smoother.new() -> Smoother {
-    Smoother { left: audio.MonoResampler.new(44_100, 48_000), right: audio.MonoResampler.new(44_100, 48_000), rest: std.bytes.Bytes.new(), ready: std.bytes.Bytes.new() }
+    let s = Smoother { filters: audio.PolyphaseResampler.new(44_100, 48_000), rest: std.bytes.Bytes.new(), ready: std.bytes.Bytes.new() }
+    s.reset()
+    s
 }
 
 pub fn Smoother.reset(mut s: Smoother) {
-    s.left.reset()
-    s.right.reset()
     s.rest.clear()
     s.ready.clear()
+    // Silence before the first sample, which then sits in the middle of the filter.
+    s.held = 0
+    s.phase = 0
+    s.make_room(TAPS / 2 - 1)
+    for i in 0..TAPS / 2 - 1 {
+        s.left[i] = 0.0f32
+        s.right[i] = 0.0f32
+    }
+    s.held = TAPS / 2 - 1
 }
 
 priv fn sample(b: [u8], at: u64) -> f32 {
@@ -103,7 +162,8 @@ priv fn sample(b: [u8], at: u64) -> f32 {
 }
 
 priv fn put_sample(mut out: std.bytes.Bytes, v: f32) {
-    let n = std.num.clamp((if v < 0.0f32 { v - 0.5f32 } else { v + 0.5f32 }).to_i64(), -32_768, 32_767)
+    // A damaged file can decode to something that is no number.
+    let n = if !std.f32.is_finite(v) { 0 } else { std.num.clamp((if v < 0.0f32 { v - 0.5f32 } else { v + 0.5f32 }).to_i64(), -32_768, 32_767) }
     out.push_u16_le((if n < 0 { n + 65_536 } else { n }).to_u16())
 }
 
@@ -111,25 +171,65 @@ priv fn put_sample(mut out: std.bytes.Bytes, v: f32) {
 pub fn Smoother.add(mut s: Smoother, sound: [u8]) {
     s.rest.push_bytes(sound)
     let frames = s.rest.len() / 4
-    if frames == 0 { return }
-    let l: Vec<f32> = Vec.filled(frames, 0.0f32)
-    let r: Vec<f32> = Vec.filled(frames, 0.0f32)
+    s.make_room(frames)
     let bytes = s.rest.view_of()
     for i in 0..frames {
-        l[i] = sample(bytes, i * 4)
-        r[i] = sample(bytes, i * 4 + 2)
+        s.left[s.held + i] = sample(bytes, i * 4)
+        s.right[s.held + i] = sample(bytes, i * 4 + 2)
     }
     s.rest.consume(frames * 4)
-    let room = frames * 160 / 147 + 2
-    let lo: Vec<f32> = Vec.filled(room, 0.0f32)
-    let ro: Vec<f32> = Vec.filled(room, 0.0f32)
-    let a = s.left.process(l.view_of(), mut lo.slice_mut(0, room))
-    let _ = s.right.process(r.view_of(), mut ro.slice_mut(0, room))
-    for i in 0..a.written {
-        put_sample(mut s.ready, lo[i])
-        put_sample(mut s.ready, ro[i])
+    s.turn(frames)
+}
+
+/// The same for 32-bit floats of two channels in turn, from -1 to 1. They are rounded only once,
+/// at the very end.
+pub fn Smoother.add_floats(mut s: Smoother, sound: [f32]) {
+    let frames = sound.len() / 2
+    s.make_room(frames)
+    for i in 0..frames {
+        s.left[s.held + i] = sound[2 * i] * 32_768.0f32
+        s.right[s.held + i] = sound[2 * i + 1] * 32_768.0f32
+    }
+    s.turn(frames)
+}
+
+/// The buffers grow to the largest piece and stay.
+priv fn Smoother.make_room(mut s: Smoother, frames: u64) {
+    while s.left.len() < s.held + frames {
+        s.left.push(0.0f32)
+        s.right.push(0.0f32)
     }
 }
+
+priv fn Smoother.turn(mut s: Smoother, frames: u64) {
+    s.held += frames
+    let (left, right, weights) = (s.left.view_of(), s.right.view_of(), s.filters.weights.view_of())
+    let at: u64 = 0
+    while at + TAPS <= s.held {
+        let first = s.phase * TAPS
+        let (l, r) = (std.simd.f32x8.splat(0.0f32), std.simd.f32x8.splat(0.0f32))
+        let i: u64 = 0
+        while i < TAPS {
+            let w = std.simd.f32x8.load_slice(weights, first + i)
+            l = std.simd.f32x8.add(l, std.simd.f32x8.mul(w, std.simd.f32x8.load_slice(left, at + i)))
+            r = std.simd.f32x8.add(r, std.simd.f32x8.mul(w, std.simd.f32x8.load_slice(right, at + i)))
+            i += 8
+        }
+        put_sample(mut s.ready, std.simd.f32x8.reduce_add(l))
+        put_sample(mut s.ready, std.simd.f32x8.reduce_add(r))
+        s.phase += 147
+        if s.phase >= 160 {
+            s.phase -= 160
+            at += 1
+        }
+    }
+    s.held -= at
+    s.left.copy_within(0, at, s.held)
+    s.right.copy_within(0, at, s.held)
+}
+
+/// How much sound is still inside, in microseconds.
+pub fn Smoother.held_us(s: Smoother) -> i64 { (s.ready.len() * 1_000 / 192 + TAPS / 2 * 1_000_000 / 44_100).to_i64() }
 
 /// The next whole chunk, if there is one.
 pub fn Smoother.take(mut s: Smoother) -> Option<Vec<u8>> {
@@ -304,7 +404,7 @@ pub fn sign_in_answer(pasted: str) -> Option<str> {
     .Some("/login?code=$code")
 }
 
-priv fn tell_account(state: str, link: str) needs { State, http.SseHub, std.sys.Clock } {
+fn tell_account(state: str, link: str) needs { State, http.SseHub, std.sys.Clock } {
     publish([
         core.Report { id: "music.account", name: .Some("Spotify"), value: .Text(state.clone()) }
         core.Report { id: "music.sign_in", name: .Some("Sign-in page"), value: .Text(link.clone()) }
@@ -411,8 +511,11 @@ priv fn run_spotify(cmd: std.sys.RawCommand)
 
 /// Keeps the group in the list of speakers in the Spotify app.
 pub fn keep_spotify(setup: Option<SpotifySetup>, home: str)
-    needs { State, http.SseHub, Programme, Rooms, SpotifyInbox, MusicOrders, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    needs { State, http.SseHub, Programme, Rooms, Groups, Library, SpotifyInbox, MusicOrders, link.tls.Native, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let .Some(s) = setup else { return }
+    if s.is_own { keep_player(s); return }
+    // librespot takes no songs from here.
+    tell_can_start(false)
     let login = std.path.join(s.store, "credentials.json")
     if !(std.sys.Fs.exists(login) ?? false) { tell_account("none", "") }
     while !(std.sys.Fs.exists(login) ?? false) {

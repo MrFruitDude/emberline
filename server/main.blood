@@ -71,6 +71,8 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
             defer std.tasks.Task.cancel(move google)
             let air = fork { keep_airplay(airplay, airplay_keys) }
             defer std.tasks.Task.cancel(move air)
+            // The player sleeps until something happens, so stopping has to be something that happens.
+            defer { let _ = SpotifyInbox.give(SpotifyEvent { kind: "stop" }) }
             let connect = fork { keep_spotify(spotify, home) }
             defer std.tasks.Task.cancel(move connect)
             let worker = fork { run_tap(sources) }

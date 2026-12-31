@@ -5,7 +5,12 @@ namespace server
 pub const EVERYONE: str = "All speakers"
 
 @derive(std.Json, Eq, Show)
-pub struct Group { pub name: str, pub rooms: Vec<str> }
+pub struct Group {
+    pub name: str
+    pub rooms: Vec<str>
+    /// It is a speaker of its own in the Spotify app. Only with Emberline's own player.
+    pub spotify: bool = false
+}
 
 @derive(std.Json)
 priv struct SavedGroups { groups: Vec<Group> }
@@ -65,11 +70,15 @@ pub struct GroupWant {
     pub rooms: Option<Vec<str>>
     /// Lets exactly this group play along from now on.
     pub choose: bool = false
+    /// Whether it is a speaker of its own in the Spotify app.
+    pub spotify: Option<bool> = .None
 }
+
+priv fn store_groups(dir: str) -> bool needs { Groups, std.sys.Fs } { (try save_private_in(dir, "groups.json", std.json.encode(SavedGroups { groups: Groups.all() }))).is_ok() }
 
 /// Makes, changes, removes or chooses the group with this name or address.
 pub fn change_group(name: str, want: GroupWant, dir: str) -> http.Response
-    needs { State, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    needs { State, Rooms, Groups, SpotifyInbox, http.SseHub, std.sys.Fs, std.sys.Clock } {
     let place = slug(name)
     if place.is_empty() || name.len() > 64 { return http.Response.text(400, "a group needs a name of at most 64 letters\n") }
     let is_everyone = place == slug(EVERYONE)
@@ -78,12 +87,21 @@ pub fn change_group(name: str, want: GroupWant, dir: str) -> http.Response
         let known = Rooms.known()
         for r in rooms { if !known.contains(r) { return http.Response.text(404, "there is no speaker called \"$r\"\n") } }
         if Groups.all().len() >= 32 { return http.Response.text(400, "32 groups is the most\n") }
-        Groups.put(Group { name: name.clone(), rooms: rooms.clone() })
-        if (try save_private_in(dir, "groups.json", std.json.encode(SavedGroups { groups: Groups.all() }))).is_err() {
-            return http.Response.text(500, "the group works now, but could not be stored\n")
-        }
+        let was = Groups.all().filter { g => slug(g.name) == place }
+        let shown = want.spotify ?? (!was.is_empty() && was[0].spotify)
+        Groups.put(Group { name: name.clone(), rooms: rooms.clone(), spotify: shown })
+        if !store_groups(dir) { return http.Response.text(500, "the group works now, but could not be stored\n") }
+        if shown || (!was.is_empty() && was[0].spotify) { let _ = SpotifyInbox.give(SpotifyEvent { kind: "speakers" }) }
         if rooms.is_empty() { publish([core.Report { id: "group.$place.rooms", name: .None, value: .Unknown }], unix_ms()) }
         tell_groups()
+    }
+    if want.spotify is .Some(on) && want.rooms.is_none() {
+        if is_everyone { return http.Response.text(400, "\"$EVERYONE\" is always in the Spotify app\n") }
+        let found = Groups.all().filter { g => slug(g.name) == place }
+        if found.is_empty() { return http.Response.text(404, "no such group\n") }
+        Groups.put(Group { name: found[0].name.clone(), rooms: found[0].rooms.clone(), spotify: on })
+        if !store_groups(dir) { return http.Response.text(500, "the group works now, but could not be stored\n") }
+        let _ = SpotifyInbox.give(SpotifyEvent { kind: "speakers" })
     }
     if want.choose {
         let chosen: Option<Vec<str>> = .None

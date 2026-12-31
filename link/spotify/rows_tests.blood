@@ -1,0 +1,65 @@
+namespace link.spotify
+
+priv fn list(names: str) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for n in names.split(" ") { out.push(Row { uri: "$n", uid: "u$n" }) }
+    out
+}
+
+priv fn names(rows: Vec<Row>) -> str { std.text.join(rows.map { r => if is_mark(r) { "|" } else { r.uri.clone() } }, " ") }
+priv fn now(r: Rows) -> str { if r.now is .Some(n) { n.uri.clone() } else { "" } }
+
+priv fn playing(names: str, place: u64) -> Rows {
+    let r = Rows.new()
+    r.replace("list", list(names))
+    r.choose(place, 1)
+    r
+}
+
+test "a list goes on, back and around" {
+    let r = playing("a b c", 1)
+    assert now(r) == "b" && names(r.past()) == "a" && names(r.coming()) == "c" && r.place() == .Some(1)
+    assert r.advance(false) && now(r) == "c" && !r.advance(false) && now(r) == "c"
+    assert r.back() && r.back() && now(r) == "a" && !r.back()
+    r.repeat_all = true
+    assert r.back() && now(r) == "c" && r.advance(true) && now(r) == "a"
+    assert names(r.coming()).starts_with("b c | a b c | a")
+    r.repeat_one = true
+    assert r.advance(false) && now(r) == "a" && (if r.next() is .Some(n) { n.uri == "a" } else { false })
+    // A press on "next" leaves the song all the same.
+    assert r.advance(true) && now(r) == "b" && !r.repeat_one
+}
+
+test "songs in the queue come first, and the list goes on where it was" {
+    let r = playing("a b c", 0)
+    r.add(Row { uri: "q", uid: "" })
+    r.add(Row { uri: "p", uid: "" })
+    assert names(r.coming()) == "q p b c"
+    assert r.advance(true) && now(r) == "q" && names(r.past()) == "a" && r.place() == .None
+    assert r.advance_to("b", "") && now(r) == "b"
+    r.add(Row { uri: "z", uid: "" })
+    assert r.advance(true) && now(r) == "z" && r.back() && now(r) == "b"
+}
+
+test "shuffle keeps the song that plays, and undoing it finds the place again" {
+    let r = playing("a b c d e f g h", 3)
+    r.shuffle(true, 99)
+    assert now(r) == "d" && r.past().is_empty() && r.coming().len() == 7 && names(r.coming()) != "e f g h a b c"
+    assert r.advance(true)
+    let here = now(r)
+    r.shuffle(false, 0)
+    let place = "abcdefgh".find(here)?
+    assert r.place() == .Some(place) && r.coming().len() == 7 - place
+}
+
+test "songs that someone moves, or that cannot be played, change what comes" {
+    let r = playing("a b c d e", 0)
+    r.set_next([list("e")[0].clone(), list("b")[0].clone(), Row { uri: "x", uid: "" }, list("c")[0].clone(), list("d")[0].clone()])
+    assert names(r.coming()) == "e b x c d"
+    r.drop("b")
+    assert names(r.coming()) == "e x c d"
+    r.shuffle(true, 5)
+    assert !names(r.coming()).contains("b") && r.is_sound()
+    r.shuffle(false, 5)
+    assert names(r.coming()) == "c d e x"
+}
