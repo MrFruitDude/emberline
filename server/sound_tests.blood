@@ -1,0 +1,82 @@
+namespace server
+
+priv fn known_sound(room: str, loud: f64) -> RoomSound {
+    RoomSound { room: room.clone(), curve: [LevelPoint { percent: p, db: loud + 40.0 * std.f64.log10(p / 100.0) } for p in [20.0f64, 40.0, 75.0]], sound: Vec.filled(acoustic.tone.BANDS, loud), low_end: 90.0 }
+}
+
+priv fn as_json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.decode<std.json.Value>(text)? }
+
+test "what people want for the sound is kept, and a damaged file is refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("sound")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { Rooms.Memory([]) } {
+            assert saved_sound(dir) == SavedSound { now: SoundBook {} }
+            let _ = Rooms.heard_volume("Kitchen", 40)
+            let _ = Rooms.heard_volume("Desk", 40)
+            assert save_sound(dir, SavedSound { now: SoundBook { rooms: [known_sound("Kitchen", 0.0), known_sound("Desk", -10.0)] }, before: .Some(SoundBook {}) })
+            begin_sound(saved_sound(dir))
+            assert perform_sound("sound.set", "", as_json(r#"{"on":true,"night":35,"areas":[["kitchen","desk"]]}"#)?, dir).is_good()
+            assert perform_sound("rooms.setSound", "desk", as_json(r#"{"trim":-3,"most":80,"sides":"one"}"#)?, dir).is_good()
+            assert perform_sound("rooms.setSound", "nowhere", as_json(r#"{"trim":-3}"#)?, dir).status == 404
+            assert perform_sound("sound.set", "", as_json(r#"{"areas":[["kitchen","cellar"]]}"#)?, dir).status == 400
+        }
+        let s = saved_sound(dir)
+        assert s.now.on && s.now.night == .Some(35) && s.now.areas == [["Kitchen", "Desk"]] && s.now.rooms[1].trim == -3.0 && s.before.is_some()
+        // After a restart everything is as it was, and no speaker is touched.
+        provide { Rooms.Memory([]) } {
+            begin_sound(s)
+            assert Rooms.is_matched() && Rooms.version("Desk").sides == .One
+            for r in s.now.rooms { if r.last is .Some(v) { let _ = Rooms.heard_volume(r.room, v) } }
+            assert Rooms.sound().rooms[1].trim == -3.0
+        }
+        for bad in ["{", r#"{"now":{"on":true,"level":1e999,"level_was":0,"areas":[],"quiet":true,"rooms":[]},"put_back":[]}"#] { assert (try read_sound(bad)).is_err() }
+    }
+}
+
+test "rooms cannot be matched before they are measured" {
+    provide { std.sys.Host, State.Memory, http.SseHub.None, Rooms.Memory([]) } {
+        assert perform_sound("sound.set", "", as_json(r#"{"on":true}"#)?, "/nonexistent").status == 409
+        assert perform_sound("sound.undo", "", as_json("{}")?, "/nonexistent").status == 409
+        assert !Rooms.is_matched()
+    }
+}
+
+test "one press undoes everything" {
+    provide { std.sys.Host, State.Memory, http.SseHub.None } {
+        let t = std.r#test.TempDir.with_prefix("sound")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { Rooms.Memory([]) } {
+            let _ = Rooms.heard_volume("Kitchen", 50)
+            let _ = Rooms.heard_volume("Desk", 30)
+            assert save_sound(dir, SavedSound { now: SoundBook { rooms: [known_sound("Kitchen", 0.0), known_sound("Desk", -10.0)] }, before: .Some(SoundBook { night: .Some(20) }) })
+            begin_sound(saved_sound(dir))
+            assert perform_sound("sound.set", "", as_json(r#"{"on":true}"#)?, dir).is_good()
+            for name in ["Kitchen", "Desk"] { let _ = Rooms.heard_volume(name, Rooms.new_volume(name, false) ?? 1) }
+            assert perform_sound("sound.undo", "", as_json("{}")?, dir).is_good()
+            assert !Rooms.is_matched() && Rooms.sound().night == .Some(20) && saved_sound(dir).before.is_none()
+            assert Rooms.new_volume("Kitchen", false) == .Some(50) && Rooms.new_volume("Desk", false) == .Some(30)
+            assert Rooms.version("Desk").is_plain()
+        }
+    }
+}
+
+test "speakers that were being measured when the program stopped get their volume back" {
+    provide { Rooms.Memory([]) } {
+        begin_sound(SavedSound { now: SoundBook {}, put_back: [OwnVolume { room: "Kitchen", percent: 22 }] })
+        assert Rooms.new_volume("Kitchen", false) == .Some(22)
+    }
+}
+
+test "the night turns at ten and at eight" {
+    provide { std.sys.Host } {
+        let now = unix_ms()
+        for hour in 0..24i64 {
+            let at = now + hour * 3_600_000
+            let turn = at + until_night_turns(at) / 1_000
+            assert is_night(turn) != is_night(at) && is_night(turn - 2_000) == is_night(at)
+        }
+    }
+}

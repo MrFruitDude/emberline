@@ -1,0 +1,212 @@
+/// One volume and one kind of sound in all rooms, as things and actions, and their addresses. See
+/// `actions.blood` and `levels.blood`.
+///
+/// | Address | What it does |
+/// |---|---|
+/// | `GET /api/sound` | What was measured, how each room sounds before and after, and what is wanted |
+/// | `POST /api/sound` | `{"on": true}` matches the rooms, and `false` goes back to how they were. Also `quiet`, `night` (0 to 100, where 100 is no limit) and `areas`, lists of rooms that hear each other |
+/// | `POST /api/room/ID/sound` | `on`, `trim` in decibels, `most` in the speaker's own percent, and `sides`: `both`, `one`, `left` or `right` |
+/// | `POST /api/sound/undo` | Goes back to before the last measurement was used |
+///
+/// States: `sound.on`, `sound.ready`, `sound.level`, `sound.quiet`, `sound.night`, and for each room
+/// `matched`, `trim`, `most` and `sides`. While rooms are matched, `room.ID.volume` is on the shared
+/// scale, where the same number is equally loud everywhere.
+namespace server
+
+pub fn sound_things() -> Vec<Thing> {
+    [
+        Thing {
+            name: "sound", about: "Whether all rooms are matched, so that the same volume is equally loud everywhere", prefix: "sound.", words: "loudness match equal tone bass treble calibrate speaker"
+            fields: [
+                Field { name: "on", from: "on", kind: .Yes, about: "Whether the rooms are matched" }
+                Field { name: "ready", from: "ready", kind: .Yes, about: "Whether any speaker was measured. Only the page can measure, with a phone's microphone" }
+                Field { name: "level", from: "level", about: "The volume of all matched rooms, 0 to 100" }
+                Field { name: "quiet", from: "quiet", kind: .Yes, about: "Whether the lowest and highest notes are lifted when it is quiet" }
+                Field { name: "night", from: "night", about: "No room is louder than this from 22:00 to 08:00. 100 is no limit" }
+            ]
+        }
+    ]
+}
+
+pub fn sound_actions() -> Vec<Action> {
+    [
+        Action {
+            name: "sound.set", about: "Matches the rooms or goes back to how they were, and changes what holds for all of them", path: "/api/sound", route: 341, sounds: true
+            args: [
+                Arg { name: "on", kind: .Yes, about: "needs measured speakers" }
+                Arg { name: "quiet", kind: .Yes }
+                Arg { name: "night", kind: .Whole, most: 100.0, about: "the loudest that any room gets from 22:00 to 08:00" }
+                Arg { name: "areas", kind: .Data, form: r#"lists of rooms that hear each other: [["Kitchen", "Hall"]]"#, about: "the one with the most bass plays it for all of them", is_plain: false }
+            ]
+        }
+        Action {
+            name: "rooms.setSound", about: "Makes one room a bit louder or softer than the others, limits it, or says what its speaker is", path: "/api/room/{name}/sound", route: 342, sounds: true, words: "trim balance"
+            args: [
+                Arg { name: "matched", also: "on", kind: .Yes, about: "whether it is matched with the others" }
+                Arg { name: "trim", kind: .Number, least: -12.0, most: 12.0, about: "decibels above or below the others" }
+                Arg { name: "most", kind: .Whole, least: 1.0, most: 100.0, about: "the highest volume its speaker is ever given, in the speaker's own percent" }
+                Arg { name: "sides", kind: .Text, words: ["both", "one", "left", "right"], about: "one for a single box, left or right for two equal speakers in one room" }
+            ]
+        }
+        Action { name: "sound.undo", about: "Goes back to the sound before the last measurement was used", path: "/api/sound/undo", route: 343, sounds: true }
+        Action {
+            name: "sound.details", about: "What was measured and how much each room is corrected", effect: .Read
+            gives: "{on: boolean, can_undo: boolean, areas: string[][], rooms: {id: string, name: string, on: boolean, measured: boolean, trim: number, most: number, sides: string, sound: number[], after: number[], low_end: number}[]}"
+        }
+    ]
+}
+
+/// One room, for the page. `sound` and `after` are decibels in thirds of an octave from 50 Hz up,
+/// before and with the correction.
+@derive(std.Json, Eq, Show)
+pub struct RoomSoundTold {
+    pub id: str
+    pub name: str
+    pub on: bool
+    pub measured: bool
+    pub trim: f64
+    pub most: u64
+    pub sides: str
+    pub sound: Vec<f64>
+    pub after: Vec<f64>
+    pub low_end: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SoundTold { pub on: bool, pub can_undo: bool, pub areas: Vec<Vec<str>>, pub rooms: Vec<RoomSoundTold> }
+
+priv fn tenths(x: f64) -> f64 { std.f64.round(x * 10.0) / 10.0 }
+
+pub fn sound_told(dir: str) -> SoundTold needs { Rooms, std.sys.Fs } {
+    let b = Rooms.sound()
+    let rooms: Vec<RoomSoundTold> = []
+    for name in Rooms.known() {
+        let r = RoomSound { room: name.clone() }
+        for x in b.rooms { if x.room == name { r = x.clone() } }
+        let v = r.shape().settled()
+        rooms.push(RoomSoundTold {
+            id: slug(name), name: Rooms.called(name), on: r.on, measured: r.is_measured(), trim: tenths(r.trim), most: r.most, sides: r.sides.clone()
+            sound: [tenths(x) for x in r.sound], after: [tenths(r.sound[i] + v.db_at(acoustic.tone.CENTRES[i])) for i in 0..r.sound.len()], low_end: r.low_end
+        })
+    }
+    SoundTold { on: b.on, can_undo: saved_sound(dir).before.is_some(), areas: b.areas.map { a => a.map { n => slug(n) } }, rooms }
+}
+
+@derive(std.Json)
+priv struct SoundWant { on: Option<bool>, quiet: Option<bool>, night: Option<u64>, areas: Option<Vec<Vec<str>>> }
+@derive(std.Json)
+priv struct RoomSoundWant { matched: Option<bool>, trim: Option<f64>, most: Option<u64>, sides: Option<str> }
+
+priv fn change_sound(w: SoundWant, dir: str) -> Done needs { Rooms, std.sys.Fs } {
+    let b = Rooms.sound()
+    if w.quiet is .Some(q) { b.quiet = q }
+    if w.night is .Some(n) { b.night = if n >= 100 { .None } else { .Some(n) } }
+    if w.areas is .Some(all) {
+        let areas: Vec<Vec<str>> = []
+        for list in all {
+            let area: Vec<str> = []
+            for r in list {
+                let .Some(name) = Rooms.find(r) else { return Done.refused(400, "there is no room \"$r\"") }
+                if areas.any({ a => a.contains(name) }) || area.contains(name) { return Done.refused(400, "$name can only be in one place") }
+                area.push(name)
+            }
+            if area.len() > 1 { areas.push(move area) }
+        }
+        b.areas = move areas
+    }
+    if w.on == .Some(true) && !b.rooms.any({ r => r.on && r.is_measured() }) { return Done.refused(409, "measure the speakers first, on the page") }
+    if w.quiet.is_some() || w.night.is_some() || w.areas.is_some() { Rooms.use_sound(b) }
+    if w.on is .Some(on) { Rooms.match_rooms(on) }
+    if !store_sound(dir) { return Done.refused(500, "this works now, but could not be stored") }
+    Done.accepted()
+}
+
+priv fn change_room_sound(place: str, w: RoomSoundWant, dir: str) -> Done needs { Rooms, std.sys.Fs } {
+    let .Some(name) = Rooms.find(place) else { return Done.refused(404, "no such room") }
+    let b = Rooms.sound()
+    if !b.rooms.any({ r => r.room == name }) { b.rooms.push(RoomSound { room: name.clone() }) }
+    for r in mut b.rooms {
+        if r.room != name { continue }
+        if w.matched is .Some(on) { r.on = on }
+        if w.most is .Some(m) { r.most = m }
+        if w.sides is .Some(s) { r.sides = s.clone() }
+    }
+    if w.matched.is_some() || w.most.is_some() || w.sides.is_some() { Rooms.use_sound(b) }
+    if w.trim is .Some(db) { Rooms.set_trim(name, db) }
+    if !store_sound(dir) { return Done.refused(500, "this works now, but could not be stored") }
+    Done.accepted()
+}
+
+priv fn undo_sound(dir: str) -> Done needs { Rooms, std.sys.Fs } {
+    let s = saved_sound(dir)
+    let .Some(old) = s.before else { return Done.refused(409, "there is nothing to undo") }
+    // The volumes first, so that what comes back is what people had.
+    if Rooms.sound().on && !old.on { Rooms.match_rooms(false) }
+    Rooms.use_sound(old)
+    if !save_sound(dir, SavedSound { now: Rooms.sound() }) { return Done.refused(500, "it is undone, but that could not be stored") }
+    Done.accepted()
+}
+
+/// Carries out the actions of this file.
+pub fn perform_sound(name: str, target: str, args: std.json.Value, dir: str) -> Done needs { Rooms, std.sys.Fs } {
+    match name {
+        "sound.details" => Done { status: 200, data: std.json.encode(sound_told(dir)) }
+        "sound.set" => {
+            let w = std.json.decode<SoundWant>(args.encode()) catch { _ => return Done.refused(400, "areas must be lists of rooms") }
+            change_sound(w, dir)
+        }
+        "rooms.setSound" => {
+            let w = std.json.decode<RoomSoundWant>(args.encode()) catch { _ => return Done.refused(400, "that is not a sound") }
+            change_room_sound(target, w, dir)
+        }
+        "sound.undo" => undo_sound(dir)
+        _ => Done.refused(404, "there is no action \"$name\"")
+    }
+}
+
+/// The things and actions of this file, in front of those of `Actions` below it.
+pub layer Actions.Sound(dir: str): Actions needs { Actions, Rooms, std.sys.Fs } {
+    fn things() -> Vec<Thing> {
+        let all = Actions.things()
+        all.append_move(sound_things())
+        all
+    }
+    fn all() -> Vec<Action> {
+        let list = Actions.all()
+        list.append_move(sound_actions())
+        list
+    }
+    fn perform(name: str, target: str, args: std.json.Value) -> Done {
+        if find_action(sound_actions(), name).is_none() { return Actions.perform(name, target, args) }
+        perform_sound(name, target, args, dir)
+    }
+}
+
+priv const SOUND_FIRST: u32 = 340
+priv const SOUND_LAST: u32 = 349
+
+/// The addresses, around the rest of the web interface. `access` is the same as for `Web`.
+pub layer SoundPages(access: view Access, dir: str): http.Exchange needs { http.Exchange, Rooms, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        b.add(.Get, "/api/sound", 340)?
+        for a in sound_actions() { if a.route != 0 { b.add(.Post, a.path, a.route)? } }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id < SOUND_FIRST || meta.route_id > SOUND_LAST || http.unmatched_response(req).is_some() { return http.Exchange.handle(meta, mut req, body) }
+        if !is_allowed(req.header("host"), req.header("tailscale-user-login"), access.owner) {
+            return .Reply(http.Response.text(403, "this account may not use this home\n"))
+        }
+        if meta.route_id == 340 { return .Reply(http.Response.json(200, sound_told(dir))) }
+        // As in `Web`: other websites cannot add this header.
+        if req.header("x-emberline").is_none() { return .Reply(http.Response.text(403, "missing X-Emberline header\n")) }
+        let all = sound_actions()
+        let .Some(i) = all.find_index({ a => a.route == meta.route_id }) else { return .Reply(http.Response.empty(404)) }
+        let args = all[i].web_args(mut req) catch { http.Answered { answer } => return .Reply(answer) }
+        .Reply(perform_sound(all[i].name, req.param(0) ?? "", args, dir).answer())
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict { http.Exchange.check_head(meta, req) }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) { http.Exchange.on_close(meta, reason) }
+}

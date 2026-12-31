@@ -376,11 +376,17 @@ priv const PLENTY: f64 = 72.0
 /// decibel down. Half of that sounds right to most people, and it never goes far.
 priv const A_LIFT: f64 = 0.16
 
+/// What belongs to its speaker alone, whatever the volume and the other rooms.
+pub fn RoomSound.shape(r: RoomSound) -> music.shape.Version {
+    let v = music.shape.Version { sides: sides_named(r.sides) ?? .Both, low_cut: r.low_cut }
+    for b in r.tone { v.tone.push(music.shape.Band { kind: if b.kind == "low" { .Low } else if b.kind == "high" { .High } else { .Peak }, hz: b.hz, db: b.db, q: b.q }) }
+    v
+}
+
 priv fn Levels.version_for(l: Levels, i: u64) -> music.shape.Version {
     let r = l.book.rooms.get_view(i) ?? return music.shape.Version.plain()
     if !l.is_matched_at(i) { return music.shape.Version.plain() }
-    let v = music.shape.Version { sides: sides_named(r.sides) ?? .Both, low_cut: r.low_cut }
-    for b in r.tone { v.tone.push(music.shape.Band { kind: if b.kind == "low" { .Low } else if b.kind == "high" { .High } else { .Peak }, hz: b.hz, db: b.db, q: b.q }) }
+    let v = r.shape()
     if l.bass_is_elsewhere(i) { v.low_cut = std.f64.max(v.low_cut, std.f64.clamp(r.low_end * 1.5, 100.0, 180.0)) }
     if l.book.quiet { if l.book.pressure is .Some(p) {
         // In whole decibels, so that a small change of volume does not make a new version. Only what is
