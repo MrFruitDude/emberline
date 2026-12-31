@@ -78,7 +78,8 @@ priv fn flatten(mut re: Vec<f32>, mut im: Vec<f32>, blocks: u64, power: Vec<f32>
     }
 }
 
-/// A recording, ready to be searched. It cannot be played: only spectra are left.
+/// A recording, ready to be searched. It still holds what was said in the room, as spectra, so drop it
+/// after use.
 pub struct Hearing {
     /// Its length at `RATE`.
     priv size: u64

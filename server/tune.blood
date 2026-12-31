@@ -1,8 +1,8 @@
 /// Measures with a microphone when each room is really heard, and corrects it.
 ///
 /// Someone starts it on the page. The rooms then take turns with a soft sound, the page records it
-/// and sends the recording here. The recording stays in memory, is wiped as soon as it has been
-/// turned into numbers that cannot be played back, and is never written anywhere.
+/// and sends the recording here. The recording stays in memory, is dropped as soon as it has been
+/// measured, and is never written anywhere. Only the delays are kept.
 namespace server
 
 /// The longest recording that is taken, in seconds and bytes. Twelve rooms need 35 seconds.
@@ -250,10 +250,10 @@ priv fn run_tuning(o: TuneOrder)
     t.stage = "working"
     show_stage(t)
     let heard = try acoustic.Hearing.new(sound.pcm, sound.rate)
-    // From here on there is nothing left that could be played back.
     sound.wipe()
     match heard {
         .Err(e) => show_stage(failed(t, if e == .Silent { "silent" } else { "short" }))
+        // The spectra are gone when this returns, and with them the last trace of the sound.
         .Ok(h) => show_stage(judge(t, names, acoustic.measure(h, p), o.reference))
     }
 }
