@@ -24,7 +24,7 @@ const Weather = lazy(() => import('./Weather'));
 
 export type Open =
   | { kind: 'light' | 'group' | 'speaker' | 'thermostat' | /** By its name. */ 'sensor' | 'join' | 'power' | /** An empty id is a new one. */ 'rule'; id: string }
-  | { kind: 'music' | 'sign-in' | 'library-sign-in' | 'shopping' | 'log' | 'rules' | 'tune' | 'backup' | 'weather' };
+  | { kind: 'music' | 'sign-in' | 'library-sign-in' | 'shopping' | 'log' | 'rules' | 'tune' | 'find' | 'backup' | 'weather' };
 
 export function App() {
   const home = useHome();
@@ -211,7 +211,6 @@ function Meter({ value, on }: { value: number; on: boolean }) {
 
 function Music({ home, now, speakers, groups, song, onOpen }: { home: Home; now: m.Now; speakers: m.Speaker[]; groups: m.Group[]; song: ReturnType<typeof m.song>; onOpen: (o: Open) => void }) {
   const hasRadio = useRadio() !== null;
-  if (!speakers.length && !song.account) return null;
   const chosen = speakers.filter((s) => s.chosen).length;
   return (
     <Section title="Music" aside={speakers.length > 0 && `${chosen} of ${speakers.length} rooms`}>
@@ -254,27 +253,26 @@ function Music({ home, now, speakers, groups, song, onOpen }: { home: Home; now:
           </button>
         )}
         {now.problem && <p className="border-t border-border px-4 py-3 text-[13px] leading-[18px] text-status-down">{now.problem}</p>}
-        {speakers.length > 0 && (
-          <ul className="border-t border-border">
-            {speakers.map((s) => (
-              <Row
-                key={s.id}
-                id={`speaker-${s.id}`}
-                picture={<Thing kind={s.kind} light={s.playing ? 1 : 0} className={cn('scale-[1.3]', s.kind === 'soundbar' && '-translate-y-[26%]')} />}
-                name={s.name}
-                state={m.speakerState(s, song.playing)}
-                tone={s.playing ? 'up' : 'none'}
-                dim={!s.chosen}
-                aside={s.volume !== null && <Meter value={s.volume} on={s.chosen} />}
-                control={<Switch on={s.chosen} onChange={(on) => void act.chooseSpeaker(s.id, on)} label={`Play in ${s.name}`} />}
-                onOpen={() => onOpen({ kind: 'speaker', id: s.id })}
-              />
-            ))}
-            {speakers.length > 1 && (
-              <Row id="tune" plain tone="none" name="Match the speakers" state="Put the rooms in time with your phone" onOpen={() => onOpen({ kind: 'tune' })} />
-            )}
-          </ul>
-        )}
+        <ul className="border-t border-border">
+          {speakers.map((s) => (
+            <Row
+              key={s.id}
+              id={`speaker-${s.id}`}
+              picture={<Thing kind={s.kind} light={s.playing ? 1 : 0} className={cn('scale-[1.3]', s.kind === 'soundbar' && '-translate-y-[26%]')} />}
+              name={s.name}
+              state={m.speakerState(s, song.playing)}
+              tone={s.playing ? 'up' : 'none'}
+              dim={!s.chosen}
+              aside={s.volume !== null && <Meter value={s.volume} on={s.chosen} />}
+              control={<Switch on={s.chosen} onChange={(on) => void act.chooseSpeaker(s.id, on)} label={`Play in ${s.name}`} />}
+              onOpen={() => onOpen({ kind: 'speaker', id: s.id })}
+            />
+          ))}
+          {speakers.length > 1 && (
+            <Row id="tune" plain tone="none" name="Match the speakers" state="Put the rooms in time with your phone" onOpen={() => onOpen({ kind: 'tune' })} />
+          )}
+          <Row id="find" plain tone="none" name="Add a speaker" state="Look for speakers and TVs at home" onOpen={() => onOpen({ kind: 'find' })} />
+        </ul>
       </div>
     </Section>
   );

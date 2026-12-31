@@ -41,7 +41,10 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
   Emberline can do this by itself, or through librespot. Through librespot, real songs have played on
   five speakers at once. By itself, it has signed in and started real songs, so far without any speaker.
   It needs Spotify Premium and is for personal use only.
-- **Speaker groups:** choose which rooms play together. "All speakers" always has every one.
+- **Speaker groups:** choose which rooms play together. "All speakers" has every one, apart from
+  those you keep out of it. TVs that you add begin outside.
+- **Adding speakers:** the page looks for Google and AirPlay speakers on the home network when you ask, and
+  [adds one without a restart](#new-speakers). Tried with made-up speakers so far.
 - **Music:** a queue of radio stations, recordings and ambient sounds, with favourites, playlists,
   history, even loudness and crossfade. Tested without speakers so far. [Its addresses
   are described here](server/music_web.md).
@@ -235,6 +238,17 @@ you have heard that opening the page is silent on yours, add `"opens_silently": 
 
 ## New speakers
 
+"Add a speaker" on the page asks the home network once who is there, for about five seconds. Nothing that
+answers is connected to before you add it. Give it the name of its room, and it plays along at once. An
+AirPlay speaker that wants a code shows it then, and the page asks you for it. The code is not stored or
+logged. A TV, or a screen that Emberline does not know, begins switched off and outside "All speakers", and
+is not connected to until you switch it on. What cannot be added says why.
+Groups from the Google Home app are not offered, because one may have a TV in it. Add their speakers instead.
+
+Speakers are kept in `cast.json` and `airplay.json`. An `id` in `cast.json` is the speaker's own number.
+With it, Emberline finds a speaker again whose address has changed, when music should play there or when you
+look for speakers. One without a number gets it at the next look.
+
 A speaker that connects by itself asks to join. The page shows it with a card, where you let it in and
 name its room, or turn it away. Until then it plays nothing. If it has a screen, both show the same six
 digits. Being let in is only about sound: it never lets a device control the home. Speakers in `cast.json`
@@ -249,7 +263,8 @@ speakers that played here before are let in once by their name. The addresses ar
 
 `blood build server.airplay_check.main -o airplay_check` makes a tool that lists the speakers it finds
 (`./airplay_check find`), plays a quiet chime on one (`./airplay_check chime NAME`) and pairs with one
-that shows a code (`./airplay_check pair NAME`). Name the speakers to use in `airplay.json`:
+that shows a code (`./airplay_check pair NAME`). The page [does the same](#new-speakers), or name the
+speakers to use in `airplay.json`:
 
 ```json
 {"speakers": [{"name": "Kitchen", "speaker": "001122334455"}]}

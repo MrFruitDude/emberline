@@ -34,6 +34,14 @@ pub fn house_actions() -> Vec<Action> {
             name: "home.speakers", about: "How each speaker is connected and how well it says it keeps time, and which ones were turned away", effect: .Read, words: "timing sync delay late"
             gives: "{rooms: {name: string, way: string, off_ms: number, worst_ms: number, seconds_ago: number}[], refused: {id: string, name: string}[]}"
         }
+        Action {
+            name: "home.findSpeakers", about: "Looks for Google and AirPlay speakers on the home network, which takes about five seconds. It only listens to who answers. here is the room of one that was added before", effect: .Read, words: "discover search network new add cast airplay"
+            gives: "{looking: boolean, looked: boolean, found: {id: string, name: string, model: string, kind: string, way: string, code: boolean, problem: string, here: string}[]}"
+        }
+        Action {
+            name: "home.addSpeaker", about: "Adds a speaker that findSpeakers() found. A tv begins switched off and outside \"$EVERYONE\". One with code: true shows a code that only a person can type in, on the page", path: "/api/speakers/add", route: 307, effect: .Disruptive, sounds: true, words: "connect new cast airplay"
+            args: [Arg { name: "id", kind: .Text, required: true, about: "from findSpeakers()" }, Arg { name: "room", kind: .Text, most: 64.0, about: "the name of its room. Its own name when left out" }]
+        }
         Action { name: "backups.make", about: "Makes a backup now and reads it back to check it", path: "/api/backup", route: 305, words: "copy save" }
         Action {
             name: "backups.all", about: "The backups that are kept, newest first, and whether the newest one opens", effect: .Read
@@ -67,12 +75,12 @@ pub struct SpeakersTold { pub rooms: Vec<RoomTold>, pub refused: Vec<Guest> }
 priv fn hundredths(n: f64) -> f64 { std.f64.round(n * 100.0) / 100.0 }
 
 /// The rooms in a file such as `cast.json`.
-priv fn rooms_in_cast(dir: str) -> Vec<CastSpeaker> needs { std.sys.Fs } {
+pub fn rooms_in_cast(dir: str) -> Vec<CastSpeaker> needs { std.sys.Fs } {
     let .Some(text) = read_private_in(dir, "cast.json") else { return [] }
     read_casts(text) catch { _ => [] }
 }
 
-priv fn rooms_in_airplay(dir: str) -> Vec<AirplaySpeaker> needs { std.sys.Fs } {
+pub fn rooms_in_airplay(dir: str) -> Vec<AirplaySpeaker> needs { std.sys.Fs } {
     let .Some(text) = read_private_in(dir, "airplay.json") else { return [] }
     read_airplay(text) catch { _ => [] }
 }
@@ -148,6 +156,11 @@ priv fn remove_room(place: str, dir: str) -> Done needs { State, Rooms, Groups, 
     let air = rooms_in_airplay(dir)
     if casts.any({ c => c.name == name }) { if !save_casts(dir, casts.filter { c => c.name != name }) { return Done.refused(500, "that could not be stored, so nothing was changed") } }
     if air.any({ a => a.name == name }) { if !save_airplay(dir, air.filter { a => a.name != name }) { return Done.refused(500, "that could not be stored, so nothing was changed") } }
+    // A speaker that comes back is paired with afresh.
+    for a in air { if a.name == name && !a.speaker.is_empty() {
+        let keys = pairings_in(dir)
+        if keys.any({ k => std.text.eq_ignore_ascii_case(k.speaker, a.speaker) }) { let _ = save_pairings(dir, keys.filter { k => !std.text.eq_ignore_ascii_case(k.speaker, a.speaker) }) }
+    } }
     let gone = Rooms.delays()
     if gone.any({ d => d.name == name }) { let _ = save_delays(dir, SavedDelays { now: gone.filter { d => d.name != name }, before: .None }) }
     let guest: Option<str> = .None
@@ -161,18 +174,26 @@ priv fn remove_room(place: str, dir: str) -> Done needs { State, Rooms, Groups, 
         let _ = change_group(g.name, GroupWant { rooms: .Some(left), spotify: .None }, dir)
     }
     State.call("room.$place.", "")
-    publish(["chosen", "connected", "volume", "delay"].to_vec().map { what => core.Report { id: "room.$place.$what", name: .None, value: .Unknown } }, unix_ms())
+    publish(["chosen", "connected", "volume", "delay", "with_all"].to_vec().map { what => core.Report { id: "room.$place.$what", name: .None, value: .Unknown } }, unix_ms())
     tell_groups()
     if stored { Done.accepted() } else { Done.refused(500, "the room is gone now, but that could not be stored") }
 }
 
 /// Carries out the actions of this file.
 pub fn perform_house(name: str, target: str, args: std.json.Value, dir: str, backups: str) -> Done
-    needs { State, Rooms, Groups, Backups, SpotifyInbox, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    needs { State, Rooms, Groups, Backups, Newcomers, SpotifyInbox, http.SseHub, std.sys.Fs, std.sys.Clock } {
     match name {
         "newSpeakers.answer" => answer_speaker(target, args, dir)
         "rooms.remove" => remove_room(target, dir)
         "home.speakers" => Done { status: 200, data: std.json.encode(speakers_told(dir)) }
+        "home.findSpeakers" => {
+            let d = start_looking()
+            if !d.is_good() { return d }
+            let end = std.sys.Clock.now() + 12_000_000_000
+            while State.has_text("speakers.look", "looking") && std.sys.Clock.now() < end && !std.tasks.scope_cancelled() { State.wait(State.snapshot().seq, 1_000) }
+            Done { status: 200, data: std.json.encode(newcomers_told()) }
+        }
+        "home.addSpeaker" => add_speaker(word_in(args, "id") ?? "", word_in(args, "room") ?? "", dir)
         "backups.make" => {
             Backups.ask()
             Done.accepted()
@@ -187,7 +208,7 @@ pub fn perform_house(name: str, target: str, args: std.json.Value, dir: str, bac
 }
 
 /// The things and actions of this file, in front of those of `Actions` below it.
-pub layer Actions.House(dir: str, backups: str): Actions needs { Actions, State, Rooms, Groups, Backups, SpotifyInbox, http.SseHub, std.sys.Fs, std.sys.Clock } {
+pub layer Actions.House(dir: str, backups: str): Actions needs { Actions, State, Rooms, Groups, Backups, Newcomers, SpotifyInbox, http.SseHub, std.sys.Fs, std.sys.Clock } {
     fn things() -> Vec<Thing> {
         let all = Actions.things()
         all.append_move(house_things())

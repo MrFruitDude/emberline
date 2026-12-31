@@ -2,27 +2,50 @@
 //
 //     node web/studio/check.mjs
 import { spawn } from "node:child_process";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import { browser, wait } from "./look.mjs";
 
-const spawned = async (cmd, args, env = {}) => { const c = spawn(cmd, args, { stdio: ["ignore", "pipe", "inherit"], cwd: join(import.meta.dirname, ".."), env: { ...process.env, ...env } }); let log = ""; c.stdout.on("data", d => { log += d; }); while (!log) await wait(50); return { get log() { return log; }, stop: () => c.kill() }; };
+// It always comes to an end: when it is done, when it takes too long, and when a server that it needs stops.
+const LONGEST = 10 * 60e3;
+const running = new Set();
+let b;
+const finish = async (code, why) => { if (why) console.log(`FAIL ${why}`); await Promise.race([b?.close(), wait(3000)]).catch(() => {}); for (const c of running) { c.removeAllListeners("exit"); c.kill(); } process.exit(code); };
+setTimeout(() => finish(1, `it was not done after ${LONGEST / 60e3} minutes`), LONGEST);
+for (const s of ["SIGINT", "SIGTERM"]) process.once(s, () => finish(1, "it was stopped"));
+
+const spawned = async (cmd, args, env = {}) => {
+  const c = spawn(cmd, args, { stdio: ["ignore", "pipe", "inherit"], cwd: join(import.meta.dirname, ".."), env: { ...process.env, ...env } });
+  let log = "";
+  running.add(c);
+  c.stdout.on("data", d => { log += d; });
+  c.once("error", e => finish(1, `${cmd} did not start: ${e.message}`));
+  c.once("exit", code => finish(1, `${cmd} ${args[0]} stopped by itself (${code})`));
+  while (!log) await wait(50);
+  return { get log() { return log; } };
+};
+const free = () => new Promise(done => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => done(port)); }); });
 // With DEV=1 it checks the source through the development server, so nothing has to be built.
-const serve = async (port, mood) => {
-  const home = await spawned("node", ["studio/preview.mjs", port, mood]);
-  const dev = process.env.DEV && await spawned("node_modules/.bin/vite", ["--port", String(port + 100), "--strictPort"], { HOME_PORT: port });
-  if (dev) { await wait(1000); await fetch(`http://localhost:${port + 100}/src/main.tsx`); await wait(500); }
-  return { url: `http://localhost:${dev ? port + 100 : port}/`, get log() { return home.log; }, stop: () => { home.stop(); if (dev) dev.stop(); } };
+const serve = async (mood) => {
+  const home = await spawned("node", ["studio/preview.mjs", "0", mood]);
+  let port = Number(/localhost:(\d+)/.exec(home.log)[1]);
+  if (process.env.DEV) {
+    const behind = port;
+    port = await free();
+    await spawned("node_modules/.bin/vite", ["--port", String(port), "--strictPort"], { HOME_PORT: behind });
+    await wait(1000); await fetch(`http://localhost:${port}/src/main.tsx`); await wait(500);
+  }
+  return { url: `http://localhost:${port}/`, get log() { return home.log; } };
 };
 let bad = 0;
 const ok = (what, yes, more = "") => { if (!yes) bad++; console.log(`${yes ? "ok  " : "FAIL"} ${what}${yes ? "" : ` ${more}`}`); };
-const b = await browser();
-const servers = [];
-const open = async (mood, options) => { const s = await serve(8160 + servers.length, mood); servers.push(s); return [s, await b.page(s.url, options)]; };
+b = await browser();
+const open = async (mood, options) => { const s = await serve(mood); return [s, await b.page(s.url, options)]; };
 const helpers = (p) => ({
   text: (css) => p.run(`document.querySelector(${JSON.stringify(css)})?.textContent ?? null`),
   get: (css, name) => p.run(`document.querySelector(${JSON.stringify(css)})?.getAttribute(${JSON.stringify(name)}) ?? null`),
   isOpen: () => p.run(`document.querySelector("dialog.sheet")?.open ?? false`),
-  press: async (words) => { await p.run(`[...document.querySelectorAll("dialog button, dialog a, dialog label, dialog summary")].find(e => e.textContent.trim() === ${JSON.stringify(words)} || (e.tagName === "SUMMARY" && e.textContent.startsWith(${JSON.stringify(words)})))?.setAttribute("data-check", "")`); if (!(await p.run(`!!document.querySelector("[data-check]")`))) throw new Error(`there is no "${words}" to press`); await p.tap("[data-check]"); await p.run(`document.querySelector("[data-check]")?.removeAttribute("data-check")`); },
+  press: async (words) => { const mark = `[...document.querySelectorAll("dialog button, dialog a, dialog label, dialog summary")].find(e => e.textContent.trim() === ${JSON.stringify(words)} || (e.tagName === "SUMMARY" && e.textContent.startsWith(${JSON.stringify(words)})))?.setAttribute("data-check", "")`, there = () => p.run(`!!document.querySelector("[data-check]")`); await p.run(mark); for (let i = 0; i < 80 && !(await there()); i++) { await wait(50); await p.run(mark); } if (!(await there())) throw new Error(`there is no "${words}" to press`); await p.tap("[data-check]"); await p.run(`document.querySelector("[data-check]")?.removeAttribute("data-check")`); },
 });
 try {
   const [s, p] = await open("playing");
@@ -79,13 +102,13 @@ try {
   await p.tap("dialog [aria-label=Close]");
 
   await p.tap("#speaker-kitchen button");
-  await p.tap("dialog [role=switch]");
+  await p.tap("dialog [aria-label^='Play in']");
   ok("a speaker can be left out", s.log.includes(`/api/room/kitchen {"on":false}`));
   await p.tap("dialog [aria-label=Close]");
   await p.tap("#speaker-soundbar [role=switch]");
   await p.tap("#speaker-soundbar button");
   ok("an unknown volume is explained", (await text("dialog")).includes("Volume shows once it plays"));
-  await p.tap("dialog [role=switch]");
+  await p.tap("dialog [aria-label^='Play in']");
   await p.tap("dialog [aria-label=Close]");
   await p.tap("#open-music");
   await p.tap("#tab-Rooms");
@@ -420,6 +443,60 @@ try {
   ok("then it is signed in", s2.log.includes("login?code=made-up") && (await two.text("dialog p")).startsWith("Signed in"), await two.text("dialog p"));
   ok("no errors", q.problems.length === 0, q.problems.join("\n"));
 
+  const [s6, w] = await open("playing", { reduced: true });
+  const five = helpers(w);
+  const until = async (what, ms = 4000) => { for (let i = 0; i < ms / 50; i++) { if (await w.run(what)) return true; await wait(50); } return false; };
+  const says = (words) => until(`document.querySelector("dialog")?.textContent.includes(${JSON.stringify(words)}) ?? false`);
+  const rename = async (name) => { await w.run(`document.querySelector("#speaker-room").focus(); document.querySelector("#speaker-room").select()`); await w.call("Input.insertText", { text: name }); };
+  ok("nobody looks for speakers before somebody asks", !s6.log.includes("/api/speakers"));
+  await w.tap("#find button");
+  ok("a look says that it takes a moment", (await five.text("#sheet-title")) === "Add a speaker" && (await says("about five seconds")) && s6.log.includes("/api/speakers/look"));
+  ok("then what is there is listed, with its kind and model", (await until(`document.querySelectorAll("[data-found]").length === 5`)) && (await five.text("[data-found=google-aaa1]")).includes("Speaker, Google Home Mini"), await five.text("dialog"));
+  ok("a TV says that it is one", (await five.text("[data-found=google-aaa2]")).includes("TV, BRAVIA 4K"));
+  ok("what is here already is not offered again", !(await w.run(`!!document.querySelector("[data-found=google-aaa4], [data-found=airplay-554433221100]")`)) && (await says("as Office")));
+  ok("what cannot be added says why", (await says("It wants a password")) && !(await w.run(`!!document.querySelector("[data-found=airplay-445566778899]")`)));
+  await w.tap("[data-found=google-aaa1]");
+  await rename("Bathroom");
+  await five.press("Add");
+  ok("a speaker is added under its room's name", (await says("Added. It plays along")) && s6.log.includes(`/api/speakers/add {"id":"google-aaa1","room":"Bathroom"}`) && (await w.run(`!!document.querySelector("#speaker-bathroom")`)));
+  await five.press("Add another one");
+  ok("the list knows it at once", (await until(`document.querySelectorAll("[data-found]").length === 4`)));
+  await w.tap("[data-found=google-aaa2]");
+  ok("a TV is announced as staying off", await says("A TV starts switched off"));
+  await five.press("Add");
+  ok("and it does stay off", (await says("switched off")) && (await five.get("#speaker-loft-tv [role=switch]", "aria-checked")) === "false" && !s6.log.includes("/api/room/loft-tv"));
+  await five.press("Add another one");
+  await until(`!!document.querySelector("[data-found=airplay-334455667788]")`);
+  await w.tap("[data-found=airplay-334455667788]");
+  await five.press("Add");
+  ok("one with a code asks for it", await until(`!!document.querySelector("#speaker-code")`));
+  await w.tap("#speaker-code");
+  await w.call("Input.insertText", { text: "1111" });
+  await five.press("Finish");
+  ok("a wrong code is explained", (await says("That was not the right code")) && !(await w.run(`!!document.querySelector("#speaker-studio-soundbar")`)));
+  await five.press("Try again");
+  await until(`!!document.querySelector("#speaker-code")`);
+  ok("the old code is not kept", (await w.run(`document.querySelector("#speaker-code").value`)) === "");
+  await five.press("Give up");
+  ok("giving up is no mistake", (await until(`!!document.querySelector("#speaker-room")`)) && (await until(`!document.querySelector("#speaker-room").disabled`)) && !(await w.run(`!!document.querySelector("dialog [role=alert]")`)) && s6.log.includes(`/api/speakers/code {"code":""}`));
+  await five.press("Add");
+  await until(`!!document.querySelector("#speaker-code")`);
+  await w.tap("#speaker-code");
+  await w.call("Input.insertText", { text: "2468" });
+  await five.press("Finish");
+  ok("the right code adds it", (await says("Added. It plays along")) && (await until(`!!document.querySelector("#speaker-studio-soundbar")`)));
+  await five.press("Done");
+  await w.tap("#speaker-loft-tv button");
+  ok("a TV is outside All speakers", (await five.get("dialog [aria-label='One of All speakers']", "aria-checked")) === "false");
+  await w.tap("dialog [aria-label='One of All speakers']");
+  ok("until somebody wants it there", s6.log.includes(`/api/room/loft-tv {"with_all":true}`) && (await five.get("dialog [aria-label='One of All speakers']", "aria-checked")) === "true");
+  await w.tap("dialog [aria-label=Close]");
+  await w.tap("#find button");
+  await until(`!!document.querySelector("[data-found=airplay-223344556677]")`);
+  ok("each part of it can be hit with a thumb", (await w.run(`[...document.querySelectorAll("dialog button")].filter(e => e.offsetParent && (e.offsetWidth < 44 || e.offsetHeight < 44)).length`)) === 0);
+  await w.tap("dialog [aria-label=Close]");
+  ok("no errors", w.problems.length === 0, w.problems.join("\n"));
+
   const [s3, j] = await open("join", { reduced: true });
   const three = helpers(j);
   ok("a new speaker shows itself", (await three.isOpen()) && (await three.text("#sheet-title")) === "Nursery speaker");
@@ -429,10 +506,12 @@ try {
   await three.press("Let it in");
   ok("and can be let in, to a room", s3.log.includes(`/api/join/nursery {"accept":true,"room":"Nursery"}`) && (await three.text("dialog")).includes("Done"));
   await three.press("Done");
+  // A busy machine draws the fade slowly.
+  for (let i = 0; i < 80 && (await three.isOpen()); i++) await wait(50);
   ok("then its card goes away for good", !(await three.isOpen()));
 
   const [, l] = await open("lost");
-  await wait(200);
+  for (let i = 0; i < 60 && !(await l.run(`document.querySelector("[role=status]")?.textContent`)); i++) await wait(50);
   ok("a lost home says so", (await l.run(`document.querySelector("[role=status]").textContent`)).startsWith(process.env.DEV ? "The server had a problem" : "No connection"));
 
   const [s5, f] = await open("quiet");
@@ -448,5 +527,5 @@ try {
   ok("without the sign-in, the page says where Spotify songs start", (await four.text("#music-place")).includes("For now, songs from Spotify start in the Spotify app.") && (await four.get("#music-place [data-blocked=spotify] a", "href"))?.startsWith("https://open.spotify.com/track/"));
   ok("and offers no button that fails", (await f.run(`document.querySelectorAll("#music-place [data-blocked] [aria-label^=Play]").length`)) === 0);
   ok("no errors", f.problems.length === 0, f.problems.join("\n"));
-} finally { await b.close(); for (const s of servers) s.stop(); }
-process.exit(bad ? 1 : 0);
+} catch (e) { await finish(1, e.stack); }
+await finish(bad ? 1 : 0);

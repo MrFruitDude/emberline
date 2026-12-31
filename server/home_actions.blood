@@ -53,11 +53,12 @@ pub fn home_things() -> Vec<Thing> {
                 Field { name: "chosen", from: "chosen", kind: .Yes, about: "Whether it plays along when music plays" }
                 Field { name: "volume", from: "volume", about: "0 to 100" }
                 Field { name: "connected", from: "connected", kind: .Yes, about: "Speakers that are only woken for music are not, until then" }
+                Field { name: "with_all", from: "with_all", kind: .Yes, about: "Whether it is part of \"$EVERYONE\"" }
                 Field { name: "delay", from: "delay", about: "Milliseconds it plays later than others, so that all are heard at once" }
             ]
         }
         Thing {
-            name: "speakerGroups", one: "speakerGroup", about: "A named set of rooms. \"$EVERYONE\" always has them all", prefix: "group.", key: "rooms", goes: true, words: "speaker music set"
+            name: "speakerGroups", one: "speakerGroup", about: "A named set of rooms. \"$EVERYONE\" has them all, apart from those kept out of it", prefix: "group.", key: "rooms", goes: true, words: "speaker music set"
             fields: [Field { name: "rooms", from: "rooms", look: .Names, kind: .Texts }, Field { name: "spotify", from: "spotify", kind: .Yes, about: "Whether it is a speaker of its own in the Spotify app" }]
         }
         Thing {
@@ -150,6 +151,7 @@ pub fn home_actions() -> Vec<Action> {
                 Arg { name: "volume", kind: .Whole, most: 100.0 }
                 Arg { name: "delay", kind: .Number, least: -500.0, most: 2500.0, about: "milliseconds it plays later than the others, or earlier when negative" }
                 Arg { name: "name", kind: .Text, most: 64.0, about: "another name for it" }
+                Arg { name: "with_all", kind: .Yes, about: "whether it is part of \"$EVERYONE\"" }
             ]
             shorts: [Short { name: "rename", args: ["name"] }, Short { name: "setDelay", args: ["delay"] }, Short { name: "setVolume", args: ["volume"] }, Short { name: "choose", fixed: r#"{"chosen":true}"# }, Short { name: "leaveOut", fixed: r#"{"chosen":false}"# }]
         }
@@ -244,6 +246,11 @@ priv fn set_room(place: str, args: std.json.Value, dir: str) -> Done needs { Sta
         tell_groups()
         ask_to_reload()
         if !save_rooms(dir) { return Done.refused(500, "the name works now, but could not be stored") }
+    }
+    if yes_of(args, "with_all") is .Some(on) {
+        Rooms.stand_apart(name, !on)
+        tell_groups()
+        if !save_rooms(dir) { return Done.refused(500, "the choice works now, but could not be stored") }
     }
     if number_of(args, "delay") is .Some(ms) {
         let old = Rooms.delays()

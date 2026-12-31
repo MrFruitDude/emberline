@@ -48,6 +48,12 @@ pub fn load_pairings() -> Vec<AirplayPairing> needs { std.sys.Fs, std.sys.Env } 
     (std.json.decode<SavedPairings>(text) catch { _ => fail BadConfig { why: "airplay-keys.json is damaged" } }).speakers
 }
 
+/// The same by their folder, for whoever adds one while Emberline runs.
+pub fn pairings_in(dir: str) -> Vec<AirplayPairing> needs { std.sys.Fs } {
+    let .Some(text) = read_private_in(dir, "airplay-keys.json") else { return [] }
+    (std.json.decode<SavedPairings>(text) catch { _ => return [] }).speakers
+}
+
 pub fn save_pairings(dir: str, list: Vec<AirplayPairing>) -> bool needs { std.sys.Fs } {
     (try save_private_in(dir, "airplay-keys.json", std.json.encode(SavedPairings { speakers: list.clone() }))).is_ok()
 }
@@ -233,6 +239,7 @@ priv const PLACE_US: i64 = 600_000_000
 priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
     needs { State, http.SseHub, Programme, CdRate, Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let who = if s.speaker.is_empty() { s.name.clone() } else { s.speaker.clone() }
+    let stay = Rooms.stay(s.name)
     let nap = Nap.new()
     defer Nap.close(move nap)
     let ear = Rooms.listen(nap.door())
@@ -252,6 +259,8 @@ priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
     // The last volume order it was given.
     let order: u64 = 0
     while !std.tasks.scope_cancelled() {
+        // Somebody took it out. If the name is used again, that is another speaker.
+        if Rooms.stay(s.name) != stay { return }
         let now = steady_us()
         if !Rooms.music() || !Rooms.is_in(s.name) {
             taken = false
@@ -364,4 +373,38 @@ pub fn keep_airplay(list: Vec<AirplaySpeaker>, pairings: Vec<AirplayPairing>)
     // One more place, for the clock they may share.
     let places = std.num.min(list.len(), 16) + 1
     std.tasks.for_n_unordered(list.len() + 1, places, { i => if i == 0 { link.airplay.keep_clock() } else { keep_airplay_speaker(list[i - 1], pairings) } })
+}
+
+priv fn keep_new_air(hand: std.sync.Channel<Arrival>)
+    needs { State, http.SseHub, Programme, CdRate, Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    let a = hand.recv() catch { _ => return }
+    if a is .Air { speaker, pairing } {
+        let keys: Vec<AirplayPairing> = []
+        if pairing is .Some(p) { keys.push(p.clone()) }
+        keep_airplay_speaker(speaker, keys)
+    }
+}
+
+/// The same for speakers that somebody adds while Emberline runs. `has_clock` says whether the clock
+/// that they may share runs already.
+pub fn keep_new_airplay(has_clock: bool)
+    needs { State, http.SseHub, Programme, CdRate, Rooms, Newcomers, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    let ticks = has_clock
+    // Each one is handed to a task of its own.
+    let hand: std.sync.Channel<Arrival> = std.sync.Channel.new(16)
+    defer std.sync.Channel.close_drain(move hand, { move _ => () })
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !std.tasks.scope_cancelled() {
+            for a in Newcomers.take_air() {
+                if !ticks {
+                    ticks = true
+                    all.push_linear(fork { link.airplay.keep_clock() })
+                }
+                if hand.send(a.clone()).is_ok() { all.push_linear(fork { keep_new_air(hand) }) }
+            }
+            Newcomers.wait(3_600_000)
+        }
+        for t in move all { std.tasks.Task.cancel(move t) }
+    }
 }

@@ -6,6 +6,10 @@
 /// | `POST /api/join/ID` | `{"accept": true, "room": "Hall"}` or `{"accept": false}`, for a `join.ID.waiting`. `join.ID.code` is the number that it shows too, if any |
 /// | `GET /api/speakers` | How each speaker is connected and how well it keeps time by its own word, and who was turned away |
 /// | `POST /api/room/ID/remove` | Takes a speaker out for good |
+/// | `POST /api/speakers/look` | Looks for Google and AirPlay speakers, once. States: `speakers.look` is `looking`, empty or `failed`, and `speakers.found` counts up when the answer is there |
+/// | `GET /api/speakers/found` | What was found: `{looking, looked, found: [{id, name, model, kind, way, code, problem, here}]}` |
+/// | `POST /api/speakers/add` | `{"id", "room"}` adds one. For one with `code`, `speakers.adding` goes from `connecting` to `code`, `checking`, and `done` or `failed` with `speakers.adding_why` |
+/// | `POST /api/speakers/code` | `{"code": "1234"}` as the speaker shows it, or an empty one to give up |
 /// | `GET /api/backups`, `POST /api/backup` | The backups that are kept, and one now. States: `backup.last`, `backup.good`, `backup.running`, `backup.problem` |
 namespace server
 
@@ -13,12 +17,19 @@ namespace server
 priv const HOUSE_FIRST: u32 = 300
 priv const HOUSE_LAST: u32 = 309
 
+/// It goes from the page to the speaker, and nowhere else.
+@derive(std.Json)
+priv struct TypedCode { code: str }
+
 /// `access` is the same as for `Web`.
-pub layer HousePages(access: view Access, dir: str, backups: str): http.Exchange needs { http.Exchange, State, Rooms, Groups, Backups, SpotifyInbox, http.SseHub, std.sys.Fs, std.sys.Clock } {
+pub layer HousePages(access: view Access, dir: str, backups: str): http.Exchange needs { http.Exchange, State, Rooms, Groups, Backups, Newcomers, SpotifyInbox, http.SseHub, std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.Exchange.routes(mut b)?
         b.add(.Get, "/api/speakers", 300)?
         b.add(.Get, "/api/backups", 301)?
+        b.add(.Get, "/api/speakers/found", 302)?
+        b.add(.Post, "/api/speakers/look", 306)?
+        b.add(.Post, "/api/speakers/code", 308)?
         for a in house_actions() { if a.route != 0 { b.add(.Post, a.path, a.route)? } }
     }
 
@@ -29,8 +40,16 @@ pub layer HousePages(access: view Access, dir: str, backups: str): http.Exchange
         }
         if meta.route_id == 300 { return .Reply(http.Response.json(200, speakers_told(dir))) }
         if meta.route_id == 301 { return .Reply(http.Response.json(200, backups_told(backups))) }
+        if meta.route_id == 302 { return .Reply(http.Response.json(200, newcomers_told()).with_header("Cache-Control", "no-store")) }
         // As in `Web`: other websites cannot add this header.
         if req.header("x-emberline").is_none() { return .Reply(http.Response.text(403, "missing X-Emberline header\n")) }
+        // A display never decides who else may come in, or who has to go.
+        if meta.route_id != 305 && req.header(FROM_DISPLAY).is_some() { return .Reply(http.Response.text(403, "a display cannot do this. Use a phone or the server itself\n")) }
+        if meta.route_id == 306 { return .Reply(start_looking().answer()) }
+        if meta.route_id == 308 {
+            let c = req.json<TypedCode>() catch { _ => return .Reply(http.Response.text(400, "type the digits that the speaker shows\n")) }
+            return .Reply(type_code(if c.code.len() > 16 { "?" } else { c.code }).answer())
+        }
         let all = house_actions()
         let .Some(i) = all.find_index({ a => a.route == meta.route_id }) else { return .Reply(http.Response.empty(404)) }
         let args = all[i].web_args(mut req) catch { http.Answered { answer } => return .Reply(answer) }

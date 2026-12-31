@@ -21,6 +21,7 @@ import type { Open } from './App';
 
 // Larger cards have files of their own, so that a lamp's card does not wait for the music library.
 const MusicSheet = lazy(() => import('./music/MusicSheet'));
+const FindSheet = lazy(() => import('./FindSheet'));
 const TuneSheet = lazy(() => import('./TuneSheet'));
 const RuleSheet = lazy(() => import('./RuleSheet').then((x) => ({ default: x.RuleSheet })));
 
@@ -66,7 +67,9 @@ function Content({ open, home, onOpen }: { open: Open; home: Home; onOpen: (o: O
       return t ? <ThermostatSheet of={t} /> : <Gone />;
     }
     case 'music':
-      return <MusicSheet home={home} rooms={<Rooms home={home} />} onSignIn={() => onOpen({ kind: 'library-sign-in' })} />;
+      return <MusicSheet home={home} rooms={<Rooms home={home} onFind={() => onOpen({ kind: 'find' })} />} onSignIn={() => onOpen({ kind: 'library-sign-in' })} />;
+    case 'find':
+      return <FindSheet home={home} />;
     case 'tune':
       return <TuneSheet home={home} />;
     case 'shopping':

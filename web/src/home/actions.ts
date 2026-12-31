@@ -51,6 +51,12 @@ export const startSignIn = (what: SignIn) => send(`/api/sign-in/${what}`);
 export const finishSignIn = (what: SignIn, address: string) => send(`/api/sign-in/${what}`, { address });
 /** `room` is the name it gets here. */
 export const answerJoin = (id: string, accept: boolean, room: string) => send(`/api/join/${id}`, accept ? { accept, room } : { accept });
+/** Asks the home network once who is there. The answer comes with `speakers.found`. */
+export const lookForSpeakers = () => send('/api/speakers/look');
+export const addSpeaker = (id: string, room: string) => send('/api/speakers/add', { id, room });
+/** Nothing gives up. */
+export const typeCode = (code: string) => send('/api/speakers/code', { code });
+export const putWithAll = (id: string, with_all: boolean) => send(`/api/room/${id}`, { with_all }, [[`room.${id}.with_all`, with_all]]);
 export const renameRoom = (id: string, name: string) => send(`/api/room/${id}`, { name });
 export const setDelay = (id: string, delay: number) => send(`/api/room/${id}`, { delay }, [[`room.${id}.delay`, delay]]);
 export const removeRoom = (id: string) => send(`/api/room/${id}/remove`);

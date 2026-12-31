@@ -276,6 +276,12 @@ pub fn keep_records(dir: str, backups: str) needs { State, History, Shopping, Ro
             let r = nightly.make(unix_ms())
             publish([r, nightly.last(), nightly.told_problem(), backup_runs(false)], unix_ms())
         }
+        // Google speakers that were found again somewhere else.
+        if !Rooms.take_moved().is_empty() {
+            let casts = rooms_in_cast(dir)
+            for i in 0..casts.len() { if Rooms.place(casts[i].name) is .Some(p) { casts[i].addr = p.0.clone(); casts[i].port = p.1 } }
+            let _ = save_casts(dir, casts)
+        }
         // A speaker that was let in by its name is stored with its key.
         if Rooms.door() != door {
             door = Rooms.door()
