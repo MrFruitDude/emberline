@@ -1,0 +1,236 @@
+/// One request, followed through redirects, with an answer that may go on for days.
+namespace link.stream
+
+/// What a server says before it sends anything.
+@derive(Eq, Show)
+pub struct Head {
+    pub status: u16
+    /// The kind of content, without its options.
+    pub kind: str
+    /// How many bytes of sound come between two titles, or 0.
+    pub title_every: u64
+    /// The station's name for itself.
+    pub name: str
+    /// Where the answer finally came from.
+    pub address: std.url.Url
+}
+
+pub struct Ask {
+    pub method: str = "GET"
+    /// Complete header lines, each ending in CR LF. Never put unchecked text in them. They are not
+    /// sent on when a server redirects to another one.
+    pub headers: str = ""
+    pub body: str = ""
+    /// Ask a radio station for its titles.
+    pub titles: bool = false
+    pub reach: Reach = Reach.Internet
+}
+
+priv const MAX_HOPS: u64 = 6
+priv const MAX_HEAD: u64 = 65_536
+/// How long a server may take to start answering.
+priv const REPLY_NS: u64 = 10_000_000_000
+/// A stream that has been silent for so long is dead.
+priv const SILENT_NS: u64 = 20_000_000_000
+/// How often `on_part` is called while nothing arrives.
+priv const TICK_NS: u64 = 250_000_000
+priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+priv const PIECE: u64 = 16_384
+
+/// Waits for `step`. Returns false when nothing happened for `most_ns`.
+priv fn wait(mut p: std.sys.Poller, fd: i32, step: link.tls.Step, most_ns: u64) -> bool needs { std.sys.Poll } fails { Error } {
+    if std.tasks.scope_cancelled() { fail .Stopped }
+    let flag = if step == .WantWrite { std.sys.InterestFlag.Writable } else { std.sys.InterestFlag.Readable }
+    std.sys.Poll.modify(mut p, fd, TOKEN, std.sys.Interest.of(flag)) catch { _ => fail .Unreachable }
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = std.sys.Poll.wait(mut p, mut events, .Some(most_ns)) catch { _ => fail .Unreachable }
+    ready > 0
+}
+
+/// Calls `on_head` once and then `on_part` with each piece of the body, until one returns false or
+/// the body ends. `on_part` also gets empty pieces now and then, so it can check whether to go on.
+pub fn stream(address: std.url.Url, ask: Ask, on_head: (Head) -> bool, on_part: ([u8]) -> bool)
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let at = address.clone()
+    for hop in 0..MAX_HOPS {
+        let extra = if hop == 0 || at.origin() == address.origin() { ask.headers.clone() } else { "" }
+        let next = hop_to(at, ask, extra, on_head, on_part)?
+        let .Some(place) = next else { return }
+        // Only a plain question may be asked again somewhere else.
+        if ask.method != "GET" { fail .Refused }
+        at = follow(at, place)?
+    }
+    fail .Refused
+}
+
+/// Reads a whole answer of at most `most` bytes.
+pub fn fetch(address: std.url.Url, ask: Ask, most: u64) -> (Head, Vec<u8>)
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let head: Option<Head> = .None
+    let body: Vec<u8> = []
+    let too_long = false
+    stream(address, ask, { h => head = .Some(h.clone()); true }, { part =>
+        too_long = body.len() + part.len() > most
+        if !too_long { body.push_bytes(part) }
+        !too_long
+    })?
+    if too_long { fail .Garbled }
+    let .Some(h) = head else { fail .Garbled }
+    (h, body)
+}
+
+/// Old radio servers answer `ICY 200 OK`, which is HTTP in all but name.
+fn as_http(mut rx: std.bytes.Bytes) {
+    if rx.len() < 4 || rx.view_of()[0..4] != b"ICY " { return }
+    let rest = rx.view_of()[4..rx.len()].to_vec()
+    rx.clear()
+    rx.push_str("HTTP/1.0 ")
+    rx.push_bytes(rest)
+}
+
+/// The value of a header, or an empty text.
+fn header(lines: str, name: str) -> str {
+    for l in lines.split("\n") {
+        let colon = l.find(":") catch { _ => continue }
+        let key: str = "${l[0..colon].trim()}"
+        if std.text.eq_ignore_ascii_case(key, name) { return "${l[colon + 1..l.len()].trim()}" }
+    }
+    ""
+}
+
+/// Asks one server. Returns the address it redirects to, if it does.
+priv fn hop_to(at: std.url.Url, ask: Ask, extra: str, on_head: (Head) -> bool, on_part: ([u8]) -> bool) -> Option<str>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let secure = at.scheme == "https"
+    let port = at.port ?? (if secure { 443u16 } else { 80u16 })
+    let names = std.sys.Dns.resolve(at.host.replace("[", "").replace("]", "")) catch { _ => fail .Unreachable }
+    let addrs = std.sys.SocketAddr.from_dns(names, port) catch { _ => fail .Unreachable }
+    let allowed: Vec<std.sys.SocketAddr> = []
+    // Checked on the address we connect to, so a name cannot change its mind in between.
+    for a in addrs { if ask.reach == .Anywhere || is_public(a.ip()) { allowed.push(a) } }
+    if allowed.is_empty() { fail .BadAddress }
+
+    let line = open_first(allowed, at.host, secure)?
+    defer Line.close(move line)
+    let raw = line.raw_fd()
+    let poller = std.sys.Poll.open() catch { _ => fail .Unreachable }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, raw, TOKEN, std.sys.Interest.of(.Readable)) catch { _ => fail .Unreachable }
+    let deadline = std.sys.Clock.now() + REPLY_NS
+    while true {
+        let step = line.handshake()?
+        if step is .Done(_) { break }
+        if step == .Closed || std.sys.Clock.now() > deadline { fail .Unreachable }
+        let _ = wait(mut poller, raw, step, TICK_NS)?
+    }
+
+    let query = if at.query is .Some(q) { "?$q" } else { "" }
+    let host = if at.port is .Some(p) { "${at.host}:$p" } else { at.host.clone() }
+    let titles = if ask.titles { "Icy-MetaData: 1\r\n" } else { "" }
+    let size = if ask.method == "GET" { "" } else { "Content-Length: ${ask.body.len()}\r\n" }
+    // A plain name: a station learns that this is a radio, and nothing about whose.
+    let request = std.bytes.Bytes.new()
+    request.push_str("${ask.method} ${at.path}$query HTTP/1.1\r\nHost: $host\r\nUser-Agent: radio/1.0\r\nAccept: */*\r\nConnection: close\r\n$titles$extra$size\r\n${ask.body}")
+    let sent: u64 = 0
+    while sent < request.len() {
+        let step = line.write(request, sent)?
+        match step {
+            .Done(n) => { sent += n }
+            .Closed => fail .Unreachable
+            _ => {
+                if std.sys.Clock.now() > deadline { fail .Unreachable }
+                let _ = wait(mut poller, raw, step, TICK_NS)?
+            }
+        }
+    }
+
+    let rx = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let scratch: Vec<u8> = Vec.filled(PIECE, 0)
+    let framing: Option<http.BodyFraming> = .None
+    let chunks = http.ChunkedDecoder.new()
+    let taken: u64 = 0
+    let last = std.sys.Clock.now()
+    let nothing: Vec<u8> = []
+    while true {
+        let ended = false
+        let step = line.read(mut rx, mut scratch)?
+        match step {
+            .Done(_) => { last = std.sys.Clock.now() }
+            .Closed => { ended = true }
+            _ => {
+                let now = std.sys.Clock.now()
+                if framing.is_none() && now > deadline { fail .Unreachable }
+                if now > last + SILENT_NS { fail .Unreachable }
+                if !wait(mut poller, raw, step, TICK_NS)? && framing.is_some() && !on_part(nothing) { return .None }
+                continue
+            }
+        }
+        if framing.is_none() {
+            as_http(mut rx)
+            let seen: u64 = 0
+            if (try http.scan_head(rx.view_of(), mut seen)).is_err() {
+                if ended { fail .Unreachable }
+                if rx.len() > MAX_HEAD { fail .Garbled }
+                continue
+            }
+            let h = http.parse_reply_head(rx.view_of(), false) catch { _ => fail .Garbled }
+            rx.consume(h.body_start)
+            if h.status >= 301 && h.status <= 308 && h.status != 304 {
+                let place = header(h.headers, "location")
+                if place.is_empty() { fail .Refused }
+                return .Some(place)
+            }
+            let kind = header(h.headers, "content-type")
+            let end = kind.find(";") catch { _ => kind.len() }
+            let head = Head {
+                status: h.status, kind: "${kind[0..end].trim()}", address: at.clone(),
+                title_every: std.num.parse_u64(header(h.headers, "icy-metaint")) ?? 0,
+                name: clean_text(std.bytes.of_str(header(h.headers, "icy-name")), 200),
+            }
+            if !on_head(head) { return .None }
+            framing = .Some(h.framing)
+        }
+        let .Some(f) = framing else { continue }
+        let done = match f {
+            .Empty => true
+            .Chunked => {
+                let used = chunks.feed_bounded(rx.view_of(), mut body, MAX_LIST * 8) catch { _ => fail .Garbled }
+                rx.consume(used)
+                chunks.is_done()
+            }
+            .Sized(len) => {
+                let n = std.num.min(len - taken, rx.len())
+                body.push_bytes(rx.view_of()[0..n])
+                rx.consume(n)
+                taken += n
+                taken == len
+            }
+            .UntilClose => {
+                body.push_bytes(rx.view_of())
+                rx.clear()
+                ended
+            }
+        }
+        if body.len() > 0 {
+            if !on_part(body.view_of()) { return .None }
+            body.clear()
+            last = std.sys.Clock.now()
+        }
+        if done { return .None }
+        if ended { fail .Unreachable }
+    }
+    .None
+}
+
+/// Tries each address until one answers.
+priv fn open_first(addrs: Vec<std.sys.SocketAddr>, host: str, secure: bool) -> Line needs { link.tls.Native, std.sys.Net } fails { Error } {
+    let last = Error.Unreachable
+    for i in 0..std.num.min(addrs.len(), 4) {
+        match (try Line.open(addrs[i], host, secure)) {
+            .Ok(line) => return line
+            .Err(e) => { last = e }
+        }
+    }
+    fail last
+}

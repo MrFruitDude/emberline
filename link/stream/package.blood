@@ -1,0 +1,10 @@
+/// `link.stream`: fetches sound from the open internet over HTTP and HTTPS, and reads the small
+/// files that lead to it (.m3u, .pls and HLS). Everything it receives is untrusted.
+Package {
+    name: "link.stream"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "link.tls", allow_ffi: true, caps: [.Net] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

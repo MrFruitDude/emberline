@@ -1,0 +1,138 @@
+namespace link.stream
+
+test "an address is a public web address and nothing else" {
+    assert parse_address(" http://radio.example:8000/live?x=1 ")?.host == "radio.example"
+    for bad in ["", "radio", "ftp://radio.example/a", "file:///etc/passwd", "http://user:pw@radio.example/", "javascript:alert(1)"] {
+        assert (try parse_address(bad)).is_err()
+    }
+    // A line break typed into an address must not become a header of its own.
+    if (try parse_address("http://radio.example/a\r\nHost: b")) is .Ok(u) { assert !u.text.contains("\r") && !u.text.contains("\n") }
+    let base = parse_address("https://radio.example/hls/list.m3u8")?
+    assert follow(base, "../a.ts?k=2")?.text == "https://radio.example/a.ts?k=2"
+    assert (try follow(base, "file:///etc/passwd")).is_err()
+}
+
+test "nothing on the internet can lead back into the home" {
+    for home in ["127.0.0.1", "10.1.2.3", "192.168.0.9", "172.20.1.1", "169.254.169.254", "100.100.100.100", "0.0.0.0", "224.0.0.251", "255.255.255.255", "::1", "::", "fe80::1", "fd7a:115c:a1e0::1", "::ffff:192.168.0.9", "64:ff9b::c0a8:9", "2002:c0a8:9::1", "ff02::1"] {
+        assert !is_public(std.sys.IpAddr.parse(home)?)
+    }
+    for out in ["8.8.8.8", "172.32.0.1", "100.128.0.1", "2606:4700::1"] { assert is_public(std.sys.IpAddr.parse(out)?) }
+}
+
+/// A stream with a title after every 10 bytes of sound.
+priv fn with_titles() -> (Vec<u8>, Vec<u8>) {
+    let wire: Vec<u8> = []
+    let sound: Vec<u8> = []
+    for n in 0..5u64 {
+        for i in 0..10u64 {
+            wire.push((n * 10 + i).to_u8())
+            sound.push((n * 10 + i).to_u8())
+        }
+        if n == 1 {
+            wire.push(3)
+            let text = std.bytes.of_str("StreamTitle='It's Here - Song';StreamUrl='';")
+            while text.len() < 48 { text.push(0) }
+            wire.push_bytes(text)
+        } else {
+            wire.push(0)
+        }
+    }
+    (wire, sound)
+}
+
+test "titles are taken out of the sound, however it arrives" {
+    let (wire, sound) = with_titles()
+    for step in 1..60u64 {
+        let i = Icy.new(10)
+        let out = std.bytes.Bytes.new()
+        let title: Option<str> = .None
+        let at: u64 = 0
+        while at < wire.len() {
+            let end = std.num.min(at + step, wire.len())
+            i.feed(wire.view_of()[at..end], mut out)
+            if i.take_title() is .Some(t) { title = .Some(t) }
+            at = end
+        }
+        assert out.view_of() == sound.view_of()
+        assert title == .Some("It's Here - Song")
+    }
+}
+
+test "text from outside is made safe" {
+    assert clean_text(b"Caf\xe9", 100) == "Café"
+    assert clean_text("a\r\nb\x00c", 100) == "a  b c"
+    assert clean_text("ééééé", 5) == "éé"
+    assert clean_text("", 5) == ""
+}
+
+test "m3u and pls lists are read" {
+    let m = read_list(b"\xef\xbb\xbf#EXTM3U\r\n#EXTINF:-1,First, best\r\nhttp://a.example/1\r\n\r\nhttp://a.example/2\r\n")
+    assert m == .Plain([Entry { address: "http://a.example/1", title: "First, best" }, Entry { address: "http://a.example/2", title: "" }])
+    let p = read_list("[playlist]\nNumberOfEntries=2\nFile1=http://a.example/x?a=b\nTitle2=Two\nFile2=http://a.example/y\nTitle1=One\n")
+    assert p == .Plain([Entry { address: "http://a.example/x?a=b", title: "One" }, Entry { address: "http://a.example/y", title: "Two" }])
+    assert read_list("") == .Nothing
+    assert is_list("audio/x-mpegurl", "/a") && is_list("text/plain", "/a.PLS") && !is_list("audio/mpeg", "/a.m3u")
+}
+
+test "HLS lists are read, and encrypted ones refused" {
+    let master = read_list(r#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS="avc1.4d,mp4a.40.2",RESOLUTION=1x1
+video.m3u8
+#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=64000,CODECS="mp4a.40.5"
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS="mp4a.40.2"
+high.m3u8
+"#)
+    let .Choices(all) = master else { assert false; return }
+    assert best_choice(all) == .Some("high.m3u8")
+    let live = read_list("#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:77\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10,\na.m4s\n#EXTINF:10,\nb.m4s\n")
+    assert live == .Pieces(Segments { first: 77, seconds: 10, ended: false, header: "init.mp4", addresses: ["a.m4s", "b.m4s"] })
+    assert read_list("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:1,\na.ts\n") == .Nothing
+}
+
+test "old radio servers and odd headers are understood" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("ICY 200 OK\r\nicy-metaint: 8192\r\nICY-NAME: One\r\n\r\nsound")
+    as_http(mut rx)
+    let h = http.parse_reply_head(rx.view_of(), false)?
+    assert h.status == 200 && header(h.headers, "icy-metaint") == "8192" && header(h.headers, "icy-name") == "One"
+    assert rx.view_of()[h.body_start..rx.len()] == b"sound"
+}
+
+priv fn noise(mut t: std.Tape, words: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..t.pick(60) {
+        if t.pick(3) == 0 { out.push(t.pick(256).to_u8()) } else { out.push_bytes(std.bytes.of_str(words[t.pick(words.len())])) }
+    }
+    out
+}
+
+test "fuzz: no list can stop the program" (seed: u64, mut t: std.Tape) {
+    let data = noise(mut t, ["#EXTM3U", "\n", "\r", "[playlist]", "File1", "=", "Title1", "#EXTINF:", ",", "#EXT-X-", "STREAM-INF:", "BANDWIDTH", "99999999999999999999", "\"", "TARGETDURATION:", "MEDIA-SEQUENCE:", "18446744073709551615", "MAP:URI", "KEY:METHOD", "http://a.example/", "é"])
+    match read_list(data) {
+        .Plain(entries) => assert !entries.is_empty()
+        .Choices(all) => assert best_choice(all).is_some()
+        .Pieces(s) => assert s.seconds >= 1 && s.seconds <= 60
+        .Nothing => {}
+    }
+    let base = parse_address("http://a.example/b/c")?
+    if (try follow(base, clean_text(data, 500))) is .Ok(u) { assert u.scheme == "http" || u.scheme == "https" }
+}
+
+test "fuzz: titles never lose or invent sound" (seed: u64, mut t: std.Tape) {
+    let data = noise(mut t, ["StreamTitle='", "';", "'", "\x00", "\x01", "abcdefgh"])
+    let interval = t.pick(20)
+    let whole = Icy.new(interval)
+    let a = std.bytes.Bytes.new()
+    whole.feed(data, mut a)
+    let parts = Icy.new(interval)
+    let b = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + 1 + t.pick(9), data.len())
+        parts.feed(data.view_of()[at..end], mut b)
+        at = end
+    }
+    assert a.view_of() == b.view_of() && a.len() <= data.len()
+    assert whole.take_title() == parts.take_title()
+}

@@ -1,0 +1,65 @@
+/// One connection, encrypted or not, that never blocks once it is open.
+namespace link.stream
+
+linear enum Line { Plain { fd: std.os.Fd }, Secure { conn: link.tls.Conn } }
+
+fn Line.open(addr: std.sys.SocketAddr, host: str, secure: bool) -> Line needs { link.tls.Native, std.sys.Net } fails { Error } {
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { _ => fail .Unreachable }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    if !secure { return .Plain(move fd) }
+    let conn = link.tls.Conn.start(move fd, .Cloud(host.clone())) catch { _ => fail .Untrusted }
+    .Secure(move conn)
+}
+
+fn Line.raw_fd(l: Line) -> i32 {
+    match l {
+        .Plain(fd) => fd.borrow().raw_fd()
+        .Secure(conn) => conn.raw_fd()
+    }
+}
+
+fn Line.handshake(l: Line) -> link.tls.Step needs { link.tls.Native } fails { Error } {
+    match l {
+        .Plain(_) => .Done(0)
+        .Secure(conn) => conn.handshake() catch { e => fail (if e == .Untrusted { Error.Untrusted } else { Error.Unreachable }) }
+    }
+}
+
+/// Sends some of `bytes`, starting at `from`.
+fn Line.write(l: Line, bytes: std.bytes.Bytes, from: u64) -> link.tls.Step needs { link.tls.Native, std.sys.Net } fails { Error } {
+    match l {
+        .Plain(fd) => {
+            let sent = std.sys.Net.send_from(fd, bytes, from) catch {
+                std.sys.IoError { kind, .. } if kind is .WouldBlock => return .WantWrite
+                _ => fail .Unreachable
+            }
+            .Done(sent)
+        }
+        .Secure(conn) => conn.write(bytes.view_of()[from..bytes.len()]) catch { _ => fail .Unreachable }
+    }
+}
+
+/// Appends what has arrived to `into`, using `scratch` as room to work in.
+fn Line.read(l: Line, mut into: std.bytes.Bytes, mut scratch: Vec<u8>) -> link.tls.Step needs { link.tls.Native, std.sys.Net } fails { Error } {
+    match l {
+        .Plain(fd) => {
+            let got = std.sys.Net.recv_upto(fd, mut into, scratch.len()) catch {
+                std.sys.IoError { kind, .. } if kind is .WouldBlock => return .WantRead
+                _ => fail .Unreachable
+            }
+            if got == 0 { .Closed } else { .Done(got) }
+        }
+        .Secure(conn) => {
+            let step = conn.read(mut scratch.slice_mut(0, scratch.len())) catch { _ => fail .Unreachable }
+            if step is .Done(n) { into.push_bytes(scratch.view_of()[0..n]) }
+            step
+        }
+    }
+}
+
+fn Line.close(move l: Line) needs { link.tls.Native, std.sys.Net } {
+    match move l {
+        .Plain(fd) => std.sys.Net.close(move fd) ?? ()
+        .Secure(conn) => link.tls.Conn.close(move conn)
+    }
+}
