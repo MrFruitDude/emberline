@@ -1,0 +1,188 @@
+/// Carries the web interface to displays that may control the home, through the encrypted
+/// connection they already have as speakers. The web interface itself only listens on this machine.
+///
+/// Each request becomes a connection to our own web server, so a display gets exactly what a phone
+/// gets, and nothing here can hold up the sound. Little is kept in memory: an answer is only read
+/// as fast as the display uses it, one piece at a time.
+namespace server
+
+/// Requests of one display that can be open at once. A page needs one for its live changes and a
+/// few for its files.
+pub const HOME_AT_ONCE: u64 = 8
+/// Small enough that sound right behind it is not late.
+priv const PIECE: u64 = 16_384
+/// How much of an answer may be on its way before the display says that it used it.
+pub const HOME_WINDOW: u64 = 65_536
+/// The same while music plays, so that no long line forms in front of the sound.
+priv const WINDOW_IN_MUSIC: u64 = 32_768
+priv const LONGEST_PATH: u64 = 2_048
+priv const LONGEST_BODY: u64 = 49_152
+/// The poller's numbers below this belong to the speaker's own connection.
+priv const FIRST_TOKEN: u64 = 16
+
+priv linear struct Fetching {
+    /// The display's number for it.
+    id: u64
+    token: u64
+    fd: std.os.Fd
+    dialing: bool
+    /// What is still to be sent to the web server.
+    request: std.bytes.Bytes
+    /// There may be something to read.
+    ready: bool
+    /// Bytes on their way to the display, or waiting there.
+    unused: u64
+}
+
+pub linear struct Tunnel { priv port: u16, priv last_token: u64, priv turn: u64, priv list: Vec<Fetching> }
+
+/// `port` is where our own web server listens.
+pub fn Tunnel.new(port: u16) -> Tunnel { Tunnel { port, last_token: FIRST_TOKEN, turn: 0, list: [] } }
+
+pub fn Tunnel.len(t: Tunnel) -> u64 { t.list.len() }
+
+priv fn is_plain_text(s: str, most: u64) -> bool {
+    if s.len() > most { return false }
+    for i in 0..s.len() { if s.byte(i) <= ' ' || s.byte(i) > '~' { return false } }
+    true
+}
+
+/// The request for our web server, or `None` for one that nobody sends by accident. `who` marks it
+/// as a display's, because a display may do less than a person at this machine.
+pub fn home_request(method: str, path: str, body: str, tag: str, small: bool, quiet: bool, who: str) -> Option<str> {
+    if method != "GET" && method != "POST" { return .None }
+    if !path.starts_with("/") || !is_plain_text(path, LONGEST_PATH) || !is_plain_text(tag, 200) || body.len() > LONGEST_BODY { return .None }
+    let out = "$method $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n$FROM_DISPLAY: ${slug(who)}\r\n"
+    if small { out.push("Accept-Encoding: br\r\n") }
+    if quiet { out.push("$QUIET: 1\r\n") }
+    if !tag.is_empty() { out.push("If-None-Match: $tag\r\n") }
+    if method == "GET" { return .Some("$out\r\n") }
+    .Some("${out}X-Emberline: 1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+}
+
+/// Marks requests that came through a display.
+pub const FROM_DISPLAY: str = "X-Emberline-Display"
+/// Marks requests that no person made, such as a display keeping itself up to date.
+pub const QUIET: str = "X-Emberline-Quiet"
+
+priv fn refusal(status: str) -> Vec<u8> { std.bytes.of_str("HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") }
+
+priv fn Tunnel.find(t: Tunnel, id: u64) -> Option<u64> {
+    for i in 0..t.list.len() { if t.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Tunnel.end(mut t: Tunnel, mut p: std.sys.Poller, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    let gone = t.list.swap_remove(at) catch { _ => return }
+    let Fetching { fd, .. } = move gone
+    std.sys.Poll.deregister(mut p, fd.borrow().raw_fd()) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Ends everything, for a display that may no longer do this.
+pub fn Tunnel.clear(mut t: Tunnel, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    while t.list.len() > 0 { t.end(mut p, 0) }
+}
+
+pub fn Tunnel.close(move t: Tunnel) needs { std.sys.Net } {
+    let Tunnel { list, .. } = move t
+    for e in move list {
+        let Fetching { fd, .. } = move e
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Does what the display asked. Returns an answer at once only when it has to refuse.
+pub fn Tunnel.take(mut t: Tunnel, mut p: std.sys.Poller, ask: link.speaker.HomeAsk, who: str) -> Option<(u64, Vec<u8>)> needs { std.sys.Net, std.sys.Poll } {
+    match ask {
+        .More { id, bytes } => {
+            if t.find(id) is .Some(i) { t.list[i].unused -= std.num.min(bytes, t.list[i].unused) }
+            .None
+        }
+        .Drop { id } => {
+            if t.find(id) is .Some(i) { t.end(mut p, i) }
+            .None
+        }
+        .Fetch { id, method, path, body, tag, small, quiet } => {
+            if t.list.len() >= HOME_AT_ONCE || t.find(id).is_some() { return .Some((id, refusal("503 Service Unavailable"))) }
+            let .Some(request) = home_request(method, path, body, tag, small, quiet, who) else { return .Some((id, refusal("400 Bad Request"))) }
+            let begun = std.sys.Net.connect_start(std.sys.SocketAddr.localhost(t.port)) catch { _ => return .Some((id, refusal("502 Bad Gateway"))) }
+            let fd = match move begun {
+                .Connected(fd) => fd
+                .InProgress(fd) => fd
+            }
+            t.last_token += 1
+            // Told once when it changes. Otherwise an answer that has to wait would keep us awake.
+            let all = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+            if (try std.sys.Poll.register(mut p, fd.borrow().raw_fd(), std.sys.Token { raw: t.last_token }, all)).is_err() {
+                std.sys.Net.close_quiet(move fd)
+                return .Some((id, refusal("502 Bad Gateway")))
+            }
+            let tx = std.bytes.Bytes.new()
+            tx.push_str(request)
+            t.list.push(Fetching { id, token: t.last_token, fd: move fd, dialing: true, request: move tx, ready: false, unused: 0 })
+            .None
+        }
+    }
+}
+
+/// Takes in what the poller said. Returns the requests that failed before an answer.
+pub fn Tunnel.hear(mut t: Tunnel, mut p: std.sys.Poller, events: Vec<std.sys.PollEvent>) -> Vec<(u64, Vec<u8>)> needs { std.sys.Net, std.sys.Poll } {
+    let failed: Vec<(u64, Vec<u8>)> = []
+    for e in events {
+        if e.token.raw <= FIRST_TOKEN { continue }
+        let at: Option<u64> = .None
+        for i in 0..t.list.len() { if t.list[i].token == e.token.raw { at = .Some(i) } }
+        // One that just ended.
+        let .Some(i) = at else { continue }
+        if e.readable || e.hangup || e.error { t.list[i].ready = true }
+        if !e.writable || t.list[i].request.len() == 0 { continue }
+        if (try t.list[i].send()).is_err() {
+            failed.push((t.list[i].id, refusal("502 Bad Gateway")))
+            t.end(mut p, i)
+        }
+    }
+    failed
+}
+
+priv fn Fetching.send(mut e: Fetching) needs { std.sys.Net } fails { std.sys.IoError } {
+    if e.dialing {
+        std.sys.Net.connect_finish(e.fd)?
+        e.dialing = false
+    }
+    while e.request.len() > 0 {
+        let sent = std.sys.Net.send_from(e.fd, e.request, 0) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => return
+            x => fail x
+        }
+        e.request.consume(sent)
+    }
+}
+
+/// One piece of an answer, and whether it is the last of that answer.
+pub struct HomePiece { pub id: u64, pub last: bool, pub bytes: Vec<u8> }
+
+/// The next piece that may be sent, or `None` when there is none now. The requests take turns.
+pub fn Tunnel.next(mut t: Tunnel, mut p: std.sys.Poller, in_music: bool) -> Option<HomePiece> needs { std.sys.Net, std.sys.Poll } {
+    let window = if in_music { WINDOW_IN_MUSIC } else { HOME_WINDOW }
+    let n = t.list.len()
+    for k in 0..n {
+        let i = (t.turn + k) % n
+        if !t.list[i].ready || t.list[i].dialing || t.list[i].unused >= window { continue }
+        let rx = std.bytes.Bytes.new()
+        let got = std.sys.Net.recv_upto(t.list[i].fd, mut rx, std.num.min(PIECE, window - t.list[i].unused)) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => {
+                t.list[i].ready = false
+                continue
+            }
+            // Whatever went wrong, the answer is over.
+            _ => 0
+        }
+        let id = t.list[i].id
+        t.turn = i + 1
+        t.list[i].unused += got
+        if got == 0 { t.end(mut p, i) }
+        return .Some(HomePiece { id, last: got == 0, bytes: std.bytes.Bytes.into_vec(move rx) })
+    }
+    .None
+}

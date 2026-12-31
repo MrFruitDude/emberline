@@ -45,6 +45,8 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
   are described here](server/music_web.md).
 - **Speaker timing by microphone:** rooms take turns with a soft sound, and a recording says how late
   each one is heard. Tested in made-up rooms only, not yet with real speakers.
+- **Displays:** a speaker with a screen can show and control the home through the encrypted connection it
+  already has, [once you allow it](#displays). Tried with a made-up home so far.
 - **AI agents:** an assistant such as Claude can see and control all of this, [with short
   scripts](#ai-agents). Tried with a made-up home so far.
 
@@ -271,6 +273,38 @@ may use it to `access.json`:
 ```json
 {"owner": "you@example.com"}
 ```
+
+## Displays
+
+A display is a speaker that knows the role `_emberline_home@v1`, such as a Meta Portal with the
+launcher Immortal. It gets everything the page gets, live, and nobody else on your network does. New
+displays may do nothing. To allow one, first compare the code it shows with the one here:
+
+```sh
+curl -s localhost:8140/api/displays
+curl -s localhost:8140/api/display/kitchen -H 'X-Emberline: 1' -H 'Content-Type: application/json' \
+  -d '{"control": true, "code": "1A2B-3C4D"}'
+```
+
+`"control": false` takes it away at once. The permission belongs to the display's key, is kept in
+`speakers.json`, and cannot be given from a display.
+
+Requests and answers share the connection with the sound, which always goes first. An answer comes in
+pieces of 16 kB, and never more than 64 kB ahead of what the display has read. The messages are
+described in `link/speaker/session.blood` and `server/tunnel.blood`.
+
+## A TV launcher
+
+`tv.json` names displays that show a clock while a TV launcher plays, and can play the TV's sound:
+
+```json
+{"hook": "SECRET", "displays": [{"addr": "192.0.2.20:8723", "token": "KEY"}]}
+```
+
+The launcher posts `{"event": "start"}`, `stop`, `audio_start` (with `url` and `volume`) or
+`audio_stop` to `/api/webhook/SECRET` on port 8123, where Home Assistant would be. Nothing else
+answers on that port, and only the home network is heard. While another program has the port,
+Emberline tries again every ten seconds and takes over by itself. `"port"` changes it, and 0 turns it off.
 
 ## Licence
 

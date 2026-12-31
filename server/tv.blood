@@ -6,7 +6,12 @@ pub struct TvDisplay { pub addr: str, pub token: str }
 
 /// The secret part of the launcher's address, and the displays it controls.
 @derive(std.Json)
-pub struct TvConfig { pub hook: str, pub displays: Vec<TvDisplay> }
+pub struct TvConfig {
+    pub hook: str
+    pub displays: Vec<TvDisplay>
+    /// Where the launcher looks for Home Assistant, or 0 to leave that port alone. See `tv_door.blood`.
+    pub port: u16 = 8123
+}
 
 pub shareable service TvInbox {
     fn give(move m: tvhome.Message) -> bool

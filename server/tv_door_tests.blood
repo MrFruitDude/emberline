@@ -1,0 +1,52 @@
+namespace server
+
+priv fn call(line: str, body: str) -> Vec<u8> { std.bytes.of_str("$line HTTP/1.1\r\nHost: x:8123\r\ncontent-length: ${body.len()}\r\n\r\n$body") }
+
+test "only the launcher's messages are read, and strangers cannot tell" {
+    let start = r#"{"event":"start"}"#
+    let whole = call("POST /api/webhook/hush", start)
+    assert read_call(whole, "hush") is .Told(.Some(m)) && m.event == .Some("start")
+    assert read_call(call("POST /api/webhook/guess", start), "hush") == .Told(.None)
+    assert read_call(call("POST /api/webhook/", start), "") == .Told(.None)
+    assert read_call(call("POST /api/webhook/hush", "nonsense"), "hush") == .Told(.None)
+    // In pieces.
+    for n in [0u64, 5, 40, whole.len() - 1] { assert read_call(whole.view_of()[0..n], "hush") == .Open }
+    for other in ["GET /", "GET /api/home", "POST /api/hue/light/x", "GET /api/webhook/hush", "POST /auth/token", "POST http://x/api/webhook/hush", "PUT /api/webhook/hush"] {
+        assert read_call(call(other, ""), "hush") == .Wrong
+    }
+    assert read_call(std.bytes.of_str("POST /api/webhook/hush HTTP/1.1\r\nContent-Length: 999999\r\n\r\n"), "hush") == .Wrong
+    assert read_call(Vec.filled<u8>(9_000, 97).view_of(), "hush") == .Wrong
+}
+
+test "callers must be in the home" {
+    for good in ["192.168.1.4", "10.0.0.9", "127.0.0.1"] { assert is_neighbour(good) }
+    for bad in ["100.64.0.1", "8.8.8.8", "0.0.0.0", "172.32.0.1", ""] { assert !is_neighbour(bad) }
+}
+
+fn post_event(port: u16, event: str) -> u16 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { link.web.Error } {
+    link.web.post_home(std.sys.SocketAddr.localhost(port), "/api/webhook/hush", "", "{\"event\":\"$event\"}", 3_000)?
+}
+
+test "Emberline takes the port when the program before it leaves" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, TvInbox.Queue } {
+        let old = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0), .{})?
+        let port = std.sys.Net.local_port(old) ?? 0
+        scope {
+            let door = fork { keep_tv_door(.Some(TvConfig { hook: "hush", displays: [], port })) }
+            defer std.tasks.Task.cancel(move door)
+            std.sys.Clock.sleep(std.time.millis(300))
+            assert TvInbox.take(0).is_none()
+            std.sys.Net.close(move old) ?? ()
+            let status: u16 = 0
+            for _ in 0..60u64 {
+                status = post_event(port, "start") catch { _ => 0 }
+                if status == 200 { break }
+                std.sys.Clock.sleep(std.time.millis(250))
+            }
+            assert status == 200
+            assert TvInbox.take(1_000_000_000) is .Some(m) && m.event == .Some("start")
+            assert post_event(port, "audio_stop")? == 200
+            assert TvInbox.take(1_000_000_000) is .Some(n) && n.event == .Some("audio_stop")
+        }
+    }
+}

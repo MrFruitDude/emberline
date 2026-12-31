@@ -1,0 +1,57 @@
+/// How the bridge's colours look on a screen.
+namespace link.hue
+
+priv fn bent(c: f64) -> f64 { if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055 } }
+
+/// The screen colour of CIE x and y at full brightness, such as `#ff8800`.
+pub fn hex_of(x: f64, y: f64) -> str {
+    if y <= 0.0 { return "#ffffff" }
+    let big = x / y
+    let z = (1.0 - x - y) / y
+    let rgb: Vec<f64> = [3.2406 * big - 1.5372 - 0.4986 * z, -0.9689 * big + 1.8758 + 0.0415 * z, 0.0557 * big - 0.204 + 1.057 * z]
+    let top: f64 = 0.0001
+    for c in rgb { top = std.f64.max(top, c) }
+    let bytes: Vec<u8> = []
+    for c in rgb { bytes.push(std.f64.round(255.0 * bent(std.f64.max(0.0, c / top))).to_u8()) }
+    "#${std.enc.hex_str(bytes)}"
+}
+
+/// The same for a white, from 153 (cold) to 500 (warm).
+pub fn hex_of_white(mirek: f64) -> str {
+    let t = std.f64.min(1.0, std.f64.max(0.0, (mirek - 153.0) / 347.0))
+    let bytes: Vec<u8> = [255, std.f64.round(240.0 - 74.0 * t).to_u8(), std.f64.round(226.0 - 156.0 * t).to_u8()]
+    "#${std.enc.hex_str(bytes)}"
+}
+
+/// As many as a preview of a scene has room for.
+priv const MOST_COLOURS: u64 = 5
+
+/// The colour in something that has `color` or `color_temperature`, as the bridge writes them.
+priv fn colour_in(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if c.opt_field("color")? is .Some(k) {
+        if number_in(k, "xy", "x")? is .Some(x) && number_in(k, "xy", "y")? is .Some(y) { return .Some(hex_of(x, y)) }
+    }
+    if number_in(c, "color_temperature", "mirek")? is .Some(m) { return .Some(hex_of_white(m)) }
+    .None
+}
+
+priv fn add_colours(from: Option<std.json.Cursor>, inner: str, mut out: Vec<str>) fails { std.json.Bad } {
+    let .Some(found) = from else { return }
+    let list = found
+    while list.next_elem()? is .Some(x) {
+        if out.len() >= MOST_COLOURS { return }
+        let what = if inner.is_empty() { Option.Some(x) } else { x.opt_field(inner)? }
+        if what is .Some(w) && colour_in(w)? is .Some(hex) && !out.contains(hex) { out.push(hex) }
+    }
+}
+
+/// The colours that a scene paints: those people chose for it, or else those its lamps get.
+fn scene_colours(r: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if r.opt_field("palette")? is .Some(p) {
+        add_colours(p.opt_field("color")?, "", mut out)?
+        add_colours(p.opt_field("color_temperature")?, "", mut out)?
+    }
+    if out.is_empty() { add_colours(r.opt_field("actions")?, "action", mut out)? }
+    out
+}

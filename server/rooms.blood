@@ -82,6 +82,8 @@ pub shareable service Rooms {
     /// Calls `c` whenever any of this changes, until `leave`. Returns its number.
     fn listen(move c: Caller) -> u64
     fn leave(id: u64)
+    /// Lets everybody look again, for a change that is kept elsewhere.
+    fn nudge()
 }
 
 struct Plan { music: bool, rooms: Vec<Room>, delays: Vec<RoomDelay>, turns: Turns, only: Option<Vec<str>>, expected: i64, signs: std.VecDeque<RoomSign> }
@@ -244,6 +246,7 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
     }
     fn listen(move c: Caller) -> u64 { hear_from(ears, move c) }
     fn leave(id: u64) { Shared.with_mutex(ears, { mut e => e.remove(id) }) }
+    fn nudge() { ring(ears, false) }
 }
 
 /// A name as part of an address: lower case, with dashes for everything unusual.

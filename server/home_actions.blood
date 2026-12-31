@@ -167,7 +167,6 @@ priv fn mirek_of(kelvin: f64) -> u64 { std.num.clamp(std.f64.round(1_000_000.0 /
 pub fn kelvin_of(mirek: f64) -> f64 { if mirek > 0.0 { std.f64.round(100_000.0 / mirek) * 10.0 } else { 0.0 } }
 
 priv fn linear(c: f64) -> f64 { if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) } }
-priv fn bent(c: f64) -> f64 { if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055 } }
 
 /// CIE x and y of a screen colour such as `#ff8800`. Black has no colour.
 pub fn xy_of(hex: str) -> Option<(f64, f64)> {
@@ -183,19 +182,6 @@ pub fn xy_of(hex: str) -> Option<(f64, f64)> {
     let sum = x + y + z
     if sum <= 0.0 { return .None }
     .Some((std.f64.round(x / sum * 10_000.0) / 10_000.0, std.f64.round(y / sum * 10_000.0) / 10_000.0))
-}
-
-/// The screen colour of CIE x and y at full brightness.
-pub fn hex_of(x: f64, y: f64) -> str {
-    if y <= 0.0 { return "#ffffff" }
-    let big = x / y
-    let z = (1.0 - x - y) / y
-    let rgb: Vec<f64> = [3.2406 * big - 1.5372 - 0.4986 * z, -0.9689 * big + 1.8758 + 0.0415 * z, 0.0557 * big - 0.204 + 1.057 * z]
-    let top: f64 = 0.0001
-    for c in rgb { top = std.f64.max(top, c) }
-    let bytes: Vec<u8> = []
-    for c in rgb { bytes.push(std.f64.round(255.0 * bent(std.f64.max(0.0, c / top))).to_u8()) }
-    "#${std.enc.hex_str(bytes)}"
 }
 
 priv fn number_of(v: std.json.Value, name: str) -> Option<f64> { if v.get_view(name) is .Some(x) { x.as_f64() } else { .None } }

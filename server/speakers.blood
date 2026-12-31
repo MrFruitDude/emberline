@@ -288,11 +288,12 @@ priv const SILENT_US: i64 = 40_000_000
 pub fn run_speaker(fd: std.os.Fd, name: str) -> str
     needs { Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { link.speaker.Ended, std.sys.IoError } {
-    run_speaker_with(fd, name, { _ => () })?
+    run_speaker_with(fd, name, PORT, { _ => () })?
 }
 
-/// The same, and calls `on_news` once the speaker can play and whenever its volume changes.
-pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker) -> ()) -> str
+/// The same, and calls `on_news` once the speaker can play and whenever its volume changes. The web
+/// interface for displays is on `web_port` of this machine.
+pub fn run_speaker_with(fd: std.os.Fd, name: str, web_port: u16, on_news: (link.speaker.Speaker) -> ()) -> str
     needs { Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { link.speaker.Ended, std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
@@ -337,6 +338,8 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
     let early: i64 = 0
     let writing = false
     let wake_at: i64 = opened
+    let home = Tunnel.new(web_port)
+    defer Tunnel.close(move home)
     while !std.tasks.scope_cancelled() {
         events.clear()
         // What does not fit in the socket waits here, until there is room.
@@ -354,6 +357,7 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
             if got == 0 { return s.speaker.name.clone() }
             heard = arrived
         }
+        for f in home.hear(mut poller, events) { if s.has_home() { queue(mut tx, [s.home_piece(f.0, true, f.1)?]) } }
         if !joined {
             let seen: u64 = 0
             if (try http.scan_head(rx.view_of(), mut seen)) is .Ok(end) {
@@ -389,6 +393,9 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
                     // The only messages with an answer, once it plays, are questions for the time.
                     if s.is_ready() && !out.is_empty() { asked = true }
                     queue(mut tx, out)
+                    for a in std.mem.take(mut s.asks) {
+                        if home.take(mut poller, a, s.speaker.name) is .Some(no) { queue(mut tx, [s.home_piece(no.0, true, no.1)?]) }
+                    }
                     if event == .Some(.Paired) {
                         let .Some(key) = s.new_key else { fail link.speaker.Ended.Broken }
                         // Only confirm what is really stored, or the speaker would trust a key we lost.
@@ -397,6 +404,7 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
                         queue(mut tx, s.confirm_pairing()?)
                     }
                     if event == .Some(.Ready) {
+                        if s.offers_home { Keyring.meet(s.speaker.id, s.speaker.name) }
                         told = s.speaker.volume
                         ordered = Rooms.order(s.speaker.name, false).number
                         on_news(s.speaker)
@@ -420,6 +428,11 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
         if now - heard > SILENT_US || (!s.is_ready() && now - opened > JOIN_US) { return s.speaker.name.clone() }
         wake_at = if s.is_ready() { heard + SILENT_US } else { opened + JOIN_US }
         if s.is_ready() {
+            // Asked every time round, so that a permission counts from the moment it is given or taken.
+            if s.offers_home && Keyring.may_control(s.speaker.id) != s.has_home() {
+                queue(mut tx, s.let_home(!s.has_home())?)
+                home.clear(mut poller)
+            }
             if s.speaker.volume != told {
                 told = s.speaker.volume
                 on_news(s.speaker)
@@ -503,6 +516,17 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
             asked = false
         }
         flush(fd, mut tx)?
+        // The home's turn, once the sound has had what it can take. While music plays, only one piece
+        // goes out before the sound is looked after again.
+        while s.has_home() && tx.len() == 0 {
+            let .Some(piece) = home.next(mut poller, run != 0) else { break }
+            queue(mut tx, [s.home_piece(piece.id, piece.last, piece.bytes)?])
+            flush(fd, mut tx)?
+            if run != 0 {
+                wake_at = steady_us()
+                break
+            }
+        }
     }
     s.speaker.name.clone()
 }

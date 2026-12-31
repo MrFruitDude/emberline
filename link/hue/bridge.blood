@@ -95,8 +95,11 @@ priv fn Bridge.stream_part(b: Bridge, part: [u8], mut parser: http.SseParser, mu
     needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
     if part.len() == 0 {
         let all = b.listing()?
-        reach.set_groups(read_groups(all.view_of()) catch { _ => fail .Garbled })
-        return reach.pass(read_all(all.view_of()) catch { _ => fail .Garbled })
+        let groups = read_groups(all.view_of()) catch { _ => fail .Garbled }
+        reach.set_groups(groups)
+        let now = reach.pass(read_all(all.view_of()) catch { _ => fail .Garbled })
+        now.append_move(group_reports(groups))
+        return now
     }
     let out: Vec<core.Report> = []
     let at: u64 = 0

@@ -1,6 +1,8 @@
 /// Emberline with a made-up home, to try out agents and scripts without touching a real device.
 /// It is on http://localhost:8142. Give it a folder of its own: `EMBERLINE_CONFIG=... ./made_up`.
 /// `made_up mcp` passes messages on to it, as `emberline mcp` does to the real one.
+/// `made_up WEB_PORT DISPLAY_PORT` uses other ports, and also waits for displays on this machine.
+/// With `sound` behind them, it plays to those too: each chunk holds its own number in every sample.
 namespace server.made_up
 
 const MADE_UP_PORT: u16 = 8142
@@ -20,6 +22,33 @@ const LAMPS: [(str, str, bool, f64); 9] = [
 const GROUPS: [(str, str, str); 5] = [("gb", "Bedroom", "b"), ("gk", "Kitchen", "k"), ("gl", "Living room", "l"), ("gd", "Office", "d"), ("gh", "Hallway", "h")]
 const HEATING: [(str, str, f64, f64, f64); 3] = [("101", "bedroom", 20.5, 20.0, 450.0), ("102", "kitchen", 19.0, 18.0, 0.0), ("103", "living room", 21.0, 21.0, 800.0)]
 const SPEAKERS: [(str, u64, bool); 4] = [("Kitchen", 35, true), ("Bedroom", 20, true), ("Office", 45, false), ("Living Room", 60, false)]
+
+/// Plays to the displays for ever, eight seconds ahead.
+fn keep_sounding() needs { server.Programme, std.sys.Clock } {
+    let start = server.steady_us() + 2_000_000
+    let _ = server.Programme.begin(start)
+    let n: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let early = start + n.to_i64() * server.CHUNK_US - 8_000_000 - server.steady_us()
+        if early > 0 { std.sys.Clock.sleep(std.time.millis(early / 1000 + 1)) }
+        server.Programme.add(server.speaker_check.sound(n % 30_000, false))
+        n += 1
+    }
+}
+
+/// Waits for displays on this machine.
+fn keep_displays(port: u16, web_port: u16)
+    needs { server.State, http.SseHub, server.Programme, server.Relays, server.Rooms, server.Groups, server.Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    if port == 0 { return }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{}) catch { _ => { std.sys.Stdio.eprintln("port $port is in use"); return } }
+    defer { std.sys.Net.close(move listener) ?? () }
+    server.serve_speakers_with(listener, web_port)
+}
+
+fn port_at(i: u64) -> Option<u16> needs { std.sys.Env } {
+    let .Some(a) = std.sys.Env.arg(i) else { return .None }
+    .Some((std.num.parse_u64(a) catch { _ => return .None }).to_u16())
+}
 
 /// Plays the music player, without sound.
 fn keep_player() needs { server.State, server.MusicOrders, server.Library, http.SseHub, std.sys.Clock } {
@@ -72,8 +101,13 @@ fn first_reports() -> Vec<core.Report> {
     for g in GROUPS {
         out.push(on("hue.${g.0}.group_on", g.1, g.0 != "gh"))
         out.push(number("hue.${g.0}.group_brightness", g.1, 60.0))
+        let lamps: Vec<str> = []
+        for l in LAMPS { if l.0.starts_with(g.2) { lamps.push(l.0.clone()) } }
+        out.push(text("hue.${g.0}.lamps", g.1, std.text.join(lamps, " ")))
     }
     for s in [("s1", "Living room relax"), ("s2", "Living room bright"), ("s3", "Bedroom nightlight")] { out.push(on("hue.${s.0}.scene", s.1, false)) }
+    out.push(text("hue.s1.room", "Living room relax", "Living room"))
+    out.push(text("hue.s1.colors", "Living room relax", "#ff8800 #ffd7a0"))
     out.push(on("hue.a1.enabled", "Wake up", true))
     out.push(on("hue.a2.enabled", "Lights off at midnight", false))
     for t in HEATING {
@@ -164,11 +198,15 @@ fn keep_heat() needs { server.State, server.HeatOrders, http.SseHub, std.sys.Clo
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
-    provide { std.sys.Host, std.tasks.PoolTasks, server.State.Memory, server.Forecast.Memory, server.Commands.Queue, server.HeatOrders.Queue, server.TvInbox.Queue, server.MusicOrders.Queue, server.Errands.Queue, server.Tuner.Memory, http.SseHub.Memory(http.SseHubConfig {}), server.SpotifyInbox.Queue, http.Ticker.None, http.PipeLane.None, server.Rooms.Memory(["Office", "Living Room"]), server.Groups.Memory([server.Group { name: "Evening", rooms: ["Kitchen", "Bedroom"] }]) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, server.State.Memory, server.Forecast.Memory, server.Commands.Queue, server.HeatOrders.Queue, server.TvInbox.Queue, server.MusicOrders.Queue, server.Errands.Queue, server.Tuner.Memory, http.SseHub.Memory(http.SseHubConfig {}), server.SpotifyInbox.Queue, http.Ticker.None, http.PipeLane.None, server.Programme.Memory, std.os.Libc, server.Relays.Memory, link.noise.Curve, server.Rooms.Memory(["Office", "Living Room"]), server.Groups.Memory([server.Group { name: "Evening", rooms: ["Kitchen", "Bedroom"] }]) } {
         if std.sys.Env.arg(0) == .Some("mcp") { return server.pass_on_messages(MADE_UP_PORT)? }
         if std.sys.Env.var("EMBERLINE_CONFIG").is_none() { fail server.BadConfig { why: "set EMBERLINE_CONFIG to an empty folder first" } }
         let dir = server.config_dir()?
         let token = server.open_agent_token(dir)?
+        let web_port = port_at(0) ?? MADE_UP_PORT
+        let display_port = port_at(1) ?? 0
+        let with_sound = std.sys.Env.arg(2) == .Some("sound")
+        let keys = server.open_keys(dir)?
         let now = server.unix_ms()
         server.publish(first_reports(), now)
         server.publish(sun_reports(now), now)
@@ -189,11 +227,11 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
         let list = server.ShoppingList { version: 1, items: [server.ListItem { id: 1, name: "Milk", done: false }, server.ListItem { id: 2, name: "Bread", done: true }] }
         let past = std.path.join(dir, "history")
         let access = server.Access { owner: .Some("owner@example.com") }
-        let page = server.Page.empty()
+        let page = if std.sys.Env.var("EMBERLINE_PAGE") is .Some(folder) { server.load_page(folder)? } else { server.Page.empty() }
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
         let setup = server.MusicSetup {}
-        provide { server.Library.File(move library), server.History.Files(past), server.Shopping.File(list, dir), server.Rules.Book(move plans), server.Actions.Nothing, server.Actions.Home(dir), server.Actions.Records, server.Actions.Music(setup.clone()), server.Actions.Timing(dir) } {
+        provide { server.Library.File(move library), server.History.Files(past), server.Shopping.File(list, dir), server.Rules.Book(move plans), server.Actions.Nothing, server.Actions.Home(dir), server.Actions.Records, server.Actions.Music(setup.clone()), server.Actions.Timing(dir), server.Keyring.File(move keys, dir.clone()), server.Actions.Displays } {
         furnish_music()
         server.announce_list()
         let desk = server.new_agent_server(server.Actions.things(), server.Actions.all()) catch { _ => fail server.BadConfig { why: "the list of actions is not valid" } }
@@ -211,13 +249,17 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
             defer std.tasks.Task.cancel(move searches)
             let own_rules = fork { server.keep_rules() }
             defer std.tasks.Task.cancel(move own_rules)
+            let screens = fork { keep_displays(display_port, web_port) }
+            defer std.tasks.Task.cancel(move screens)
+            let sounding = fork { if with_sound { keep_sounding() } }
+            defer std.tasks.Task.cancel(move sounding)
             let agents = fork { scripts.run() }
             defer std.tasks.Task.cancel(move agents)
             defer scripts.close()
-            let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: MADE_UP_PORT, max_conns: 64 })?
+            let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: web_port, max_conns: 64 })?
             defer http.ServerHandle.release(move handle)
-            std.sys.Stdio.eprintln("A made-up home is on http://localhost:$MADE_UP_PORT")
-            provide { server.Web("", "", dir, access, page), server.MusicPages(access, setup), server.AgentDoor(access.owner, token), http.WorkerLane.FromPool(scripts) } { bound.run_on_signals(signals)? }
+            std.sys.Stdio.eprintln("A made-up home is on http://localhost:$web_port")
+            provide { server.Web("", "", dir, access, page), server.MusicPages(access, setup), server.DisplayPages(access), server.AgentDoor(access.owner, token), http.WorkerLane.FromPool(scripts) } { bound.run_on_signals(signals)? }
         }
         }
         }

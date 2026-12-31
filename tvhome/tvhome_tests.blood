@@ -4,6 +4,8 @@ priv fn say(event: str) -> Message { Message { event: .Some(event.clone()), url:
 
 test "the clock follows start and stop, and ignores repeats" {
     let s = Displays.new()
+    // A clock may be left over from before a restart, so the first "stop" always counts.
+    assert s.hear(say("stop"), 0) == .Some(.Clock(false))
     assert s.hear(say("stop"), 0).is_none()
     assert s.hear(say("start"), 1) == .Some(.Clock(true))
     assert s.hear(say("start"), 2).is_none()

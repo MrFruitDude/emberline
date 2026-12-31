@@ -162,7 +162,7 @@ test "every web address that changes something is an action" {
     let path = dir.path()
     defer std.r#test.TempDir.close_quiet(move dir)
     let library = open_library(path)?
-    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing("/nonexistent"), Web("secret-name", "spotify-key", "", access, page_files), MusicPages(access, MusicSetup {}) } {
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing("/nonexistent"), Keyring.File(Keys.none(), "/nonexistent"), Actions.Displays, Web("secret-name", "spotify-key", "", access, page_files), MusicPages(access, MusicSetup {}), DisplayPages(access) } {
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
@@ -183,7 +183,7 @@ test "every web address that changes something is an action" {
             if !known { dbg("$path changes something, but no Action in the lists of actions.blood names it as its path") }
             assert known
         }
-        assert changing >= 27
+        assert changing >= 28
         // Nothing is listed that does not exist.
         for a in listed {
             if a.path.is_empty() { continue }
@@ -199,7 +199,7 @@ test "each action is carried out, and each argument belongs to something" {
     let path = dir.path()
     defer std.r#test.TempDir.close_quiet(move dir)
     let library = open_library(path)?
-    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing("/nonexistent") } {
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing("/nonexistent"), Keyring.File(Keys.none(), "/nonexistent"), Actions.Displays } {
         let empty = std.json.object().finish()
         let seen: Vec<str> = []
         for a in Actions.all() {
@@ -229,7 +229,7 @@ test "times are shown on the clock on the wall" {
 test "colours survive the way to a lamp and back" {
     for hex in ["#ff0000", "#00ff00", "#0000ff", "#ff8800", "#ffffff"] {
         let .Some((x, y)) = xy_of(hex) else { assert false; return }
-        let back = std.text.from_hex(hex_of(x, y)[1..7])?
+        let back = std.text.from_hex(link.hue.hex_of(x, y)[1..7])?
         let want = std.text.from_hex(hex[1..7])?
         for i in 0..3u64 { assert std.num.max(back[i], want[i]) - std.num.min(back[i], want[i]) <= 3 }
     }
