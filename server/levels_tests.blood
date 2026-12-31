@@ -301,6 +301,14 @@ test "the bass goes to who has it, and comes back when that one is silent" {
         assert Rooms.version("Desk").low_cut == 180.0
         assert Rooms.version("Attic").is_plain() && Rooms.version("Living Room").is_plain()
         Rooms.set_sounds("Living Room", false)
+        // A skip is not the end of it.
+        assert Rooms.glide(1) > 0 && Rooms.version("Desk").low_cut == 180.0
+        Rooms.set_sounds("Living Room", true)
+        let _ = Rooms.glide(20_000_000)
+        assert Rooms.version("Desk").low_cut == 180.0
+        Rooms.set_sounds("Living Room", false)
+        let _ = Rooms.glide(20_000_001)
+        let _ = Rooms.glide(36_000_000)
         assert Rooms.version("Desk").is_plain()
     }
 }
@@ -319,5 +327,16 @@ test "quiet listening lifts the bass a little, and loud listening not at all" {
             last = lift
         }
         assert last == 0.0
+    }
+}
+
+test "no correction makes a speaker louder than it could be before" {
+    provide { Rooms.Memory([]) } {
+        let sound: Vec<f64> = Vec.filled(acoustic.tone.BANDS, 0.0f64)
+        Rooms.use_sound(SoundBook { rooms: [RoomSound { room: "Desk", sound, curve: [LevelPoint { percent: 30.0, db: -20.0 }], tone: [ToneBand { kind: "peak", hz: 900.0, db: 4.0, q: 0.3 }, ToneBand { kind: "low", hz: 200.0, db: 4.0, q: 0.7 }] }] })
+        let _ = Rooms.heard_volume("Desk", 100)
+        Rooms.match_rooms(true)
+        let v = Rooms.version("Desk")
+        assert !v.is_plain() && acoustic.tone.change_by(v, Vec.filled(acoustic.tone.BANDS, 0.0f64)) < 0.01
     }
 }

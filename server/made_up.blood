@@ -311,7 +311,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
         let setup = server.MusicSetup {}
-        provide { server.Library.File(move library), server.History.Files(past), server.Shopping.File(list, dir), server.Rules.Book(move plans), server.Actions.Nothing, server.Actions.Home(dir), server.Actions.Records, server.Actions.Music(setup.clone()), server.Actions.Timing(dir), server.Actions.House(dir, backups), server.Facts.File(dir), server.Actions.Sources, server.Keyring.File(move keys, dir.clone()), server.Actions.Displays } {
+        provide { server.Library.File(move library), server.History.Files(past), server.Shopping.File(list, dir), server.Rules.Book(move plans), server.Actions.Nothing, server.Actions.Home(dir), server.Actions.Records, server.Actions.Music(setup.clone()), server.Actions.Timing(dir), server.Actions.Sound(dir), server.Actions.House(dir, backups), server.Facts.File(dir), server.Actions.Sources, server.Keyring.File(move keys, dir.clone()), server.Actions.Displays } {
         furnish_music()
         server.announce_list()
         server.mind_the_door(dir)?
@@ -339,6 +339,8 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
             defer std.tasks.Task.cancel(move facts)
             let own_rules = fork { server.keep_rules() }
             defer std.tasks.Task.cancel(move own_rules)
+            let volumes = fork { server.keep_sound(dir) }
+            defer std.tasks.Task.cancel(move volumes)
             let screens = fork { keep_displays(display_port, web_port) }
             defer std.tasks.Task.cancel(move screens)
             let sounding = fork { if with_sound { keep_sounding() } }
@@ -349,7 +351,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
             let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: web_port, max_conns: 64 })?
             defer http.ServerHandle.release(move handle)
             std.sys.Stdio.eprintln("A made-up home is on http://localhost:$web_port")
-            provide { server.Web("", "", dir, access, page), server.MusicPages(access, setup), server.HousePages(access, dir, backups), server.DisplayPages(access), server.SourcePages(access), server.AgentDoor(access.owner, token), http.WorkerLane.FromPool(scripts) } { bound.run_on_signals(signals)? }
+            provide { server.Web("", "", dir, access, page), server.MusicPages(access, setup), server.HousePages(access, dir, backups), server.SoundPages(access, dir), server.DisplayPages(access), server.SourcePages(access), server.AgentDoor(access.owner, token), http.WorkerLane.FromPool(scripts) } { bound.run_on_signals(signals)? }
         }
         }
         }

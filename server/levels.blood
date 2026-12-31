@@ -82,8 +82,11 @@ struct LiveRoom {
     goal: Option<u64>
     /// Somebody turned it down to nothing at the speaker. It stays so until somebody turns it up.
     muted: bool
-    /// Its sound goes out.
+    /// Its sound goes out, or did until a moment ago.
     sounds: bool
+    /// It has stopped. From `quiet_at` on, which is 0 until that is decided, it counts as silent.
+    stops: bool
+    quiet_at: i64
     version: music.shape.Version
     /// What one step of its volume is too much, taken out of the sound: 0 or a little below.
     fine: f64
@@ -106,6 +109,8 @@ priv const STEP_DB: f64 = 4.0
 priv const COARSE_DB: f64 = 0.6
 /// Answers may differ from what was asked by this much: some speakers have only fifteen steps.
 priv const NEAR: u64 = 4
+/// A skip or a short pause does not hand the bass back and forth.
+priv const PAUSE_US: i64 = 15_000_000
 /// Sound that is on its way when a version changes: at most this long.
 priv const ON_ITS_WAY_US: i64 = 9_500_000
 /// Trims beyond this are for the hand at the speaker only.
@@ -115,7 +120,7 @@ priv const WIDEST_TRIM: f64 = 40.0
 pub fn Levels.new() -> Levels { Levels { book: SoundBook {}, live: [], night: false, changed: false, stepped: 0 } }
 
 priv fn LiveRoom.new(r: RoomSound) -> LiveRoom {
-    LiveRoom { curve: acoustic.tone.Curve.fit([acoustic.tone.Point { percent: p.percent, db: p.db } for p in r.curve]), now: r.last, asked: [], before: .None, given: .None, reach: .None, goal: .None, muted: false, sounds: false, version: music.shape.Version.plain(), fine: 0.0, change: 0.0, next_change: .None, next_at: 0 }
+    LiveRoom { curve: acoustic.tone.Curve.fit([acoustic.tone.Point { percent: p.percent, db: p.db } for p in r.curve]), now: r.last, asked: [], before: .None, given: .None, reach: .None, goal: .None, muted: false, sounds: false, stops: false, quiet_at: 0, version: music.shape.Version.plain(), fine: 0.0, change: 0.0, next_change: .None, next_at: 0 }
 }
 
 /// The place of a room in the book, which gets a page for it if there is none.
@@ -323,8 +328,10 @@ fn Levels.is_gliding(l: Levels) -> bool { for r in l.live { if r.goal.is_some() 
 /// Whether the speaker of `r` is one whose sound a person can hear now.
 fn Levels.set_sounds(mut l: Levels, name: str, on: bool) {
     let i = l.room(name)
-    if l.live[i].sounds == on { return }
-    l.live[i].sounds = on
+    l.live[i].stops = !on && l.live[i].sounds
+    l.live[i].quiet_at = 0
+    if !on || l.live[i].sounds { return }
+    l.live[i].sounds = true
     l.refresh()
 }
 
@@ -333,6 +340,17 @@ fn Levels.set_night(mut l: Levels, on: bool) { l.night = on }
 /// Versions whose effect is heard by now. Returns when to look again, or 0.
 fn Levels.catch_up(mut l: Levels, now: i64) -> i64 {
     let next: i64 = 0
+    for i in 0..l.live.len() {
+        if !l.live[i].stops { continue }
+        if l.live[i].quiet_at == 0 { l.live[i].quiet_at = now + PAUSE_US }
+        if now >= l.live[i].quiet_at {
+            l.live[i].stops = false
+            l.live[i].sounds = false
+            l.refresh()
+        } else {
+            next = if next == 0 { l.live[i].quiet_at } else { std.num.min(next, l.live[i].quiet_at) }
+        }
+    }
     for i in 0..l.live.len() {
         let .Some(c) = l.live[i].next_change else { continue }
         if l.live[i].next_at == 0 { l.live[i].next_at = now + ON_ITS_WAY_US }
@@ -350,8 +368,13 @@ fn Levels.catch_up(mut l: Levels, now: i64) -> i64 {
 fn Levels.refresh(mut l: Levels) {
     for i in 0..l.live.len() {
         let v = l.version_for(i)
-        if v == l.live[i].version { continue }
         let c = if l.book.rooms[i].sound.len() == acoustic.tone.BANDS { acoustic.tone.change_by(v, l.book.rooms[i].sound) } else { v.gain }
+        // A correction never makes a speaker louder than it could be before.
+        if c > 0.0 {
+            v.gain -= c
+            c = 0.0
+        }
+        if v == l.live[i].version { continue }
         l.live[i].version = move v
         l.live[i].next_change = .None
         l.live[i].next_at = 0
