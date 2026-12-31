@@ -511,7 +511,8 @@ export function nowPlaying(h: View) {
     shuffle: flag(h, 'music.shuffle') === true,
     repeat: (text(h, 'music.repeat') || 'off') as 'off' | 'all' | 'one',
     crossfade: num(h, 'music.crossfade') ?? 0,
-    // The Spotify app leads its own queue. Without the library's sign-in, nobody here can skip in it.
+    // Spotify leads what was started in its app, and whole playlists of its own. Without the library's
+    // sign-in, nobody here can skip in those.
     canSkip: source !== 'spotify' || libraryAccount(h) === 'ready',
   };
 }

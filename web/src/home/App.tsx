@@ -229,7 +229,7 @@ function Music({ now, speakers, groups, song, onOpen }: { now: m.Now; speakers: 
             <span className="grid min-w-0 flex-1 gap-0.5">
               <span className="line-clamp-2 text-[18px] leading-6 font-semibold tracking-[-0.02em] [overflow-wrap:anywhere]">{now.title ?? 'Nothing is playing'}</span>
               <span className="truncate text-[14px] leading-5 text-muted-foreground">
-                {now.title ? `${now.about || (now.source === 'spotify' ? 'From the Spotify app' : '')}${now.playing ? '' : `${now.about ? ', p' : 'P'}aused`}` : 'Open the library'}
+                {now.title ? `${now.about || (now.source === 'spotify' ? 'From Spotify' : '')}${now.playing ? '' : `${now.about ? ', p' : 'P'}aused`}` : 'Open the library'}
               </span>
             </span>
             {!now.title && <ChevronRight aria-hidden className="mr-3 size-4 shrink-0 text-muted-foreground/60" />}

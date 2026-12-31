@@ -48,7 +48,7 @@ export function Playing({ home, onRooms }: { home: Home; onRooms: () => void }) 
           <p id="now-title" className="text-[22px] leading-7 font-semibold tracking-[-0.025em] text-balance [overflow-wrap:anywhere]">
             {now.title}
           </p>
-          <p className="text-[15px] leading-5 text-muted-foreground [overflow-wrap:anywhere]">{now.about || (now.source === 'spotify' ? 'From the Spotify app' : '')}</p>
+          <p className="text-[15px] leading-5 text-muted-foreground [overflow-wrap:anywhere]">{now.about || (now.source === 'spotify' ? 'From Spotify' : '')}</p>
         </div>
         {item && (
           <Button

@@ -16,7 +16,7 @@ export function Queue({ home }: { home: Home }) {
   const { data, failed } = useQueue(home);
   const now = m.nowPlaying(home);
   if (!data) return failed ? <Note>{GONE}</Note> : <Waiting />;
-  if (now.source === 'spotify') return <Note>This music was started in the Spotify app, and its queue is there too.</Note>;
+  if (now.source === 'spotify') return <Note>Spotify leads this music. What comes next shows in the Spotify app.</Note>;
   const next = data.rows.slice(data.now + 1);
   return (
     <>

@@ -91,6 +91,9 @@ try {
   ok("a playlist that hides its songs says so in the sheet", (await text("#music-place")).includes("Spotify does not show the songs of this playlist."));
   await press("Play");
   ok("and plays as a whole", s.log.includes(`/api/music/play {"playlist":516}`) && (await text("#mini-player")).includes("First of the list"));
+  await p.tap("#tab-Queue");
+  ok("then our own queue is not shown as what comes next", (await text("#music-place")).startsWith("Spotify leads this music.") && (await list()) === 0);
+  await p.tap("#tab-Library");
   await press("Playlists");
   await p.tap("dialog input");
   await p.run(`document.querySelector("dialog input").select()`);
