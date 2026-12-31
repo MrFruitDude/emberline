@@ -79,13 +79,13 @@ pub fn music_actions() -> Vec<Action> {
             ]
         }
         Action {
-            name: "music.radio", about: "The home's own radio: its stations, which one is on (any changes stations by itself, empty is off), and how clips and songs are played", effect: .Read, words: "stations host"
+            name: "music.radioStations", about: "The home's own radio: its stations, which one is on (any changes stations by itself, empty is off), and how clips and songs are played", effect: .Read, words: "stations host"
             gives: "{station: string, stations: {id: string, name: string, clips: number}[], every: number, blend: boolean, level_songs: boolean, level_clips: boolean}"
         }
         Action {
             name: "music.changeRadio", about: "A radio that never ends: songs the person likes, with clips of a station between them. It goes on from what our queue plays, or else starts at once", path: "/api/music/radio", route: 231, only_shorts: true, words: "station host endless similar songs"
             args: [
-                Arg { name: "station", kind: .Text, about: "\"any\" for one that changes stations by itself, or an id from radio()" }
+                Arg { name: "station", kind: .Text, about: "\"any\" for one that changes stations by itself, or an id from radioStations()" }
                 Arg { name: "every", kind: .Whole, most: 50.0, about: "songs between two clips, 0 for no clips" }
                 Arg { name: "blend", kind: .Yes, about: "songs from Spotify blend into each other" }
                 Arg { name: "level_songs", kind: .Yes, about: "songs are equally loud" }
@@ -201,7 +201,7 @@ priv fn read_music(name: str, args: std.json.Value, setup: MusicSetup) -> Done n
             let q = Library.queue()
             std.json.encode(TextQueue { now: q.now, shuffled: q.shuffled, repeat: q.repeat.clone(), rows: q.rows.map { r => TextRow { id: r.id, item: told_item(shown(r.item)) } } })
         }
-        "music.radio" => std.json.encode(radio_answer())
+        "music.radioStations" => std.json.encode(radio_answer())
         "music.played" => {
             let out: Vec<TextPlayed> = []
             for h in Library.history(200) { out.push(TextPlayed { time: local_ms(h.1 * 1000), item: told_item(shown(h.0)) }) }

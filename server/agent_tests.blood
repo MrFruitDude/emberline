@@ -244,6 +244,15 @@ test "each action is carried out, and each argument belongs to something" {
             }
         }
         assert Actions.perform("lights.explode", "x", empty).status == 404
+        // A value hides an action of the same name, and nobody could reach that any more.
+        for t in Actions.things() {
+            for f in t.fields {
+                for a in Actions.all() {
+                    if area_of(a.name) != t.name { continue }
+                    assert a.name != "${t.name}.${f.name}" && !a.shorts.any({ s => s.name == f.name })
+                }
+            }
+        }
     }
     }
 }
