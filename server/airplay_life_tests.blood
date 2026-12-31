@@ -1,0 +1,158 @@
+namespace server
+
+const ROOM_KIND: server.pretend.Kind = server.pretend.Kind { name: "Bar", lead_ms: 0, buffer_ms: 2_000, least_us: 500, most_us: 3_000, open_us: 0, output_us: 5_000, slower: 0.0 }
+
+/// What came of one connection to a moody speaker of the second generation.
+@derive(Show)
+struct Trial { failed: Option<link.airplay.Error>, notes: Vec<str>, lasted_ms: i64, gaps: u64, hushes: u64 }
+
+/// Plays a steady sound to it for `seconds`, waiting `patience_ms` for a sign of life. `cut_at` is
+/// when a skip comes, in milliseconds.
+fn play_to_moody(mood: server.pretend_air.Mood, seconds: i64, patience_ms: i64, cut_at: i64) -> Trial
+    needs { server.pretend.Stage, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let notes: Vec<str> = []
+    let ready: i64 = 0
+    let failed: Option<link.airplay.Error> = .None
+    scope {
+        let bar = fork { server.pretend_air.serve_moody(1, ROOM_KIND, [mood], listener) catch { _ => {} } }
+        defer std.tasks.Task.cancel(move bar)
+        let plan = link.airplay.Plan { way: .Modern, codec: .Alac, precise: false, known: .Some(link.airplay.made_up_pairing(server.pretend_air.NAME, server.pretend_air.SEED)), volume: .Some(20), patience_us: patience_ms * 1_000 }
+        let next: i64 = 0
+        let cut = false
+        let ready_at = Slot.new()
+        let result = try link.airplay.run(std.sys.SocketAddr.localhost(port), plan, { _ => () }, { news =>
+            match news {
+                .Ready => ready_at.put(steady_us().to_u64())
+                .Note(text) => notes.push(text.clone())
+                _ => {}
+            }
+        }, { _ =>
+            let since = ready_at.get().to_i64()
+            if since != 0 && steady_us() - since > seconds * 1_000_000 { link.airplay.Order.Stop } else { link.airplay.Order.Later(50_000_000) }
+        }, { until =>
+            let now = steady_us()
+            if cut_at != 0 && !cut && now - ready_at.get().to_i64() > cut_at * 1_000 {
+                cut = true
+                next = 0
+                return link.airplay.Sound.Cut
+            }
+            if next == 0 { next = now + 400_000 }
+            if next > until { return link.airplay.Sound.None }
+            next += CHUNK_US
+            link.airplay.Sound.Piece { at: next - CHUNK_US, pcm: Vec.filled(CD_FRAMES * 4, 1u8) }
+        })
+        if result is .Err(e) { failed = .Some(e) }
+        ready = ready_at.get().to_i64()
+    }
+    let t = Trial { failed, notes, lasted_ms: (steady_us() - ready) / 1_000, gaps: 0, hushes: 0 }
+    for m in server.pretend.Stage.since(0) {
+        match m.what {
+            .Dropout { .. } => { t.gaps += 1 }
+            .Silent => { t.hushes += 1 }
+            _ => {}
+        }
+    }
+    t
+}
+
+test "a speaker of the second generation is greeted and plays without a gap" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.airplay.PreciseClock.None, server.pretend.Stage.Memory } {
+        let t = play_to_moody(server.pretend_air.Mood {}, 2, 3_000, 0)?
+        dbg("$t")
+        assert t.failed.is_none() && t.notes.is_empty() && t.gaps == 0
+    }
+}
+
+// The three below take their time, because questions go out every two seconds.
+test "a speaker that answers nothing but asks for the time goes on playing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.airplay.PreciseClock.None, server.pretend.Stage.Memory } {
+        // Twice as long as the patience, which used to be the end of it.
+        let t = play_to_moody(server.pretend_air.Mood { mute_from: 500, mute_for: 9_000, clock_every: 500, news_every: 700 }, 12, 4_000, 0)?
+        dbg("$t")
+        assert t.failed.is_none() && t.gaps == 0
+        assert t.notes.len() == 2 && t.notes[0].contains("does not answer") && t.notes[1].contains("answers again")
+        // It says which signs there were.
+        assert t.notes[0].contains("clock question 0.") && t.notes[0].contains("news 0.") && !t.notes[0].contains("taken never")
+    }
+}
+
+test "a stuck player whose network is awake gets time to come back, and a skip does not end it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.airplay.PreciseClock.None, server.pretend.Stage.Memory } {
+        let t = play_to_moody(server.pretend_air.Mood { stuck_from: 500, stuck_for: 10_500 }, 14, 3_000, 3_000)?
+        dbg("$t")
+        assert t.failed.is_none()
+        assert t.notes[0].contains("does not answer") && t.notes[0].contains("clock question never") && t.notes[t.notes.len() - 1].contains("answers again")
+    }
+}
+
+test "a speaker that hangs up is said to have done so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.airplay.PreciseClock.None, server.pretend.Stage.Memory } {
+        let t = play_to_moody(server.pretend_air.Mood { leaves_at: 700 }, 5, 3_000, 0)?
+        dbg("$t")
+        assert t.failed == .Some(.Unreachable) && t.lasted_ms < 2_000
+        assert t.notes.len() == 1 && (t.notes[0].contains("closed the connection") || t.notes[0].contains("broke"))
+    }
+}
+
+/// One speaker as the server looks after it, with a mood for each connection. Gives what was heard.
+fn break_off(moods: Vec<server.pretend_air.Mood>, seconds: i64) -> Vec<server.pretend.Moment>
+    needs { State, http.SseHub, Programme, CdRate, Rooms, server.pretend.Stage, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let bar = fork { server.pretend_air.serve_moody(1, ROOM_KIND, moods, listener) catch { _ => {} } }
+        defer std.tasks.Task.cancel(move bar)
+        let keeper = fork { keep_airplay([AirplaySpeaker { name: "Bar", addr: "127.0.0.1:$port", way: "classic" }], []) }
+        defer std.tasks.Task.cancel(move keeper)
+        Rooms.set_music(true)
+        let _ = Programme.begin(steady_us() + 500_000)
+        let until = steady_us() + seconds * 1_000_000
+        while steady_us() < until {
+            while Programme.end_at() < steady_us() + 4_000_000 { Programme.add(Vec.filled(CHUNK_BYTES, 1u8)) }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        Rooms.set_music(false)
+        Programme.end()
+        Rooms.choose("Bar", false)
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+    server.pretend.Stage.since(0)
+}
+
+test "after a break the room is back within a second, and keeps the volume set at the speaker" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, State.Memory, Programme.Memory, CdRate.Memory, Rooms.Memory([]), link.airplay.PreciseClock.None, http.SseHub.Memory(http.SseHubConfig {}), server.pretend.Stage.Memory } {
+        Rooms.set_volume("Bar", 55)
+        // It plays for eleven seconds, breaks off, and comes back. This one always says that it is at 30.
+        let all = break_off([server.pretend_air.Mood { leaves_at: 11_000 }], 14)?
+        let broke: i64 = 0
+        let back: i64 = 0
+        let volumes: Vec<u64> = []
+        for m in all {
+            match m.what {
+                .Silent => { if broke == 0 { broke = m.at } }
+                .Heard => { if broke != 0 && back == 0 { back = m.at } }
+                .Volume(percent) => volumes.push(percent)
+                _ => {}
+            }
+        }
+        dbg("heard again after ${(back - broke) / 1_000} ms, volumes $volumes")
+        assert broke != 0 && back > broke && back - broke < 1_000_000
+        assert volumes == [55, 30]
+    }
+}
+
+test "a speaker that breaks off again and again is tried less and less, and then left alone" {
+    let sum: i64 = 0
+    let last: i64 = 0
+    for n in 1..9u64 {
+        let wait = try_after_us(n) ?? fail std.NotFound {}
+        assert wait >= last
+        last = wait
+        sum += wait
+    }
+    assert try_after_us(1) == .Some(0) && try_after_us(9).is_none() && sum > 45_000_000
+}

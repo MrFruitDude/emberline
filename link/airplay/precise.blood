@@ -93,7 +93,8 @@ fn precise_sync(id: u64, a: Anchor, now_us: i64, extra: i64, first: bool) -> Vec
 @derive(Copy, Eq, Show)
 priv enum Phase { Off, Starting, On, Failed }
 
-priv struct Followers { id: u64, phase: Phase, list: Vec<std.sys.Ipv4Addr> }
+/// `heard` is when each last sent something, in microseconds.
+priv struct Followers { id: u64, phase: Phase, list: Vec<std.sys.Ipv4Addr>, heard: Vec<(std.sys.Ipv4Addr, i64)> }
 
 pub shareable service PreciseClock {
     /// Lets a speaker follow the clock, and returns the clock's name. `None` when its ports cannot
@@ -102,6 +103,10 @@ pub shareable service PreciseClock {
     fn leave(who: std.sys.Ipv4Addr)
     fn followers() -> Vec<std.sys.Ipv4Addr>
     fn set_phase(on: bool)
+    /// A speaker sent something to the clock.
+    fn hear(who: std.sys.Ipv4Addr, at_us: i64)
+    /// When it last did, in microseconds, or 0.
+    fn heard_at(who: std.sys.Ipv4Addr) -> i64
     fn id() -> u64
     /// Waits until there may be somebody to serve, or the program ends.
     fn wait()
@@ -110,7 +115,7 @@ pub shareable service PreciseClock {
 priv fn new_followers() -> Shared<Mutex<Followers>> needs { std.sys.Clock } {
     // The name only has to differ from the speakers' own, which come from their hardware numbers.
     let id = 0x02e3_b0ff_fe00_0000 | (std.sys.Clock.now() >> 10 & 0xff_ffff)
-    Shared.new_mutex(Followers { id, phase: .Off, list: [] })
+    Shared.new_mutex(Followers { id, phase: .Off, list: [], heard: [] })
 }
 priv fn forget(held: Shared<Mutex<Followers>>, who: std.sys.Ipv4Addr) {
     Shared.with_mutex(held, { mut f =>
@@ -120,6 +125,7 @@ priv fn forget(held: Shared<Mutex<Followers>>, who: std.sys.Ipv4Addr) {
                 break
             }
         }
+        if !f.list.contains(who) { f.heard.retain({ h => h.0 != who }) }
         if f.list.is_empty() { f.phase = .Off }
     })
 }
@@ -150,6 +156,19 @@ pub layer PreciseClock.Memory: PreciseClock needs { std.sys.Clock } {
     fn leave(who: std.sys.Ipv4Addr) { forget(held, who) }
     fn followers() -> Vec<std.sys.Ipv4Addr> { Shared.with_mutex(held, { f => f.list.clone() }) }
     fn set_phase(on: bool) { Shared.with_mutex(held, { mut f => if !f.list.is_empty() { f.phase = if on { .On } else { .Failed } } }) }
+    fn hear(who: std.sys.Ipv4Addr, at_us: i64) {
+        Shared.with_mutex(held, { mut f =>
+            if !f.list.contains(who) { return }
+            f.heard.retain({ h => h.0 != who })
+            f.heard.push((who, at_us))
+        })
+    }
+    fn heard_at(who: std.sys.Ipv4Addr) -> i64 {
+        Shared.with_mutex(held, { f =>
+            for h in f.heard { if h.0 == who { return h.1 } }
+            0
+        })
+    }
     fn id() -> u64 { Shared.with_mutex(held, { f => f.id }) }
     fn wait() { let _ = bell.recv_timeout(3_600_000_000_000) }
 }
@@ -160,6 +179,8 @@ pub layer PreciseClock.None: PreciseClock {
     fn leave(_who: std.sys.Ipv4Addr) {}
     fn followers() -> Vec<std.sys.Ipv4Addr> { [] }
     fn set_phase(_on: bool) {}
+    fn hear(_who: std.sys.Ipv4Addr, _at_us: i64) {}
+    fn heard_at(_who: std.sys.Ipv4Addr) -> i64 { 0 }
     fn id() -> u64 { 0 }
     fn wait() {}
 }
@@ -200,6 +221,8 @@ priv fn tick() needs { PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock } 
         if now >= next {
             let list = PreciseClock.followers()
             if list.is_empty() { return }
+            // One that left and came back between two beats waits for this.
+            PreciseClock.set_phase(true)
             next = now + BEAT_NS
             for who in list {
                 let to = std.sys.SocketAddr.v4(who, GENERAL_PORT)
@@ -218,11 +241,12 @@ priv fn tick() needs { PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock } 
 }
 
 /// Answers the questions waiting on one port. The rest of what speakers send is not for us.
-priv fn answer_all(from: std.os.Fd, general: std.os.Fd, id: u64, arrived: u64) needs { std.sys.Net } {
+priv fn answer_all(from: std.os.Fd, general: std.os.Fd, id: u64, arrived: u64) needs { PreciseClock, std.sys.Net } {
     let buf = std.bytes.Bytes.new()
     for _ in 0..16 {
         buf.clear()
         let got = std.sys.Net.recv_from(from, mut buf, 2_048) catch { _ => return }
+        if got.addr is .V4 { ip, .. } { PreciseClock.hear(ip, (arrived / 1000).to_i64()) }
         if delay_answer(id, buf.view_of(), arrived) is .Some(a) { let _ = std.sys.Net.send_to(general, got.addr.with_port(GENERAL_PORT), a) ?? 0 }
     }
 }

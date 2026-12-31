@@ -7,5 +7,7 @@
 Package {
     name: "link.airplay"
     caps: [.Clock, .Net, .Random, .Scheduler]
+    // Only to ask the system when the speaker last took a packet. See `took_at`.
+    ffi: Ffi {}
     deps: [Dep { name: "link.mdns", allow_ffi: true, caps: [.Clock, .Net, .Scheduler] }]
 }

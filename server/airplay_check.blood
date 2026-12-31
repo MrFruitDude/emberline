@@ -183,6 +183,7 @@ priv fn chime(who: str, only: Option<link.airplay.Way>) -> u8
                     for n in 0..500u64 { server.Programme.add(server.speaker_check.sound(n, true)) }
                     say("  playing: two soft notes, every two seconds")
                 }
+                .Note(text) => say("  $text")
                 .Lost { asked, sent } => say("  it missed $asked packets, and $sent were sent again")
             }
         }, { now =>
@@ -214,7 +215,7 @@ priv fn chime(who: str, only: Option<link.airplay.Way>) -> u8
 
 /// Sends samples that each hold their own number, from 1.
 priv fn send_numbers(addr: std.sys.SocketAddr, plan: link.airplay.Plan, start: i64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, link.airplay.PreciseClock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, link.airplay.PreciseClock, std.os.Libc } {
     let total = PROOF_SECONDS * 50
     let next: u64 = 0
     let result = try link.airplay.run(addr, plan, { _ => () }, { news => say("  $news") }, { _ =>
@@ -286,7 +287,7 @@ priv fn read_numbers(pipe: str, start: i64) needs { std.sys.Fs, std.sys.Clock, s
 }
 
 priv fn prove(addr: std.sys.SocketAddr, pipe: str, way: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, link.airplay.PreciseClock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, link.airplay.PreciseClock, std.os.Libc } {
     let start = server.steady_us() + 3_000_000
     let plan = link.airplay.Plan { way: server.way_named(way) ?? .Classic, codec: if way == "plain" { .Plain } else { .Alac }, precise: true, known: .None, volume: .Some(100) }
     std.tasks.for_n_unordered(2, 2, { i =>

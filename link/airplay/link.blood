@@ -23,6 +23,8 @@ pub enum News {
     Volume { percent: u64 }
     /// How many packets it asked for again, and how many of those we still had.
     Lost { asked: u64, sent: u64 }
+    /// Something the log should say about the connection, such as why it ended.
+    Note { text: str }
 }
 
 /// What to play next.
@@ -52,8 +54,12 @@ priv const BELL: std.sys.Token = std.sys.Token { raw: 5 }
 
 priv const CONNECT_S: i64 = 5
 priv const ANSWER_US: i64 = 8_000_000
-/// A speaker that has answered nothing for this long is gone.
-priv const SILENT_US: i64 = 20_000_000
+/// How long to hold back new sound after a cut, for the answer to it.
+priv const CUT_US: i64 = 1_000_000
+/// How long to stay for the answer to a goodbye.
+priv const BYE_US: i64 = 2_000_000
+/// A speaker that has shown no sign of life for this long is gone. See `life.blood`.
+pub const PATIENCE_US: i64 = 20_000_000
 /// How often to send sound while playing. While quiet, only what arrives or a call ends a wait.
 priv const PLAYING_NS: u64 = 100_000_000
 /// How often to open the way for the speaker's clock questions while waiting for an answer.
@@ -85,7 +91,9 @@ priv linear struct Wire {
     event_raw: std.bytes.Bytes
     event_plain: std.bytes.Bytes
     packer: Packer
-    heard_us: i64
+    life: Life
+    /// Why it cannot go on, for the log.
+    why: str
     asked_time: bool
     /// Samples between when a sound is due and when the speaker lets it be heard.
     extra: i64
@@ -129,7 +137,7 @@ priv fn open_wire(peer: std.sys.SocketAddr, asker: Asker, packer: Packer) -> Wir
         sound_to: 0, control_to: 0, clock_to: 0, asker: asker.clone(), lanes: .None, event_lanes: .None
         raw_in: std.bytes.Bytes.new(), plain_in: std.bytes.Bytes.new(), out: std.bytes.Bytes.new()
         event_raw: std.bytes.Bytes.new(), event_plain: std.bytes.Bytes.new()
-        packer: packer.clone(), heard_us: now_us(), asked_time: false, extra: 0, precise: .None, lost: 0, resent: 0
+        packer: packer.clone(), life: Life.new(now_us()), why: "", asked_time: false, extra: 0, precise: .None, lost: 0, resent: 0
     }
 }
 
@@ -145,18 +153,39 @@ priv fn Wire.close(move w: Wire) needs { std.sys.Net, std.sys.Poll } {
 
 priv fn Wire.to(w: Wire, port: u16) -> std.sys.SocketAddr { w.peer.with_port(port) }
 
+/// Notes why it ends here. For `fail w.end("…")`.
+priv fn Wire.end(mut w: Wire, why: str) -> Error {
+    w.why = why.clone()
+    .Unreachable
+}
+
+/// When the speaker's network last took a packet of ours, in microseconds, or 0. TCP needs that
+/// confirmed, so the system knows, whatever the speaker's programs do.
+priv fn took_at(fd: std.os.Fd, now: i64) -> i64 needs { std.os.Libc } {
+    // Elsewhere the same number means something else.
+    if !std.os.linux() { return 0 }
+    let v = std.os.SockValue { bytes: [0; 128] }
+    let n = std.os.SockLen { len: 128 }
+    // TCP_INFO. Its number at byte 56 says how many milliseconds ago that was.
+    let _ = std.os.Libc.getsockopt(fd.borrow().raw_fd(), std.os.IPPROTO_TCP, 11, mut v, mut n) catch { _ => return 0 }
+    if n.len < 60 { return 0 }
+    let ms = v.bytes[56].to_i64() | v.bytes[57].to_i64() << 8 | v.bytes[58].to_i64() << 16 | v.bytes[59].to_i64() << 24
+    now - ms * 1_000
+}
+
 /// Sends what is queued for the command connection, as far as it will go.
 priv fn Wire.flush(mut w: Wire) needs { std.sys.Net } fails { Error } {
     while w.out.len() > 0 {
         let sent = std.sys.Net.send_from(w.tcp, w.out, 0) catch {
             std.sys.IoError { kind, .. } if kind is .WouldBlock => return
-            _ => fail Error.Unreachable
+            _ => fail w.end("the connection to it broke")
         }
         w.out.consume(sent)
     }
 }
 
-priv fn Wire.say(mut w: Wire, request: Vec<u8>) needs { std.sys.Net } fails { Error } {
+priv fn Wire.say(mut w: Wire, request: Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    w.life.ask(now_us())
     match w.lanes {
         .None => w.out.push_bytes(request)
         .Some(pair) => {
@@ -169,7 +198,7 @@ priv fn Wire.say(mut w: Wire, request: Vec<u8>) needs { std.sys.Net } fails { Er
 }
 
 /// The next whole answer, if one has arrived.
-priv fn Wire.answer(mut w: Wire) -> Option<Message> fails { Error } {
+priv fn Wire.answer(mut w: Wire) -> Option<Message> needs { std.sys.Clock } fails { Error } {
     match w.lanes {
         .None => {
             w.plain_in.push_bytes(w.raw_in)
@@ -183,6 +212,9 @@ priv fn Wire.answer(mut w: Wire) -> Option<Message> fails { Error } {
     }
     let .Some(got) = read_message(w.plain_in.view_of())? else { return .None }
     w.plain_in.consume(got.1)
+    // Requests are numbered one by one, so its number says how many are still open.
+    let number = std.num.parse_u64(got.0.note("cseq") ?? "") ?? w.asker.count
+    w.life.answered(now_us(), w.asker.count - std.num.min(number, w.asker.count))
     .Some(got.0.clone())
 }
 
@@ -205,8 +237,7 @@ priv fn Wire.wait(mut w: Wire, ns: u64) needs { std.sys.Net, std.sys.Poll, std.s
     for e in events {
         match e.token {
             t if t == COMMANDS => {
-                if !drain(w.tcp, mut w.raw_in) { fail .Unreachable }
-                w.heard_us = now
+                if !drain(w.tcp, mut w.raw_in) { fail w.end("it closed the connection") }
             }
             t if t == CLOCK => w.tell_time(now)
             t if t == CONTROL => w.send_again()
@@ -224,12 +255,13 @@ priv fn Wire.tell_time(mut w: Wire, arrived: i64) needs { std.sys.Net, std.sys.C
         if got.addr.ip() != w.peer.ip() { continue }
         if time_answer(buf.view_of(), arrived, now_us()) is .Some(a) {
             w.asked_time = true
+            w.life.clock = arrived
             let _ = std.sys.Net.send_to(w.clock, got.addr, a) ?? 0
         }
     }
 }
 
-priv fn Wire.send_again(mut w: Wire) needs { std.sys.Net } {
+priv fn Wire.send_again(mut w: Wire) needs { std.sys.Net, std.sys.Clock } {
     let buf = std.bytes.Bytes.new()
     for _ in 0..32 {
         buf.clear()
@@ -237,6 +269,7 @@ priv fn Wire.send_again(mut w: Wire) needs { std.sys.Net } {
         if got.addr.ip() != w.peer.ip() { continue }
         let .Some(which) = missed(buf.view_of()) else { continue }
         w.lost += which.1
+        w.life.missed = now_us()
         for p in w.packer.again(buf.view_of()) {
             let _ = std.sys.Net.send_to(w.control, got.addr, p) ?? 0
             w.resent += 1
@@ -245,9 +278,11 @@ priv fn Wire.send_again(mut w: Wire) needs { std.sys.Net } {
 }
 
 /// The speaker reports changes on a connection of its own, and leaves when nobody answers.
-priv fn Wire.on_events(mut w: Wire) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn Wire.on_events(mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let .Some(fd) = w.events else { return }
+    let before = w.event_raw.len()
     let open = drain(fd, mut w.event_raw)
+    if w.event_raw.len() > before { w.life.event = now_us() }
     if w.event_lanes is .Some(pair) {
         let (ours, theirs) = pair
         theirs.open(mut w.event_raw, mut w.event_plain)?
@@ -261,27 +296,36 @@ priv fn Wire.on_events(mut w: Wire) needs { std.sys.Net, std.sys.Poll } fails { 
         w.event_lanes = .Some((ours, theirs))
     }
     // A closed connection would wake us for ever.
+    w.life.news_closed = !open
     if !open { std.sys.Poll.deregister(mut w.poller, fd.borrow().raw_fd()) ?? () }
 }
 
-/// Sends a request and waits for its answer. The speaker's clock questions are answered
-/// meanwhile, because some speakers settle their clock before they answer.
+/// Sends a request and waits for its answer.
 priv fn Wire.ask(mut w: Wire, request: Vec<u8>) -> Message
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let word = std.bytes.to_str(request.view_of()[0..std.num.min(request.len(), 40)]) ?? ""
+    if w.ask_for(request, ANSWER_US)? is .Some(m) { return m }
+    fail w.end("it did not answer ${word.split(" ")[0]} for ${ANSWER_US / 1_000_000} seconds")
+}
+
+/// The same, and gives up waiting after `us`. The speaker's clock questions are answered meanwhile,
+/// because some speakers settle their clock before they answer.
+priv fn Wire.ask_for(mut w: Wire, request: Vec<u8>, us: i64) -> Option<Message>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let id = "${w.asker.count}"
     w.say(request)?
-    let until = now_us() + ANSWER_US
+    let until = now_us() + us
     while now_us() < until {
         if std.tasks.scope_cancelled() { fail .Unreachable }
         while w.answer()? is .Some(m) {
             // Late answers to earlier requests are of no interest any more.
-            if (m.note("cseq") ?? id) == id { return m }
+            if (m.note("cseq") ?? id) == id { return .Some(m) }
         }
         w.flush()?
         w.open_way()
         w.wait(ASK_NS)?
     }
-    fail .Unreachable
+    .None
 }
 
 priv fn Wire.must(mut w: Wire, request: Vec<u8>) -> Message
@@ -470,6 +514,10 @@ pub struct Plan {
     pub known: Option<Pairing>
     /// The volume to start with. `None` keeps the speaker's own, or a quiet one if it won't tell.
     pub volume: Option<u64>
+    /// The volume it had a moment ago, for a speaker that will not tell.
+    pub last_volume: Option<u64> = .None
+    /// How long to go on without any sign of life.
+    pub patience_us: i64 = PATIENCE_US
 }
 
 /// For a speaker that neither tells its volume nor was given one.
@@ -486,7 +534,7 @@ priv fn new_asker(us: str, session: str, r: [u8]) -> Asker {
 /// time in microseconds up to which sound should leave now, and is called until it has no more.
 /// Both are asked again whenever somebody uses the waker that `on_start` is given.
 pub fn run(peer: std.sys.SocketAddr, plan: Plan, on_start: (std.sys.Waker) -> (), on_news: (News) -> (), next_order: (u64) -> Order, next_sound: (i64) -> Sound)
-    needs { PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    needs { PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { Error } {
     let r = std.sys.Random.bytes(64) catch { _ => fail Error.Unreachable }
     let session = "${number(r, 8)}"
     let us = our_address(peer)
@@ -499,27 +547,40 @@ pub fn run(peer: std.sys.SocketAddr, plan: Plan, on_start: (std.sys.Waker) -> ()
     on_start(bell)
     if plan.way == .Modern && plan.precise && peer is .V4 { ip, .. } { w.precise = PreciseClock.follow(ip) }
     defer { if w.precise.is_some() && peer is .V4 { ip, .. } { PreciseClock.leave(ip) } }
-    match plan.way {
-        .Classic => w.open_classic(us, session, on_news)?
-        .Modern => w.open_modern(us, plan.known, key, on_news)?
-    }
-    let begin = plan.volume
-    if begin.is_none() {
-        begin = w.volume()?
-        if begin.is_none() { on_news(.Step("does not tell its volume, so it starts at $CAREFUL")) }
-    }
-    let _ = w.ask(volume_request(mut w.asker, begin ?? CAREFUL))?
-    on_news(.Volume(begin ?? CAREFUL))
-    on_news(.Ready)
-    w.play(plan.way, on_news, next_order, next_sound) catch {
+    w.begin(plan, us, session, key, on_news) catch {
         e => {
+            if !w.why.is_empty() { on_news(.Note(w.why.clone())) }
+            fail e
+        }
+    }
+    on_news(.Ready)
+    w.play(plan, on_news, next_order, next_sound) catch {
+        e => {
+            let now = now_us()
+            w.gather(now)
+            if !w.why.is_empty() { on_news(.Note("${w.why} (${w.life.tell(now)})")) }
             // Even then, try to leave the speaker free for others.
             w.say(w.goodbye()) ?? ()
             fail e
         }
     }
     // It ends here either way, answer or not.
-    let _ = try w.ask(w.goodbye())
+    let _ = try w.ask_for(w.goodbye(), BYE_US)
+}
+
+/// Everything up to the first sound.
+priv fn Wire.begin(mut w: Wire, plan: Plan, us: str, session: str, key: Vec<u8>, on_news: (News) -> ())
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    match plan.way {
+        .Classic => w.open_classic(us, session, on_news)?
+        .Modern => w.open_modern(us, plan.known, key, on_news)?
+    }
+    let volume = plan.volume
+    if volume.is_none() { volume = w.volume()? }
+    if volume.is_none() { volume = plan.last_volume }
+    if volume.is_none() { on_news(.Step("does not tell its volume, so it starts at $CAREFUL")) }
+    let _ = w.ask(volume_request(mut w.asker, volume ?? CAREFUL))?
+    on_news(.Volume(volume ?? CAREFUL))
 }
 
 priv fn Wire.goodbye(mut w: Wire) -> Vec<u8> {
@@ -527,8 +588,28 @@ priv fn Wire.goodbye(mut w: Wire) -> Vec<u8> {
     if w.lanes.is_some() { w.asker.request("TEARDOWN", "", [], PLIST, Plist.Dict([]).encode()) } else { w.asker.request("TEARDOWN", "", [], "", []) }
 }
 
-priv fn Wire.play(mut w: Wire, way: Way, on_news: (News) -> (), next_order: (u64) -> Order, next_sound: (i64) -> Sound)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+/// Fetches the signs of life that do not come by themselves.
+priv fn Wire.gather(mut w: Wire, now: i64) needs { PreciseClock, std.os.Libc } {
+    w.life.took = std.num.max(w.life.took, took_at(w.tcp, now))
+    if w.precise.is_some() && w.peer is .V4 { ip, .. } { w.life.clock = std.num.max(w.life.clock, PreciseClock.heard_at(ip)) }
+}
+
+/// Looks at the signs of life. Ends the connection only when there are none.
+priv fn Wire.look(mut w: Wire, patience: i64, on_news: (News) -> ()) needs { PreciseClock, std.sys.Clock, std.os.Libc } fails { Error } {
+    let now = now_us()
+    if w.life.is_late(now) { w.gather(now) }
+    match w.life.judge(now, patience) {
+        .Fine => {}
+        .Quiet => on_news(.Note("it does not answer, but the sound goes on (${w.life.tell(now)})"))
+        .Back(us) => on_news(.Note("it answers again, after ${us / 1_000_000} seconds"))
+        .Lost => fail w.end("no sign of life, so the network or the speaker is down")
+        .Asleep => fail w.end("its network takes everything, but nothing else of it shows a sign of life")
+    }
+}
+
+priv fn Wire.play(mut w: Wire, plan: Plan, on_news: (News) -> (), next_order: (u64) -> Order, next_sound: (i64) -> Sound)
+    needs { PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { Error } {
+    let way = plan.way
     let anchor: Option<Anchor> = .None
     let fresh = true
     let synced: i64 = 0
@@ -549,7 +630,8 @@ priv fn Wire.play(mut w: Wire, way: Way, on_news: (News) -> (), next_order: (u64
                 .Cut => {
                     if anchor.is_some() {
                         w.packer.restart()
-                        let _ = w.ask(w.asker.request("FLUSH", "", [("RTP-Info", w.position())], "", []))?
+                        // It says from which sample on sound counts again, so what follows is safe.
+                        let _ = w.ask_for(w.asker.request("FLUSH", "", [("RTP-Info", w.position())], "", []), CUT_US)?
                     }
                     anchor = .None
                 }
@@ -591,7 +673,7 @@ priv fn Wire.play(mut w: Wire, way: Way, on_news: (News) -> (), next_order: (u64
             w.say(if way == .Modern { w.asker.request("POST", "/feedback", [], "", []) } else { w.asker.request("OPTIONS", "*", [], "", []) })?
         }
         while w.answer()?.is_some() {}
-        if now - w.heard_us > SILENT_US { fail .Unreachable }
+        w.look(plan.patience_us, on_news)?
         if w.lost != told {
             told = w.lost
             on_news(.Lost { asked: w.lost, sent: w.resent })
