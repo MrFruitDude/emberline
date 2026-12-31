@@ -1,0 +1,51 @@
+/// The speaker's side of a second-generation connection, for make-believe speakers in tests.
+namespace link.airplay
+
+/// Knows one caller already, as after pairing once with a code.
+pub struct Host { priv name: str, priv seed: [u8; 32], priv secret: [u8; 32], priv caller: Vec<u8>, pub shared: Vec<u8> }
+
+/// `seed` stands for its lasting secret, and `random` for the one of this connection.
+pub fn Host.new(name: str, seed: u8, random: Vec<u8>) -> Host fails { Error } {
+    Host { name: name.clone(), seed: [seed; 32], secret: fixed32(random)?, caller: [], shared: [] }
+}
+
+/// What a caller has kept from pairing with the host of this name and seed.
+pub fn made_up_pairing(name: str, seed: u8) -> Pairing {
+    Pairing { us: "caller", secret: std.enc.hex_str([7u8; 32]), them: name.clone(), key: std.enc.hex_str(std.crypto.ed25519_public([seed; 32])[0..32]) }
+}
+
+/// Answers the greeting. `shared` is ready after the second message.
+pub fn Host.hear(mut h: Host, said: [u8]) -> Vec<u8> fails { Error } {
+    let ours = std.crypto.x25519_public(h.secret)[0..32].to_vec()
+    if part(said, STATE) == .Some([1]) {
+        h.caller = part(said, KEY) ?? fail Error.Garbled
+        let shared = std.crypto.x25519_shared(h.secret, fixed32(h.caller)?) catch { _ => fail Error.Garbled }
+        h.shared = shared[0..32].to_vec()
+        let claim = ours.clone()
+        claim.append_move(std.bytes.of_str(h.name))
+        claim.append_move(h.caller.clone())
+        let signed = std.crypto.ed25519_sign_bytes(h.seed, claim)[0..64].to_vec()
+        let key = derive(h.shared, "Pair-Verify-Encrypt-Salt", "Pair-Verify-Encrypt-Info")
+        return parts([(STATE, [2]), (KEY, ours), (SEALED, seal(key, "PV-Msg02", parts([(WHO, std.bytes.of_str(h.name)), (SIGNATURE, signed)]))?)])
+    }
+    expect_state(said, 3)?
+    let key = derive(h.shared, "Pair-Verify-Encrypt-Salt", "Pair-Verify-Encrypt-Info")
+    let inner = unseal(key, "PV-Msg03", part(said, SEALED) ?? fail Error.Garbled)?
+    let claim = h.caller.clone()
+    claim.append_move(part(inner, WHO) ?? fail Error.Garbled)
+    claim.append_move(ours)
+    if std.crypto.ed25519_verify_bytes(std.crypto.ed25519_public([7u8; 32]), claim, part(inner, SIGNATURE) ?? []) is .Invalid { fail Error.NotTrusted }
+    parts([(STATE, [4])])
+}
+
+/// What the host sends and hears, for commands: the other way round than for the caller.
+pub fn Host.lanes(h: Host) -> (Lane, Lane) {
+    let (theirs, ours) = command_lanes(h.shared)
+    (ours, theirs)
+}
+
+/// The same for its own news.
+pub fn Host.event_lanes(h: Host) -> (Lane, Lane) {
+    let (theirs, ours) = event_lanes(h.shared)
+    (ours, theirs)
+}

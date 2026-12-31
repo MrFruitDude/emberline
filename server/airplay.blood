@@ -118,12 +118,29 @@ priv fn trouble(e: link.airplay.Error) -> str {
     }
 }
 
-/// Plays on one speaker until the music has ended, the room is switched off, or it fails.
-/// `was_ready` tells whether it got as far as playing.
-priv fn airplay_once(room: str, addr: std.sys.SocketAddr, plan: link.airplay.Plan, seen_order: u64, mut was_ready: bool)
-    needs { State, http.SseHub, Programme, CdRate, Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { link.airplay.Error } {
+/// How one connection went.
+priv struct AirVisit {
+    /// When it was ready to play, or 0.
+    ready_at: i64
+    /// The number of the last volume order that it was given.
+    order: u64
+    /// Whether the log says already why it ended.
+    told: bool
+}
+
+/// Plays on one speaker until the music has ended, the room is switched off, or it fails. A `silent`
+/// try that never gets to play is not worth a line in the log.
+priv fn airplay_once(room: str, addr: std.sys.SocketAddr, plan: link.airplay.Plan, silent: bool, mut v: AirVisit)
+    needs { State, http.SseHub, Programme, CdRate, Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { link.airplay.Error } {
     let feed = AirFeed.new(room)
-    let seen = seen_order
+    let seen = v.order
+    let ready_at: i64 = 0
+    let told = false
+    defer {
+        v.order = seen
+        v.ready_at = ready_at
+        v.told = v.told || told
+    }
     let last_wanted = steady_us()
     let rooms_ear = Slot.new()
     let music_ear = Slot.new()
@@ -141,7 +158,7 @@ priv fn airplay_once(room: str, addr: std.sys.SocketAddr, plan: link.airplay.Pla
     }, { news =>
         match news {
             .Ready => {
-                was_ready = true
+                ready_at = steady_us()
                 std.sys.Stdio.eprintln("Playing on $room over AirPlay")
                 publish([room_switch(room, "connected", true)], unix_ms())
             }
@@ -149,6 +166,10 @@ priv fn airplay_once(room: str, addr: std.sys.SocketAddr, plan: link.airplay.Pla
             .Lost { asked, sent: again } => {
                 lost = asked
                 sent = again
+            }
+            .Note(text) => {
+                told = true
+                if ready_at != 0 || !silent { std.sys.Stdio.eprintln("$room: $text") }
             }
             .Step(_) => {}
         }
@@ -187,6 +208,22 @@ priv fn airplay_once(room: str, addr: std.sys.SocketAddr, plan: link.airplay.Pla
     })?
 }
 
+/// How long to wait before each new try, in seconds. A speaker that was just playing is worth trying
+/// at once, because every second is a second of silence in one room.
+priv const TRY_AFTER_S: [i64; 8] = [0, 1, 3, 6, 9, 12, 15, 15]
+/// A connection that held for less than this counts as one more failure.
+priv const HELD_US: i64 = 10_000_000
+
+/// For this long after a break, a speaker that says it is in use may mean us.
+priv const OURS_STILL_US: i64 = 6_000_000
+
+/// When to try again after so many failures in a row, or `None` to wait for the next music.
+fn try_after_us(failures: u64) -> Option<i64> {
+    if failures == 0 { return .Some(0) }
+    if failures > TRY_AFTER_S.len() { return .None }
+    .Some(TRY_AFTER_S[failures - 1] * 1_000_000)
+}
+
 /// How long to wait before looking again for a speaker that is not there.
 priv const LOOK_AGAIN_US: i64 = 30_000_000
 /// How long to believe that a speaker is still where it was found.
@@ -210,6 +247,10 @@ priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
     // as music seems near. That does nothing to the speaker, which only answers a question.
     let place: Option<link.airplay.Speaker> = .None
     let found_at: i64 = 0
+    // When it was lost in the middle of the music.
+    let lost_at: i64 = 0
+    // The last volume order it was given.
+    let order: u64 = 0
     while !std.tasks.scope_cancelled() {
         let now = steady_us()
         if !Rooms.music() || !Rooms.is_in(s.name) {
@@ -226,7 +267,7 @@ priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
             nap.take(LONG_NS)
             continue
         }
-        if taken || failures > 5 {
+        if taken || try_after_us(failures).is_none() {
             nap.take(LONG_NS)
             continue
         }
@@ -250,6 +291,11 @@ priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
                 continue
             }
             if lost_it && found.is_busy() {
+                // At first that may still be our own connection, which it has not noticed the end of.
+                if now - lost_at < OURS_STILL_US {
+                    try_at = steady_us() + 1_000_000
+                    continue
+                }
                 taken = true
                 std.sys.Stdio.eprintln("${s.name} plays something else now")
                 continue
@@ -261,34 +307,47 @@ priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
             for p in pairings { if std.text.eq_ignore_ascii_case(p.speaker, found.id) { known = .Some(p.pairing.clone()) } }
             if known.is_none() && found.lock() != .Open {
                 std.sys.Stdio.eprintln("${s.name}: ${trouble(if found.lock() == .Code { .NeedsCode } else { .NeedsPassword })}")
-                failures = 6
+                failures = TRY_AFTER_S.len() + 1
                 continue
             }
         }
         if worked is .Some(w) { ways = [w] }
         if known.is_some() { ways = [.Modern] }
         let result: Result<(), link.airplay.Error> = .Err(.Unreachable)
-        let ready = false
+        let v = AirVisit { ready_at: 0, order: 0, told: false }
         for way in ways {
             let o = Rooms.order(s.name, false)
-            let plan = link.airplay.Plan { way, codec, precise, known: known.clone(), volume: if o.number > 0 { .Some(o.percent) } else { .None } }
-            result = try airplay_once(s.name, addr, plan, o.number, mut ready)
+            // After a break in the middle of the music it keeps what it has. Somebody may have used its
+            // own remote since our last order.
+            let volume = if o.number > 0 && !(lost_it && o.number == order) { Option.Some(o.percent) } else { Option<u64>.None }
+            let plan = link.airplay.Plan { way, codec, precise, known: known.clone(), volume, last_volume: if lost_it { Rooms.volume(s.name) } else { .None } }
+            v.order = o.number
+            result = try airplay_once(s.name, addr, plan, failures > 0, mut v)
+            let ready = v.ready_at != 0
             if ready { worked = .Some(way) }
             // Only a speaker that said no is worth asking in the other way.
             if ready || result.is_ok() || result == .Err(.Unreachable) { break }
         }
-        if ready { publish([room_switch(s.name, "connected", false)], unix_ms()) }
+        let ready = v.ready_at != 0
+        if ready {
+            order = v.order
+            publish([room_switch(s.name, "connected", false)], unix_ms())
+        }
         let old = s.addr.is_empty() && steady_us() - found_at > 15_000_000
         match result {
             .Ok(_) => { failures = 0 }
             // It may have moved. Look for it again before giving up on it.
             .Err(.Unreachable) if !ready && old => { place = .None }
             .Err(e) => {
-                if ready { failures = 0 }
+                if ready && steady_us() - v.ready_at > HELD_US { failures = 0 }
                 failures += 1
-                lost_it = ready
-                if failures == 1 { std.sys.Stdio.eprintln("${s.name}: ${trouble(e)}") }
-                try_at = steady_us() + failures.to_i64() * 3_000_000
+                // Until the music ends, or it plays again.
+                if ready {
+                    lost_it = true
+                    lost_at = steady_us()
+                }
+                if failures == 1 && !v.told { std.sys.Stdio.eprintln("${s.name}: ${trouble(e)}") }
+                try_at = steady_us() + (try_after_us(failures) ?? 0)
             }
         }
     }

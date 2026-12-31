@@ -58,7 +58,8 @@ test "an older speaker is woken, plays in time with the others and is let go" {
             // One stream to wake it, one for the music and one after the skip, and perhaps one more when
             // it did not start as expected.
             assert r.stops == 0 && r.loads >= 3 && r.loads <= 5
-            assert r.seconds > 5.0 && r.typical < 45.0
+            // Each load takes more than a second of the music.
+            assert r.seconds > 4.0 && r.typical < 45.0
             assert State.snapshot().items.any({ i => i.id == "room.hall.connected" && i.on == .Some(false) })
         }
     }

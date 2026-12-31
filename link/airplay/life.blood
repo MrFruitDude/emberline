@@ -1,0 +1,101 @@
+/// Decides whether a speaker is still there.
+///
+/// We ask it something every two seconds. No answer does not mean that it is gone: a soundbar in a
+/// living room once answered nothing for twenty seconds, and whether it still played nobody knows.
+/// Hanging up makes a gap for certain. So everything counts that the speaker does by itself, and as
+/// long as there is any of it, the sound goes on.
+namespace link.airplay
+
+/// When a speaker last showed something, in microseconds. 0 means never.
+@derive(Copy, Eq, Show)
+pub struct Life {
+    /// When the connection was opened.
+    pub since: i64
+    /// It answered a request.
+    pub answer: i64
+    /// It said something on the connection for its own news.
+    pub event: i64
+    /// It asked for the time, on either clock.
+    pub clock: i64
+    /// It asked for sound that it had missed.
+    pub missed: i64
+    /// Its network took a packet of ours. That needs no more than its system to be awake.
+    pub took: i64
+    /// Requests without an answer, and since when there are any.
+    pub open: u64
+    pub open_since: i64
+    /// It closed the connection for its news.
+    pub news_closed: bool
+    /// Since when it does not answer, once we said so, or 0.
+    priv told: i64
+    /// How long that lasted, once it is over.
+    priv back: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Fine
+    /// It has just become worth a line in the log.
+    Quiet
+    /// It answers again, after this long.
+    Back { us: i64 }
+    /// Nothing at all came from it.
+    Lost
+    /// Its system is awake, but nothing of what plays our sound.
+    Asleep
+}
+
+priv const LATE_US: i64 = 1_000_000
+/// Three questions without an answer are worth a line in the log.
+priv const QUIET_US: i64 = 6_500_000
+/// How many times longer to wait while its network still takes our packets.
+priv const PATIENT: i64 = 6
+
+pub fn Life.new(now: i64) -> Life { Life { since: now, answer: 0, event: 0, clock: 0, missed: 0, took: 0, open: 0, open_since: 0, news_closed: false, told: 0, back: 0 } }
+
+/// A request leaves.
+pub fn Life.ask(mut l: Life, now: i64) {
+    if l.open == 0 { l.open_since = now }
+    l.open += 1
+}
+
+/// An answer came, and `left` requests still wait for theirs.
+pub fn Life.answered(mut l: Life, now: i64, left: u64) {
+    // Nobody can tell which of the others were asked when, so they start to count now.
+    if l.told != 0 && left == 0 { l.back = now - l.told }
+    l.answer = now
+    l.open = left
+    l.open_since = if left == 0 { 0 } else { now }
+}
+
+/// Whether an answer is late enough to look for the other signs too.
+pub fn Life.is_late(l: Life, now: i64) -> bool { l.open > 0 && now - l.open_since > LATE_US }
+
+/// What to make of it. `patience` is how long nothing at all may come.
+pub fn Life.judge(mut l: Life, now: i64, patience: i64) -> Verdict {
+    let player = std.num.max(std.num.max(l.since, l.answer), std.num.max(std.num.max(l.event, l.clock), l.missed))
+    if now - std.num.max(player, l.took) > patience { return .Lost }
+    if now - player > PATIENT * patience { return .Asleep }
+    if l.back != 0 {
+        let us = l.back
+        l.back = 0
+        l.told = 0
+        return .Back(us)
+    }
+    if l.told == 0 && l.open > 0 && now - l.open_since > QUIET_US {
+        l.told = l.open_since
+        return .Quiet
+    }
+    .Fine
+}
+
+priv fn ago(at: i64, now: i64) -> str {
+    if at == 0 { return "never" }
+    let tenths = std.num.max(now - at, 0) / 100_000
+    "${tenths / 10}.${tenths % 10} s ago"
+}
+
+/// Everything known, for the log.
+pub fn Life.tell(l: Life, now: i64) -> str {
+    "${l.open} requests open, last answer ${ago(l.answer, now)}, packet taken ${ago(l.took, now)}, clock question ${ago(l.clock, now)}, news ${ago(l.event, now)}${if l.news_closed { " and closed" } else { "" }}, asked for missed sound ${ago(l.missed, now)}"
+}

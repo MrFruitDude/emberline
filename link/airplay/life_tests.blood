@@ -1,0 +1,71 @@
+namespace link.airplay
+
+const S: i64 = 1_000_000
+
+/// A speaker that answered a second ago for the last time, and has been asked every two seconds since.
+fn silent_since(at: i64) -> Life {
+    let l = Life.new(at - 60 * S)
+    l.ask(at)
+    l.answered(at, 0)
+    l
+}
+
+/// Lets it go on for `seconds`, and gives the first verdict that is not good, with its time.
+fn wait_for(mut l: Life, from: i64, seconds: i64, sign: (Life, i64) -> Life) -> (Verdict, i64) {
+    for n in 1..seconds * 10 {
+        let now = from + n * S / 10
+        if n % 20 == 0 { l.ask(now) }
+        l = sign(l, now)
+        let v = l.judge(now, 20 * S)
+        if v != .Fine && v != .Quiet { return (v, (now - from) / S) }
+    }
+    (.Fine, seconds)
+}
+
+test "without any sign of life a speaker is given up after its time" {
+    let l = silent_since(100 * S)
+    assert wait_for(mut l, 100 * S, 60, { l, _ => l }) == (.Lost, 20)
+    assert l.tell(120 * S).contains("last answer 20.0 s ago") && l.tell(120 * S).contains("packet taken never")
+}
+
+test "every sign of its player keeps the sound going for as long as it lasts" {
+    for kind in 0..3u64 {
+        let l = silent_since(100 * S)
+        let got = wait_for(mut l, 100 * S, 900, { l, now =>
+            let next = l
+            // Up to ten minutes later, and only now and then.
+            if now < 700 * S && now % (15 * S) == 0 { match kind { 0 => { next.clock = now }, 1 => { next.event = now }, _ => { next.missed = now } } }
+            next
+        })
+        assert got.0 == .Lost && got.1 >= 600 && got.1 <= 621
+    }
+}
+
+test "a network that takes our packets buys two minutes, but not for ever" {
+    let l = silent_since(100 * S)
+    let got = wait_for(mut l, 100 * S, 900, { l, now =>
+        let next = l
+        next.took = now
+        next
+    })
+    assert got == (.Asleep, 120)
+}
+
+test "it is said once that it does not answer, and once that it does again" {
+    let l = silent_since(100 * S)
+    let quiet: u64 = 0
+    for n in 1..100i64 {
+        let now = 100 * S + n * S / 10
+        if n % 20 == 0 { l.ask(now) }
+        if l.judge(now, 20 * S) == .Quiet { quiet += 1 }
+    }
+    assert quiet == 1 && l.open == 4
+    // The answer to an old question alone is no recovery yet.
+    l.answered(110 * S, 3)
+    assert l.judge(110 * S, 20 * S) == .Fine
+    l.answered(111 * S, 0)
+    assert l.judge(111 * S, 20 * S) == .Back { us: 9 * S } && l.judge(112 * S, 20 * S) == .Fine
+    // And the next time it is said again.
+    l.ask(113 * S)
+    assert l.judge(120 * S, 20 * S) == .Quiet
+}

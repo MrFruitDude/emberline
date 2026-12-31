@@ -1,5 +1,29 @@
-/// A make-believe AirPlay speaker of the first generation: commands over TCP, sound over UDP.
+/// A make-believe AirPlay speaker: commands over TCP, sound over UDP. It speaks both generations. With
+/// the second it knows the caller already, and has a connection for its own news.
+///
+/// It can fall silent in the ways that real ones do. See `Mood`.
 namespace server.pretend_air
+
+/// How it behaves once it plays. Times are in milliseconds from then on, and 0 means never.
+@derive(Copy, Eq, Show)
+pub struct Mood {
+    /// It answers nothing from here on, for so long. It still reads, plays and does the rest.
+    pub mute_from: i64 = 0
+    pub mute_for: i64 = 0
+    /// Its player is stuck from here on, for so long: it reads and plays nothing. Its system goes on
+    /// taking packets.
+    pub stuck_from: i64 = 0
+    pub stuck_for: i64 = 0
+    /// It closes the connection.
+    pub leaves_at: i64 = 0
+    /// How often it asks for the time, and says something on its connection for news.
+    pub clock_every: i64 = 0
+    pub news_every: i64 = 0
+}
+
+/// The name and secret it pairs with.
+pub const NAME: str = "pretend"
+pub const SEED: u8 = 9
 
 /// What it adds to every time by itself, as real ones say they do: a quarter of a second.
 priv const EXTRA: i64 = 11_025
@@ -36,24 +60,73 @@ priv enum Mail { Words { bytes: Vec<u8> }, Time { bytes: Vec<u8> }, Sound { byte
 /// Serves one connection after another until the program ends.
 pub fn serve(who: u64, k: server.pretend.Kind, listener: std.os.Fd)
     needs { server.pretend.Stage, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, link.airplay.Error } {
+    serve_moody(who, k, [], listener)?
+}
+
+/// The same with a mood for each connection. After the last one it is well.
+pub fn serve_moody(who: u64, k: server.pretend.Kind, moods: Vec<Mood>, listener: std.os.Fd)
+    needs { server.pretend.Stage, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, link.airplay.Error } {
+    let n: u64 = 0
     while !std.tasks.scope_cancelled() {
         let fd = std.sys.Net.accept(listener) catch { _ => return }
-        converse(who, k, fd) catch { _ => {} }
+        converse(who, k, if n < moods.len() { moods[n] } else { Mood {} }, fd) catch { _ => {} }
+        n += 1
         std.sys.Net.close_quiet(move fd)
     }
 }
 
-priv fn converse(who: u64, k: server.pretend.Kind, fd: std.os.Fd)
+/// A question about the time in the simple clock's form. The caller sends it back as it is.
+priv fn time_question(now: i64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(32, 0)
+    b[0] = 0x80
+    b[1] = 0xd2
+    b[3] = 7
+    for i in 0..8i64 { b[(24 + i).to_u64()] = (now >> (56 - 8 * i) & 255).to_u8() }
+    b
+}
+
+priv fn let_go(move fd: Option<std.os.Fd>) needs { std.sys.Net } { if move fd is .Some(f) { std.sys.Net.close_quiet(move f) } }
+
+/// Passes a message on as it is, or encrypted once there are keys.
+priv fn say(fd: std.os.Fd, mut lanes: Option<(link.airplay.Lane, link.airplay.Lane)>, text: [u8]) needs { std.sys.Net } fails { std.sys.IoError, link.airplay.Error } {
+    let .Some(pair) = lanes else {
+        std.sys.Net.send(fd, text)?
+        return
+    }
+    let (ours, theirs) = pair
+    let out = std.bytes.Bytes.new()
+    ours.seal(text, mut out)?
+    lanes = .Some((ours, theirs))
+    std.sys.Net.send(fd, out)?
+}
+
+priv fn converse(who: u64, k: server.pretend.Kind, mood: Mood, fd: std.os.Fd)
     needs { server.pretend.Stage, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, link.airplay.Error } {
     std.sys.Net.set_nonblocking(fd, true)?
     let sound = udp()?
     defer std.sys.Net.close_quiet(move sound)
     let control = udp()?
     defer std.sys.Net.close_quiet(move control)
+    let clock = udp()?
+    defer std.sys.Net.close_quiet(move clock)
+    let host = link.airplay.Host.new(NAME, SEED, Vec.filled(32, (who + 40).to_u8()))?
+    let lanes: Option<(link.airplay.Lane, link.airplay.Lane)> = .None
+    let raw = std.bytes.Bytes.new()
+    // The connection for its news: where it waits, and the caller's end.
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let news: Option<std.os.Fd> = .None
+    defer let_go(move news)
+    let news_lanes: Option<(link.airplay.Lane, link.airplay.Lane)> = .None
+    let clock_to: Option<std.sys.SocketAddr> = .None
+    let plays_since: i64 = 0
+    let asked_at: i64 = 0
+    let told_at: i64 = 0
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
-    for raw in [fd.borrow().raw_fd(), sound.borrow().raw_fd(), control.borrow().raw_fd()] {
-        std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    for n in [fd.borrow().raw_fd(), sound.borrow().raw_fd(), control.borrow().raw_fd(), clock.borrow().raw_fd()] {
+        std.sys.Poll.register(mut poller, n, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     }
     let events: Vec<std.sys.PollEvent> = []
     let dice = server.pretend.Dice.new(who + 77)
@@ -69,13 +142,43 @@ priv fn converse(who: u64, k: server.pretend.Kind, fd: std.os.Fd)
     let flushed: Option<u32> = .None
     while true {
         let now = server.steady_us()
+        let age = if plays_since == 0 { 0 } else { (now - plays_since) / 1_000 }
+        if mood.leaves_at != 0 && age >= mood.leaves_at {
+            ear.end(now)
+            return
+        }
+        if mood.stuck_from != 0 && age >= mood.stuck_from && age < mood.stuck_from + mood.stuck_for {
+            ear.hush(now)
+            if std.tasks.scope_cancelled() { return }
+            std.sys.Clock.sleep(std.time.millis(50))
+            continue
+        }
+        let mute = mood.mute_from != 0 && age >= mood.mute_from && age < mood.mute_from + mood.mute_for
+        if mood.clock_every != 0 && plays_since != 0 && now - asked_at >= mood.clock_every * 1_000 && clock_to is .Some(to) {
+            asked_at = now
+            let _ = std.sys.Net.send_to(clock, to, time_question(now)) ?? 0
+        }
+        if (try std.sys.Net.accept(door)) is .Ok(f) { let_go(std.mem.replace(mut news, .Some(move f))) }
+        if mood.news_every != 0 && plays_since != 0 && now - told_at >= mood.news_every * 1_000 && news is .Some(f) {
+            told_at = now
+            say(f, mut news_lanes, std.bytes.of_str("POST /command RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n"))?
+        }
         // Datagrams may overtake each other, commands may not.
         let i: u64 = 0
         while i < mail.len() {
             if mail[i].0 > now { i += 1; continue }
             let (_, m) = mail.remove(i) ?? (0, Mail.Words([]))
             match m {
-                .Words(b) => rx.push_bytes(b)
+                .Words(b) => {
+                    if lanes is .Some(pair) {
+                        let (ours, theirs) = pair
+                        raw.push_bytes(b)
+                        theirs.open(mut raw, mut rx)?
+                        lanes = .Some((ours, theirs))
+                    } else {
+                        rx.push_bytes(b)
+                    }
+                }
                 .Time(b) => {
                     if b.len() == 20 && b[1] & 127 == 84 {
                         radio = Radio { sample: number(b, 4), at: time_of(b), known: true }
@@ -102,18 +205,37 @@ priv fn converse(who: u64, k: server.pretend.Kind, fd: std.os.Fd)
             rx.consume(used)
             let id = m.note("cseq") ?? "0"
             let more = ""
-            let body = ""
+            let body: Vec<u8> = []
             let end = false
+            let greeted = false
             match m.first.split(" ")[0] {
+                "POST" => {
+                    if m.first.contains("/pair-verify") {
+                        body = host.hear(m.body)?
+                        greeted = host.shared.len() > 0 && lanes.is_none() && body.len() < 10
+                    }
+                }
+                "SETUP" if lanes.is_some() => {
+                    let asks = link.airplay.read_plist(m.body)?
+                    if asks.get("streams").is_some() {
+                        body = link.airplay.Plist.Dict([("streams", .List([.Dict([("type", .Whole(96)), ("dataPort", .Whole(std.sys.Net.local_port(sound)?.to_u64())), ("controlPort", .Whole(std.sys.Net.local_port(control)?.to_u64()))])]))]).encode()
+                    } else {
+                        clock_to = .Some(std.sys.SocketAddr.localhost((asks.whole("timingPort") ?? 0).to_u16()))
+                        news_lanes = .Some(host.event_lanes())
+                        body = link.airplay.Plist.Dict([("eventPort", .Whole(std.sys.Net.local_port(door)?.to_u64())), ("timingPort", .Whole(std.sys.Net.local_port(clock)?.to_u64()))]).encode()
+                    }
+                }
                 "SETUP" => { more = "Session: 1\r\nTransport: RTP/AVP/UDP;unicast;mode=record;server_port=${std.sys.Net.local_port(sound)?};control_port=${std.sys.Net.local_port(control)?};timing_port=0\r\n" }
                 "RECORD" => {
                     more = "Audio-Latency: $EXTRA\r\n"
                     server.pretend.Stage.say(server.pretend.Moment { who, what: .Joined, at: now, off: 0 })
                 }
-                "GET_PARAMETER" => { body = "volume: -21.000000\r\n" }
+                "GET_PARAMETER" => { body = std.bytes.of_str("volume: -21.000000\r\n") }
                 "SET_PARAMETER" => {
                     let text = std.bytes.to_str(m.body) ?? ""
                     if text.starts_with("volume:") {
+                        // The last thing before the sound.
+                        if plays_since == 0 { plays_since = now }
                         let v = link.airplay.slider(std.num.parse_f64("${text[7..text.len()].trim()}") ?? 0.0)
                         server.pretend.Stage.say(server.pretend.Moment { who, what: .Volume(v), at: now, off: 0 })
                     }
@@ -131,7 +253,13 @@ priv fn converse(who: u64, k: server.pretend.Kind, fd: std.os.Fd)
                 _ => {}
             }
             if !body.is_empty() { more = "${more}Content-Type: text/parameters\r\nContent-Length: ${body.len()}\r\n" }
-            std.sys.Net.send(fd, std.bytes.of_str("RTSP/1.0 200 OK\r\nCSeq: $id\r\n$more\r\n$body"))?
+            if !mute {
+                let reply = std.bytes.of_str("RTSP/1.0 200 OK\r\nCSeq: $id\r\n$more\r\n")
+                reply.append_move(move body)
+                say(fd, mut lanes, reply)?
+            }
+            // From here on everything is encrypted.
+            if greeted { lanes = .Some(host.lanes()) }
             if end { return }
         }
         if std.tasks.scope_cancelled() { return }
@@ -144,6 +272,10 @@ priv fn converse(who: u64, k: server.pretend.Kind, fd: std.os.Fd)
             if n == 0 { ear.end(now); return }
             words_last = std.num.max(words_last, now + k.trip(mut dice))
             mail.push((words_last, .Words(buf.view_of().to_vec())))
+        }
+        loop {
+            buf.clear()
+            if (try std.sys.Net.recv_from(clock, mut buf, 2_048)) is .Err(_) { break }
         }
         loop {
             buf.clear()
