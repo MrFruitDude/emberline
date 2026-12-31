@@ -21,7 +21,7 @@ pub fn home_things() -> Vec<Thing> {
         }
         Thing {
             name: "scenes", one: "scene", about: "A stored look of a light group", prefix: "hue.", key: "scene", words: "mood look light"
-            fields: [Field { name: "active", from: "scene", kind: .Yes }]
+            fields: [Field { name: "active", from: "scene", kind: .Yes }, Field { name: "room", from: "scene_room", kind: .Text, about: "Whose lamps it is for. Rooms often have scenes of the same name" }]
         }
         Thing {
             name: "automations", one: "automation", about: "One of the light bridge's own automations", prefix: "hue.", key: "enabled", words: "rule schedule timer light"
@@ -162,7 +162,7 @@ pub fn home_actions() -> Vec<Action> {
             ]
         }
         Action {
-            name: "music.setVolume", about: "Makes all rooms that play along louder or softer together, keeping their balance. The loudest gets this volume"
+            name: "music.setVolume", about: "Makes all rooms that play along louder or softer together, keeping their balance. The loudest gets this volume", path: "/api/volume", route: 18
             args: [Arg { name: "percent", kind: .Whole, most: 100.0, required: true }], words: "loud quiet everywhere all speakers"
         }
         Action {
