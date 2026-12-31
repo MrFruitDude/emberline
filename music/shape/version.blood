@@ -1,0 +1,97 @@
+/// What makes one room's sound different from the programme. Rooms with equal versions share the work.
+namespace music.shape
+
+@derive(Copy, Eq, Show)
+pub enum Sides {
+    /// Left and right as they are.
+    Both
+    /// Both together, for a speaker with one box.
+    One
+    Left
+    Right
+}
+
+@derive(Eq, Show)
+pub struct Version {
+    pub sides: Sides = .Both
+    /// Nothing below this frequency, or 0 for everything.
+    pub low_cut: f64 = 0.0
+    pub tone: Vec<Band> = []
+    /// How much the lowest notes are lifted for quiet listening, in decibels. The highest get a third.
+    pub lift: f64 = 0.0
+    /// Softer by this much, 0 or negative.
+    pub gain: f64 = 0.0
+}
+
+/// The most that a filter may add or take away.
+pub const MOST_BOOST: f64 = 6.0
+pub const MOST_CUT: f64 = -12.0
+pub const MOST_BANDS: u64 = 5
+pub const MOST_LIFT: f64 = 6.0
+/// All filters together may reach this far above the programme. What a peak has beyond full scale
+/// then, the limiter takes.
+pub const HEADROOM: f64 = 3.0
+/// Above this, a narrow filter would follow the echoes of one spot in the room.
+priv const BROAD_ABOVE: f64 = 300.0
+
+/// The programme as it is.
+pub fn Version.plain() -> Version { Version {} }
+pub fn Version.is_plain(v: Version) -> bool { v == Version.plain() }
+
+priv fn number(x: f64, low: f64, high: f64, instead: f64) -> f64 { if std.f64.is_finite(x) { std.f64.clamp(x, low, high) } else { instead } }
+
+/// The nearest version that is allowed, whatever a file or a measurement says. Every filter is then
+/// stable, and the whole never reaches further than `HEADROOM` above the programme.
+pub fn Version.settled(v: Version) -> Version {
+    let out = Version {
+        sides: v.sides
+        low_cut: if v.low_cut > 0.0 { number(v.low_cut, 20.0, 400.0, 0.0) } else { 0.0 }
+        lift: number(v.lift, 0.0, MOST_LIFT, 0.0)
+        gain: number(v.gain, -24.0, 0.0, 0.0)
+    }
+    for b in v.tone {
+        if out.tone.len() == MOST_BANDS { break }
+        let hz = number(b.hz, 40.0, 16_000.0, 1_000.0)
+        let db = number(b.db, MOST_CUT, MOST_BOOST, 0.0)
+        if db == 0.0 { continue }
+        out.tone.push(Band { kind: b.kind, hz, db, q: number(b.q, 0.3, if hz > BROAD_ABOVE { 1.4 } else { 3.0 }, 0.7) })
+    }
+    let over = out.gain + out.boost() - HEADROOM
+    if over > 0.0 { out.gain -= over }
+    out
+}
+
+/// The two broad shelves that make up for how badly quiet bass and treble are heard.
+fn Version.lift_bands(v: Version) -> Vec<Band> {
+    if v.lift <= 0.0 { return [] }
+    [Band { kind: .Low, hz: 110.0, db: v.lift, q: 0.6 }, Band { kind: .High, hz: 8_000.0, db: v.lift / 3.0, q: 0.6 }]
+}
+
+fn Version.filters(v: Version) -> Vec<Biquad> {
+    let out: Vec<Biquad> = []
+    if v.low_cut > 0.0 { out.push(low_cut(v.low_cut)) }
+    for b in v.tone { out.push(b.biquad()) }
+    for b in v.lift_bands() { out.push(b.biquad()) }
+    out
+}
+
+/// How much louder or softer `hz` becomes, in decibels.
+pub fn Version.db_at(v: Version, hz: f64) -> f64 {
+    let sum = v.gain
+    for f in v.filters() { sum += f.db_at(hz) }
+    sum
+}
+
+/// The most that any frequency gains through the filters, without `gain`. At least 0.
+priv fn Version.boost(v: Version) -> f64 {
+    let filters = v.filters()
+    let most = 0.0f64
+    // Twelve steps an octave are far finer than these filters.
+    for i in 0..=120u64 {
+        let hz = 20.0 * std.f64.pow(2.0, i.to_f64() / 12.0)
+        let sum = 0.0f64
+        for f in filters { sum += f.db_at(hz) }
+        most = std.f64.max(most, sum)
+    }
+    most
+}

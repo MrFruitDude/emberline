@@ -1,0 +1,116 @@
+namespace music.shape
+
+fn some_music(count: u64) -> Vec<Vec<u8>> { chunks_of(count, { i => (0.45 * tone(110.0, i) + 0.3 * tone(890.0, i), 0.45 * tone(110.0, i) + 0.2 * tone(3_100.0, i)) }) }
+fn dull() -> Version { Version { low_cut: 80.0, tone: [Band { kind: .High, hz: 2_000.0, db: -6.0, q: 0.7 }] } }
+fn thin() -> Version { Version { sides: .One, low_cut: 200.0, gain: -4.0 } }
+
+fn piece(x: Vec<Vec<u8>>, n: u64) -> Option<Vec<u8>> { x.get_cloned(n) }
+
+test "a room that wants the plain programme never causes any work" {
+    let x = some_music(20)
+    let d = Desk.new()
+    for n in 0..20u64 { assert d.chunk("Hall", Version.plain(), 1, n, { k => piece(x, k) }).is_none() }
+    assert d.made() == 0 && d.lines.is_empty()
+}
+
+test "rooms with equal versions share the work, also when one is half a second behind" {
+    let x = some_music(120)
+    let d = Desk.new()
+    for n in 0..100u64 {
+        let a = d.chunk("Hall", dull(), 1, n, { k => piece(x, k) })
+        if n >= 25 {
+            let b = d.chunk("Attic", dull(), 1, n - 25, { k => piece(x, k) })
+            assert b.is_some()
+        }
+        if n > 60 { assert d.chunk("Attic", dull(), 1, n - 25, { k => piece(x, k) }).is_some() }
+        assert a.is_some()
+    }
+    // The second room came when the first chunks were gone already, so it began a line of its own.
+    assert d.lines.len() <= 2 && d.made() < 215
+    let e = Desk.new()
+    for n in 0..100u64 {
+        let a = e.chunk("Hall", dull(), 1, n, { k => piece(x, k) })
+        assert a == e.chunk("Attic", dull(), 1, n, { k => piece(x, k) })
+    }
+    assert e.made() == 100
+}
+
+test "a room that joins in the middle sounds like one that was there from the start" {
+    let x = some_music(60)
+    for v in [dull(), thin()] {
+        let d = Desk.new()
+        let late = Desk.new()
+        for n in 0..50u64 {
+            let a = d.chunk("Hall", v, 1, n, { k => piece(x, k) }) ?? []
+            if n < 30 { continue }
+            let b = late.chunk("Attic", v, 1, n, { k => piece(x, k) }) ?? []
+            for k in 0..FRAMES * 2 { assert std.f64.abs(sample(a, k) - sample(b, k)) <= 2.0 }
+        }
+    }
+}
+
+test "switching on, changing and switching off glides, and then the programme is itself again" {
+    let x = some_music(100)
+    let d = Desk.new()
+    // The steepest step in the music itself, with room for the filters.
+    let steepest = 0.0f64
+    for c in x { for i in 1..FRAMES { steepest = std.f64.max(steepest, std.f64.abs(sample(c, i * 2) - sample(c, i * 2 - 2))) } }
+    let last: Option<f64> = .None
+    for n in 0..90u64 {
+        let want = if n < 10 { Version.plain() } else if n < 13 { dull() } else if n < 50 { thin() } else { Version.plain() }
+        let own = d.chunk("Hall", want, 1, n, { k => piece(x, k) })
+        if n < 10 || n >= 64 { assert own.is_none() }
+        if n >= 14 && n < 50 { assert own.is_some() }
+        let y = own ?? x[n].clone()
+        // Asked again, it is the same.
+        assert (d.chunk("Hall", want, 1, n, { k => piece(x, k) }) ?? x[n].clone()) == y
+        for i in 0..FRAMES {
+            let v = sample(y, i * 2)
+            if last is .Some(l) { assert std.f64.abs(v - l) < steepest * 1.4 }
+            last = .Some(v)
+        }
+    }
+}
+
+test "new sound starts with the wanted version at once, and nothing is left of the old" {
+    let x = some_music(40)
+    let d = Desk.new()
+    for n in 0..20u64 { let _ = d.chunk("Hall", thin(), 1, n, { k => piece(x, k) }) }
+    let fresh = d.chunk("Hall", dull(), 2, 0, { k => piece(x, k) }) ?? []
+    assert fresh == run_all(dull(), x)[0]
+    assert d.lines.len() == 1
+}
+
+test "in any order of settings, joins, skips and restarts nothing clips and nothing jumps" {
+    let r = Rolls { x: 991 }
+    let versions = [Version.plain(), dull(), thin(), Version { lift: 6.0 }, Version { sides: .Left, gain: -12.0 }, Version { sides: .Right, tone: [Band { kind: .Low, hz: 150.0, db: 6.0, q: 0.7 }] }]
+    let names = ["Hall", "Attic", "Porch"]
+    let x = some_music(700)
+    let d = Desk.new()
+    let wants: Vec<u64> = [0, 0, 0]
+    let last: Vec<Option<f64>> = [Option<f64>.None, Option<f64>.None, Option<f64>.None]
+    let run: u64 = 1
+    for n in 0..600u64 {
+        if r.next() < 0.01 {
+            run += 1
+            last = [Option<f64>.None, Option<f64>.None, Option<f64>.None]
+        }
+        for w in 0..3u64 {
+            if r.next() < 0.05 { wants[w] = (r.next() * 6.0).to_u64() }
+            // Away for a moment.
+            if r.next() < 0.02 {
+                last[w] = .None
+                continue
+            }
+            let y = d.chunk(names[w], versions[wants[w]], run, n, { k => if k != n && wants[w] != 2 && r.next() < 0.02 { Option<Vec<u8>>.None } else { piece(x, k) } }) ?? x[n].clone()
+            assert y.len() == BYTES && loudest(y) <= 32_768.0
+            for i in 0..FRAMES {
+                let v = sample(y, i * 2)
+                // The music itself moves by 1,700 at most, and 3 dB of headroom may add to that.
+                if last[w] is .Some(l) { assert std.f64.abs(v - l) < 3_400.0 }
+                last[w] = .Some(v)
+            }
+        }
+    }
+    assert d.lines.len() <= MOST_LINES
+}

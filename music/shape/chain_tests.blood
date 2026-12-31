@@ -1,0 +1,213 @@
+namespace music.shape
+
+/// Small, repeatable numbers from 0 to 1.
+struct Rolls { x: u64 }
+fn Rolls.next(mut r: Rolls) -> f64 {
+    r.x = r.x ^ (r.x << 13)
+    r.x = r.x ^ (r.x >> 7)
+    r.x = r.x ^ (r.x << 17)
+    (r.x >> 11).to_f64() / 9_007_199_254_740_992.0
+}
+fn Rolls.within(mut r: Rolls, low: f64, high: f64) -> f64 { low + (high - low) * r.next() }
+
+/// Chunks of a sound that `at` gives for each sample as left and right, from -1 to 1.
+fn chunks_of(count: u64, at: (u64) -> (f64, f64)) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for c in 0..count {
+        let b = std.bytes.Bytes.with_capacity(BYTES)
+        for i in 0..FRAMES {
+            let (l, r) = at(c * FRAMES + i)
+            for v in [l, r] { b.push_u16_le((std.f64.clamp(std.f64.round(v * 32_767.0), -32_768.0, 32_767.0).to_i64() & 65_535).to_u16()) }
+        }
+        out.push(std.bytes.Bytes.into_vec(move b))
+    }
+    out
+}
+
+fn tone(hz: f64, i: u64) -> f64 { std.f64.sin(std.f64.TAU * hz * i.to_f64() / RATE) }
+
+/// The chunk after number `i`, or nothing.
+fn after(x: Vec<Vec<u8>>, i: u64, is_there: bool) -> Vec<u8> { if is_there && i + 1 < x.len() { x[i + 1].clone() } else { [] } }
+
+fn run_all(v: Version, x: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let c = Chain.new(v)
+    [c.run(x[i], after(x, i, true)) for i in 0..x.len()]
+}
+
+/// The level of one side over some chunks, in decibels against full scale.
+fn level(x: Vec<Vec<u8>>, from: u64, to: u64, side: u64) -> f64 {
+    let sum = 0.0f64
+    for c in from..to { for i in 0..FRAMES {
+        let v = sample(x[c], i * 2 + side) / 32_768.0
+        sum += v * v
+    } }
+    10.0 * std.f64.log10(sum / ((to - from) * FRAMES).to_f64() + 1.0e-20)
+}
+
+fn loudest(x: Vec<u8>) -> f64 {
+    let top = 0.0f64
+    for i in 0..FRAMES * 2 { top = std.f64.max(top, std.f64.abs(sample(x, i))) }
+    top
+}
+
+fn any_version(mut r: Rolls) -> Version {
+    let sides: [Sides; 4] = [.Both, .One, .Left, .Right]
+    let kinds: [Kind; 3] = [.Peak, .Low, .High]
+    let v = Version { sides: sides[(r.next() * 4.0).to_u64()], low_cut: r.within(-100.0, 500.0), lift: r.within(-2.0, 9.0), gain: r.within(-20.0, 5.0) }
+    for _ in 0..(r.next() * 7.0).to_u64() { v.tone.push(Band { kind: kinds[(r.next() * 3.0).to_u64()], hz: r.within(1.0, 30_000.0), db: r.within(-30.0, 20.0), q: r.within(0.0, 20.0) }) }
+    v
+}
+
+test "whatever is asked for, the filters are stable and never reach above the headroom" {
+    let r = Rolls { x: 77 }
+    for _ in 0..400 {
+        let v = any_version(mut r).settled()
+        for f in v.filters() { assert f.is_stable() }
+        assert v.tone.len() <= MOST_BANDS
+        for i in 0..60u64 { assert v.db_at(20.0 * std.f64.pow(2.0, i.to_f64() / 6.0)) < HEADROOM + 0.1 }
+        assert v.settled() == v
+    }
+    let odd = Version { low_cut: std.f64.NAN, gain: std.f64.INFINITY, tone: [Band { kind: .Peak, hz: std.f64.NAN, db: std.f64.NAN, q: std.f64.NAN }] }
+    assert odd.settled().is_plain()
+}
+
+test "a filter does what its curve says" {
+    let v = Version { low_cut: 120.0, tone: [Band { kind: .Peak, hz: 1_000.0, db: -6.0, q: 0.8 }, Band { kind: .High, hz: 5_000.0, db: 3.0, q: 0.7 }] }.settled()
+    for hz in [60.0f64, 120.0, 400.0, 1_000.0, 3_000.0, 10_000.0] {
+        let x = chunks_of(20, { i => (0.2 * tone(hz, i), 0.2 * tone(hz, i)) })
+        let y = run_all(v, x)
+        assert std.f64.abs(level(y, 8, 18, 0) - level(x, 8, 18, 0) - v.db_at(hz)) < 0.05
+    }
+}
+
+test "nothing ever clips, however loud, odd or sudden the sound is" {
+    let r = Rolls { x: 5 }
+    for n in 0..40u64 {
+        let v = any_version(mut r)
+        let c = Chain.new(v)
+        let x = chunks_of(12, { i =>
+            let loud = i / 700 % 3 != 1
+            let a = if loud { r.within(-1.0, 1.0) } else { 0.02 * tone(300.0, i) }
+            (if n % 2 == 0 { std.f64.signum(a) } else { a }, if n % 3 == 0 { -a } else { tone(47.0 * (n + 1).to_f64(), i) })
+        })
+        for i in 0..x.len() {
+            // Now and then the next chunk is late.
+            let y = c.run(x[i], after(x, i, r.next() > 0.2))
+            assert loudest(y) <= CEILING
+        }
+    }
+}
+
+test "the limiter turns down before a peak, not at it, and leaves softer sound alone" {
+    let x = chunks_of(30, { i => if i >= 9_700 && i < 14_000 { (tone(700.0, i), tone(700.0, i)) } else { (0.1 * tone(700.0, i), 0.1 * tone(700.0, i)) } })
+    let v = Version { tone: [Band { kind: .Peak, hz: 700.0, db: 3.0, q: 0.5 }] }
+    let y = run_all(v, x)
+    // A crest may touch the ceiling. One that is cut flat stays there for several samples.
+    let longest: u64 = 0
+    let flat: u64 = 0
+    for c in y { for i in 0..FRAMES {
+        flat = if std.f64.abs(sample(c, i * 2)) >= CEILING - 0.5 { flat + 1 } else { 0 }
+        longest = std.num.max(longest, flat)
+    } }
+    assert longest <= 2
+    assert std.f64.abs(level(y, 2, 8, 0) - level(x, 2, 8, 0) - 3.0) < 0.1
+    assert std.f64.abs(level(y, 26, 30, 0) - level(x, 26, 30, 0) - 3.0) < 0.6
+}
+
+test "chunks join without a seam, also when the next one was late" {
+    let x = chunks_of(24, { i => (0.4 * tone(233.0, i), 0.3 * tone(1_111.0, i)) })
+    for s in [Sides.Both, Sides.One] {
+        let v = Version { sides: s, low_cut: 90.0, tone: [Band { kind: .Peak, hz: 500.0, db: -4.0, q: 0.7 }] }
+        let all = run_all(v, x)
+        let c = Chain.new(v)
+        for i in 0..x.len() - 1 {
+            let y = c.run(x[i], after(x, i, i % 5 != 3 || s != .Both))
+            for k in 0..FRAMES * 2 { assert std.f64.abs(sample(y, k) - sample(all[i], k)) <= 1.0 }
+        }
+        // The steepest step between two chunks is no steeper than within one.
+        let within = 0.0f64
+        let across = 0.0f64
+        for i in 3..22u64 {
+            for k in 1..FRAMES { within = std.f64.max(within, std.f64.abs(sample(all[i], k * 2) - sample(all[i], k * 2 - 2))) }
+            across = std.f64.max(across, std.f64.abs(sample(all[i + 1], 0) - sample(all[i], FRAMES * 2 - 2)))
+        }
+        assert across <= within + 1.0
+    }
+}
+
+test "one box loses nothing: opposite sides, one side alone and both alike are equally strong" {
+    let v = Version { sides: .One }
+    for hz in [300.0f64, 1_000.0, 6_000.0] {
+        let alike = run_all(v, chunks_of(12, { i => (0.3 * tone(hz, i), 0.3 * tone(hz, i)) }))
+        let opposite = run_all(v, chunks_of(12, { i => (0.3 * tone(hz, i), -0.3 * tone(hz, i)) }))
+        let single = run_all(v, chunks_of(12, { i => (0.3 * tone(hz, i), 0.0) }))
+        let full = 20.0 * std.f64.log10(0.3) - 3.01
+        assert std.f64.abs(level(alike, 4, 10, 0) - full) < 0.05
+        assert std.f64.abs(level(opposite, 4, 10, 0) - full) < 0.5
+        // A plain average would be 6 dB down here, and silent above.
+        assert std.f64.abs(level(single, 4, 10, 1) - full + 3.01) < 0.3
+    }
+}
+
+test "silence stays silence and costs nothing, and what rings on dies away" {
+    let v = Version { sides: .One, low_cut: 60.0, lift: 5.0 }
+    let c = Chain.new(v)
+    let quiet = Vec.filled(BYTES, 0u8)
+    assert c.run(quiet, quiet) == quiet
+    let loud = chunks_of(1, { i => (tone(80.0, i), tone(90.0, i)) })
+    let _ = c.run(loud[0], quiet)
+    let left: u64 = 0
+    for _ in 0..60 { left = if c.run(quiet, quiet) == quiet { left + 1 } else { 0 } }
+    assert left > 20
+    for _ in 0..200 { let _ = c.run(quiet, quiet) }
+    assert c.is_still()
+}
+
+test "a version without anything in it changes nothing but a peak beyond the ceiling" {
+    let x = chunks_of(6, { i => (0.9 * tone(311.0, i), 0.5 * tone(97.0, i)) })
+    assert run_all(Version.plain(), x) == x
+}
+
+test "fading from one version to another makes no step" {
+    let x = chunks_of(14, { i => (0.5 * tone(150.0, i), 0.5 * tone(150.0, i)) })
+    let new = run_all(Version { tone: [Band { kind: .Low, hz: 200.0, db: -12.0, q: 0.7 }] }, x)
+    let last = sample(x[3], FRAMES * 2 - 2)
+    let steepest = 0.5 * 32_768.0 * std.f64.TAU * 150.0 / RATE * 1.1 + 1.0
+    for c in 4..14u64 {
+        let y = fade(x[c], new[c], c - 4, 10)
+        for i in 0..FRAMES {
+            assert std.f64.abs(sample(y, i * 2) - last) < steepest
+            last = sample(y, i * 2)
+        }
+    }
+    assert std.f64.abs(last - sample(new[13], FRAMES * 2 - 2)) <= 1.0
+}
+
+/// A room with everything on, for `blood bench`. One step is one chunk, 20 ms of sound.
+pub fn bench_full_version(mut b: std.perf.Bencher) -> u64 {
+    let v = Version { sides: .One, low_cut: 90.0, lift: 3.0, tone: [Band { kind: .Peak, hz: 250.0 * (i + 1).to_f64(), db: -3.0, q: 0.8 } for i in 0..5u64] }
+    let x = chunks_of(8, { i => (0.7 * tone(150.0, i), 0.6 * tone(1_250.0, i)) })
+    let c = Chain.new(v)
+    let sum: u64 = 0
+    let n: u64 = 0
+    while b.step() {
+        sum += c.run(x[n % 8], x[(n + 1) % 8])[17].to_u64()
+        n += 1
+    }
+    sum
+}
+
+/// The usual case: stereo, a low cut and three filters.
+pub fn bench_usual_version(mut b: std.perf.Bencher) -> u64 {
+    let v = Version { low_cut: 90.0, tone: [Band { kind: .Peak, hz: 400.0 * (i + 1).to_f64(), db: -3.0, q: 0.8 } for i in 0..3u64] }
+    let x = chunks_of(8, { i => (0.7 * tone(150.0, i), 0.6 * tone(1_250.0, i)) })
+    let c = Chain.new(v)
+    let sum: u64 = 0
+    let n: u64 = 0
+    while b.step() {
+        sum += c.run(x[n % 8], x[(n + 1) % 8])[17].to_u64()
+        n += 1
+    }
+    sum
+}
+
