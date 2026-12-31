@@ -46,6 +46,7 @@ pub shareable service Programme {
     fn add_for(who: Source, move sound: Vec<u8>) -> bool
     fn pause_for(who: Source, now: i64) -> bool
     fn resume_for(who: Source, at: i64) -> bool
+    /// Stops the sound and gives the programme back.
     fn end_for(who: Source) -> bool
 }
 
@@ -126,8 +127,12 @@ pub layer Programme.Memory: Programme {
     }
     fn end_for(who: Source) -> bool {
         Shared.with_mutex(reel, { mut r =>
-            if r.holder == who { r.on = false }
-            r.holder == who
+            let had = r.holder == who
+            if had {
+                r.on = false
+                r.holder = .Nobody
+            }
+            had
         })
     }
     fn chunk(number: u64) -> Option<Chunk> {

@@ -1,0 +1,622 @@
+/// Plays the queue: stations, recordings and ambient sounds itself, and songs through Spotify.
+///
+/// It decodes about four seconds ahead of what is heard. Everything that depends on the moment
+/// something is heard, such as the title on the page, waits in `marks` until that moment.
+namespace server
+
+pub enum MusicOrder {
+    /// Go on, or begin.
+    Play
+    Pause
+    /// Play the queue's current row from its start, now.
+    Start
+    Next
+    Back
+    Seek { ms: u64 }
+    Stop
+    Crossfade { ms: u64 }
+    /// What Spotify's player reports while it plays for us.
+    Spotify { kind: str, track: str }
+    /// Spotify could not be asked to play, and why.
+    SpotifyFailed { why: str }
+}
+
+pub shareable service MusicOrders {
+    fn give(move o: MusicOrder) -> bool
+    fn take(wait_ns: u64) -> Option<MusicOrder>
+}
+
+priv fn new_orders() -> std.sync.Channel<MusicOrder> { std.sync.Channel.new(64) }
+priv fn drop_orders(move q: std.sync.Channel<MusicOrder>) { std.sync.Channel.release(move q) }
+
+pub layer MusicOrders.Queue: MusicOrders {
+    let waiting: std.sync.Channel<MusicOrder> = new_orders()
+    defer drop_orders(move waiting)
+
+    fn give(move o: MusicOrder) -> bool { waiting.try_send(move o).is_ok() }
+    fn take(wait_ns: u64) -> Option<MusicOrder> { waiting.recv_timeout(wait_ns).ok() }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Doing {
+    Nothing
+    Playing
+    Paused
+    /// Spotify plays songs of our queue.
+    Lending
+}
+
+/// Something that becomes true when a certain chunk is heard.
+priv struct Mark { chunk: u64, news: News }
+
+priv enum News {
+    Row { row: Queued, from_ms: u64, seconds: u64 }
+    Title { artists: str, title: str }
+    TheEnd
+}
+
+/// How loud the current item has to be played.
+priv struct Level {
+    meter: music.mix.Loudness
+    gain: f32
+    /// Measured over the whole item before, so there is nothing to find out.
+    known: bool
+    /// Frames measured since the last look.
+    fresh: u64
+    /// Frames in `meter`.
+    total: u64
+}
+
+/// How much of a song is decoded before its loudness is judged: 15 seconds.
+priv const LISTEN: u64 = 661_500
+/// How often a station's loudness is judged again: 10 seconds, starting over after 10 minutes.
+priv const LOOK_AGAIN: u64 = 441_000
+priv const FORGET: u64 = 26_460_000
+/// Items in a row that may fail before the queue stops.
+priv const MOST_FAILURES: u64 = 5
+/// After so long a pause, the decoder is let go. Playing on then starts it anew.
+priv const LONG_PAUSE_NS: u64 = 600_000_000_000
+/// A live station needs more time in hand than a file, as nothing can be fetched ahead.
+priv const LIVE_START_US: i64 = 2_500_000
+
+struct Deck {
+    doing: Doing
+    smooth: Smoother
+    blend: music.mix.Blender
+    crossfade_ms: u64
+    /// The tap's job, and the row it is for.
+    job: u64
+    row: Option<Queued>
+    from_ms: u64
+    seconds: u64
+    level: Level
+    /// Decoded sound that is not on its way yet.
+    waiting: std.VecDeque<Vec<u8>>
+    /// The first sound of this row is on its way.
+    started: bool
+    /// The tap has nothing more for this row.
+    ended: bool
+    /// All rows are on their way to the speakers.
+    over: bool
+    /// Our programme runs, so sound can be added to it.
+    begun: bool
+    /// Chunks added so far, and never reset. It starts above zero so that "how many are still to be
+    /// heard" can always be subtracted.
+    made: u64
+    marks: std.VecDeque<Mark>
+    failures: u64
+    /// What is heard now, since when, and where in the item that was.
+    heard: Option<Queued>
+    heard_from: u64
+    heard_ms: u64
+    /// Where a long pause left off.
+    left_at: Option<(u64, u64)>
+    /// Rows Spotify was asked to play.
+    lent: Vec<Queued>
+    /// A title that came before the first sound.
+    early: Option<(str, str)>
+    /// Where in the item a pause began.
+    paused_ms: u64
+}
+
+pub fn Deck.new(crossfade_ms: u64) -> Deck {
+    Deck {
+        doing: .Nothing, smooth: Smoother.new(), blend: music.mix.Blender.new(crossfade_ms), crossfade_ms, job: 0, row: .None, from_ms: 0,
+        seconds: 0, level: Level.new(0.0), waiting: std.VecDeque.new(), started: false, ended: false, over: false, begun: false, made: 1_000,
+        marks: std.VecDeque.new(), failures: 0, heard: .None, heard_from: 0, heard_ms: 0, left_at: .None, lent: [], early: .None, paused_ms: 0,
+    }
+}
+
+priv fn Level.new(gain: f32) -> Level {
+    Level { meter: music.mix.Loudness.new(), gain: if gain > 0.0 { gain } else { 1.0 }, known: gain > 0.0, fresh: 0, total: 0 }
+}
+
+priv fn is_live(q: Queued) -> bool { q.item.kind == .Station || q.item.kind == .Ambient }
+
+/// Runs until the program stops.
+pub fn keep_music(crossfade_ms: u64)
+    needs { State, http.SseHub, Programme, Rooms, Library, Tap, MusicOrders, SpotifyInbox, Errands, std.sys.Clock } {
+    let d = Deck.new(crossfade_ms)
+    tell_settings(crossfade_ms)
+    while !std.tasks.scope_cancelled() {
+        let wait: u64 = match d.doing {
+            .Playing => 0
+            .Paused => LONG_PAUSE_NS
+            _ => 3_600_000_000_000
+        }
+        if MusicOrders.take(wait) is .Some(o) { d.obey(o); continue }
+        match d.doing {
+            .Playing => d.step()
+            .Paused => d.put_away()
+            _ => {}
+        }
+    }
+    d.silence()
+}
+
+/// Does what someone asked for.
+fn Deck.obey(mut d: Deck, o: MusicOrder)
+    needs { State, http.SseHub, Programme, Rooms, Library, Tap, SpotifyInbox, Errands, std.sys.Clock } {
+    // Spotify Connect belongs to the app that started it. The page can still hold it.
+    let connect = Programme.holder() == .Spotify && d.doing != .Playing
+    match o {
+        .Play => {
+            if connect { let _ = SpotifyInbox.give(SpotifyEvent { kind: "go" }); return }
+            d.go_on()
+        }
+        .Pause => {
+            if connect { let _ = SpotifyInbox.give(SpotifyEvent { kind: "hold" }); return }
+            d.pause()
+        }
+        .Start => d.start_current(0)
+        .Next => {
+            if connect && d.doing != .Lending { tell_problem("Songs from the Spotify app are skipped there"); return }
+            if Library.edit(.Skip) { d.start_current(0) } else { d.stop() }
+            tell_changed("queue")
+        }
+        .Back => {
+            if connect && d.doing != .Lending { tell_problem("Songs from the Spotify app are skipped there"); return }
+            // Early in a song, back means the one before. Later it means from the start.
+            if d.position_ms() < 4_000 { let _ = Library.edit(.Back) }
+            d.start_current(0)
+            tell_changed("queue")
+        }
+        .Seek(ms) => {
+            let .Some(h) = d.heard else { return }
+            if h.item.kind != .Recording || (d.doing != .Playing && d.doing != .Paused) { return }
+            let _ = Library.edit(.GoTo(h.id))
+            d.start_current(ms)
+        }
+        .Stop => {
+            if connect && d.doing != .Lending { let _ = SpotifyInbox.give(SpotifyEvent { kind: "hold" }); return }
+            d.stop()
+        }
+        .Crossfade(ms) => {
+            // From the next start on. Changing it in the middle would cut what is held back.
+            d.crossfade_ms = ms
+            tell_settings(ms)
+        }
+        .Spotify { kind, track } => d.on_spotify(kind, track)
+        .SpotifyFailed(why) => {
+            if d.doing != .Lending { return }
+            tell_problem(why)
+            d.stop()
+        }
+    }
+}
+
+priv fn Deck.go_on(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library, Tap, Errands, std.sys.Clock } {
+    if d.doing == .Playing || d.doing == .Lending { return }
+    if d.doing == .Paused {
+        if Programme.resume_for(.Queue, steady_us() + START_US) {
+            d.doing = .Playing
+            Rooms.set_music(true)
+            d.tell_playing(true)
+            return
+        }
+        // Another source had the programme in the meantime, and our sound in it is gone.
+        d.remember_place()
+    }
+    let at: u64 = 0
+    if Library.current() is .Some(c) && d.left_at is .Some(p) && p.0 == c.id { at = p.1 }
+    if Library.current().is_none() {
+        let q = Library.queue()
+        if q.rows.is_empty() { return }
+        let _ = Library.edit(.GoTo(q.rows[0].id))
+        tell_changed("queue")
+    }
+    d.start_current(at)
+}
+
+priv fn Deck.pause(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library, Tap, std.sys.Clock } {
+    if d.doing != .Playing { return }
+    d.news()
+    let at = d.position_ms()
+    if !Programme.pause_for(.Queue, steady_us()) { return }
+    d.doing = .Paused
+    d.paused_ms = at
+    Rooms.set_music(false)
+    d.tell_playing(false)
+    publish([core.Report { id: "music.position", name: .Some("Position"), value: .Number((at / 1000).to_f64()) }], unix_ms())
+}
+
+/// Lets go of the decoder and the connection, but knows where to go on.
+priv fn Deck.put_away(mut d: Deck) needs { Programme, Tap, std.sys.Clock } {
+    d.remember_place()
+    d.drop_sound()
+    d.doing = .Nothing
+}
+
+priv fn Deck.remember_place(mut d: Deck) needs { Programme, std.sys.Clock } {
+    let .Some(h) = d.heard else { return }
+    if !is_live(h) { d.left_at = .Some((h.id, d.position_ms())) }
+}
+
+/// Forgets all sound that was not heard yet.
+priv fn Deck.drop_sound(mut d: Deck) needs { Programme, Tap } {
+    Tap.stop()
+    let _ = Programme.end_for(.Queue)
+    d.smooth.reset()
+    d.blend = music.mix.Blender.new(d.crossfade_ms)
+    d.job = 0
+    d.row = .None
+    d.waiting = std.VecDeque.new()
+    d.marks = std.VecDeque.new()
+    d.begun = false
+    d.over = false
+    d.ended = false
+}
+
+fn Deck.silence(mut d: Deck) needs { Programme, Tap } {
+    d.drop_sound()
+    d.doing = .Nothing
+    d.lent = []
+}
+
+priv fn Deck.stop(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Tap, std.sys.Clock } {
+    let ours = d.doing != .Nothing
+    if d.doing == .Lending { let _ = Programme.end_for(.Spotify) }
+    d.silence()
+    d.heard = .None
+    d.left_at = .None
+    if ours {
+        Rooms.set_music(false)
+        d.tell_playing(false)
+    }
+}
+
+/// Plays the current row at once, whatever plays now.
+priv fn Deck.start_current(mut d: Deck, from_ms: u64) needs { State, http.SseHub, Programme, Rooms, Library, Tap, Errands, std.sys.Clock } {
+    let .Some(row) = Library.current() else { d.stop(); return }
+    d.silence()
+    d.failures = 0
+    d.left_at = .None
+    d.heard = .None
+    tell_problem("")
+    Rooms.set_music(true)
+    d.start_row(row, from_ms)
+}
+
+/// Begins to decode a row. Its sound follows what is already on its way.
+priv fn Deck.start_row(mut d: Deck, row: Queued, from_ms: u64) needs { State, http.SseHub, Programme, Rooms, Library, Tap, Errands, std.sys.Clock } {
+    if row.item.kind == .Track { d.lend(row); return }
+    d.doing = .Playing
+    d.over = false
+    d.started = false
+    d.ended = false
+    d.from_ms = from_ms
+    d.seconds = row.item.seconds.to_u64()
+    d.early = .None
+    d.level = Level.new(row.item.gain)
+    // Ambient sounds are meant to be quiet, each in its own way.
+    if row.item.kind == .Ambient { d.level = Level.new(1.0) }
+    d.job = Tap.start(Job { item: row.item.clone(), from_ms })
+    d.row = .Some(row.clone())
+}
+
+/// One round while playing: says what is heard by now, and then prepares a little more sound.
+fn Deck.step(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library, Tap, MusicOrders, SpotifyInbox, Errands, std.sys.Clock } {
+    if d.begun && Programme.holder() != .Queue {
+        // Someone plays something else. They tell the page about it, so we only step back.
+        d.remember_place()
+        d.silence()
+        return
+    }
+    d.news()
+    if d.doing != .Playing { return }
+    let ahead = if d.begun { Programme.end_at() - steady_us() } else { 0 }
+    if d.over || ahead > AHEAD_US {
+        // Fill up once a second, or be back when there is something to say.
+        let nap = if d.over { std.num.max(ahead, 20_000) } else { ahead - AHEAD_US + 1_000_000 }
+        if d.marks.front() is .Some(m) {
+            nap = std.num.min(nap, std.num.max(ahead - (d.made - std.num.min(m.chunk, d.made)).to_i64() * CHUNK_US, 20_000))
+        }
+        if MusicOrders.take(std.num.clamp(nap, 20_000, 1_000_000).to_u64() * 1000) is .Some(o) { d.obey(o) }
+        return
+    }
+    if d.level.known || d.ended {
+        if d.waiting.pop_front() is .Some(pcm) { d.play(pcm); return }
+    }
+    if d.ended { d.go_to_next(); return }
+    // Orders are looked at in between, so this must not wait for long.
+    let .Some(piece) = Tap.take(d.job, 100_000_000) else { return }
+    match piece {
+        .Sound(pcm) => {
+            let live = if d.row is .Some(r) { is_live(r) } else { false }
+            if live { d.play(pcm) } else {
+                d.level.hear(pcm)
+                if !d.level.known && d.level.total >= LISTEN { d.level.judge() }
+                d.waiting.push_back(pcm)
+            }
+        }
+        .Title { artists, title } => {
+            // A recording's own title is better known from the library.
+            let station = if d.row is .Some(r) { r.item.kind == .Station } else { false }
+            if station && !d.started { d.early = .Some((artists, title)) } else if station {
+                d.marks.push_back(Mark { chunk: d.made, news: .Title { artists, title } })
+            }
+        }
+        .Length(ms) => { d.seconds = ms / 1000 }
+        .End => { d.ended = true; if !d.level.known { d.level.judge() } }
+        .Failed(why) => {
+            tell_problem(if d.row is .Some(r) { "${r.item.title}: $why" } else { why.clone() })
+            d.failures += 1
+            d.ended = true
+        }
+    }
+}
+
+/// The current row is decoded. Goes on with the next one, seconds before it is due.
+priv fn Deck.go_to_next(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library, Tap, Errands, std.sys.Clock } {
+    let .Some(row) = d.row else { d.stop(); return }
+    d.keep_level(row)
+    let next = if d.failures >= MOST_FAILURES { Option<Queued>.None } else { Library.follow(row.id) }
+    if next is .Some(n) && n.item.kind == .Recording { d.start_row(n, 0); return }
+    // Only recordings blend. Anything else follows the end of the last song.
+    let out: Vec<f32> = []
+    d.blend.finish(mut out)
+    d.send(out)
+    if next is .Some(n) { d.start_row(n, 0); return }
+    d.over = true
+    d.marks.push_back(Mark { chunk: d.made, news: .TheEnd })
+}
+
+/// Stores how loud an item has to be played, now that all of it was heard.
+priv fn Deck.keep_level(mut d: Deck, row: Queued) needs { Library } {
+    if row.item.kind == .Ambient || row.item.gain > 0.0 || d.from_ms > 0 || d.level.total < LOOK_AGAIN { return }
+    let gain = d.level.meter.gain(music.mix.SPOTIFY_POWER)
+    let _ = Library.change([music.library.Record { op: "gain", uri: row.item.uri.clone(), gain: .Some(gain.to_f64()) }])
+}
+
+priv fn Level.hear(mut l: Level, pcm: [u8]) {
+    l.meter.push(to_floats(pcm))
+    l.total += pcm.len() / 4
+    l.fresh += pcm.len() / 4
+}
+
+priv fn Level.judge(mut l: Level) {
+    // The first seconds of a song are often quiet, and must not make the rest too loud.
+    l.gain = std.f32.min(l.meter.gain(music.mix.SPOTIFY_POWER), 1.5)
+    l.known = true
+}
+
+/// Sends one piece of the current row on its way.
+priv fn Deck.play(mut d: Deck, pcm: [u8]) needs { Programme, Library, std.sys.Clock } {
+    let .Some(row) = d.row else { return }
+    let sound = to_floats(pcm)
+    let out: Vec<f32> = []
+    if is_live(row) {
+        if !d.started { d.first_sound(row) }
+        if row.item.kind == .Station { d.level.follow(row, sound) }
+        for s in sound { out.push(s * d.level.gain) }
+        d.send(out)
+        return
+    }
+    if !d.started {
+        let _ = d.blend.next(.Overlap(d.crossfade_ms), d.level.gain, mut out)
+        d.send(out)
+        out.clear()
+        d.first_sound(row)
+    }
+    d.blend.push(sound, mut out)
+    d.send(out)
+}
+
+/// Follows a station's loudness slowly, because nobody knows it beforehand.
+priv fn Level.follow(mut l: Level, row: Queued, sound: [f32]) needs { Library } {
+    l.meter.push(sound)
+    l.fresh += sound.len() / 2
+    l.total += sound.len() / 2
+    if l.fresh < LOOK_AGAIN { return }
+    l.fresh = 0
+    let want = l.meter.gain(music.mix.SPOTIFY_POWER)
+    // At most 1 dB at a time, so that nobody hears it happen.
+    l.gain = std.f32.min(std.f32.max(want, l.gain * 0.89), l.gain * 1.12)
+    if l.total < FORGET { return }
+    let _ = Library.change([music.library.Record { op: "gain", uri: row.item.uri.clone(), gain: .Some(want.to_f64()) }])
+    l.meter = music.mix.Loudness.new()
+    l.total = 0
+}
+
+priv fn Deck.first_sound(mut d: Deck, row: Queued) {
+    d.started = true
+    d.failures = 0
+    d.marks.push_back(Mark { chunk: d.made, news: .Row { row: row.clone(), from_ms: d.from_ms, seconds: d.seconds } })
+    if std.mem.replace(mut d.early, .None) is .Some(t) { d.marks.push_back(Mark { chunk: d.made, news: .Title { artists: t.0, title: t.1 } }) }
+}
+
+/// Turns finished sound into chunks and adds them to the programme.
+priv fn Deck.send(mut d: Deck, sound: [f32]) needs { Programme, std.sys.Clock } {
+    if sound.len() == 0 { return }
+    let bytes = std.bytes.Bytes.with_capacity(sound.len() * 2)
+    for s in sound { put_sample(mut bytes, s * 32_768.0) }
+    d.smooth.add(bytes)
+    while d.smooth.take() is .Some(chunk) {
+        let now = steady_us()
+        // Late sound cannot be played in time, so after a gap everyone starts afresh together.
+        if !d.begun || (Programme.holder() == .Queue && Programme.end_at() < now + 200_000) {
+            let live = if d.row is .Some(r) { r.item.kind == .Station } else { false }
+            let _ = Programme.begin_for(.Queue, now + (if live { LIVE_START_US } else { START_US }))
+            d.begun = true
+        }
+        if Programme.add_for(.Queue, move chunk) { d.made += 1 }
+    }
+}
+
+/// The chunk that is heard now.
+priv fn Deck.now_heard(d: Deck) -> u64 needs { Programme, std.sys.Clock } {
+    let left = std.num.max(Programme.end_at() - steady_us(), 0)
+    // Rounded up: a chunk is only heard once it has begun.
+    let still = std.num.min(((left + CHUNK_US - 1) / CHUNK_US).to_u64(), d.made)
+    d.made - still
+}
+
+/// Where in the item we are, in milliseconds.
+fn Deck.position_ms(d: Deck) -> u64 needs { Programme, std.sys.Clock } {
+    if d.heard.is_none() { return 0 }
+    if d.doing == .Paused { return d.paused_ms }
+    let at = d.now_heard()
+    d.heard_ms + (at - std.num.min(d.heard_from, at)) * 20
+}
+
+/// Tells the page and the library what is heard since the last look.
+fn Deck.news(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library, Tap, std.sys.Clock } {
+    if !d.begun { return }
+    let at = d.now_heard()
+    while d.marks.front() is .Some(m) && m.chunk <= at {
+        let .Some(mark) = d.marks.pop_front() else { return }
+        match mark.news {
+            .Row { row, from_ms, seconds } => {
+                d.heard = .Some(row.clone())
+                d.heard_from = mark.chunk
+                d.heard_ms = from_ms
+                let _ = Library.edit(.GoTo(row.id))
+                let i = row.item
+                if from_ms == 0 { let _ = Library.change([music.library.Record { op: "played", uri: i.uri.clone(), at: .Some(unix_ms() / 1000) }]) }
+                let live = i.kind == .Station
+                publish([
+                    now_text("source", "Source", i.kind.word())
+                    now_text("title", "Title", if live { "" } else { i.title })
+                    now_text("artists", "Artists", if live { "" } else { i.artists })
+                    now_text("station", "Station", if live { i.title } else { "" })
+                    now_text("art", "Picture", i.art)
+                    core.Report { id: "music.length", name: .Some("Length"), value: .Number(seconds.to_f64()) }
+                ], unix_ms())
+                d.tell_playing(true)
+                tell_changed("queue")
+            }
+            .Title { artists, title } => publish([now_text("title", "Title", title), now_text("artists", "Artists", artists)], unix_ms())
+            .TheEnd => {
+                let _ = Library.edit(.Finish)
+                d.stop()
+                tell_changed("queue")
+                return
+            }
+        }
+    }
+}
+
+fn now_text(what: str, name: str, value: str) -> core.Report {
+    core.Report { id: "music.$what", name: .Some(name.clone()), value: .Text(value.clone()) }
+}
+
+priv fn Deck.tell_playing(d: Deck, on: bool) needs { State, http.SseHub, Programme, std.sys.Clock } {
+    let now = unix_ms()
+    let list: Vec<core.Report> = [core.Report { id: "music.playing", name: .Some("Music"), value: .Switch(on) }]
+    // The page counts from here, so nobody has to send the time every second.
+    if on { list.push(core.Report { id: "music.started_ms", name: .Some("Started"), value: .Number((now - d.position_ms().to_i64()).to_f64()) }) }
+    publish(list, now)
+}
+
+/// Says that a list on the page is out of date. The time is as good as a counter, and also differs
+/// after a restart.
+pub fn tell_changed(what: str) needs { State, http.SseHub, std.sys.Clock } {
+    publish([core.Report { id: "music.$what", name: .Some("Changed"), value: .Number(unix_ms().to_f64()) }], unix_ms())
+}
+
+pub fn tell_problem(why: str) needs { State, http.SseHub, std.sys.Clock } { publish([now_text("problem", "Problem", why)], unix_ms()) }
+
+fn tell_settings(crossfade_ms: u64) needs { State, http.SseHub, Library, std.sys.Clock } {
+    let q = Library.queue()
+    publish([
+        core.Report { id: "music.shuffle", name: .Some("Shuffle"), value: .Switch(q.shuffled) }
+        now_text("repeat", "Repeat", q.repeat)
+        core.Report { id: "music.crossfade", name: .Some("Crossfade"), value: .Number(crossfade_ms.to_f64() / 1000.0) }
+    ], unix_ms())
+}
+
+/// Hands this row, and the Spotify songs right after it, to Spotify's own player.
+///
+/// Their sound is never blended with other sound: Spotify's rules forbid it.
+priv fn Deck.lend(mut d: Deck, row: Queued) needs { State, http.SseHub, Programme, Rooms, Library, Tap, Errands, std.sys.Clock } {
+    let q = Library.queue()
+    let list: Vec<Queued> = []
+    for r in q.rows {
+        if list.is_empty() && r.id != row.id { continue }
+        if r.item.kind != .Track || !r.item.uri.starts_with("spotify:track:") || list.len() == 50 { break }
+        list.push(r.clone())
+        if q.repeat == "one" { break }
+    }
+    if list.is_empty() {
+        tell_problem("${row.item.title}: this can only be played by the app it belongs to")
+        d.failures += 1
+        d.row = .Some(row.clone())
+        d.ended = true
+        d.doing = .Playing
+        d.level = Level.new(1.0)
+        return
+    }
+    let uris = list.map { r => r.item.uri.clone() }
+    if !Errands.give(.PlaySpotify(uris)) { tell_problem("Too much is going on"); d.stop(); return }
+    // What is still on its way is heard to its end, and Spotify's sound follows it.
+    Programme.hand_to(.Spotify)
+    d.begun = false
+    d.job = 0
+    d.row = .None
+    d.lent = list
+    d.heard = .None
+    d.doing = .Lending
+}
+
+/// Follows Spotify's player through the songs it was asked to play.
+priv fn Deck.on_spotify(mut d: Deck, kind: str, track: str) needs { State, http.SseHub, Programme, Rooms, Library, Tap, Errands, std.sys.Clock } {
+    if d.doing != .Lending { return }
+    let uri = "spotify:track:$track"
+    match kind {
+        "track_changed" => {
+            for r in d.lent {
+                if r.item.uri == uri {
+                    d.heard = .Some(r.clone())
+                    let _ = Library.edit(.GoTo(r.id))
+                    let _ = Library.change([music.library.Record { op: "played", uri, at: .Some(unix_ms() / 1000) }])
+                    tell_changed("queue")
+                    return
+                }
+            }
+            // Someone chose something else in the app, which then goes its own way.
+            d.silence()
+        }
+        "end_of_track" => {
+            let last = d.lent[d.lent.len() - 1].clone()
+            if last.item.uri != uri { return }
+            let next = Library.follow(last.id)
+            // Take the programme over with the end of the song still in it.
+            Programme.hand_to(.Queue)
+            d.silence_kept()
+            if next is .Some(n) { d.start_row(n, 0) } else {
+                d.doing = .Playing
+                d.over = true
+                d.marks.push_back(Mark { chunk: d.made, news: .TheEnd })
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Ready for a new row behind sound that is already in the programme.
+priv fn Deck.silence_kept(mut d: Deck) needs { Programme } {
+    d.lent = []
+    d.smooth.reset()
+    d.blend = music.mix.Blender.new(d.crossfade_ms)
+    d.begun = Programme.current() != 0
+}

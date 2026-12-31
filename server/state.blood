@@ -44,6 +44,7 @@ pub shareable service State {
     fn snapshot() -> Snapshot
     /// Whether an entity now holds exactly this text.
     fn has_text(id: str, text: str) -> bool
+    fn has_switch(id: str, on: bool) -> bool
     /// What changed after `seq`, or `None` if the reader must load a new snapshot.
     fn since(seq: u64) -> Option<Snapshot>
 }
@@ -79,6 +80,15 @@ pub layer State.Memory: State {
         Shared.with_mutex(home, { h =>
             match h.get(id) {
                 .Some(e) => e.value == .Text(text.clone())
+                .None => false
+            }
+        })
+    }
+
+    fn has_switch(id: str, on: bool) -> bool {
+        Shared.with_mutex(home, { h =>
+            match h.get(id) {
+                .Some(e) => e.value == .Switch(on)
                 .None => false
             }
         })

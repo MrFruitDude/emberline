@@ -257,8 +257,13 @@ void ember_decode(const char *path, size_t path_len, int64_t from_ms, int32_t wa
     p_av_dict_set(&options, "codec_whitelist", CODECS, 0);
     p_av_dict_set(&options, "protocol_whitelist", "none", 0);
     if (p_avformat_open_input(&c, "", NULL, &options) < 0) _exit(E_NO_SOUND);
-    if (p_avformat_find_stream_info(c, NULL) < 0) _exit(E_NO_SOUND);
     int index = p_av_find_best_stream(c, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+    /* Ogg and FLAC say all that is needed in their first bytes. For the others, this decodes some
+     * of the stream, which at a low bitrate takes seconds to arrive. */
+    if (path_len || index < 0 || c->streams[index]->codecpar->sample_rate < 1 || c->streams[index]->codecpar->ch_layout.nb_channels < 1) {
+        if (p_avformat_find_stream_info(c, NULL) < 0) _exit(E_NO_SOUND);
+        index = p_av_find_best_stream(c, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+    }
     if (index < 0) _exit(E_NO_SOUND);
     AVStream *stream = c->streams[index];
     if (!is_known(stream->codecpar->codec_id)) _exit(E_NO_SOUND);

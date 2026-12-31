@@ -1,0 +1,465 @@
+/// The person's Spotify library, search, and starting songs from here, through Spotify's Web API.
+///
+/// Spotify only allows this to an app that the person registers themselves, for their own use. So
+/// it needs their client id and one sign-in, apart from the sign-in that lets librespot play. The
+/// sign-in uses PKCE, which needs no secret, and asks for reading and for playing only.
+namespace server
+
+priv const SCOPES: str = "user-library-read playlist-read-private playlist-read-collaborative user-read-playback-state user-modify-playback-state"
+/// Where a sign-in ends. Nothing has to listen there: the page asks for the address instead, as
+/// it may be open on another device.
+pub const SPOTIFY_RETURN: str = "http://127.0.0.1:5589/callback"
+
+@derive(std.Json)
+priv struct SavedAccount { refresh: str }
+
+pub struct SpotifyAccount {
+    pub client_id: str
+    /// Emberline's name in Spotify's list of devices.
+    pub device: str
+    /// Where Spotify is. Tests have a stand-in.
+    pub api: str = "https://api.spotify.com"
+    pub accounts: str = "https://accounts.spotify.com"
+    pub reach: link.stream.Reach = link.stream.Reach.Internet
+    /// Where the login is stored, or empty to keep it in memory only.
+    pub dir: str
+    pub refresh: str = ""
+    pub access: str = ""
+    /// When `access` ends, on the steady clock.
+    pub until: u64 = 0
+    /// A sign-in that has begun: its secret, and the word that proves the answer belongs to it.
+    pub verifier: str = ""
+    pub state: str = ""
+    /// Spotify asked us to stay away until then.
+    pub away_until: u64 = 0
+}
+
+/// Why Spotify did not do what was asked.
+@derive(Copy, Eq, Show)
+pub enum SpotifyTrouble {
+    /// Nobody has signed in, or the login has ended. It does so after half a year.
+    SignedOut
+    /// Spotify limits how much may be asked.
+    TooMuch
+    /// Playing needs Premium, or the account may not do this.
+    NotAllowed
+    /// Emberline is not in the list of devices yet.
+    NoDevice
+    NoAnswer
+}
+
+pub fn spotify_words(t: SpotifyTrouble) -> str {
+    match t {
+        .SignedOut => "Sign in to Spotify again to use your library here"
+        .TooMuch => "Spotify asks to wait a while before the next request"
+        .NotAllowed => "Spotify does not allow this for your account. Playing needs Premium"
+        .NoDevice => "Emberline has not joined Spotify yet. Try again in a moment"
+        .NoAnswer => "Spotify does not answer"
+    }
+}
+
+/// The stored login. Without a client id, everything asked of it fails with `SignedOut`.
+pub fn open_spotify_account(setup: Option<SpotifySetup>, dir: str) -> SpotifyAccount needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let .Some(s) = setup else { return SpotifyAccount { client_id: "", device: "", dir: dir.clone() } }
+    for b in std.bytes.of_str(s.client_id) {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { fail BadConfig { why: "the client id in spotify.json is wrong" } }
+    }
+    let refresh = ""
+    if load_private("spotify_library.json")? is .Some(text) {
+        let saved = std.json.decode<SavedAccount>(text) catch { _ => fail BadConfig { why: "spotify_library.json is damaged" } }
+        refresh = saved.refresh.clone()
+    }
+    SpotifyAccount { client_id: s.client_id.clone(), device: s.name.clone(), dir: dir.clone(), refresh }
+}
+
+/// Base64 for addresses, without padding.
+priv fn url64(b: [u8]) -> str { std.enc.base64_str(b, .UrlNoPad) }
+
+/// Begins a sign-in and returns the page where the person agrees to it.
+pub fn SpotifyAccount.begin(mut a: SpotifyAccount) -> str needs { std.sys.Random } fails { SpotifyTrouble } {
+    if a.client_id.is_empty() { fail .SignedOut }
+    let secret = std.sys.Random.bytes(48) catch { _ => fail .NoAnswer }
+    let word = std.sys.Random.bytes(18) catch { _ => fail .NoAnswer }
+    a.verifier = url64(secret)
+    a.state = url64(word)
+    let page = "${a.accounts}/authorize?response_type=code&code_challenge_method=S256&"
+    std.url.push_query(mut page, "client_id", a.client_id, .Percent)
+    for pair in [("redirect_uri", SPOTIFY_RETURN), ("scope", SCOPES), ("state", a.state.clone()), ("code_challenge", challenge(a.verifier))] {
+        page.push("&")
+        std.url.push_query(mut page, pair.0, pair.1, .Percent)
+    }
+    page
+}
+
+/// What Spotify sees of the secret before the sign-in (RFC 7636).
+fn challenge(verifier: str) -> str { url64(std.crypto.sha256(std.bytes.of_str(verifier))) }
+
+/// The code in the address where a sign-in ended, if it is the one we began.
+fn SpotifyAccount.code_in(a: SpotifyAccount, address: str) -> Option<str> {
+    let start = "$SPOTIFY_RETURN?"
+    let given = "${address.trim()}"
+    if a.state.is_empty() || !given.starts_with(start) || given.len() > 4_096 { return .None }
+    let query = "${given[start.len()..given.len()]}"
+    let state = std.url.query_param(query, "state") catch { _ => return .None }
+    if !std.crypto.ct_eq(std.bytes.of_str(state), std.bytes.of_str(a.state)) { return .None }
+    (try std.url.query_param(query, "code")).ok()
+}
+
+@derive(std.Json)
+priv struct Token { access_token: str, expires_in: u64, refresh_token: Option<str> }
+
+pub fn SpotifyAccount.finish(mut a: SpotifyAccount, address: str)
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
+    let .Some(code) = a.code_in(address) else { fail .SignedOut }
+    let form = "grant_type=authorization_code&"
+    std.url.push_query(mut form, "code", code)
+    form.push("&")
+    std.url.push_query(mut form, "redirect_uri", SPOTIFY_RETURN)
+    form.push("&")
+    std.url.push_query(mut form, "code_verifier", a.verifier)
+    // Both are for one use.
+    a.verifier = ""
+    a.state = ""
+    a.get_token(form)?
+}
+
+priv fn SpotifyAccount.get_token(mut a: SpotifyAccount, form: str)
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
+    let body = "$form&client_id=${a.client_id}"
+    let ask = link.stream.Ask { method: "POST", headers: "Content-Type: application/x-www-form-urlencoded\r\n", body, reach: a.reach }
+    let at = link.stream.parse_address("${a.accounts}/api/token") catch { _ => fail .NoAnswer }
+    let (h, text) = link.stream.fetch(at, ask, 65_536) catch { _ => fail .NoAnswer }
+    if h.status == 400 {
+        // The login was withdrawn, used up or is too old. Asking again would not help. A wrong
+        // client id is answered with 401 and says nothing about the login.
+        a.refresh = ""
+        a.access = ""
+        a.store()
+        fail .SignedOut
+    }
+    if h.status != 200 { fail .NoAnswer }
+    let t = std.json.decode<Token>(std.bytes.to_str(text) ?? "") catch { _ => fail .NoAnswer }
+    if !is_token(t.access_token) { fail .NoAnswer }
+    a.access = t.access_token.clone()
+    // A little early, so that it does not end on the way.
+    a.until = std.sys.Clock.now() + std.num.min(t.expires_in, 86_400) * 900_000_000
+    // Only the newest one works from now on.
+    if t.refresh_token is .Some(r) && r != a.refresh {
+        a.refresh = r.clone()
+        a.store()
+    }
+}
+
+/// Whether a token is safe to put into a header.
+priv fn is_token(t: str) -> bool {
+    if t.is_empty() || t.len() > 4_096 { return false }
+    for b in std.bytes.of_str(t) { if b <= ' ' || b > '~' { return false } }
+    true
+}
+
+priv fn SpotifyAccount.store(a: SpotifyAccount) needs { std.sys.Fs } {
+    if a.dir.is_empty() { return }
+    // Without this, the person only has to sign in once more after a restart.
+    let _ = try save_private_in(a.dir, "spotify_library.json", std.json.encode(SavedAccount { refresh: a.refresh.clone() }))
+}
+
+/// Asks the Web API and returns the answer's body.
+priv fn SpotifyAccount.ask(mut a: SpotifyAccount, method: str, path: str, body: str) -> str
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
+    if std.sys.Clock.now() < a.away_until { fail .TooMuch }
+    let renewed = false
+    while true {
+        if a.access.is_empty() || std.sys.Clock.now() >= a.until {
+            if a.refresh.is_empty() { fail .SignedOut }
+            let form = "grant_type=refresh_token&"
+            std.url.push_query(mut form, "refresh_token", a.refresh)
+            a.get_token(form)?
+            renewed = true
+        }
+        let at = link.stream.parse_address("${a.api}/v1$path") catch { _ => fail .NoAnswer }
+        let headers = "Authorization: Bearer ${a.access}\r\nContent-Type: application/json\r\n"
+        let ask = link.stream.Ask { method: method.clone(), headers, body: body.clone(), reach: a.reach }
+        let (h, text) = link.stream.fetch(at, ask, 8_388_608) catch { _ => fail .NoAnswer }
+        match h.status {
+            401 if !renewed => { a.access = "" }
+            401 => fail .SignedOut
+            403 => fail .NotAllowed
+            404 => fail .NoDevice
+            429 => {
+                a.away_until = std.sys.Clock.now() + std.num.clamp(h.retry_after, 1, 86_400) * SECOND_NS
+                fail .TooMuch
+            }
+            s if s >= 200 && s < 300 => return std.bytes.to_str(text) ?? ""
+            _ => fail .NoAnswer
+        }
+    }
+    fail .NoAnswer
+}
+
+@derive(std.Json)
+priv struct Name { name: Option<str> }
+@derive(std.Json)
+priv struct Picture { url: Option<str>, width: Option<u32> }
+@derive(std.Json)
+priv struct Album { name: Option<str>, images: Option<Vec<Picture>> }
+@derive(std.Json)
+priv struct Song { uri: Option<str>, name: Option<str>, duration_ms: Option<u64>, artists: Option<Vec<Name>>, album: Option<Album> }
+/// Saved songs come as `track`, and those in a playlist as `item` since 2026.
+@derive(std.Json)
+priv struct Entry { track: Option<Song>, item: Option<Song> }
+@derive(std.Json)
+priv struct EntryPage { items: Vec<Entry>, next: Option<str> }
+@derive(std.Json)
+priv struct SongPage { items: Vec<Song> }
+@derive(std.Json)
+priv struct Found { tracks: SongPage }
+@derive(std.Json)
+priv struct ListEntry { uri: Option<str>, name: Option<str> }
+@derive(std.Json)
+priv struct ListPage { items: Vec<Option<ListEntry>>, next: Option<str> }
+@derive(std.Json)
+priv struct Device { id: Option<str>, name: str }
+@derive(std.Json)
+priv struct Devices { devices: Vec<Device> }
+
+priv fn tidy(t: Option<str>) -> str { link.stream.clean_text(std.bytes.of_str(t ?? ""), 300) }
+
+/// A song in our own form, or `None` for what cannot be played, such as an episode or a local file.
+priv fn song_item(s: Song) -> Option<music.library.Item> {
+    let uri = (s.uri ?? "").clone()
+    if !is_spotify_uri(uri, "track") { return .None }
+    let names: Vec<str> = []
+    if s.artists is .Some(all) { for a in all { if names.len() < 8 { names.push(tidy(a.name)) } } }
+    let (album, art) = if s.album is .Some(x) { (tidy(x.name), best_picture(x.images)) } else { ("", "") }
+    .Some(music.library.Item {
+        uri, title: tidy(s.name), artists: std.text.join(names, ", "), album, art,
+        seconds: std.num.min((s.duration_ms ?? 0) / 1000, 86_400).to_u32(),
+    })
+}
+
+/// The smallest picture that is still sharp on a phone.
+priv fn best_picture(images: Option<Vec<Picture>>) -> str {
+    let best = ""
+    let size: u32 = 0
+    for p in images ?? [] {
+        let w = p.width ?? 0
+        if best.is_empty() || (w >= 300 && (w < size || size < 300)) {
+            best = p.url ?? ""
+            size = w
+        }
+    }
+    safe_picture(best)
+}
+
+pub fn is_spotify_uri(uri: str, kind: str) -> bool {
+    let start = "spotify:$kind:"
+    if !uri.starts_with(start) || uri.len() != start.len() + 22 { return false }
+    for b in std.bytes.of_str(uri[start.len()..uri.len()]) {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return false }
+    }
+    true
+}
+
+/// Looks for songs. Spotify gives at most 10 at a time.
+pub fn SpotifyAccount.search(mut a: SpotifyAccount, text: str) -> Vec<music.library.Item>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
+    let out: Vec<music.library.Item> = []
+    for offset in [0u64, 10, 20] {
+        let path = "/search?type=track&limit=10&offset=$offset&"
+        std.url.push_query(mut path, "q", text)
+        let page = std.json.decode<Found>(a.ask("GET", path, "")?) catch { std.json.Bad { .. } => fail .NoAnswer, e => fail e }
+        for s in page.tracks.items { if song_item(s) is .Some(i) { out.push(i) } }
+        if page.tracks.items.len() < 10 { break }
+    }
+    out
+}
+
+/// The most pages of 50 to read, so that a wrong answer cannot keep us asking for ever.
+priv const MOST_PAGES: u64 = 200
+
+priv fn SpotifyAccount.all_songs(mut a: SpotifyAccount, path: str) -> Vec<music.library.Item>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
+    let out: Vec<music.library.Item> = []
+    for n in 0..MOST_PAGES {
+        let page = std.json.decode<EntryPage>(a.ask("GET", "$path?limit=50&offset=${n * 50}", "")?) catch { std.json.Bad { .. } => fail .NoAnswer, e => fail e }
+        for e in page.items {
+            let song = if e.item is .Some(_) { e.item.clone() } else { e.track.clone() }
+            if song is .Some(s) && song_item(s) is .Some(i) { out.push(i) }
+        }
+        if page.next.is_none() { break }
+    }
+    out
+}
+
+/// Brings saved songs and the list of playlists over. What was removed at Spotify leaves the
+/// library here too.
+pub fn SpotifyAccount.sync(mut a: SpotifyAccount) -> (u64, u64)
+    needs { Library, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
+    let songs = a.all_songs("/me/tracks")?
+    let lists: Vec<ListEntry> = []
+    for n in 0..MOST_PAGES {
+        let page = std.json.decode<ListPage>(a.ask("GET", "/me/playlists?limit=50&offset=${n * 50}", "")?) catch { std.json.Bad { .. } => fail .NoAnswer, e => fail e }
+        for l in page.items { if l is .Some(e) { lists.push(e.clone()) } }
+        if page.next.is_none() { break }
+    }
+    let records: Vec<music.library.Record> = []
+    let there: Set<str> = Set.new()
+    for s in songs {
+        let _ = there.insert(s.uri.clone())
+        let old = Library.find(s.uri)
+        let new = s.clone()
+        new.kept = true
+        if old is .Some(o) {
+            new.favourite = o.favourite
+            new.gain = o.gain
+            new.plays = o.plays
+            new.last = o.last
+            if new == o { continue }
+        }
+        records.push(music.library.Record.of(new))
+    }
+    for i in Library.search("", .Some(.Track), false, music.library.MOST_ITEMS) {
+        // A favourite here was chosen here, so it stays.
+        if i.uri.starts_with("spotify:track:") && !i.favourite && !there.contains(i.uri) {
+            records.push(music.library.Record { op: "keep", uri: i.uri.clone(), on: .Some(false) })
+        }
+    }
+    let known = Library.lists()
+    let next = Library.new_list_id()
+    for l in lists {
+        let uri = (l.uri ?? "").clone()
+        if !is_spotify_uri(uri, "playlist") { continue }
+        let title = tidy(l.name)
+        let id: u64 = 0
+        let uris: Vec<str> = []
+        for k in known {
+            if k.uri == uri {
+                id = k.id
+                if k.name != title && Library.list(id) is .Some(all) { uris = all.1.map { i => i.uri.clone() } } else if k.name == title { id = std.u64.MAX }
+            }
+        }
+        if id == std.u64.MAX { continue }
+        if id == 0 {
+            id = next
+            next += 1
+        }
+        records.push(music.library.Record { op: "list", id: .Some(id), title, uri, uris })
+    }
+    let _ = Library.change(records)
+    (songs.len(), lists.len())
+}
+
+/// Fetches what is in a playlist of ours that lives at Spotify.
+pub fn SpotifyAccount.open_list(mut a: SpotifyAccount, id: u64)
+    needs { Library, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
+    let .Some(list) = Library.list(id) else { return }
+    let l = list.0
+    if !is_spotify_uri(l.uri, "playlist") { return }
+    let songs = a.all_songs("/playlists/${l.uri[17..l.uri.len()]}/items")?
+    let records = songs.map { s => music.library.Record.of(s) }
+    records.push(music.library.Record { op: "list", id: .Some(id), title: l.name.clone(), uri: l.uri.clone(), uris: songs.map { s => s.uri.clone() } })
+    let _ = Library.change(records)
+}
+
+@derive(std.Json)
+priv struct PlayBody { uris: Vec<str> }
+
+/// Lets Emberline's own Spotify player play these songs in this order.
+pub fn SpotifyAccount.play(mut a: SpotifyAccount, uris: Vec<str>)
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
+    for u in uris { if !is_spotify_uri(u, "track") { fail .NotAllowed } }
+    // It may just have started, and then takes a few seconds to join.
+    for attempt in 0..6u64 {
+        if attempt > 0 { std.sys.Clock.sleep(std.time.seconds(2)) }
+        if std.tasks.scope_cancelled() { fail .NoAnswer }
+        let all = std.json.decode<Devices>(a.ask("GET", "/me/player/devices", "")?) catch { std.json.Bad { .. } => fail .NoAnswer, e => fail e }
+        for d in all.devices {
+            if d.name != a.device { continue }
+            let .Some(id) = d.id else { continue }
+            let place = ""
+            std.url.push_query(mut place, "device_id", id)
+            // Our queue has its own order. Spotify's shuffle would undo it.
+            let _ = try a.ask("PUT", "/me/player/shuffle?state=false&$place", "")
+            let _ = a.ask("PUT", "/me/player/play?$place", std.json.encode(PlayBody { uris: uris.clone() }))?
+            return
+        }
+    }
+    fail .NoDevice
+}
+
+/// Tells the page whether the library can be used: `none` without a client id, `signed_out`,
+/// `waiting` with the page to sign in on, or `ready`.
+priv fn SpotifyAccount.tell(a: SpotifyAccount, link: str) needs { State, http.SseHub, std.sys.Clock } {
+    let state = if a.client_id.is_empty() { "none" } else if !link.is_empty() { "waiting" } else if a.refresh.is_empty() { "signed_out" } else { "ready" }
+    publish([now_text("library_account", "Spotify library", state), now_text("library_sign_in", "Sign-in page", link)], unix_ms())
+}
+
+/// Answers errands until the program ends.
+pub fn run_errands(account: SpotifyAccount, reach: link.stream.Reach)
+    needs { State, http.SseHub, Library, Errands, MusicOrders, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let a = account.clone()
+    a.tell("")
+    if !a.refresh.is_empty() { let _ = Errands.give(.SyncSpotify) }
+    while !std.tasks.scope_cancelled() {
+        // Once a day, songs that were saved elsewhere come over.
+        let e = Errands.take(86_400_000_000_000) ?? Errand.SyncSpotify
+        if std.tasks.scope_cancelled() { return }
+        let was = a.refresh.clone()
+        a.run(e, reach)
+        // The login may have ended on the way.
+        if was != a.refresh && !(e is .SpotifySignedIn(_)) { a.tell("") }
+    }
+}
+
+priv fn found(id: u64) needs { State, http.SseHub, std.sys.Clock } {
+    publish([core.Report { id: "music.found", name: .Some("Found"), value: .Number(id.to_f64()) }], unix_ms())
+}
+
+fn SpotifyAccount.run(mut a: SpotifyAccount, e: Errand, reach: link.stream.Reach)
+    needs { State, http.SseHub, Library, Errands, MusicOrders, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    match e {
+        .FindStations { id, text } => {
+            let items = find_stations(text, reach) catch { _ => {
+                Errands.answer(Answer { id, items: [], problem: "The station directory does not answer" })
+                found(id)
+                return
+            } }
+            Errands.answer(Answer { id, items, problem: "" })
+            found(id)
+        }
+        .FindSpotify { id, text } => {
+            match (try a.search(text)) {
+                .Ok(items) => Errands.answer(Answer { id, items, problem: "" })
+                .Err(t) => Errands.answer(Answer { id, items: [], problem: spotify_words(t) })
+            }
+            found(id)
+        }
+        .PlaySpotify(uris) => {
+            if (try a.play(uris)) is .Err(t) { let _ = MusicOrders.give(.SpotifyFailed(spotify_words(t))) }
+        }
+        .SyncSpotify => {
+            if a.refresh.is_empty() { return }
+            match (try a.sync()) {
+                .Ok(_) => tell_changed("library")
+                .Err(t) => tell_problem(spotify_words(t))
+            }
+        }
+        .OpenSpotifyList(id) => {
+            match (try a.open_list(id)) {
+                .Ok(_) => tell_changed("library")
+                .Err(t) => tell_problem(spotify_words(t))
+            }
+        }
+        .SpotifySignIn => {
+            match (try a.begin()) {
+                .Ok(page) => a.tell(page)
+                .Err(_) => a.tell("")
+            }
+        }
+        .SpotifySignedIn(address) => {
+            if (try a.finish(address)) is .Err(t) { tell_problem(if t == .SignedOut { "That is not the address where this sign-in ended" } else { spotify_words(t) }) }
+            a.tell("")
+            if !a.refresh.is_empty() { a.run(.SyncSpotify, reach) }
+        }
+    }
+}

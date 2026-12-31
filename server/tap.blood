@@ -1,0 +1,459 @@
+/// Turns one item into plain sound: a station, a recording or an ambient sound.
+///
+/// One worker does this, always well ahead of what is heard. The player asks for the next item as
+/// soon as the last one is decoded, seconds before it is due, so one worker is enough to go on
+/// without a gap.
+namespace server
+
+/// The rate that `music.mix` works at.
+pub const TAP_RATE: u64 = 44_100
+/// Sound that waits between worker and player: 48 pieces of 93 ms.
+priv const PIECES: u64 = 48
+
+@derive(Eq, Show)
+pub struct Job { pub item: music.library.Item, pub from_ms: u64 }
+
+@derive(Eq, Show)
+pub enum Piece {
+    /// 16-bit stereo at `TAP_RATE`.
+    Sound { pcm: Vec<u8> }
+    Title { artists: str, title: str }
+    Length { ms: u64 }
+    /// The item is over.
+    End
+    /// It could not be played, and why, in words for the page.
+    Failed { why: str }
+}
+
+pub shareable service Tap {
+    /// Starts an item and forgets the one before it. Returns the job's number.
+    fn start(job: Job) -> u64
+    fn stop()
+    /// The next piece of job `number`, or `None` after `wait_ns`.
+    fn take(number: u64, wait_ns: u64) -> Option<Piece>
+    // For the worker.
+    fn next_job(wait_ns: u64) -> Option<(u64, Job)>
+    fn is_wanted(number: u64) -> bool
+    /// Waits until there is room. False once nobody wants this job any more.
+    fn give(number: u64, move piece: Piece) -> bool
+}
+
+struct Desk { number: u64, job: Option<Job> }
+
+priv fn new_pieces() -> std.sync.Channel<(u64, Piece)> { std.sync.Channel.new(PIECES) }
+priv fn drop_pieces(move q: std.sync.Channel<(u64, Piece)>) { std.sync.Channel.release(move q) }
+priv fn new_bell() -> std.sync.Channel<bool> { std.sync.Channel.new(1) }
+priv fn drop_bell(move q: std.sync.Channel<bool>) { std.sync.Channel.release(move q) }
+
+pub layer Tap.Worker: Tap {
+    let desk: Shared<Mutex<Desk>> = Shared.new_mutex(Desk { number: 0, job: .None })
+    let pieces: std.sync.Channel<(u64, Piece)> = new_pieces()
+    defer drop_pieces(move pieces)
+    let bell: std.sync.Channel<bool> = new_bell()
+    defer drop_bell(move bell)
+
+    fn start(job: Job) -> u64 {
+        let n = Shared.with_mutex(desk, { mut d =>
+            d.number += 1
+            d.job = .Some(job.clone())
+            d.number
+        })
+        // Makes room, in case the worker is waiting to give a piece of the old job.
+        while pieces.try_recv() is .Ok(_) {}
+        let _ = bell.try_send(true)
+        n
+    }
+    fn stop() {
+        Shared.with_mutex(desk, { mut d =>
+            d.number += 1
+            d.job = .None
+        })
+        while pieces.try_recv() is .Ok(_) {}
+    }
+    fn take(number: u64, wait_ns: u64) -> Option<Piece> {
+        while pieces.recv_timeout(wait_ns) is .Ok(p) {
+            let (n, piece) = move p
+            if n == number { return .Some(piece) }
+        }
+        .None
+    }
+    fn next_job(wait_ns: u64) -> Option<(u64, Job)> {
+        let _ = bell.recv_timeout(wait_ns)
+        Shared.with_mutex(desk, { mut d =>
+            match std.mem.replace(mut d.job, .None) {
+                .Some(j) => .Some((d.number, j))
+                .None => Option<(u64, Job)>.None
+            }
+        })
+    }
+    fn is_wanted(number: u64) -> bool { Shared.with_mutex(desk, { d => d.number == number }) }
+    fn give(number: u64, move piece: Piece) -> bool {
+        if !Shared.with_mutex(desk, { d => d.number == number }) { return false }
+        if pieces.send((number, move piece)).is_err() { return false }
+        Shared.with_mutex(desk, { d => d.number == number })
+    }
+}
+
+/// Where the worker finds things.
+pub struct Sources {
+    /// Emberline itself, which decodes as a child.
+    pub me: str
+    /// The folder with recordings, or empty.
+    pub folder: str
+    /// The folder with sounds to repeat for ever, or empty.
+    pub loops: str
+    pub reach: link.stream.Reach
+}
+
+/// Works until the program ends.
+pub fn run_tap(s: Sources)
+    needs { Tap, Library, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    while !std.tasks.scope_cancelled() {
+        let .Some(next) = Tap.next_job(60_000_000_000) else { continue }
+        let (n, job) = move next
+        let end = match job.item.kind {
+            .Ambient => if job.item.uri.starts_with("loop:") { play_loop(n, job, s) } else { play_ambient(n, job) }
+            .Station => play_station(n, job, s)
+            .Recording => play_recording(n, job.item.uri, s.folder, job.from_ms, s)
+            .Track => Piece.Failed("this can only be played by the app it belongs to")
+        }
+        let _ = Tap.give(n, end)
+    }
+}
+
+priv fn play_ambient(n: u64, job: Job) -> Piece needs { Tap, std.sys.Clock } {
+    let word = after_colon(job.item.uri)
+    let .Some(sound) = music.ambience.Sound.from_word(word) else { return .Failed("there is no such sound") }
+    let a = music.ambience.Ambience.new(sound, std.sys.Clock.now())
+    while !std.tasks.scope_cancelled() {
+        let out = std.bytes.Bytes.with_capacity(16_384)
+        a.play(4_096, mut out)
+        if !Tap.give(n, .Sound(std.bytes.Bytes.into_vec(move out))) { break }
+    }
+    .End
+}
+
+/// The part of a name after its kind, such as `rain` in `ambient:rain`.
+pub fn after_colon(uri: str) -> str {
+    let at = uri.find(":") catch { _ => return "" }
+    "${uri[at + 1..uri.len()]}"
+}
+
+/// The file a recording's name stands for, or `None` if it would lead out of the folder.
+pub fn recording_path(folder: str, uri: str) -> Option<str> {
+    if folder.is_empty() || !(uri.starts_with("file:") || uri.starts_with("loop:")) { return .None }
+    let name = after_colon(uri)
+    if name.is_empty() || name.starts_with("/") || name.contains("\x00") { return .None }
+    for part in name.split("/") { if part.is_empty() || part.starts_with(".") { return .None } }
+    .Some(std.path.join(folder, name))
+}
+
+/// The same file again and again. The next round is decoded long before the last one is over.
+priv fn play_loop(n: u64, job: Job, s: Sources) -> Piece needs { Tap, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() && Tap.is_wanted(n) {
+        let began = std.sys.Clock.now()
+        let end = play_recording(n, job.item.uri, s.loops, 0, s)
+        if end is .Failed(_) { return end }
+        // A file with next to nothing in it must not keep the machine busy.
+        if std.sys.Clock.now() - began < 100_000_000 { std.sys.Clock.sleep(std.time.millis(100)) }
+    }
+    .End
+}
+
+priv fn play_recording(n: u64, uri: str, folder: str, from_ms: u64, s: Sources) -> Piece needs { Tap, std.sys.Process, std.sys.Fs } {
+    let .Some(path) = recording_path(folder, uri) else { return .Failed("there is no such recording") }
+    // A link in the folder could point anywhere.
+    let real = std.sys.Fs.resolve(path) catch { _ => return .Failed("the recording is gone") }
+    let root = std.sys.Fs.resolve(folder) catch { _ => return .Failed("the folder with recordings is gone") }
+    if !real.starts_with("$root/") { return .Failed("there is no such recording") }
+    let child = link.decode.start(s.me, real, from_ms, TAP_RATE) catch { _ => return .Failed("the decoder did not start") }
+    let ear = link.decode.Listener.new()
+    let more = Heard.More
+    while more == .More { more = hear(n, mut child, mut ear, 1_000_000_000) }
+    finish(n, move child, more)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Heard { More, Over, Unwanted }
+
+/// Passes on what the decoder has said, after waiting at most `wait_ns` for it.
+priv fn hear(n: u64, mut child: std.sys.IoChild, mut ear: link.decode.Listener, wait_ns: u64) -> Heard needs { Tap } {
+    let wait = wait_ns
+    let raw = std.bytes.Bytes.new()
+    while true {
+        if std.tasks.scope_cancelled() || !Tap.is_wanted(n) { return .Unwanted }
+        raw.clear()
+        let got = child.read_stdout_within(mut raw, wait) catch {
+            std.sys.IoError { kind, .. } if kind is .TimedOut => return .More
+            _ => return .Over
+        }
+        if got == 0 { return .Over }
+        // Whatever else is there comes along without waiting.
+        wait = 0
+        ear.hear(raw)
+        while ear.next() is .Some(word) {
+            if word is .Title { artist, title } && artist.is_empty() && title.is_empty() { continue }
+            let piece = match word {
+                .Sound(pcm) => Piece.Sound(pcm)
+                .Title { artist, title } => Piece.Title { artists: link.stream.clean_text(artist, 300), title: link.stream.clean_text(title, 300) }
+                .Length(ms) => Piece.Length(ms)
+            }
+            if !Tap.give(n, piece) { return .Unwanted }
+        }
+        if ear.is_broken() { return .Over }
+    }
+    .More
+}
+
+/// Ends the child and says how it went.
+priv fn finish(n: u64, move child: std.sys.IoChild, how: Heard) -> Piece needs { Tap, std.sys.Process } {
+    if how != .Over || !Tap.is_wanted(n) {
+        std.sys.IoChild.abort(move child)
+        return .End
+    }
+    let exit = child.wait_within(5_000_000_000) catch { _ => Option<std.sys.Exit>.None }
+    std.sys.IoChild.abort(move child)
+    let .Some(e) = exit else { return .Failed("the decoder got stuck") }
+    match link.decode.why(e) {
+        .Proper => .End
+        .NoSound => .Failed("this is not a kind of sound Emberline can play")
+        .NoFile => .Failed("the file cannot be read")
+        .NoDecoder => .Failed("FFmpeg is missing, or was updated and Emberline needs to be built again")
+        .Broken => .Failed("the sound is damaged")
+    }
+}
+
+/// How often a station may fail to answer before we give up, when it never played.
+priv const FIRST_TRIES: u64 = 3
+/// The same for one that did play, which adds up to about ten minutes.
+priv const LATER_TRIES: u64 = 24
+
+priv fn play_station(n: u64, job: Job, s: Sources) -> Piece
+    needs { Tap, Library, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let address = job.item.address.clone()
+    let ever = false
+    let failures: u64 = 0
+    let looked_up = false
+    while !std.tasks.scope_cancelled() && Tap.is_wanted(n) {
+        let began = std.sys.Clock.now()
+        let heard = false
+        let done = false
+        let end = try open_station(n, address, s, mut heard, mut done)
+        if done || !Tap.is_wanted(n) { return .End }
+        ever = ever || heard
+        // Only a connection that lasted counts as working again.
+        failures = if heard && std.sys.Clock.now() - began > 30_000_000_000 { 0 } else { failures + 1 }
+        if !ever && !looked_up {
+            // Stations move. The directory may know where it is now.
+            looked_up = true
+            if new_address(job.item.uri, s.reach) is .Some(a) && a != address {
+                address = a
+                failures = 0
+                continue
+            }
+        }
+        let hopeless = end is .Err(.BadAddress) || end is .Err(.Unsupported) || (end is .Err(.Refused) && !ever)
+        if hopeless || failures >= (if ever { LATER_TRIES } else { FIRST_TRIES }) {
+            return .Failed(match end {
+                .Err(e) => station_trouble(e)
+                .Ok(_) => "the station stopped"
+            })
+        }
+        // 0.5, 1, 2 and so on, up to 30 seconds.
+        let wait = std.num.min(500u64 << std.num.min(failures, 6), 30_000)
+        for _ in 0..wait / 250 {
+            if std.tasks.scope_cancelled() || !Tap.is_wanted(n) { return .End }
+            std.sys.Clock.sleep(std.time.millis(250))
+        }
+    }
+    .End
+}
+
+priv fn station_trouble(e: link.stream.Error) -> str {
+    match e {
+        .BadAddress => "the station's address does not work"
+        .Unreachable => "the station does not answer"
+        .Untrusted => "the station's certificate is not valid"
+        .Refused => "the station is not there any more"
+        .Garbled => "the station's answer made no sense"
+        .Unsupported => "this is not a kind of station Emberline can play"
+        .Stopped => "Emberline is stopping"
+    }
+}
+
+/// Plays a station until its connection ends. Follows playlists to the stream itself. `done` is
+/// set when it was not a live station but something that is now over.
+priv fn open_station(n: u64, address: str, s: Sources, mut heard: bool, mut done: bool)
+    needs { Tap, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { link.stream.Error } {
+    let at = link.stream.parse_address(address)?
+    for _ in 0..4u64 {
+        let body: Option<Vec<u8>> = .None
+        let base = at.clone()
+        play_stream(n, at, s, mut heard, mut done, mut body, mut base)?
+        // Sound was played, or nobody listens any more.
+        let .Some(data) = body else { return }
+        match link.stream.read_list(data) {
+            .Plain(entries) => { at = link.stream.follow(base, entries[0].address)? }
+            .Choices(all) => {
+                let .Some(best) = link.stream.best_choice(all) else { fail .Unsupported }
+                at = link.stream.follow(base, best)?
+            }
+            .Pieces(first) => {
+                play_hls(n, base, first, s, mut heard)?
+                return
+            }
+            .Nothing => fail .Unsupported
+        }
+    }
+    fail .Unsupported
+}
+
+/// Plays what is at `at`. If that turns out to be a list, puts it into `list` instead, and where
+/// it came from into `base`.
+priv fn play_stream(n: u64, at: std.url.Url, s: Sources, mut heard: bool, mut done: bool, mut list: Option<Vec<u8>>, mut base: std.url.Url)
+    needs { Tap, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { link.stream.Error } {
+    let child = link.decode.start(s.me, "", 0, TAP_RATE) catch { _ => fail .Unsupported }
+    let ear = link.decode.Listener.new()
+    let icy = link.stream.Icy.new(0)
+    let sound = std.bytes.Bytes.new()
+    let words: Vec<u8> = []
+    let answered = false
+    let is_list = false
+    let refused = false
+    let is_file = false
+    let state = Heard.More
+    let any = false
+    let end = try link.stream.stream(at, link.stream.Ask { titles: true, reach: s.reach }, { h, part =>
+        if !answered {
+            answered = true
+            // A web page is what a station leaves behind.
+            refused = h.status != 200 || h.kind == "text/html"
+            is_file = h.is_file
+            is_list = link.stream.is_list(h.kind, h.address.path)
+            icy = link.stream.Icy.new(h.title_every)
+            base = h.address.clone()
+        }
+        if refused {
+            false
+        } else if is_list {
+            words.push_bytes(part)
+            words.len() <= link.stream.MAX_LIST
+        } else {
+            sound.clear()
+            icy.feed(part, mut sound)
+            if icy.take_title() is .Some(t) && !t.is_empty() && !Tap.give(n, station_title(t)) { state = .Unwanted }
+            if state == .More { state = feed(n, mut child, mut ear, sound) }
+            any = any || part.len() > 0
+            state == .More
+        }
+    })
+    if is_list && !refused { list = .Some(move words) } else if !refused && state == .More {
+        // The decoder still has the last seconds.
+        child.close_stdin()
+        while state == .More { state = hear(n, mut child, mut ear, 1_000_000_000) }
+    }
+    let how = finish(n, move child, if is_list || refused { Heard.Unwanted } else { state })
+    if refused { fail .Refused }
+    heard = heard || (any && how == .End)
+    done = heard && is_file && end.is_ok()
+    // The decoder gave up on what it was given.
+    if how is .Failed(_) { fail .Unsupported }
+    // Being cut off in the middle is an error only when nothing came of it.
+    if end is .Err(e) && !heard { fail e }
+}
+
+/// Stations send `Artist - Title` as one text.
+fn station_title(t: str) -> Piece {
+    let at = t.find(" - ") catch { _ => return .Title { artists: "", title: t.clone() } }
+    .Title { artists: "${t[0..at].trim()}", title: "${t[at + 3..t.len()].trim()}" }
+}
+
+/// Gives the decoder all of `bytes`, and passes on what it says in the meantime.
+priv fn feed(n: u64, mut child: std.sys.IoChild, mut ear: link.decode.Listener, bytes: [u8]) -> Heard needs { Tap } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let wait: u64 = 0
+        let sent = child.write_some(bytes[at..bytes.len()]) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => {
+                // It cannot take more before someone listens to it.
+                wait = 100_000_000
+                0
+            }
+            _ => return .Over
+        }
+        at += sent
+        let state = hear(n, mut child, mut ear, wait)
+        if state != .More { return state }
+    }
+    // Also between two pieces, the decoder may have finished some.
+    hear(n, mut child, mut ear, 0)
+}
+
+/// The largest piece of an HLS stream: a minute at 8 Mbit/s would not fit, and no radio needs that.
+priv const MAX_SEGMENT: u64 = 33_554_432
+
+/// Plays an HLS stream piece by piece, and asks for the list again when it runs out.
+priv fn play_hls(n: u64, list_at: std.url.Url, first: link.stream.Segments, s: Sources, mut heard: bool)
+    needs { Tap, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { link.stream.Error } {
+    let child = link.decode.start(s.me, "", 0, TAP_RATE) catch { _ => fail .Unsupported }
+    let ear = link.decode.Listener.new()
+    let end = try follow_hls(n, list_at, first, s, mut child, mut ear, mut heard)
+    child.close_stdin()
+    let state = if end is .Ok(more) { more } else { Heard.Unwanted }
+    while state == .More { state = hear(n, mut child, mut ear, 1_000_000_000) }
+    let how = finish(n, move child, state)
+    if how is .Failed(_) { fail .Unsupported }
+    if end is .Err(e) { fail e }
+}
+
+priv fn follow_hls(n: u64, list_at: std.url.Url, first: link.stream.Segments, s: Sources, mut child: std.sys.IoChild, mut ear: link.decode.Listener, mut heard: bool) -> Heard
+    needs { Tap, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { link.stream.Error } {
+    let ask = link.stream.Ask { reach: s.reach }
+    let now = first.clone()
+    // A live stream starts three pieces before its end, as the standard asks.
+    let next = now.first + (if now.ended || now.addresses.len() < 3 { 0 } else { now.addresses.len() - 3 })
+    let header = ""
+    let quiet_since = std.sys.Clock.now()
+    while true {
+        for i in 0..now.addresses.len() {
+            let number = now.first + i
+            if number < next { continue }
+            next = number + 1
+            quiet_since = std.sys.Clock.now()
+            if now.header != header {
+                header = now.header.clone()
+                let (h, data) = link.stream.fetch(link.stream.follow(list_at, header)?, ask, MAX_SEGMENT)?
+                if h.status != 200 { fail .Refused }
+                let state = feed(n, mut child, mut ear, data)
+                if state != .More { return state }
+            }
+            let (h, data) = link.stream.fetch(link.stream.follow(list_at, now.addresses[i])?, ask, MAX_SEGMENT)?
+            // A piece that is gone is a short gap. The next one may still be there.
+            if h.status != 200 { continue }
+            let skip = std.num.min(link.stream.id3_len(data), data.len())
+            let state = feed(n, mut child, mut ear, data.view_of()[skip..data.len()])
+            if state != .More { return state }
+            heard = true
+        }
+        if now.ended { return .More }
+        if std.sys.Clock.now() - quiet_since > 60_000_000_000 { fail .Unreachable }
+        for _ in 0..now.seconds * 2 {
+            let state = hear(n, mut child, mut ear, 250_000_000)
+            if state != .More { return state }
+        }
+        let (h, data) = link.stream.fetch(list_at, ask, link.stream.MAX_LIST)?
+        if h.status != 200 { fail .Refused }
+        let .Pieces(fresh) = link.stream.read_list(data) else { fail .Garbled }
+        // The numbers start over when a station restarts.
+        if fresh.first + fresh.addresses.len() < next { next = fresh.first }
+        now = fresh
+    }
+    .More
+}
+
+/// 16-bit sound as numbers from -1 to 1.
+pub fn to_floats(pcm: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(pcm.len() / 2)
+    for i in 0..pcm.len() / 2 { out.push(sample(pcm, i * 2) / 32_768.0) }
+    out
+}

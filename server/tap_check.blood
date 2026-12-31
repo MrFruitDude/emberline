@@ -1,0 +1,69 @@
+/// Listens to a station or file without playing it, and says what it heard:
+/// `tap_check https://radio.example/live 10`, or `tap_check --find jazz` to look in the directory.
+/// `--local` in front also allows addresses inside the home, for trying a server of your own.
+namespace server.tap_check
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, link.decode.Native, server.Tap.Worker, server.Library.File(server.no_library()) } {
+        let args = std.os.args()
+        if args.len() == 4 && args[0] == link.decode.ROLE {
+            link.decode.run_child(args)
+            return 1
+        }
+        let local = args.len() > 0 && args[0] == "--local"
+        if local { args = args.slice(1, args.len()) }
+        let reach = if local { link.stream.Reach.Anywhere } else { link.stream.Reach.Internet }
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: tap_check [--local] ADDRESS SECONDS | --find WORDS")
+            return 2
+        }
+        if args[0] == "--find" {
+            let found = server.find_stations(args[1], reach) catch { e => { std.sys.Stdio.eprintln("Failed: $e"); return 1 } }
+            for i in found { std.sys.Stdio.eprintln("${i.title}  ${i.address}") }
+            return 0
+        }
+        let seconds = std.num.parse_u64(args[1]) ?? 10
+        let from_file = args[0].starts_with("/")
+        let sources = server.Sources { me: std.sys.Process.self_path()?, folder: if from_file { std.path.parent(args[0]) ?? "/" } else { "" }, loops: "", reach }
+        let item = music.library.Item { uri: "radio:check", kind: .Station, address: args[0].clone() }
+        let name = args[0].clone()
+        while (try name.find("/")) is .Ok(at) { name = "${name[at + 1..name.len()]}" }
+        if from_file { item = music.library.Item { uri: "file:$name", kind: .Recording } }
+        scope {
+            let worker = fork { server.run_tap(sources) }
+            defer std.tasks.Task.cancel(move worker)
+            listen(item, seconds)
+        }
+    }
+}
+
+priv fn listen(item: music.library.Item, seconds: u64) -> u8 needs { server.Tap, std.sys.Clock, std.sys.Stdio } {
+    let began = std.sys.Clock.now()
+    let n = server.Tap.start(server.Job { item: item.clone(), from_ms: 0 })
+    let frames: u64 = 0
+    let meter = music.mix.Loudness.new()
+    while frames < seconds * server.TAP_RATE {
+        let .Some(piece) = server.Tap.take(n, 20_000_000_000) else {
+            std.sys.Stdio.eprintln("Nothing for 20 seconds")
+            return 1
+        }
+        match piece {
+            .Sound(pcm) => {
+                if frames == 0 { std.sys.Stdio.eprintln("First sound after ${(std.sys.Clock.now() - began) / 1_000_000} ms") }
+                frames += pcm.len() / 4
+                meter.push(server.to_floats(pcm))
+            }
+            .Title { artists, title } => std.sys.Stdio.eprintln("Title: $artists | $title")
+            .Length(ms) => std.sys.Stdio.eprintln("Length: $ms ms")
+            .End => break
+            .Failed(why) => {
+                std.sys.Stdio.eprintln("Failed: $why")
+                return 1
+            }
+        }
+    }
+    server.Tap.stop()
+    let level = meter.power() ?? 0.0
+    std.sys.Stdio.eprintln("Heard ${frames / server.TAP_RATE} s in ${(std.sys.Clock.now() - began) / 1_000_000} ms, power $level, gain ${meter.gain(music.mix.SPOTIFY_POWER)}")
+    0
+}

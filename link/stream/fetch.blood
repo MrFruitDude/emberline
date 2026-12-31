@@ -11,6 +11,10 @@ pub struct Head {
     pub title_every: u64
     /// The station's name for itself.
     pub name: str
+    /// The length is known, so this is a file and not a live stream.
+    pub is_file: bool
+    /// How many seconds a server that is too busy asks us to stay away, or 0.
+    pub retry_after: u64
     /// Where the answer finally came from.
     pub address: std.url.Url
 }
@@ -47,14 +51,15 @@ priv fn wait(mut p: std.sys.Poller, fd: i32, step: link.tls.Step, most_ns: u64) 
     ready > 0
 }
 
-/// Calls `on_head` once and then `on_part` with each piece of the body, until one returns false or
-/// the body ends. `on_part` also gets empty pieces now and then, so it can check whether to go on.
-pub fn stream(address: std.url.Url, ask: Ask, on_head: (Head) -> bool, on_part: ([u8]) -> bool)
+/// Calls `on_part` with an empty piece as soon as the server answers, and then with each piece of
+/// the body, until it returns false or the body ends. More empty pieces come while nothing arrives,
+/// so that it can check whether to go on.
+pub fn stream(address: std.url.Url, ask: Ask, on_part: (Head, [u8]) -> bool)
     needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let at = address.clone()
     for hop in 0..MAX_HOPS {
         let extra = if hop == 0 || at.origin() == address.origin() { ask.headers.clone() } else { "" }
-        let next = hop_to(at, ask, extra, on_head, on_part)?
+        let next = hop_to(at, ask, extra, on_part)?
         let .Some(place) = next else { return }
         // Only a plain question may be asked again somewhere else.
         if ask.method != "GET" { fail .Refused }
@@ -69,7 +74,8 @@ pub fn fetch(address: std.url.Url, ask: Ask, most: u64) -> (Head, Vec<u8>)
     let head: Option<Head> = .None
     let body: Vec<u8> = []
     let too_long = false
-    stream(address, ask, { h => head = .Some(h.clone()); true }, { part =>
+    stream(address, ask, { h, part =>
+        if head.is_none() { head = .Some(h.clone()) }
         too_long = body.len() + part.len() > most
         if !too_long { body.push_bytes(part) }
         !too_long
@@ -99,7 +105,7 @@ fn header(lines: str, name: str) -> str {
 }
 
 /// Asks one server. Returns the address it redirects to, if it does.
-priv fn hop_to(at: std.url.Url, ask: Ask, extra: str, on_head: (Head) -> bool, on_part: ([u8]) -> bool) -> Option<str>
+priv fn hop_to(at: std.url.Url, ask: Ask, extra: str, on_part: (Head, [u8]) -> bool) -> Option<str>
     needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let secure = at.scheme == "https"
     let port = at.port ?? (if secure { 443u16 } else { 80u16 })
@@ -148,6 +154,7 @@ priv fn hop_to(at: std.url.Url, ask: Ask, extra: str, on_head: (Head) -> bool, o
     let body = std.bytes.Bytes.new()
     let scratch: Vec<u8> = Vec.filled(PIECE, 0)
     let framing: Option<http.BodyFraming> = .None
+    let head: Option<Head> = .None
     let chunks = http.ChunkedDecoder.new()
     let taken: u64 = 0
     let last = std.sys.Clock.now()
@@ -162,7 +169,7 @@ priv fn hop_to(at: std.url.Url, ask: Ask, extra: str, on_head: (Head) -> bool, o
                 let now = std.sys.Clock.now()
                 if framing.is_none() && now > deadline { fail .Unreachable }
                 if now > last + SILENT_NS { fail .Unreachable }
-                if !wait(mut poller, raw, step, TICK_NS)? && framing.is_some() && !on_part(nothing) { return .None }
+                if !wait(mut poller, raw, step, TICK_NS)? && head is .Some(h) && !on_part(h, nothing) { return .None }
                 continue
             }
         }
@@ -183,15 +190,18 @@ priv fn hop_to(at: std.url.Url, ask: Ask, extra: str, on_head: (Head) -> bool, o
             }
             let kind = header(h.headers, "content-type")
             let end = kind.find(";") catch { _ => kind.len() }
-            let head = Head {
+            let told = Head {
                 status: h.status, kind: "${kind[0..end].trim()}", address: at.clone(),
+                is_file: h.framing is .Sized(_), retry_after: std.num.parse_u64(header(h.headers, "retry-after")) ?? 0,
                 title_every: std.num.parse_u64(header(h.headers, "icy-metaint")) ?? 0,
                 name: clean_text(std.bytes.of_str(header(h.headers, "icy-name")), 200),
             }
-            if !on_head(head) { return .None }
+            if !on_part(told, nothing) { return .None }
             framing = .Some(h.framing)
+            head = .Some(told)
         }
         let .Some(f) = framing else { continue }
+        let .Some(said) = head else { continue }
         let done = match f {
             .Empty => true
             .Chunked => {
@@ -213,7 +223,7 @@ priv fn hop_to(at: std.url.Url, ask: Ask, extra: str, on_head: (Head) -> bool, o
             }
         }
         if body.len() > 0 {
-            if !on_part(body.view_of()) { return .None }
+            if !on_part(said, body.view_of()) { return .None }
             body.clear()
             last = std.sys.Clock.now()
         }
