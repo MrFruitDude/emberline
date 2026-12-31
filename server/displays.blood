@@ -3,18 +3,11 @@
 /// one, so the permission belongs to a display's key and is only ever given by hand.
 namespace server
 
-/// Eight letters that people can compare with the ones on the display itself, because anyone can
-/// choose any name.
-pub fn display_code(id: str) -> str {
-    let hex = std.text.ascii_upper_str(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(id))))
-    "${hex[0..4]}-${hex[4..8]}"
-}
-
 @derive(std.Json, Eq, Show)
 pub struct ShownDisplay { pub name: str, pub code: str, pub control: bool }
 
 pub fn shown_displays() -> Vec<ShownDisplay> needs { Keyring } {
-    Keyring.displays().map { d => ShownDisplay { name: d.name.clone(), code: display_code(d.id), control: Keyring.may_control(d.id) } }
+    Keyring.displays().map { d => ShownDisplay { name: d.name.clone(), code: d.code.clone(), control: Keyring.may_control(d.id) } }
 }
 
 /// Tells the page which displays there are. Repeats cost nothing.
@@ -37,16 +30,19 @@ pub fn display_actions() -> Vec<Action> {
             name: "displays.setControl", about: "Lets a display see and control everything here, or takes that away", effect: .Disruptive, path: "/api/display/{name}", route: 241
             args: [
                 Arg { name: "control", kind: .Yes, required: true }
-                Arg { name: "code", kind: .Text, about: "the code the display shows, needed when two have the same name" }
+                Arg { name: "code", kind: .Text, about: "the six digits the display shows, needed when two have the same name" }
             ]
             words: "allow permission trust"
         }
-        Action { name: "displays.list", about: "The displays that were here, with the code each of them shows", effect: .Read, gives: "{name: string, code: string, control: boolean}[]" }
+        Action { name: "displays.list", about: "The displays that were here, with the six digits that each shows while it is connected", effect: .Read, gives: "{name: string, code: string, control: boolean}[]" }
     ]
 }
 
+/// "418 203" and "418203" are the same code.
+priv fn digits(code: str) -> str { std.text.join(code.split(" "), "") }
+
 priv fn set_control(place: str, on: bool, code: str) -> Done needs { State, http.SseHub, Keyring, Rooms, std.sys.Clock } {
-    let fits = Keyring.displays().filter { d => slug(d.name) == slug(place) && (code.is_empty() || std.text.eq_ignore_ascii_case(display_code(d.id), code)) }
+    let fits = Keyring.displays().filter { d => slug(d.name) == slug(place) && (code.is_empty() || digits(d.code) == digits(code)) }
     if fits.is_empty() { return Done.refused(404, "no display with that name${if code.is_empty() { "" } else { " and code" }} has been here") }
     if fits.len() > 1 { return Done.refused(409, "several displays have that name. Give the code that the right one shows") }
     let saved = Keyring.let_control(fits[0], on)

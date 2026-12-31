@@ -28,6 +28,30 @@ pub fn Watch.new(rules: Vec<Rule>, place: Option<sky.Place>, now_ms: i64) -> Wat
     Watch { rules: rules.clone(), place, tracks: move tracks, last_ms: now_ms, last_offset_s: .None }
 }
 
+/// Goes on with other rules. Each comes with its old place, or `None` when it is new or waits for
+/// something else now. `stands` is how things are for the new ones, as far as known, so that the
+/// next change already counts.
+pub fn Watch.go_on_with(mut w: Watch, rules: Vec<(Rule, Option<u64>)>, stands: (str) -> Option<core.Value>) {
+    let tracks: Vec<Track> = []
+    for r in rules {
+        if r.1 is .Some(i) && i < w.tracks.len() {
+            let t = w.tracks[i]
+            tracks.push(Track { was: t.was, said: t.said.clone(), ran_on: t.ran_on, runs: t.runs.clone() })
+            continue
+        }
+        let fresh = Track { was: .None, said: "", ran_on: .None, runs: [] }
+        if r.0.when is .Some(when) {
+            if stands(when.id) is .Some(value) {
+                fresh.was = when.holds(value)
+                if value is .Text(s) { fresh.said = s.clone() }
+            }
+        }
+        tracks.push(move fresh)
+    }
+    w.rules = rules.map { r => r.0.clone() }
+    w.tracks = move tracks
+}
+
 priv fn local(ms: i64, offset_s: i64) -> std.time.DateTime { std.time.at_offset(std.time.Timestamp { ns: ms * 1_000_000 }, offset_s) }
 
 /// The first time after `after_ms` that a moment comes, not looking at days of the week.
@@ -47,6 +71,12 @@ priv fn next_of(m: Moment, place: Option<sky.Place>, after_ms: i64, offset_s: i6
     }
 }
 
+/// Whether the day of the week and the time of the day are right.
+priv fn Rule.is_time_right(r: Rule, at_ms: i64, offset_s: i64) -> bool {
+    let t = local(at_ms, offset_s)
+    r.is_on_day(t.date) && r.is_in_hours(t.time.hour.to_i64() * 60 + t.time.minute.to_i64())
+}
+
 /// When a rule runs next by itself, or `None` if that depends on something else.
 pub fn Watch.next(w: Watch, i: u64, now_ms: i64, offset_s: i64) -> Option<i64> {
     let found = w.rules[i].moment() catch { _ => return .None }
@@ -54,7 +84,7 @@ pub fn Watch.next(w: Watch, i: u64, now_ms: i64, offset_s: i64) -> Option<i64> {
     let at = now_ms
     for _ in 0..8u64 {
         at = next_of(m, w.place, at, offset_s) ?? return .None
-        if w.rules[i].is_on_day(local(at, offset_s).date) { return .Some(at) }
+        if w.rules[i].is_time_right(at, offset_s) { return .Some(at) }
     }
     .None
 }
@@ -96,7 +126,7 @@ pub fn Watch.tick(mut w: Watch, now_ms: i64, offset_s: i64) -> Vec<u64> {
         let .Some(at) = next_of(m, w.place, start, offset_s) else { continue }
         if at > now_ms { continue }
         let day = local(at, offset_s).date
-        if !w.rules[i].is_on_day(day) || w.tracks[i].ran_on == .Some(day) { continue }
+        if !w.rules[i].is_time_right(at, offset_s) || w.tracks[i].ran_on == .Some(day) { continue }
         w.tracks[i].ran_on = .Some(day)
         due.push(i)
     }
@@ -118,7 +148,7 @@ pub fn Watch.hear(mut w: Watch, id: str, value: core.Value, now_ms: i64, offset_
             starts = now && before.is_some() && s != w.tracks[i].said
             w.tracks[i].said = s.clone()
         }
-        if starts && w.rules[i].is_on_day(local(now_ms, offset_s).date) && w.may_run(i, now_ms) { due.push(i) }
+        if starts && w.rules[i].is_time_right(now_ms, offset_s) && w.may_run(i, now_ms) { due.push(i) }
     }
     due
 }

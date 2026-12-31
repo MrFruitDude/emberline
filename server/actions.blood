@@ -17,6 +17,8 @@ pub enum Kind {
     Text
     /// A list of texts, such as names of rooms.
     Texts
+    /// An object or a list of them. `form` says how it looks, and whoever carries it out checks it.
+    Data
 }
 
 pub struct Arg {
@@ -61,6 +63,8 @@ pub struct Short {
     pub fixed: str = "{}"
     /// Stronger than the action's own, for the one that loses something.
     pub effect: Option<Effect> = .None
+    /// Music starts by it, or more rooms play. See `Action.sounds`.
+    pub sounds: bool = false
 }
 
 pub struct Action {
@@ -73,6 +77,9 @@ pub struct Action {
     /// What comes back, for actions that read.
     pub gives: str = ""
     pub effect: Effect = .Change
+    /// It can start sound. At night agents may only do that when the person asked for it. Making a
+    /// room louder counts by itself.
+    pub sounds: bool = false
     /// The web address that does the same, with the thing's id in braces, and its route number.
     pub path: str = ""
     pub route: u32 = 0
@@ -191,6 +198,7 @@ priv fn check_arg(a: Arg, v: std.json.Value) -> Option<str> {
                 if !ok { return .Some("$name must be a list of texts") }
             }
         }
+        .Data => { if !(v.is_array() || v.is_object()) || v.encode().len() > 16_384 { return .Some("$name must be ${a.form}") } }
     }
     .None
 }

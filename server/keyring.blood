@@ -7,7 +7,13 @@ priv struct SavedKey { id: str, key: str }
 
 /// A display that shows Emberline, by its key and the name it goes by.
 @derive(std.Json, Eq, Show)
-pub struct Display { pub id: str, pub name: str }
+pub struct Display {
+    pub id: str
+    pub name: str
+    /// Six digits that it shows too, new with every connection. Never stored.
+    @std.Json(omit_empty)
+    pub code: str = ""
+}
 
 /// `control` lists the displays that may control the home. New ones never may.
 @derive(std.Json)
@@ -26,8 +32,8 @@ pub shareable service Keyring {
     /// Gives or takes that permission. Returns false if it could not be saved, and then it holds
     /// only until the program ends.
     fn let_control(d: Display, on: bool) -> bool
-    /// Remembers that this display is here and could control the home.
-    fn meet(id: str, name: str)
+    /// Remembers that this display is here and could control the home. `code` is what it shows now.
+    fn meet(id: str, name: str, code: str)
     /// The displays that were here since the start, and those that have the permission.
     fn displays() -> Vec<Display>
 }
@@ -104,15 +110,15 @@ pub layer Keyring.File(move keys: Keys, move dir: str): Keyring needs { std.sys.
     fn let_control(d: Display, on: bool) -> bool {
         Shared.with_mutex(held, { mut k =>
             k.control.retain { x => x.id != d.id }
-            if on { k.control.push(d.clone()) }
+            if on { k.control.push(Display { id: d.id.clone(), name: d.name.clone() }) }
             save_keys(k, dir)
         })
     }
-    fn meet(id: str, name: str) {
+    fn meet(id: str, name: str, code: str) {
         Shared.with_mutex(held, { mut k =>
             k.met.retain { x => x.id != id }
             if k.met.len() >= MOST_MET { let _ = try k.met.remove(0) }
-            k.met.push(Display { id: id.clone(), name: name.clone() })
+            k.met.push(Display { id: id.clone(), name: name.clone(), code: code.clone() })
         })
     }
     fn displays() -> Vec<Display> {

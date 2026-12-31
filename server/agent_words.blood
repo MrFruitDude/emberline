@@ -2,7 +2,7 @@
 /// search over both. All of it is made from the lists in `actions.blood`.
 namespace server
 
-priv fn type_of(k: Kind) -> str { match k { .Yes => "boolean", .Number | .Whole => "number", .Text => "string", .Texts => "string[]" } }
+priv fn type_of(k: Kind) -> str { match k { .Yes => "boolean", .Number | .Whole => "number", .Text => "string", .Texts => "string[]", .Data => "object" } }
 
 /// The arguments that agents see.
 priv fn Action.shown(a: Action) -> Vec<u64> {
@@ -25,6 +25,7 @@ priv const TELLING: f64 = 10_000.0
 /// out, so only a value in order gets a question mark.
 priv fn Arg.brief(x: Arg, in_order: bool) -> str {
     let name = if in_order && !x.required { "${x.name}?" } else { x.name.clone() }
+    if x.kind == .Data { return name }
     if !x.form.is_empty() { return "$name: ${x.form}" }
     if (x.kind == .Number || x.kind == .Whole) && x.most <= TELLING { return "$name: ${script.number_text(x.least)}-${script.number_text(x.most)}" }
     if x.kind == .Texts { return "$name: [...]" }
@@ -66,7 +67,7 @@ priv fn Arg.told(x: Arg) -> str {
     let parts: Vec<str> = []
     if x.kind == .Number || x.kind == .Whole { if x.most <= TELLING { parts.push("${script.number_text(x.least)} to ${script.number_text(x.most)}") } }
     if !x.words.is_empty() { parts.push(std.text.join(x.words.map { w => "\"$w\"" }, " | ")) }
-    if !x.form.is_empty() { parts.push(x.form.clone()) }
+    if !x.form.is_empty() && x.kind != .Data { parts.push(x.form.clone()) }
     if !x.about.is_empty() { parts.push(x.about.clone()) }
     if parts.is_empty() { "" } else { " /* ${std.text.join(parts, ", ")} */" }
 }
@@ -77,7 +78,7 @@ priv fn Action.full(a: Action, start: str) -> str {
     let args: Vec<str> = []
     for i in a.shown() {
         let x = a.args[i]
-        args.push("${x.name}${if x.required { "" } else { "?" }}: ${type_of(x.kind)}${x.told()}")
+        args.push("${x.name}${if x.required { "" } else { "?" }}: ${if x.kind == .Data { x.form.clone() } else { type_of(x.kind) }}${x.told()}")
     }
     let inner = if a.in_order() { std.text.join(args, ", ") } else { "want: {${std.text.join(args, "; ")}}" }
     if args.is_empty() { inner = "" }

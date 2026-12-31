@@ -1,8 +1,10 @@
-/// Runs the home's own rules from `rules.json`, a list written by hand and read at the start:
+/// Runs the home's own rules from `rules.json`, a list that is read at the start. The page and agents
+/// change it while Emberline runs, and it can be written by hand:
 ///
 ///   [{"name": "Evening", "at": "sunset", "offset_min": -20, "then": [{"scene": "ID"}]},
 ///    {"name": "Night", "at": "23:30", "days": ["sun", "mon"], "then": [{"thermostat": 7, "celsius": 17}]},
-///    {"name": "Hall", "when": {"id": "hue.ID.motion", "on": true}, "then": [{"light": "ID", "on": true, "percent": 30}]}]
+///    {"name": "Hall", "when": {"id": "hue.ID.motion", "on": true}, "from": "22:00", "until": "06:00",
+///     "only_if": [{"id": "hue.ID.on", "on": false}], "then": [{"light": "ID", "on": true, "percent": 30}]}]
 ///
 /// A rule with a mistake is left out, and `/api/rules` says why. The others still run.
 namespace server
@@ -23,6 +25,11 @@ pub shareable service Rules {
     fn list(now_ms: i64, offset_s: i64) -> Vec<RuleItem>
     /// Returns false when there is no such rule, or its new setting cannot be stored.
     fn set_on(id: str, on: bool) -> bool
+    /// Changes a rule, or makes a new one when `id` is empty. `stands` is what its `when` shows now.
+    /// Returns its id, which follows its name, or what is wrong.
+    fn put(id: str, r: rules.Rule, stands: Option<core.Value>) -> Result<str, str>
+    /// Returns false when there is no such rule, or the disk refused.
+    fn remove(id: str) -> bool
     /// The rules that are due by the clock and for these changes. Switched-off ones are left out.
     fn due(changes: Vec<Item>, now_ms: i64, offset_s: i64) -> Vec<RuleItem>
     fn wake_ms(now_ms: i64, offset_s: i64) -> Option<i64>
@@ -53,7 +60,7 @@ pub fn order_of(a: rules.Act) -> Order fails { rules.Flaw } {
     .Hue(command)
 }
 
-priv struct RuleBook { items: Vec<RuleItem>, watch: rules.Watch, dir: str }
+priv struct RuleBook { items: Vec<RuleItem>, watch: rules.Watch, dir: str, knows_place: bool }
 
 @derive(std.Json)
 priv struct SavedOff { off: Vec<str> }
@@ -71,11 +78,21 @@ pub fn new_rules(written: Vec<rules.Rule>, off: Vec<str>, place: Option<HomePlac
         let problem = flaw_in(r, place.is_some())
         let id = rule_id(r.name)
         if problem.is_none() && items.any({ x => x.id == id }) { problem = .Some("another rule has the same name") }
+        // One with a mistake needs an id of its own too, to be mended or removed by.
+        if problem.is_some() {
+            let own = if id.is_empty() { "rule" } else { id.clone() }
+            let n: u64 = 2
+            id = own.clone()
+            while items.any({ x => x.id == id }) {
+                id = "$own-$n"
+                n += 1
+            }
+        }
         if problem.is_none() { good.push(r.clone()) }
         items.push(RuleItem { id: id.clone(), rule: r.clone(), on: !off.contains(id), next_ms: .None, problem })
     }
     let at: Option<sky.Place> = match place { .Some(p) => .Some(sky.Place { latitude: p.latitude, longitude: p.longitude }), .None => .None }
-    RuleBook { items, watch: rules.Watch.new(good, at, now_ms), dir: dir.clone() }
+    RuleBook { items, watch: rules.Watch.new(good, at, now_ms), dir: dir.clone(), knows_place: place.is_some() }
 }
 
 priv fn flaw_in(r: rules.Rule, knows_place: bool) -> Option<str> {
@@ -95,6 +112,77 @@ priv fn RuleBook.good(b: RuleBook, i: u64) -> u64 {
         left -= 1
     }
     b.items.len()
+}
+
+priv const MOST_RULES: u64 = 100
+
+/// A rule as a person would write it, without what is not used.
+pub fn as_written(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let o = std.json.object()
+            for i in 0..v.len() { if !std.buf.get(values, i).is_null() { o.push(std.buf.get(keys, i), as_written(std.buf.get(values, i))) } }
+            o.finish()
+        }
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..v.len() { out.push(as_written(std.buf.get(items, i)).encode()) }
+            std.json.Value.parse("[${std.text.join(out, ",")}]") ?? .Null
+        }
+        _ => v.clone()
+    }
+}
+
+pub fn written_rule(r: rules.Rule) -> std.json.Value { as_written(std.json.Value.parse(std.json.encode(r)) ?? .Null) }
+
+priv fn store_off(items: Vec<RuleItem>, dir: str) -> bool needs { std.sys.Fs } {
+    let off: Vec<str> = []
+    for i in items { if !i.on { off.push(i.id.clone()) } }
+    (try save_private_in(dir, "rules-off.json", std.json.encode(SavedOff { off }))).is_ok()
+}
+
+/// Puts a new list in place of the old one, once it is on the disk. `from` says where each rule was
+/// before, unless it has to start afresh.
+priv fn RuleBook.go_on_with(mut b: RuleBook, items: Vec<RuleItem>, from: Vec<Option<u64>>, stands: Option<core.Value>) -> bool needs { std.sys.Fs } {
+    let lines = items.map { i => written_rule(i.rule).encode() }
+    if (try save_private_in(b.dir, "rules.json", "[\n${std.text.join(lines, ",\n")}\n]\n")).is_err() { return false }
+    if !store_off(items, b.dir) { return false }
+    // The watch only knows the good ones.
+    let good: Vec<(rules.Rule, Option<u64>)> = []
+    for k in 0..items.len() {
+        if items[k].problem.is_some() { continue }
+        let place: Option<u64> = .None
+        if from[k] is .Some(old) && b.items[old].problem.is_none() {
+            let before: u64 = 0
+            for n in 0..old { if b.items[n].problem.is_none() { before += 1 } }
+            place = .Some(before)
+        }
+        good.push((items[k].rule.clone(), place))
+    }
+    b.watch.go_on_with(good, { _ => stands.clone() })
+    b.items = items.clone()
+    true
+}
+
+priv fn RuleBook.put(mut b: RuleBook, id: str, r: rules.Rule, stands: Option<core.Value>) -> Result<str, str> needs { std.sys.Fs } {
+    if flaw_in(r, b.knows_place) is .Some(why) { return .Err(why) }
+    let fresh = rule_id(r.name)
+    let at = b.items.find_index({ x => x.id == id })
+    if !id.is_empty() && at.is_none() { return .Err("no such rule") }
+    for k in 0..b.items.len() { if b.items[k].id == fresh && at != .Some(k) { return .Err("another rule has the same name") } }
+    let items = b.items.clone()
+    let from: Vec<Option<u64>> = []
+    for k in 0..items.len() { from.push(.Some(k)) }
+    if at is .Some(k) {
+        // What it waited for before says nothing about what it waits for now.
+        if items[k].rule.when != r.when || items[k].rule.at != r.at { from[k] = .None }
+        items[k] = RuleItem { id: fresh.clone(), rule: r.clone(), on: items[k].on, next_ms: .None, problem: .None }
+    } else {
+        if items.len() >= MOST_RULES { return .Err("$MOST_RULES rules is the most") }
+        items.push(RuleItem { id: fresh.clone(), rule: r.clone(), on: true, next_ms: .None, problem: .None })
+        from.push(.None)
+    }
+    if b.go_on_with(items, from, stands) { .Ok(fresh) } else { .Err("the rule could not be stored, so nothing was changed") }
 }
 
 priv fn hold_rules(move b: RuleBook) -> Shared<Mutex<RuleBook>> { Shared.new_mutex(move b) }
@@ -117,11 +205,25 @@ pub layer Rules.Book(move book: RuleBook): Rules needs { std.sys.Fs } {
     fn set_on(id: str, on: bool) -> bool {
         Shared.with_mutex(held, { mut b =>
             let .Some(k) = b.items.find_index({ x => x.id == id }) else { return false }
-            let off: Vec<str> = []
-            for i in 0..b.items.len() { if !(if i == k { on } else { b.items[i].on }) { off.push(b.items[i].id.clone()) } }
-            if (try save_private_in(b.dir, "rules-off.json", std.json.encode(SavedOff { off }))).is_err() { return false }
+            let items = b.items.clone()
+            items[k].on = on
+            if !store_off(items, b.dir) { return false }
             b.items[k].on = on
             true
+        })
+    }
+    fn put(id: str, r: rules.Rule, stands: Option<core.Value>) -> Result<str, str> { Shared.with_mutex(held, { mut b => b.put(id, r, stands) }) }
+    fn remove(id: str) -> bool {
+        Shared.with_mutex(held, { mut b =>
+            let .Some(k) = b.items.find_index({ x => x.id == id }) else { return false }
+            let items: Vec<RuleItem> = []
+            let from: Vec<Option<u64>> = []
+            for i in 0..b.items.len() {
+                if i == k { continue }
+                items.push(b.items[i].clone())
+                from.push(.Some(i))
+            }
+            b.go_on_with(items, from, .None)
         })
     }
     fn due(changes: Vec<Item>, now_ms: i64, offset_s: i64) -> Vec<RuleItem> {
@@ -182,7 +284,23 @@ pub fn rule_switch(r: RuleItem) -> core.Report {
     core.Report { id: "rule.${r.id}.on", name: .Some(r.rule.name.clone()), value: .Switch(r.on) }
 }
 
-/// Sleeps until a rule is due or something changes. Without rules it ends at once and costs nothing.
+/// Whether everything that a rule asks for is so now. What cannot be reached is not.
+pub fn conditions_hold(r: rules.Rule, now: Snapshot) -> bool {
+    let .Some(all) = r.only_if else { return true }
+    for c in all {
+        let .Some(i) = now.items.find_index({ x => x.id == c.id }) else { return false }
+        if c.holds(now.items[i].value()) != .Some(true) { return false }
+    }
+    true
+}
+
+/// Tells open pages that the list of rules is another one now.
+pub fn announce_rules() needs { State, http.SseHub, std.sys.Clock } {
+    let now = unix_ms()
+    publish([core.Report { id: "list.rules", name: .Some("Rules"), value: .Number(now.to_f64()) }], now)
+}
+
+/// Sleeps until a rule is due or something changes.
 pub fn keep_rules()
     needs { State, Rules, Commands, HeatOrders, http.SseHub, std.sys.Clock, std.sys.Stdio } {
     let start = unix_ms()
@@ -193,14 +311,15 @@ pub fn keep_rules()
         first.push(rule_switch(r))
         first.push(core.Report { id: "rule.${r.id}.ran", name: .Some(r.rule.name.clone()), value: .Text("") })
     }
-    if first.is_empty() { return }
     publish(first, start)
+    announce_rules()
     let seq: u64 = 0
     while !std.tasks.scope_cancelled() {
         let now = unix_ms()
         let news = State.since(seq) ?? State.snapshot()
         seq = news.seq
         for r in Rules.due(news.items, now, local_offset(now)) {
+            if r.rule.only_if.is_some() && !conditions_hold(r.rule, State.snapshot()) { continue }
             if !run_rule(r, now) { std.sys.Stdio.eprintln("Rule ${r.rule.name}: too many commands were waiting") }
         }
         // Look at the clock at least every ten minutes, in case somebody sets it.

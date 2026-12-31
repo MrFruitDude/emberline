@@ -79,6 +79,19 @@ test "names and the open key match the specification" {
     assert std.enc.hex_32(open_key(.X448Sha512)) == "3b1b81aee69a2764a065136aa50042004f8a7b2a8f9ae95b9ada32ebbd285e61"
 }
 
+test "both sides see the same six digits, and only when the speaker shows them" {
+    provide { link.noise.Curve } { for by in FAMILIES {
+        let (s, f) = connect(by)?
+        let shows = HELLO.replace(r#""name":"Shelf","#, r#""name":"Shelf","shows_join_code":true,"#)
+        let _ = s.on_binary(f.say(shows)?, 0, 0)?
+        let .Some(c) = f.channel.clone() else { assert false; return }
+        assert s.speaker.code.len() == 7 && s.speaker.code == join_code(by, c.handshake_hash()) && !s.is_paired()
+        let (t, g) = connect(by)?
+        let _ = t.on_binary(g.say(HELLO)?, 0, 0)?
+        assert t.speaker.code.is_empty()
+    } }
+}
+
 test "a speaker joins, keeps time, plays and stops" {
     provide { link.noise.Curve } { for by in FAMILIES {
         let (s, f) = connect(by)?
@@ -213,6 +226,8 @@ test "a display is not heard about the home until it may, and no longer afterwar
         assert s.asks == [HomeAsk.Fetch { id: 7, method: "GET", path: "/api/home", body: "", tag: "", small: true, quiet: false }, HomeAsk.More { id: 7, bytes: 500 }, HomeAsk.Drop { id: 7 }]
         assert f.hear(s.home_piece(7, false, b"ab")?)? == [HOME_KIND, 0, 0, 0, 7, 0, 'a', 'b']
         assert f.hear(s.home_piece(7, true, [])?)? == [HOME_KIND, 0, 0, 0, 7, 1]
+
+        assert text_of(f.hear(s.tell_room("hall")?)?) == r#"{"type":"server/state","payload":{"_emberline_home":{"room":"hall"}}}"#
 
         assert !text_of(f.hear(s.let_home(false)?[0])?).contains("_emberline_home")
         assert s.asks.is_empty()

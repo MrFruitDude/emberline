@@ -42,6 +42,9 @@ priv fn change_items(list: Vec<core.Change>) -> Vec<Item> {
 pub shareable service State {
     fn apply(reports: Vec<core.Report>, now_ms: i64) -> Option<Snapshot>
     fn snapshot() -> Snapshot
+    /// Shows everything whose id begins with `start` under this name. Changes carry no names, so
+    /// open pages have to be told to read everything again: `ask_to_reload`.
+    fn call(start: str, name: str)
     /// Whether an entity now holds exactly this text.
     fn has_text(id: str, text: str) -> bool
     fn has_switch(id: str, on: bool) -> bool
@@ -91,6 +94,8 @@ pub layer State.Memory: State {
             Snapshot { seq: h.last_seq(), items: move items }
         })
     }
+
+    fn call(start: str, name: str) { Shared.with_mutex(home, { mut h => h.call(start, name) }) }
 
     fn has_text(id: str, text: str) -> bool {
         Shared.with_mutex(home, { h =>

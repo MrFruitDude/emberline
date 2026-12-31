@@ -4,7 +4,7 @@ namespace server
 pub const PORT: u16 = 8140
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
-    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, Programme.Memory, Tuner.Memory, CdRate.Memory, link.airplay.PreciseClock.Memory, std.os.Libc, Relays.Memory, link.noise.Curve, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, TvInbox.Queue, Tap.Worker, MusicOrders.Queue, Errands.Queue, http.SseHub.Memory(http.SseHubConfig {}), http.Ticker.None, http.PipeLane.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, Programme.Memory, Tuner.Memory, CdRate.Memory, link.airplay.PreciseClock.Memory, std.os.Libc, Relays.Memory, link.noise.Curve, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, TvInbox.Queue, Tap.Worker, MusicOrders.Queue, Errands.Queue, Backups.Memory, http.SseHub.Memory(http.SseHubConfig {}), http.Ticker.None, http.PipeLane.None } {
         // librespot runs this same program to report what it does.
         if std.sys.Env.arg(0) == .Some("spotify-event") {
             pass_on_event()
@@ -51,10 +51,12 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
         let backups = backup_dir(dir)?
         let wanted = load_shopping()?
         let plans = load_rules(place, dir, unix_ms())?
-        provide { Keyring.File(move ring, move ring_dir), Rooms.Memory(left_out), Groups.Memory(groups), Library.File(move library), History.Files(past), Shopping.File(wanted, dir), Rules.Book(move plans), Actions.Nothing, Actions.Home(dir), Actions.Records, Actions.Music(music.clone()), Actions.Timing(dir), Actions.Displays } {
+        provide { Keyring.File(move ring, move ring_dir), Rooms.Memory(left_out), Groups.Memory(groups), Library.File(move library), History.Files(past), Shopping.File(wanted, dir), Rules.Book(move plans), Actions.Nothing, Actions.Home(dir), Actions.Records, Actions.Music(music.clone()), Actions.Timing(dir), Actions.House(dir, backups), Actions.Displays } {
         // Runs last, when nothing changes anymore.
         defer History.catch_up(unix_ms(), true)
         Rooms.set_delays(delays)
+        name_rooms(dir)
+        mind_the_door(dir)?
         publish(delays.map { d => room_delay(d.name, d.ms) }, unix_ms())
         let desk = new_agent_server(Actions.things(), Actions.all()) catch { _ => fail BadConfig { why: "the list of actions is not valid" } }
         let scripts = http.WorkerPool.new(agent_workers()) catch { _ => fail BadConfig { why: "there is no room for scripts" } }
@@ -104,7 +106,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
             let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: PORT, max_conns: 64 })?
             defer http.ServerHandle.release(move handle)
             std.sys.Stdio.eprintln("Emberline is on http://localhost:$PORT")
-            provide { Web(hook, event_key, dir, access, page), MusicPages(access, music), DisplayPages(access), AgentDoor(access.owner, token), http.WorkerLane.FromPool(scripts) } { bound.run_on_signals(signals)? }
+            provide { Web(hook, event_key, dir, access, page), MusicPages(access, music), HousePages(access, dir, backups), DisplayPages(access), AgentDoor(access.owner, token), http.WorkerLane.FromPool(scripts) } { bound.run_on_signals(signals)? }
         }
         }
         }

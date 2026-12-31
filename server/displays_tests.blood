@@ -82,7 +82,7 @@ test "only a person lets a display in, by name and code, and it is remembered" {
     let keys = open_keys(path)?
     provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Keyring.File(move keys, path.clone()), Web("secret-name", "spotify-key", "", access, page_files), DisplayPages(access) } {
         let page = http.TestServer.new()?
-        Keyring.meet("key-one", "Living Room")
+        Keyring.meet("key-one", "Living Room", "418 203")
         show_displays()
         assert !Keyring.may_control("key-one") && State.has_switch("display.living-room.control", false)
         let post = http.TestReq.post("/api/display/living-room").host("localhost").header("Content-Type", "application/json")
@@ -94,14 +94,13 @@ test "only a person lets a display in, by name and code, and it is remembered" {
         assert page.call(http.TestReq.get("/api/displays").host("evil.example")).status == 403
         assert !Keyring.may_control("key-one")
         // Somebody else took the same name.
-        Keyring.meet("key-two", "Living Room")
+        Keyring.meet("key-two", "Living Room", "000 111")
         assert page.call(ours.clone().body_text(on)).status == 409
-        let code = display_code("key-one")
-        assert code.len() == 9
-        assert page.call(ours.clone().body_text("{\"control\":true,\"code\":\"${std.text.ascii_lower_str(code)}\"}")).status == 202
+        assert page.call(ours.clone().body_text(r#"{"control":true,"code":"999 999"}"#)).status == 404
+        assert page.call(ours.clone().body_text(r#"{"control":true,"code":"418203"}"#)).status == 202
         assert Keyring.may_control("key-one") && !Keyring.may_control("key-two")
         let list = std.json.decode<Vec<ShownDisplay>>(page.call(http.TestReq.get("/api/displays").host("localhost")).body_text()?)?
-        assert list.len() == 2 && list.any({ d => d.code == code && d.control })
+        assert list.len() == 2 && list.any({ d => d.code == "418 203" && d.control })
     }
     // After a restart, it still may, and nobody else does.
     provide { Keyring.File(open_keys(path)?, path.clone()) } {

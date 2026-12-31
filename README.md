@@ -105,21 +105,24 @@ use another folder.
 
 ## Rules
 
-Write them in `~/.config/emberline/rules.json`. They are read when Emberline starts, and one with a
-mistake is left out with a message.
+Make them on the page, under Home, or ask an agent. They are kept in `~/.config/emberline/rules.json`,
+which you can also write by hand while Emberline is stopped. A rule with a mistake is left out, and the
+page says why.
 
 ```json
 [
   {"name": "Evening", "at": "sunset", "offset_min": -20, "then": [{"scene": "SCENE"}]},
   {"name": "Night", "at": "23:30", "days": ["sun", "mon"], "then": [{"thermostat": 7, "celsius": 17}]},
-  {"name": "Hall", "when": {"id": "hue.SENSOR.motion", "on": true},
-   "then": [{"light": "LAMP", "on": true, "percent": 30}]}
+  {"name": "Hall", "when": {"id": "hue.SENSOR.motion", "on": true}, "from": "22:00", "until": "06:00",
+   "only_if": [{"id": "hue.LAMP.on", "on": false}], "then": [{"light": "LAMP", "on": true, "percent": 30}]}
 ]
 ```
 
 - `at` is a time, `sunrise`, `sunset`, `dawn` or `dusk`.
 - `when` waits for a state from `/api/home` to become `on`, `above` or `below` a number, or a `text`
   that begins in a certain way.
+- `days`, and `from` with `until`, say when it may run. `only_if` is a list of states, written as in `when`,
+  that all have to be so.
 - `then` sets a `light`, a `group` (`on`, `percent`, `mirek`), a `scene` or a `thermostat` (`celsius`).
 
 ## Looking back, and the shopping list
@@ -128,9 +131,10 @@ mistake is left out with a message.
 |---|---|
 | `GET /api/history/ID?from=&to=&points=` | One state over time, in Unix milliseconds. The last day in 300 points unless you say otherwise |
 | `GET /api/log?before=&limit=` | What happened, newest first |
-| `GET /api/list`, `POST /api/list` | The list, and one change to it: `{"add": "Milk"}`, `{"id": 3, "done": true}`, `{"id": 3, "name": "Tea"}`, `{"id": 3, "before": 1}`, `{"id": 3, "remove": true}` or `{"clear_done": true}` |
+| `GET /api/list`, `POST /api/list` | The list, and one change to it: `{"add": "Milk"}`, `{"add_all": ["Milk", "Tea"]}`, `{"id": 3, "done": true}`, `{"id": 3, "name": "Tea"}`, `{"id": 3, "before": 1}`, `{"id": 3, "remove": true}` or `{"clear_done": true}` |
 | `POST /api/list/import` | Takes over Home Assistant's `.shopping_list.json` |
 | `GET /api/rules`, `POST /api/rule/ID`, `POST /api/rule/ID/run` | The rules, switching one with `{"enabled": false}`, and running one now |
+| `POST /api/rules`, `POST /api/rule/ID/change`, `POST /api/rule/ID/remove` | Makes a rule from the JSON above, replaces one, and deletes one. The first two answer `{"id"}`, which follows the name |
 
 Every `POST` needs the header `X-Emberline`.
 
@@ -146,6 +150,8 @@ disk, write `{"folder": "/path"}` to `backup.json`.
 ./emberline backup
 ./emberline restore ~/.config/emberline-backups/emberline-DATE.tar.gz
 ```
+
+The page shows when the last one was made and whether it still opens, and can make one at once.
 
 Stop Emberline before you restore. Files that would be replaced are moved to a `before-restore` folder.
 
@@ -204,6 +210,18 @@ you have heard that opening the page is silent on yours, add `"opens_silently": 
 ./start_check real 8929 20 silent page=192.0.2.10 stream=192.0.2.11 air=Kitchen joins=1
 ```
 
+## New speakers
+
+A speaker that connects by itself asks to join. The page shows it with a card, where you let it in and
+name its room, or turn it away. Until then it plays nothing. If it has a screen, both show the same six
+digits. Being let in is only about sound: it never lets a device control the home. Speakers in `cast.json`
+and `airplay.json` were added by you, so they do not ask.
+
+Who was let in is kept in `guests.json`, by the key that the speaker proves. When there is no such file yet,
+speakers that played here before are let in once by their name. The addresses are described in
+`server/house_web.blood`. A speaker shows the digits when its greeting (`client/hello`) has
+`"shows_join_code": true`: they are `join_code` in `link/speaker/session.blood`.
+
 ## AirPlay speakers
 
 `blood build server.airplay_check.main -o airplay_check` makes a tool that lists the speakers it finds
@@ -255,7 +273,8 @@ would change, and `find_actions` searches what there is.
 **What a script can do.** Everything a person can do on the page, within the same limits, except
 signing in to Spotify. It cannot reach files, the network or your keys, and it is stopped when it
 works for more than 2 seconds, waits for more than 45, or grows too large. Actions that would disturb
-people or lose something need your word each time. Every script leaves one line in Emberline's log
+people or lose something need your word each time. From 22:00 to 08:00 agents cannot start sound or
+make it louder unless you asked for it. Your phone, Spotify and the page always can. Every script leaves one line in Emberline's log
 that says who ran it and what it did.
 
 **Adding something new.** Describe it once in a list like `server/home_actions.blood`, and agents have
@@ -278,12 +297,12 @@ may use it to `access.json`:
 
 A display is a speaker that knows the role `_emberline_home@v1`, such as a Meta Portal with the
 launcher Immortal. It gets everything the page gets, live, and nobody else on your network does. New
-displays may do nothing. To allow one, first compare the code it shows with the one here:
+displays may do nothing. To allow one, first compare the six digits it shows with the ones here:
 
 ```sh
 curl -s localhost:8140/api/displays
 curl -s localhost:8140/api/display/kitchen -H 'X-Emberline: 1' -H 'Content-Type: application/json' \
-  -d '{"control": true, "code": "1A2B-3C4D"}'
+  -d '{"control": true, "code": "418 203"}'
 ```
 
 `"control": false` takes it away at once. The permission belongs to the display's key, is kept in

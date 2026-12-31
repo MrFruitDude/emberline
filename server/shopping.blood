@@ -12,10 +12,12 @@ pub struct ShoppingList {
     pub items: Vec<ListItem>
 }
 
-/// What a page asks for. Exactly one kind of change: `add`, `clear_done`, or `id` with the rest.
+/// What a page asks for. Exactly one kind of change: `add`, `add_all`, `clear_done`, or `id` with the rest.
 @derive(std.Json, Eq, Show)
 pub struct ListOrder {
     pub add: Option<str> = .None
+    /// Several at once, such as a list that was pasted. All of them, or none when one is no name.
+    pub add_all: Option<Vec<str>> = .None
     pub clear_done: Option<bool> = .None
     pub id: Option<u64> = .None
     pub done: Option<bool> = .None
@@ -73,6 +75,14 @@ priv fn ShoppingList.add(mut l: ShoppingList, name: str, done: bool) -> ListEnd 
 pub fn ShoppingList.apply(mut l: ShoppingList, o: ListOrder) -> ListEnd {
     if o.add is .Some(name) { return l.add(name, false) }
     let before = l.items.clone()
+    if o.add_all is .Some(names) {
+        for n in names {
+            if l.add(n, false) != .BadOrder { continue }
+            l.items = before
+            return .BadOrder
+        }
+        return if l.items == before { .Same } else { .Changed }
+    }
     if o.clear_done == .Some(true) {
         l.items.retain { x => !x.done }
     } else {

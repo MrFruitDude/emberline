@@ -27,6 +27,22 @@ test "only one connection acts on a volume order" {
         Rooms.set_volume("Kitchen", 30)
         assert Rooms.order("Kitchen", true).percent == 30
         assert Rooms.order("Kitchen", false).number == 0
+        assert Rooms.new_volume("Kitchen", false).is_none()
+    }
+}
+
+test "a volume asked for while the speaker is away waits for it, and is given once" {
+    provide { Rooms.Memory([]) } {
+        Rooms.mark_cast("Kitchen")
+        assert Rooms.new_volume("Kitchen", true).is_none()
+        Rooms.set_volume("Kitchen", 30)
+        Rooms.set_volume("Kitchen", 12)
+        // It comes back and says how loud it was before.
+        let _ = Rooms.heard_volume("Kitchen", 60)
+        assert Rooms.new_volume("Kitchen", true) == .Some(12)
+        // Somebody turns it up by hand after that, and it stays so.
+        let _ = Rooms.heard_volume("Kitchen", 40)
+        assert Rooms.new_volume("Kitchen", true).is_none()
     }
 }
 

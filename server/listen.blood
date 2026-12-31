@@ -20,7 +20,17 @@ priv fn why(e: link.speaker.Ended) -> str {
 priv fn serve_speaker(fd: std.os.Fd, web_port: u16)
     needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let who: Option<str> = .None
-    let end = run_speaker_with(fd, "Emberline", web_port, { s =>
+    let asked: Option<str> = .None
+    let end = run_guest(fd, "Emberline", web_port, { s, is_in =>
+        if !is_in {
+            asked = .Some(s.id.clone())
+            tell_strangers(.None)
+            return
+        }
+        if asked.is_some() { tell_strangers(asked) }
+        asked = .None
+        // Makes the room known, also one whose speaker does not tell its volume.
+        if !Rooms.known().contains(s.name) { Rooms.choose(s.name, Rooms.is_chosen(s.name)) }
         let now: Vec<core.Report> = [room_switch(s.name, "connected", true), room_switch(s.name, "chosen", Rooms.is_chosen(s.name))]
         // Google speakers report their volume through Cast.
         if s.can_set_volume && s.volume is .Some(v) && Rooms.order(s.name, true).number == 0 {
@@ -38,8 +48,10 @@ priv fn serve_speaker(fd: std.os.Fd, web_port: u16)
         link.speaker.Ended.NeedsPairing => why(.NeedsPairing)
         std.sys.IoError { .. } => "the connection was lost"
     }
+    if asked.is_some() { tell_strangers(asked) }
     if who is .Some(w) {
-        publish([room_switch(w, "connected", false)], unix_ms())
+        // A room that was taken out is not heard of again.
+        if Rooms.known().contains(w) { publish([room_switch(w, "connected", false)], unix_ms()) }
         std.sys.Stdio.eprintln("Speaker left: $w, $end")
     }
 }

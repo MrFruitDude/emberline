@@ -1,0 +1,172 @@
+namespace server
+
+priv fn stranger(id: str, name: str) -> Stranger { Stranger { id: id.clone(), name: name.clone(), code: "" } }
+
+test "a stranger waits until somebody answers, and the answer holds" {
+    let p = Porch.new()
+    assert p.knock(stranger("a", "Anyone")) == .Welcome("Anyone")
+    p.strict = true
+    assert p.knock(stranger("a", "Portal")) == .Wait && p.knock(stranger("a", "Portal")) == .Wait && p.waiting.len() == 1
+    assert !p.answer("nobody", .Some("Hall"))
+    assert p.answer("a", .Some("Hall")) && p.waiting.is_empty()
+    // It goes by its key, whatever it calls itself, and nobody else can use its name.
+    assert p.knock(stranger("a", "Another name")) == .Welcome("Hall")
+    assert p.knock(stranger("b", "Hall")) == .Wait
+    assert p.answer("b", .None) && p.knock(stranger("b", "Hall")) == .Refused
+    // Somebody may change their mind.
+    assert p.answer("b", .Some("Den")) && p.knock(stranger("b", "Hall")) == .Welcome("Den") && p.door.refused.is_empty()
+}
+
+test "a room from before is let in once by its name, and a crowd is kept out" {
+    let p = Porch.new()
+    p.strict = true
+    p.door.met = ["Kitchen"]
+    assert p.knock(stranger("a", "Kitchen")) == .Welcome("Kitchen") && p.door.guests == [Guest { id: "a", name: "Kitchen" }]
+    assert p.knock(stranger("b", "Kitchen")) == .Wait
+    let let_wait: u64 = 0
+    for i in 0..50u64 { if p.knock(stranger("x$i", "X")) == .Wait { let_wait += 1 } }
+    assert let_wait == 7
+}
+
+priv const ACCESS: Access = Access { owner: .None }
+
+priv fn name_shown(id: str) -> str needs { State } {
+    for i in State.snapshot().items { if i.id == id { return i.clone().name ?? "" } }
+    ""
+}
+
+priv fn waits_for(limit_ms: i64, is_so: () -> bool) -> bool needs { std.sys.Clock } {
+    let end = steady_us() + limit_ms * 1_000
+    while steady_us() < end {
+        if is_so() { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+// Over real sockets, with a made-up speaker.
+test "a new speaker plays nothing until it is let in, and nothing after it is taken out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.noise.Curve, State.Memory, Programme.Memory, Relays.Memory, Rooms.Memory([]), Groups.Memory([]), Backups.Memory, SpotifyInbox.Queue, http.SseHub.Memory(http.SseHubConfig {}), server.pretend.Stage.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("emberline-door")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let keys = open_keys(dir)?
+        let key_dir = tmp.path()
+        mind_the_door(dir)?
+        provide { Keyring.File(move keys, move key_dir) } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let port = std.sys.Net.local_port(listener)?
+            scope {
+                let serving = fork { serve_speakers(listener) }
+                defer std.tasks.Task.cancel(move serving)
+                let guest = fork { server.pretend.play(0, kind("Portal", 150, 50_000), port, false) catch { _ => {} } }
+                defer std.tasks.Task.cancel(move guest)
+                assert waits_for(3_000, { => !Rooms.strangers().is_empty() })
+                let id = Rooms.strangers()[0].id.clone()
+                assert State.has_switch("join.$id.waiting", true) && Rooms.known().is_empty()
+                Rooms.set_music(true)
+                let _ = Programme.begin(steady_us() + 200_000)
+                make_chunks(100)
+                std.sys.Clock.sleep(std.time.millis(400))
+                assert !server.pretend.Stage.since(0).any({ m => m.what == .Heard })
+                let yes = std.json.Value.parse(r#"{"accept":true,"room":"Hall"}"#)?
+                assert perform_house("newSpeakers.answer", id, yes, dir, dir).status == 202
+                assert waits_for(1_000, { => State.has_switch("room.hall.connected", true) })
+                assert !State.has_switch("join.$id.waiting", true) && Rooms.known() == ["Hall"]
+                assert waits_for(2_000, { => server.pretend.Stage.since(0).any({ m => m.what == .Heard }) })
+                assert std.json.decode<Door>(std.sys.Fs.read_text(std.path.join(dir, "guests.json"))?)?.guests == [Guest { id: id.clone(), name: "Hall" }]
+                Groups.put(Group { name: "Two", rooms: ["Hall"] })
+                assert perform_house("rooms.remove", "hall", yes, dir, dir).status == 202
+                assert Rooms.known().is_empty() && Groups.all().is_empty() && !Rooms.is_in("Hall")
+                // It was sent away, and is not asked about again.
+                assert waits_for(2_000, { => guest.is_finished() })
+                assert speakers_told(dir).refused.map({ g => g.id.clone() }) == [id] && Rooms.strangers().is_empty()
+            }
+        }
+    }
+}
+
+test "a room keeps everything when its name changes" {
+    let page_files = Page.empty()
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("names")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Backups.Memory, Web("", "", dir, ACCESS, page_files), HousePages(ACCESS, dir, dir) } {
+            let page = http.TestServer.new()?
+            for r in ["Speaker 1", "Den"] {
+                Rooms.choose(r, true)
+                publish([room_switch(r, "chosen", true)], 1)
+            }
+            assert page.call(sent("/api/group/Both", r#"{"rooms":["Speaker 1","Den"]}"#)).status == 202
+            assert page.call(sent("/api/room/speaker-1", r#"{"name":"den"}"#)).status == 400
+            assert page.call(sent("/api/room/speaker-1", r#"{"name":"Kitchen","delay":12.5}"#)).status == 202
+            assert name_shown("room.speaker-1.chosen") == "Kitchen" && State.has_text("group.both.rooms", "Kitchen, Den")
+            // Its speaker still says its old name.
+            publish([room_switch("Speaker 1", "connected", true)], 2)
+            assert name_shown("room.speaker-1.chosen") == "Kitchen" && Rooms.delays() == [RoomDelay { name: "Speaker 1", ms: 12.5 }]
+            // Groups can be told either name, and keep the first one.
+            assert page.call(sent("/api/group/both", r#"{"rooms":["kitchen"],"name":"Cooking","spotify":true}"#)).status == 202
+            assert Groups.all() == [Group { name: "Cooking", rooms: ["Speaker 1"], spotify: true }] && !State.has_text("group.both.rooms", "Kitchen")
+            assert page.call(sent("/api/group/all-speakers", r#"{"name":"Everything"}"#)).status == 400
+            let told = std.json.decode<SpeakersTold>(page.call(http.TestReq.get("/api/speakers").host("localhost")).body_text()?)?
+            assert told.rooms[0].name == "Kitchen" && told.rooms[0].own_name == "Speaker 1" && told.rooms[0].off_ms.is_none()
+            Rooms.note("Speaker 1", .Off(-1_500), steady_us())
+            Rooms.note("Speaker 1", .Off(500), steady_us())
+            assert speakers_told(dir).rooms[0].off_ms == .Some(1.0) && speakers_told(dir).rooms[0].worst_ms == .Some(1.5)
+            assert page.call(http.TestReq.post("/api/room/den/remove").host("localhost")).status == 403
+        }
+        // After a restart it has its name again.
+        provide { State.Memory, Rooms.Memory([]) } {
+            name_rooms(dir)
+            let _ = State.apply([room_switch("Speaker 1", "chosen", true)], 1)
+            assert State.snapshot().items[0].name == .Some("Kitchen") && Rooms.called("Speaker 1") == "Kitchen"
+        }
+    }
+}
+
+test "taking out a speaker takes it out of the settings, and leaves the others" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("out")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        save_private_in(dir, "cast.json", r#"{"speakers":[{"name":"Kitchen","addr":"192.0.2.10"},{"name":"Bedroom","addr":"192.0.2.11","late_ms":40}]}"#)?
+        save_private_in(dir, "airplay.json", r#"{"speakers":[{"name":"Bar","speaker":"001122334455"}]}"#)?
+        provide { State.Memory, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Backups.Memory } {
+            for r in ["Kitchen", "Bedroom", "Bar"] { Rooms.choose(r, true) }
+            assert speakers_told(dir).rooms.map({ r => r.way.clone() }) == ["google", "google", "airplay"]
+            for r in ["kitchen", "bar"] { assert perform_house("rooms.remove", r, .Null, dir, dir).status == 202 }
+            assert perform_house("rooms.remove", "kitchen", .Null, dir, dir).status == 404
+            let left = read_casts(std.sys.Fs.read_text(std.path.join(dir, "cast.json"))?)?
+            assert left.len() == 1 && left[0].name == "Bedroom" && left[0].late_ms == 40.0
+            assert read_airplay(std.sys.Fs.read_text(std.path.join(dir, "airplay.json"))?)?.is_empty()
+        }
+    }
+}
+
+test "a backup is made when asked, and the page can see that it opens" {
+    provide { std.sys.Host, Backups.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("asked")?
+        let base = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(base, "conf")
+        let folder = std.path.join(base, "copies")
+        save_private_in(dir, "hue.json", "made up")?
+        assert !Backups.take() && !backups_told(folder).opens
+        Backups.ask()
+        // It does not sleep when somebody has already asked.
+        let from = steady_us()
+        Backups.wait(5_000)
+        assert steady_us() - from < 1_000_000 && Backups.take() && !Backups.take()
+        let n = Nightly.new(dir, folder)
+        assert n.last().value == .Text("")
+        let now: i64 = 1_798_700_000_000
+        assert n.make(now).value == .Switch(true) && n.told_problem().value == .Text("") && !n.is_due(now + 1000)
+        let told = backups_told(folder)
+        assert told.opens && told.files == 1 && told.kept.len() == 1 && n.last().value == .Text(told.kept[0].time.clone())
+        // One that the disk has spoiled is not called good.
+        for e in std.sys.Fs.list(folder)? { if e.name.ends_with(".gz") { std.sys.Fs.write(std.path.join(folder, e.name), [1, 2, 3])? } }
+        assert !backups_told(folder).opens
+    }
+}

@@ -2,6 +2,14 @@ namespace server
 
 priv fn names(l: ShoppingList) -> Vec<str> { l.items.map { x => x.name.clone() } }
 
+test "a pasted list is taken whole or not at all" {
+    let l = ShoppingList { version: 1, items: [ListItem { id: 1, name: "Milk", done: true }] }
+    assert l.apply(ListOrder { add_all: .Some(["Tea", "milk", "Tea "]) }) == .Changed
+    assert l.items.map({ i => i.name.clone() }) == ["Tea", "Milk"] && !l.items[1].done
+    assert l.apply(ListOrder { add_all: .Some(["Bread", " "]) }) == .BadOrder && l.items.len() == 2
+    assert l.apply(ListOrder { add_all: .Some(["tea"]) }) == .Same
+}
+
 test "the list is changed by page, kept on disk, and every page hears of it" {
     let access = Access { owner: .None }
     let page_files = Page.empty()

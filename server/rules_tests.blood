@@ -44,6 +44,88 @@ test "rules send what they say, and mistakes are left out with a reason" {
     }
 }
 
+test "a rule that is changed while Emberline runs is kept, and the others go on" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rules")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Rules.Book(new_rules(written()?, ["cold"], .None, dir, NOON)) } {
+            // Two are called the same, and each can be told apart.
+            assert Rules.list(NOON, 0).map({ r => r.id.clone() }) == ["late-evening", "cold", "too-hot", "by-the-sun", "cold-2"]
+            let hall = rules.Rule { name: "Hall", when: .Some(rules.When { id: "hall", on: .Some(true) }), then: [rules.Act { scene: .Some("s1") }] }
+            assert Rules.put("", hall, .Some(.Switch(false))) == .Ok("hall")
+            assert Rules.put("", hall, .None).is_err() && Rules.put("nothing", hall, .None).is_err()
+            assert Rules.put("hall", rules.Rule { then: [], ..hall.clone() }, .None).is_err()
+            let opened: Vec<Item> = [Item { id: "hall", name: .None, on: .Some(true), number: .None, text: .None, changed_ms: NOON }]
+            assert Rules.due(opened, NOON + 10_000, 0).map({ r => r.id.clone() }) == ["hall"]
+            // One with a mistake can be mended, and a new name keeps the switch as it was.
+            let mended = rules.Rule { name: "Morning", at: .Some("08:00"), then: [rules.Act { thermostat: .Some(7), celsius: .Some(21.0) }] }
+            assert Rules.put("too-hot", mended, .None) == .Ok("morning")
+            assert Rules.put("cold", rules.Rule { name: "Frost", ..written()?[1].clone() }, .None) == .Ok("frost")
+            assert Rules.remove("by-the-sun") && !Rules.remove("by-the-sun")
+            // The first one still runs when it should.
+            assert Rules.due([], NOON + 60_000, 0).map({ r => r.id.clone() }) == ["late-evening"]
+        }
+        // All of it is there after a restart.
+        let kept = std.json.decode<Vec<rules.Rule>>(std.sys.Fs.read_text(std.path.join(dir, "rules.json"))?)?
+        assert !std.sys.Fs.read_text(std.path.join(dir, "rules.json"))?.contains("null")
+        provide { Rules.Book(new_rules(kept, ["frost"], .None, dir, NOON)) } {
+            assert Rules.list(NOON, 0).map({ r => r.id.clone() }) == ["late-evening", "frost", "morning", "cold", "hall"]
+            assert std.sys.Fs.read_text(std.path.join(dir, "rules-off.json"))? == r#"{"off":["frost"]}"#
+        }
+    }
+}
+
+test "a rule only runs while its conditions are met" {
+    let r = rules.Rule { name: "R", at: .Some("08:00"), only_if: .Some([rules.When { id: "sun.up", on: .Some(false) }, rules.When { id: "hilo.7.temperature", below: .Some(20.0) }]), then: [] }
+    let dark = Item { id: "sun.up", name: .None, on: .Some(false), number: .None, text: .None, changed_ms: 0 }
+    let now = Snapshot { seq: 1, items: degrees(18.0) }
+    // Nothing is known about the sun yet.
+    assert !conditions_hold(r, now)
+    now.items.push(dark)
+    assert conditions_hold(r, now)
+    now.items[0].number = .Some(21.0)
+    assert !conditions_hold(r, now)
+    now.items[0].number = .None
+    assert !conditions_hold(r, now)
+}
+
+priv fn sent(place: str, body: str) -> http.TestReq { http.TestReq.post(place).host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json").body_text(body) }
+
+test "a page and an agent can write rules" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rules")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, dir), Rules.Book(new_rules([], [], .None, dir, NOON)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("", "", "", access, page_files) } {
+            publish([
+                core.Report { id: "hue.l1.on", name: .Some("Desk"), value: .Switch(false) },
+                core.Report { id: "hilo.7.target", name: .Some("kitchen"), value: .Number(20.0) },
+                core.Report { id: "hilo.7.temperature", name: .Some("kitchen"), value: .Number(20.0) },
+            ], 1)
+            let page = http.TestServer.new()?
+            assert page.call(http.TestReq.post("/api/rules").host("localhost").body_text("{}")).status == 403
+            let made = page.call(sent("/api/rules", r#"{"name":"Chilly","when":{"id":"thermostat.Kitchen.temperature","below":18},"then":[{"light":"desk","on":true},{"thermostat":"Kitchen","celsius":21}]}"#))
+            assert made.status == 200 && made.body_text()? == r#"{"id":"chilly"}"#
+            let all = Rules.list(NOON, 0)
+            assert all[0].rule.when == .Some(rules.When { id: "hilo.7.temperature", below: .Some(18.0) })
+            assert all[0].rule.then == [rules.Act { light: .Some("l1"), on: .Some(true) }, rules.Act { thermostat: .Some(7), celsius: .Some(21.0) }]
+            assert State.has_switch("rule.chilly.on", true)
+            // It was 20 degrees when the rule was made, so the next cold moment counts.
+            assert Rules.due(degrees(17.0), NOON, 0).len() == 1
+            for bad in [r#"{"name":"A","then":[{"light":"desk","on":true}]}"#, r#"{"name":"A","at":"08:00","then":[{"light":"sofa","on":true}]}"#, r#"{"name":"A","at":"08:00","then":{"light":"desk"}}"#, r#"{"name":"A","when":{"id":"room.none.on","on":true},"then":[{"light":"desk","on":true}]}"#] {
+                assert page.call(sent("/api/rules", bad)).status == 400
+            }
+            assert page.call(sent("/api/rule/chilly/change", r#"{"name":"Morning","at":"07:00","days":["mon"],"then":[{"light":"l1","on":true}]}"#)).status == 200
+            assert !State.has_switch("rule.chilly.on", true) && State.has_switch("rule.morning.on", true)
+            assert page.call(sent("/api/rule/chilly/change", r#"{"name":"Morning","at":"07:00","then":[{"light":"l1","on":true}]}"#)).status == 404
+            assert page.call(sent("/api/rule/morning/remove", "")).status == 202 && Rules.list(NOON, 0).is_empty()
+        }
+    }
+}
+
 test "a page can see rules, switch them and run them" {
     let access = Access { owner: .None }
     let page_files = Page.empty()

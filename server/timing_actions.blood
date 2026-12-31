@@ -14,7 +14,7 @@ pub fn timing_things() -> Vec<Thing> {
 pub fn timing_actions() -> Vec<Action> {
     [
         Action {
-            name: "timing.measure", about: "Lets the named rooms play soft test sounds in turn. Works only while Emberline's page is open on a phone in the middle, which records them", effect: .Disruptive, path: "/api/tune", route: 21
+            name: "timing.measure", about: "Lets the named rooms play soft test sounds in turn. Works only while Emberline's page is open on a phone in the middle, which records them", effect: .Disruptive, sounds: true, path: "/api/tune", route: 21
             args: [
                 Arg { name: "rooms", kind: .Texts, required: true, about: "names of at least two rooms. Others are left alone" }
                 Arg { name: "reference", kind: .Text, about: "the room that stays as it is" }
@@ -38,8 +38,8 @@ pub fn perform_timing(name: str, args: std.json.Value, dir: str) -> Done
     let .Some(i) = find_action(all, name) else { return Done.refused(404, "there is no action \"$name\"") }
     let order = std.json.decode<TuneOrder>(args.encode()) catch { _ => return Done.refused(400, "rooms must be a list of names") }
     // The page sends short names, and people say the real ones. Both become short.
-    if order.rooms is .Some(rooms) { order.rooms = .Some(rooms.map { r => slug(r) }) }
-    if order.reference is .Some(r) { order.reference = .Some(slug(r)) }
+    if order.rooms is .Some(rooms) { order.rooms = .Some(rooms.map { r => slug(Rooms.find(r) ?? r.clone()) }) }
+    if order.reference is .Some(r) { order.reference = .Some(slug(Rooms.find(r) ?? r.clone())) }
     Done.from_answer(change_tuning(all[i].route, order, dir))
 }
 

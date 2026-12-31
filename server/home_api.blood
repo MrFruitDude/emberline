@@ -14,6 +14,9 @@ pub fn add_home_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/api/rules", 45)?
     b.add(.Post, "/api/rule/{id}", 46)?
     b.add(.Post, "/api/rule/{id}/run", 47)?
+    b.add(.Post, "/api/rules", 48)?
+    b.add(.Post, "/api/rule/{id}/change", 49)?
+    b.add(.Post, "/api/rule/{id}/remove", 50)?
 }
 
 priv const HOUR_MS: i64 = 3_600_000
@@ -56,7 +59,7 @@ pub fn home_answer(route: u32, mut req: http.Request) -> http.Response needs { S
             list_answer(Shopping.take_over(old))
         }
         45 => http.Response.json(200, Rules.list(unix_ms(), local_offset(unix_ms())))
-        43 | 46 | 47 => {
+        43 | 46 | 47 | 48 | 49 | 50 => {
             let all = record_actions()
             let .Some(i) = all.find_index({ a => a.route == route }) else { return http.Response.empty(404) }
             let args = all[i].web_args(mut req) catch { http.Answered { answer } => return answer }

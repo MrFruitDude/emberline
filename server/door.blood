@@ -1,0 +1,131 @@
+/// Who may join as a speaker. Port 8929 is open to the home network, so anyone there can knock. A
+/// speaker that nobody has let in is not played on, gets no room and cannot do anything. Being let
+/// in is about sound only: it never gives a device the right to switch lights or anything else.
+///
+/// A speaker is known by the public key it proves with every connection, not by the name it says.
+/// Google speakers with a pairing token never come here: they were added in `cast.json`.
+namespace server
+
+/// A speaker that was let in or turned away, and its room.
+@derive(std.Json, Eq, Show)
+pub struct Guest { pub id: str, pub name: str }
+
+/// One that waits for an answer now. Both sides can work out `code`, so the same number on its
+/// screen proves that it is the one asking. Empty when it shows none.
+@derive(Eq, Show)
+pub struct Stranger { pub id: str, pub name: str, pub code: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Door {
+    pub guests: Vec<Guest> = []
+    pub refused: Vec<Guest> = []
+    /// Rooms that played here before there was a door. Whoever first says such a name is let in.
+    pub met: Vec<str> = []
+}
+
+/// More than ever ask at once in a home. The rest are turned away until there is room.
+priv const MOST_KNOCKING: u64 = 8
+priv const MOST_REFUSED: u64 = 100
+
+/// The door while Emberline runs. Without `strict` everybody comes in, as in tests and tools.
+pub struct Porch { pub door: Door, pub waiting: Vec<Stranger>, pub strict: bool }
+
+pub fn Porch.new() -> Porch { Porch { door: Door {}, waiting: [], strict: false } }
+
+@derive(Eq, Show)
+pub enum Knock {
+    Welcome { room: str }
+    Wait
+    Refused
+}
+
+pub fn Porch.knock(mut p: Porch, who: Stranger) -> Knock {
+    if !p.strict { return .Welcome(who.name.clone()) }
+    for g in p.door.guests { if g.id == who.id { return .Welcome(g.name.clone()) } }
+    if p.door.refused.any({ g => g.id == who.id }) { return .Refused }
+    if p.door.met.find_index({ n => n == who.name }) is .Some(i) {
+        p.door.met.remove(i) ?? return .Refused
+        p.door.guests.push(Guest { id: who.id.clone(), name: who.name.clone() })
+        return .Welcome(who.name.clone())
+    }
+    if p.waiting.any({ s => s.id == who.id }) { return .Wait }
+    if p.waiting.len() >= MOST_KNOCKING { return .Refused }
+    p.waiting.push(who.clone())
+    .Wait
+}
+
+/// It hung up.
+pub fn Porch.leave(mut p: Porch, id: str) { p.waiting.retain { s => s.id != id } }
+
+/// Lets a speaker in to a room, or turns it away. Also changes an earlier answer. Returns false when
+/// nobody with this id was ever here.
+pub fn Porch.answer(mut p: Porch, id: str, room: Option<str>) -> bool {
+    let name: Option<str> = .None
+    for s in p.waiting { if s.id == id { name = .Some(s.name.clone()) } }
+    for g in p.door.guests { if g.id == id { name = .Some(g.name.clone()) } }
+    for g in p.door.refused { if g.id == id { name = .Some(g.name.clone()) } }
+    let .Some(known) = name else { return false }
+    p.leave(id)
+    p.door.guests.retain { g => g.id != id }
+    p.door.refused.retain { g => g.id != id }
+    if room is .Some(r) {
+        p.door.guests.push(Guest { id: id.clone(), name: r.clone() })
+    } else {
+        if p.door.refused.len() >= MOST_REFUSED { let _ = try p.door.refused.remove(0) }
+        p.door.refused.push(Guest { id: id.clone(), name: known })
+    }
+    true
+}
+
+/// The speaker whose room this is, if it came in by the door.
+pub fn Porch.guest_in(p: Porch, room: str) -> Option<str> {
+    for g in p.door.guests { if g.name == room { return .Some(g.id.clone()) } }
+    .None
+}
+
+/// Reads a settings file by its folder, or `None` when there is none.
+pub fn read_private_in(dir: str, name: str) -> Option<str> needs { std.sys.Fs } { (try std.sys.Fs.read_text(std.path.join(dir, name))).ok() }
+
+pub fn save_door(dir: str) -> bool needs { Rooms, std.sys.Fs } { (try save_private_in(dir, "guests.json", std.json.encode(Rooms.door()))).is_ok() }
+
+/// The rooms whose names are in the settings or in the last days of the history.
+priv fn rooms_met(dir: str) -> Vec<str> needs { Groups, Rooms, std.sys.Fs } {
+    let out: Vec<str> = Rooms.left_out()
+    for g in Groups.all() { out.append_move(g.rooms.clone()) }
+    for d in Rooms.delays() { out.push(d.name.clone()) }
+    let past = std.path.join(dir, "history")
+    let days: Vec<str> = []
+    for e in std.sys.Fs.list(past) catch { _ => [] } { if day_in(e.name).is_some() { days.push(e.name.clone()) } }
+    days.sort()
+    for i in 0..days.len() {
+        if i + 14 < days.len() { continue }
+        let day: Vec<u8> = std.sys.Fs.read(std.path.join(past, days[i])) catch { _ => continue }
+        let r = history.read(day, { _, _ => {} })
+        for k in r.names.list { if k.id.starts_with("room.") && k.id.ends_with(".chosen") { out.push(k.name.clone()) } }
+    }
+    let once: Vec<str> = []
+    for n in out { if !once.contains(n) { once.push(n.clone()) } }
+    once
+}
+
+/// Closes the door to strangers from now on. The first time, every speaker that played here before
+/// is let in once by its name, so that an update silences nobody.
+pub fn mind_the_door(dir: str) needs { Rooms, Groups, std.sys.Fs } fails { BadConfig } {
+    let door = match read_private_in(dir, "guests.json") {
+        .Some(text) => std.json.decode<Door>(text) catch { _ => fail BadConfig { why: "guests.json is damaged" } }
+        .None => Door { met: rooms_met(dir) }
+    }
+    Rooms.mind_door(door)
+    if !save_door(dir) { fail BadConfig { why: "guests.json could not be saved" } }
+}
+
+/// Tells the page who waits. `gone` no longer does.
+pub fn tell_strangers(gone: Option<str>) needs { State, Rooms, http.SseHub, std.sys.Clock } {
+    let now: Vec<core.Report> = []
+    if gone is .Some(id) { for what in ["waiting", "code"] { now.push(core.Report { id: "join.$id.$what", name: .None, value: .Unknown }) } }
+    for s in Rooms.strangers() {
+        now.push(core.Report { id: "join.${s.id}.waiting", name: .Some(s.name.clone()), value: .Switch(true) })
+        if !s.code.is_empty() { now.push(core.Report { id: "join.${s.id}.code", name: .Some(s.name.clone()), value: .Text(s.code.clone()) }) }
+    }
+    publish(now, unix_ms())
+}

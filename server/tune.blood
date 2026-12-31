@@ -198,13 +198,15 @@ priv fn turn_chunk(p: acoustic.Plan, signals: [Vec<f32>], chunk: u64) -> Vec<u8>
 fn turn_chunks() -> u64 { (acoustic.TURN_SECONDS * 1_000_000.0 + 0.5).to_u64() / CHUNK_US.to_u64() }
 
 /// The rooms that play along and were asked for, by name. The second says whether a speaker is there.
-priv fn rooms_to_tune(o: TuneOrder) -> Vec<(str, bool)> needs { State } {
+priv fn rooms_to_tune(o: TuneOrder) -> Vec<(str, bool)> needs { State, Rooms } {
     let out: Vec<(str, bool)> = []
     let items = State.snapshot().items
     for i in items {
         if !i.id.starts_with("room.") || !i.id.ends_with(".chosen") || i.on != .Some(true) { continue }
-        let .Some(name) = i.name.clone() else { continue }
-        let short = slug(name)
+        let short = i.id["room.".len()..i.id.len() - ".chosen".len()].clone()
+        let .Some(shown) = i.name.clone() else { continue }
+        let name = shown
+        for r in Rooms.known() { if slug(r) == short { name = r.clone() } }
         if !(o.rooms ?? []).contains(short) { continue }
         let there = items.any({ x => x.id == "room.$short.connected" && x.on == .Some(true) })
         out.push((name, there))
@@ -368,7 +370,7 @@ priv fn with_tuned(now: Vec<RoomDelay>, t: Tuning) -> Vec<RoomDelay> {
     out
 }
 
-priv fn use_delays(next: SavedDelays, dir: str) -> bool needs { State, http.SseHub, Rooms, std.sys.Fs, std.sys.Clock } {
+pub fn use_delays(next: SavedDelays, dir: str) -> bool needs { State, http.SseHub, Rooms, std.sys.Fs, std.sys.Clock } {
     if !save_delays(dir, next) { return false }
     let news: Vec<core.Report> = []
     for d in Rooms.delays() { if !next.now.any({ n => n.name == d.name }) { news.push(room_delay(d.name, 0.0)) } }
@@ -419,8 +421,10 @@ pub fn answer_tuning(route: u32, mut req: http.Request, dir: str) -> http.Respon
 }
 
 /// The last measurement, and whether it can be undone.
-pub fn tuning_now(dir: str) -> Tuning needs { Tuner, std.sys.Fs } {
+pub fn tuning_now(dir: str) -> Tuning needs { Tuner, Rooms, std.sys.Fs } {
     let t = Tuner.view()
+    // Rooms are measured under their first names, and shown under the ones that people gave them.
+    for i in 0..t.rooms.len() { t.rooms[i].name = Rooms.called(t.rooms[i].name) }
     t.can_undo = saved_before(dir).is_some()
     t
 }
@@ -460,7 +464,7 @@ pub fn change_tuning(route: u32, o: TuneOrder, dir: str) -> http.Response
     }
 }
 
-priv fn spread(list: Vec<RoomDelay>) -> f64 {
+pub fn spread(list: Vec<RoomDelay>) -> f64 {
     let (low, high) = (0.0f64, 0.0f64)
     for d in list {
         low = std.f64.min(low, d.ms)

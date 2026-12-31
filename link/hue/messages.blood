@@ -41,8 +41,9 @@ priv fn read_resource(r: std.json.Cursor, mut out: Vec<core.Report>) fails { std
             if number_in(r, "dimming", "brightness")? is .Some(n) {
                 add(mut out, rid, "brightness", name, .Number(n))
             }
-            if number_in(r, "color_temperature", "mirek")? is .Some(n) {
-                add(mut out, rid, "mirek", name, .Number(n))
+            if r.opt_field("color_temperature")? is .Some(t) {
+                // It is null while the lamp shows a colour, and then the last white no longer counts.
+                add(mut out, rid, "mirek", name, if t.opt_f64("mirek")? is .Some(n) { .Number(n) } else { .Unknown })
             }
             if r.opt_field("color")? is .Some(c) {
                 if number_in(c, "xy", "x")? is .Some(n) { add(mut out, rid, "color_x", name, .Number(n)) }
@@ -105,16 +106,14 @@ priv fn read_resource(r: std.json.Cursor, mut out: Vec<core.Report>) fails { std
 pub fn read_all(body: [u8]) -> Vec<core.Report> fails { std.json.Bad } {
     let out: Vec<core.Report> = []
     let names: Map<str, str> = Map.new()
-    // Which room or zone each scene is for.
-    let scenes: Vec<(str, str)> = []
+    // Each scene and the room it is for. Rooms often have scenes of the same name.
+    let rooms: Vec<(str, str)> = []
     let items = std.json.Cursor.new(body).field("data")?
     while items.next_elem()? is .Some(r) {
         read_resource(r, mut out)?
+        if r.str_or("type", "")? == "scene" { if r.opt_field("group")? is .Some(g) { rooms.push((r.field("id")?.as_str()?, g.str_or("rid", "")?)) } }
         if r.opt_field("metadata")? is .Some(m) {
             if m.opt_str("name")? is .Some(name) { names.insert(r.field("id")?.as_str()?, name) }
-        }
-        if r.str_or("type", "")? == "scene" {
-            if r.opt_field("group")? is .Some(g) { scenes.push((r.field("id")?.as_str()?, g.str_or("rid", "")?)) }
         }
     }
     // Room lights, sensors and buttons have no name of their own, so they take their owner's.
@@ -122,7 +121,7 @@ pub fn read_all(body: [u8]) -> Vec<core.Report> fails { std.json.Bad } {
         if out[i].name.is_some() { continue }
         if out[i].owner.clone() is .Some(owner) { out[i].name = names.lookup(owner) }
     }
-    for s in scenes { if names.lookup(s.1) is .Some(room) { add(mut out, s.0, "room", names.lookup(s.0), .Text(room)) } }
+    for s in rooms { if names.lookup(s.1) is .Some(room) { add(mut out, s.0, "scene_room", names.lookup(s.0), .Text(room)) } }
     out
 }
 

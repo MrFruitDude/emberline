@@ -13,7 +13,7 @@ test "a listing and a pushed update end up in the home" {
     let desk = home.get("hue.l1.on") ?? fail std.NotFound {}
     assert desk.name == "Desk"
     assert desk.value == .Switch(true)
-    assert home.get("hue.l1.mirek").is_none()
+    assert (home.get("hue.l1.mirek") ?? fail std.NotFound {}).value == .Unknown
 
     let pushed = r#"[{"type":"update","data":[{"id":"l1","type":"light","on":{"on":false}}]}]"#
     assert home.apply(read_event(std.bytes.of_str(pushed))?, 20) == 1
@@ -23,6 +23,17 @@ test "a listing and a pushed update end up in the home" {
     assert after.changed_ms == 20
     let level = home.get("hue.l1.brightness") ?? fail std.NotFound {}
     assert level.value == .Number(42.5)
+}
+
+test "a scene says which room it is for, and a colour ends the white before it" {
+    let body = r#"{"data":[{"id":"r1","type":"room","metadata":{"name":"Kitchen"}},{"id":"s1","type":"scene","metadata":{"name":"Relax"},"group":{"rid":"r1","rtype":"room"},"status":{"active":"static"}},{"id":"l1","type":"light","metadata":{"name":"Desk"},"color_temperature":{"mirek":366}}]}"#
+    let home = core.Home.new(16)
+    let _ = home.apply(read_all(std.bytes.of_str(body))?, 1)
+    let room = home.get("hue.s1.scene_room") ?? fail std.NotFound {}
+    assert room.name == "Relax" && room.value == .Text("Kitchen")
+    let pink = r#"[{"type":"update","data":[{"id":"l1","type":"light","color_temperature":{"mirek":null},"color":{"xy":{"x":0.45,"y":0.24}}}]}]"#
+    let _ = home.apply(read_event(std.bytes.of_str(pink))?, 2)
+    assert (home.get("hue.l1.mirek") ?? fail std.NotFound {}).value == .Unknown
 }
 
 test "deleted resources and broken messages do not change the home" {
@@ -65,7 +76,7 @@ test "a scene says its room and its colours, and a group its lamps" {
       {"id":"r1","type":"room","metadata":{"name":"Kitchen"}}]}"#
     let home = core.Home.new(16)
     let _ = home.apply(read_all(std.bytes.of_str(body))?, 1)
-    assert held_by(home, "hue.s1.room") == .Text("Kitchen") && held_by(home, "hue.s1.colors") == .Text("#ff0000 #ffa646")
+    assert held_by(home, "hue.s1.scene_room") == .Text("Kitchen") && held_by(home, "hue.s1.colors") == .Text("#ff0000 #ffa646")
     assert held_by(home, "hue.s2.colors") == .Text("#fff0e2")
     let groups: Map<str, Vec<str>> = Map.new()
     groups.insert("g1", ["l1", "l2"])

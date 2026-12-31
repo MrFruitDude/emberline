@@ -24,6 +24,12 @@ priv struct SavedPairings { speakers: Vec<AirplayPairing> }
 
 pub fn load_airplay() -> Vec<AirplaySpeaker> needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
     let .Some(text) = load_private("airplay.json")? else { return [] }
+    read_airplay(text)?
+}
+
+pub fn save_airplay(dir: str, list: Vec<AirplaySpeaker>) -> bool needs { std.sys.Fs } { (try save_private_in(dir, "airplay.json", std.json.encode(SavedAirplay { speakers: list.clone() }))).is_ok() }
+
+pub fn read_airplay(text: str) -> Vec<AirplaySpeaker> fails { BadConfig } {
     let saved = std.json.decode<SavedAirplay>(text) catch { _ => fail BadConfig { why: "airplay.json is damaged" } }
     for s in saved.speakers {
         if !s.addr.is_empty() && (try std.sys.SocketAddr.parse(s.addr)) is .Err(_) { fail BadConfig { why: "airplay.json has a bad address for ${s.name}" } }

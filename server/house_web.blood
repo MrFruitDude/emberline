@@ -1,0 +1,42 @@
+/// The addresses for speakers that join or leave, and for backups. It wraps the rest of the web
+/// interface, as `MusicPages` does.
+///
+/// | Address | What it does |
+/// |---|---|
+/// | `POST /api/join/ID` | `{"accept": true, "room": "Hall"}` or `{"accept": false}`, for a `join.ID.waiting`. `join.ID.code` is the number that it shows too, if any |
+/// | `GET /api/speakers` | How each speaker is connected and how well it keeps time by its own word, and who was turned away |
+/// | `POST /api/room/ID/remove` | Takes a speaker out for good |
+/// | `GET /api/backups`, `POST /api/backup` | The backups that are kept, and one now. States: `backup.last`, `backup.good`, `backup.running`, `backup.problem` |
+namespace server
+
+/// The routes, numbered apart from those of the other layers.
+priv const HOUSE_FIRST: u32 = 300
+priv const HOUSE_LAST: u32 = 309
+
+/// `access` is the same as for `Web`.
+pub layer HousePages(access: view Access, dir: str, backups: str): http.Exchange needs { http.Exchange, State, Rooms, Groups, Backups, SpotifyInbox, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        b.add(.Get, "/api/speakers", 300)?
+        b.add(.Get, "/api/backups", 301)?
+        for a in house_actions() { if a.route != 0 { b.add(.Post, a.path, a.route)? } }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id < HOUSE_FIRST || meta.route_id > HOUSE_LAST || http.unmatched_response(req).is_some() { return http.Exchange.handle(meta, mut req, body) }
+        if !is_allowed(req.header("host"), req.header("tailscale-user-login"), access.owner) {
+            return .Reply(http.Response.text(403, "this account may not use this home\n"))
+        }
+        if meta.route_id == 300 { return .Reply(http.Response.json(200, speakers_told(dir))) }
+        if meta.route_id == 301 { return .Reply(http.Response.json(200, backups_told(backups))) }
+        // As in `Web`: other websites cannot add this header.
+        if req.header("x-emberline").is_none() { return .Reply(http.Response.text(403, "missing X-Emberline header\n")) }
+        let all = house_actions()
+        let .Some(i) = all.find_index({ a => a.route == meta.route_id }) else { return .Reply(http.Response.empty(404)) }
+        let args = all[i].web_args(mut req) catch { http.Answered { answer } => return .Reply(answer) }
+        .Reply(perform_house(all[i].name, req.param(0) ?? "", args, dir, backups).answer())
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict { http.Exchange.check_head(meta, req) }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) { http.Exchange.on_close(meta, reason) }
+}

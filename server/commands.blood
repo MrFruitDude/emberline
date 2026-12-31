@@ -28,7 +28,12 @@ pub fn run_commands(bridge: Option<link.hue.Bridge>)
         let .Some(b) = bridge else { continue }
         b.run(c) catch {
             link.hue.BadCommand { why } => std.sys.Stdio.eprintln("Hue command refused: $why")
-            e => std.sys.Stdio.eprintln("Hue command failed: $e")
+            e => {
+                // Which one it was, or a refusal says nothing.
+                let what = try c.message()
+                let of: str = if what is .Ok((kind, _, body)) { ", for $kind $body" } else { "" }
+                std.sys.Stdio.eprintln("Hue command failed: $e$of")
+            }
         }
     }
 }
