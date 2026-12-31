@@ -10,7 +10,7 @@ interface Drawn {
 const POINTS = 240;
 
 /** A reading over a day, a week, a month or a year. */
-export function Past({ title, series, say, floor }: { title: string; series: Series; say: (n: number) => string; floor?: number }) {
+export function Past({ title, series, say, floor, most }: { title: string; series: Series; say: (n: number) => string; floor?: number; most?: (n: number) => string }) {
   const [range, setRange] = useState<Range>('day');
   const now = useMemo(() => Date.now(), [range]);
   const { from, to } = stretch(range, now);
@@ -38,6 +38,7 @@ export function Past({ title, series, say, floor }: { title: string; series: Ser
           when={(at) => momentIn(range, at)}
           marks={marksFor(range, from, to)}
           floor={floor}
+          most={most}
           dim={first.busy}
         />
       ) : (

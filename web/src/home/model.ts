@@ -195,7 +195,7 @@ export function sensorState(s: Sensor) {
   return [
     s.motion && s.motion.on !== null && (s.motion.on ? 'Sees movement' : 'No movement'),
     s.temperature && s.temperature.now !== null && degrees(s.temperature.now),
-    pressed && !Number.isNaN(Date.parse(pressed)) && `Pressed ${dayName(pressed).toLowerCase()} at ${clock(pressed)}`,
+    pressed && !Number.isNaN(Date.parse(pressed)) && `Pressed ${dayInside(pressed)} at ${clock(pressed)}`,
     s.battery !== null && `battery ${Math.round(s.battery)}%`,
   ]
     .filter(Boolean)
@@ -355,7 +355,7 @@ export function challenge(h: View, now = new Date()) {
         ? `Heating less${until(at('end'))}`
         : phase === 'recovery'
           ? `Warming up again${until(at('recovery'))}`
-          : `Planned ${start ? dayName(start, now).toLowerCase() : 'soon'}${between}`;
+          : `Planned ${start ? dayInside(start, now) : 'soon'}${between}`;
   return { about, joined: flag(h, 'hilo.challenge.joined') !== false, running: phase !== 'planned' };
 }
 
@@ -366,6 +366,8 @@ export const savings = (h: View) => {
 
 // ---- looking back
 
+/** The same inside a sentence: "today", but still "Monday, January 4". */
+export const dayInside = (at: string | number, now = new Date()) => dayName(at, now).replace(/^(Today|Yesterday|Tomorrow)$/, (d) => d.toLowerCase());
 export function dayName(at: string | number, now = new Date()) {
   const start = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   const days = Math.round((start(now) - start(new Date(at))) / 86400e3);

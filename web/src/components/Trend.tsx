@@ -46,6 +46,7 @@ export function Trend({
   when,
   marks,
   floor,
+  most = (n) => `At most ${say(n)}`,
   height = 132,
   dim,
 }: {
@@ -62,6 +63,8 @@ export function Trend({
   marks: { at: number; text: string }[];
   /** The axis begins here, for amounts such as power. The line then has a wash under it. */
   floor?: number;
+  /** Tells the highest value in a sentence, for a chart with a floor. */
+  most?: (n: number) => string;
   height?: number;
   dim?: boolean;
 }) {
@@ -126,7 +129,7 @@ export function Trend({
               <span className="shrink-0">{when(at)}</span>
             </>
           ) : (
-            <span className="truncate">{floor === undefined ? `${say(Math.min(...seen))} to ${say(Math.max(...seen))}` : `At most ${say(Math.max(...seen))}`}</span>
+            <span className="truncate">{floor === undefined ? `${say(Math.min(...seen))} to ${say(Math.max(...seen))}` : most(Math.max(...seen))}</span>
           )}
         </p>
         <div
