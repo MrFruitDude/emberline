@@ -1,0 +1,358 @@
+/// Makes Emberline a speaker in the Spotify app, and plays what it sends in every chosen room.
+///
+/// The free program librespot signs in, fetches and decodes the music. It runs as a child, hands
+/// us plain sound through a pipe, and calls Emberline back when something changes.
+namespace server
+
+@derive(std.Json)
+priv struct SavedSpotify {
+    /// Where librespot is.
+    program: str
+    name: str = "Emberline"
+}
+
+pub struct SpotifySetup {
+    program: str
+    name: str
+    /// Where librespot keeps its login.
+    store: str
+    /// Emberline itself, which librespot runs to report an event.
+    me: str
+    /// Proves that an event comes from our own child.
+    key: str
+}
+
+/// What librespot reports. The fields that do not fit the kind are empty.
+@derive(std.Json, Eq, Show)
+pub struct SpotifyEvent {
+    pub kind: str
+    pub title: str = ""
+    pub artists: str = ""
+    pub volume: u64 = 0
+}
+
+pub shareable service SpotifyInbox {
+    fn give(move e: SpotifyEvent) -> bool
+    fn take(wait_ns: u64) -> Option<SpotifyEvent>
+}
+
+priv fn new_events() -> std.sync.Channel<SpotifyEvent> { std.sync.Channel.new(64) }
+priv fn drop_events(move q: std.sync.Channel<SpotifyEvent>) { std.sync.Channel.release(move q) }
+
+pub layer SpotifyInbox.Queue: SpotifyInbox {
+    let waiting: std.sync.Channel<SpotifyEvent> = new_events()
+    defer drop_events(move waiting)
+
+    fn give(move e: SpotifyEvent) -> bool { waiting.try_send(move e).is_ok() }
+    fn take(wait_ns: u64) -> Option<SpotifyEvent> { waiting.recv_timeout(wait_ns).ok() }
+}
+
+/// `None` until Spotify is set up.
+pub fn load_spotify(key: str) -> Option<SpotifySetup> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { BadConfig, std.sys.IoError } {
+    let .Some(text) = load_private("spotify.json")? else { return .None }
+    let saved = std.json.decode<SavedSpotify>(text) catch { _ => fail BadConfig { why: "spotify.json is damaged" } }
+    let store = std.path.join(config_dir()?, "spotify")
+    .Some(SpotifySetup { program: saved.program.clone(), name: saved.name.clone(), store, me: std.sys.Process.self_path()?, key: key.clone() })
+}
+
+/// Reports one event from librespot's child to the running Emberline.
+pub fn pass_on_event() needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let e = SpotifyEvent { kind: std.sys.Env.var("PLAYER_EVENT") ?? "", title: std.sys.Env.var("NAME") ?? "", artists: std.sys.Env.var("ARTISTS") ?? "", volume: std.num.parse_u64(std.sys.Env.var("VOLUME") ?? "0") ?? 0 }
+    let key = std.sys.Env.var("EMBERLINE_EVENT_KEY") ?? ""
+    // Emberline notices by itself when the sound stops, so a lost event does no lasting harm.
+    let _ = try link.web.post_home(std.sys.SocketAddr.localhost(PORT), "/api/spotify/$key", "", std.json.encode(e), 2_000)
+}
+
+/// Turns Spotify's 44.1 kHz into the 48 kHz chunks that every speaker plays.
+pub struct Smoother {
+    priv left: audio.MonoResampler
+    priv right: audio.MonoResampler
+    /// Bytes of a frame that has only partly arrived.
+    priv rest: std.bytes.Bytes
+    priv ready: std.bytes.Bytes
+}
+
+pub fn Smoother.new() -> Smoother {
+    Smoother { left: audio.MonoResampler.new(44_100, 48_000), right: audio.MonoResampler.new(44_100, 48_000), rest: std.bytes.Bytes.new(), ready: std.bytes.Bytes.new() }
+}
+
+pub fn Smoother.reset(mut s: Smoother) {
+    s.left.reset()
+    s.right.reset()
+    s.rest.clear()
+    s.ready.clear()
+}
+
+priv fn sample(b: [u8], at: u64) -> f32 {
+    let u = b[at].to_i64() | b[at + 1].to_i64() << 8
+    (if u > 32_767 { u - 65_536 } else { u }).to_f32()
+}
+
+priv fn put_sample(mut out: std.bytes.Bytes, v: f32) {
+    let n = std.num.clamp((if v < 0.0f32 { v - 0.5f32 } else { v + 0.5f32 }).to_i64(), -32_768, 32_767)
+    out.push_u16_le((if n < 0 { n + 65_536 } else { n }).to_u16())
+}
+
+/// Takes in sound as it arrives.
+pub fn Smoother.add(mut s: Smoother, sound: [u8]) {
+    s.rest.push_bytes(sound)
+    let frames = s.rest.len() / 4
+    if frames == 0 { return }
+    let l: Vec<f32> = Vec.filled(frames, 0.0f32)
+    let r: Vec<f32> = Vec.filled(frames, 0.0f32)
+    let bytes = s.rest.view_of()
+    for i in 0..frames {
+        l[i] = sample(bytes, i * 4)
+        r[i] = sample(bytes, i * 4 + 2)
+    }
+    s.rest.consume(frames * 4)
+    let room = frames * 160 / 147 + 2
+    let lo: Vec<f32> = Vec.filled(room, 0.0f32)
+    let ro: Vec<f32> = Vec.filled(room, 0.0f32)
+    let a = s.left.process(l.view_of(), mut lo.slice_mut(0, room))
+    let _ = s.right.process(r.view_of(), mut ro.slice_mut(0, room))
+    for i in 0..a.written {
+        put_sample(mut s.ready, lo[i])
+        put_sample(mut s.ready, ro[i])
+    }
+}
+
+/// The next whole chunk, if there is one.
+pub fn Smoother.take(mut s: Smoother) -> Option<Vec<u8>> {
+    if s.ready.len() < CHUNK_BYTES { return .None }
+    let out = s.ready.view_of()[0..CHUNK_BYTES].to_vec()
+    s.ready.consume(CHUNK_BYTES)
+    .Some(out)
+}
+
+/// From the first sound to when it is heard. Speakers need time to receive it.
+priv const START_US: i64 = 1_200_000
+/// How far ahead the sound is prepared, which is how long a network hiccup may last.
+priv const AHEAD_US: i64 = 4_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
+
+@derive(Copy, Eq, Show)
+priv enum Mode { Quiet, Playing, Paused }
+
+struct Player { mode: Mode, smooth: Smoother, natural: bool }
+
+/// Reacts to one event. Returns whether the sound still in the pipe is out of date.
+priv fn on_event(mut p: Player, e: SpotifyEvent) -> bool needs { State, http.SseHub, Programme, Rooms, std.sys.Clock } {
+    match e.kind {
+        "playing" => {
+            Rooms.set_music(true)
+            if p.mode == .Paused {
+                let _ = Programme.resume(steady_us() + START_US)
+                p.mode = .Playing
+            }
+            publish([core.Report { id: "music.playing", name: .Some("Music"), value: .Switch(true) }], unix_ms())
+        }
+        "paused" => {
+            if p.mode == .Playing {
+                Programme.pause(steady_us())
+                p.mode = .Paused
+            }
+            Rooms.set_music(false)
+            publish([core.Report { id: "music.playing", name: .Some("Music"), value: .Switch(false) }], unix_ms())
+        }
+        "stopped" | "session_disconnected" => {
+            silence(mut p)
+            Rooms.set_music(false)
+            publish([core.Report { id: "music.playing", name: .Some("Music"), value: .Switch(false) }], unix_ms())
+            return true
+        }
+        "end_of_track" => { p.natural = true }
+        "track_changed" => {
+            publish([
+                core.Report { id: "music.title", name: .Some("Title"), value: .Text(e.title.clone()) }
+                core.Report { id: "music.artists", name: .Some("Artists"), value: .Text(e.artists.replace("\n", ", ")) }
+            ], unix_ms())
+            // The next song in a row follows without a gap. A skip must be heard at once.
+            let skipped = !p.natural
+            p.natural = false
+            if skipped { silence(mut p) }
+            return skipped
+        }
+        "seeked" => {
+            silence(mut p)
+            return true
+        }
+        "volume_changed" => {
+            // librespot also reports its own starting volume, which nobody asked for.
+            if p.mode != .Quiet {
+                let now = Rooms.set_all((e.volume * 100 + 32_767) / 65_535)
+                publish(now.map { r => room_volume(r.0, r.1) }, unix_ms())
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+priv fn silence(mut p: Player) needs { Programme } {
+    Programme.end()
+    p.smooth.reset()
+    p.mode = .Quiet
+}
+
+/// Moves whole chunks into the programme, starting or restarting it when needed.
+priv fn play(mut p: Player) needs { Programme, std.sys.Clock } {
+    while p.smooth.take() is .Some(chunk) {
+        let now = steady_us()
+        // Late sound cannot be played in time, so after a gap everyone starts afresh together.
+        if p.mode == .Quiet || Programme.end_at() < now + 200_000 {
+            let _ = Programme.begin(now + START_US)
+            p.mode = .Playing
+        }
+        Programme.add(move chunk)
+    }
+}
+
+priv fn librespot(s: SpotifySetup, home: str, to_sign_in: bool) -> std.sys.RawCommand {
+    let words: Vec<str> = [
+        s.program.clone(), "--name", s.name.clone(), "--device-type", "speaker", "--bitrate", "320",
+        "--backend", "pipe", "--format", "S16", "--system-cache", s.store.clone(), "--disable-audio-cache",
+        "--disable-discovery", "--quiet", "--onevent", "${s.me} spotify-event",
+        // The rooms set their own volume, which answers at once. So librespot must not change the
+        // sound, but still report the slider in the app: a range this small leaves only silence.
+        "--volume-ctrl", "log", "--volume-range", "0.01", "--initial-volume", "30",
+    ]
+    if to_sign_in { for w in ["--enable-oauth", "--oauth-port", "$SIGN_IN_PORT"] { words.push(w.clone()) } }
+    let cmd = std.sys.RawCommand.new(words.map { w => std.bytes.Bytes.from_vec(std.bytes.of_str(w)) })
+    let vars = [("EMBERLINE_EVENT_KEY", s.key.clone()), ("HOME", home.clone()), ("PATH", "/usr/bin:/bin")]
+    cmd.env = .Some(std.sys.EnvMap.from(vars) catch { _ => std.sys.EnvMap.empty() })
+    cmd
+}
+
+/// Where librespot waits for the end of a sign-in, on this machine only.
+priv const SIGN_IN_PORT: u16 = 5588
+priv const SIGN_IN_PAGE: str = "https://accounts.spotify.com/authorize?"
+/// How long someone has to sign in.
+priv const SIGN_IN_NS: u64 = 900_000_000_000
+
+/// The part of the last sign-in address that librespot needs, or `None` if it is something else.
+pub fn sign_in_answer(address: str) -> Option<str> {
+    let a = "${address.trim()}"
+    let start = "http://127.0.0.1:$SIGN_IN_PORT"
+    if !a.starts_with("$start/login?") || a.len() > 4_096 { return .None }
+    for i in 0..a.len() { if a.byte(i) <= ' ' || a.byte(i) > '~' { return .None } }
+    .Some("${a[start.len()..a.len()]}")
+}
+
+priv fn tell_account(state: str, link: str) needs { State, http.SseHub, std.sys.Clock } {
+    publish([
+        core.Report { id: "music.account", name: .Some("Spotify"), value: .Text(state.clone()) }
+        core.Report { id: "music.sign_in", name: .Some("Sign-in page"), value: .Text(link.clone()) }
+    ], unix_ms())
+}
+
+/// Waits until someone asks to sign in on the page, and sees it through. Returns whether
+/// librespot now has a login.
+priv fn sign_in(s: SpotifySetup, home: str)
+    -> bool needs { State, http.SseHub, SpotifyInbox, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(first) = SpotifyInbox.take(SECOND_NS) else { return false }
+    if first.kind != "sign_in" { return false }
+    std.sys.Fs.make_dir_all(s.store)?
+    let child = std.sys.spawn_stdout_raw(librespot(s, home, true), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: false })?
+    defer std.sys.ReadPipeChild.abort(move child)
+    let began = std.sys.Clock.now()
+    let said = std.bytes.Bytes.new()
+    let page = ""
+    let answered = false
+    while !std.tasks.scope_cancelled() && std.sys.Clock.now() - began < SIGN_IN_NS {
+        if page.is_empty() {
+            let got = child.read_within(mut said, SECOND_NS) catch {
+                std.sys.IoError { kind, .. } if kind is .TimedOut => continue
+                e => fail e
+            }
+            if got == 0 || said.len() > 8_192 { return false }
+            let text = std.bytes.to_str(said.view_of()) catch { _ => return false }
+            let at = text.find(SIGN_IN_PAGE) catch { _ => continue }
+            let end = text.find("\n") catch { _ => continue }
+            if end < at { return false }
+            page = "${text[at..end].trim()}"
+            tell_account("waiting", page)
+        }
+        if SpotifyInbox.take(SECOND_NS) is .Some(e) {
+            if e.kind == "sign_in" { tell_account("waiting", page) }
+            if e.kind == "signed_in" && sign_in_answer(e.title) is .Some(path) {
+                let _ = link.web.post_home(std.sys.SocketAddr.localhost(SIGN_IN_PORT), path, "", "", 20_000) catch { _ => return false }
+                answered = true
+                began = std.sys.Clock.now()
+            }
+        }
+        if std.sys.Fs.exists(std.path.join(s.store, "credentials.json"))? { return true }
+        // Spotify said no, or the address was old.
+        if answered && std.sys.Clock.now() - began > 20 * SECOND_NS { return false }
+    }
+    false
+}
+
+/// Runs librespot until it stops or the program ends.
+priv fn run_spotify(cmd: std.sys.RawCommand)
+    needs { State, http.SseHub, Programme, Rooms, SpotifyInbox, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let child = std.sys.spawn_stdout_raw(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: false })?
+    defer std.sys.ReadPipeChild.abort(move child)
+    let p = Player { mode: .Quiet, smooth: Smoother.new(), natural: false }
+    defer silence(mut p)
+    let raw = std.bytes.Bytes.new()
+    while !std.tasks.scope_cancelled() {
+        // While paused, librespot waits for us to read again, so events are all there is.
+        let patience = if p.mode == .Paused { SECOND_NS } else { 0 }
+        while SpotifyInbox.take(patience) is .Some(e) {
+            if on_event(mut p, e) {
+                // What is still in the pipe belongs to the song that was left.
+                raw.clear()
+                let _ = try child.read_within(mut raw, 0)
+                raw.clear()
+            }
+            if p.mode != .Paused { break }
+        }
+        if p.mode == .Paused { continue }
+        if p.mode == .Playing {
+            let ahead = Programme.end_at() - steady_us()
+            if ahead > AHEAD_US {
+                std.sys.Clock.sleep(std.time.millis(100))
+                continue
+            }
+            if ahead < 0 { silence(mut p) }
+        }
+        let got = child.read_within(mut raw, if p.mode == .Quiet { SECOND_NS } else { 100_000_000 }) catch {
+            std.sys.IoError { kind, .. } if kind is .TimedOut => continue
+            e => fail e
+        }
+        if got == 0 { return }
+        p.smooth.add(raw.view_of())
+        raw.clear()
+        play(mut p)
+    }
+}
+
+/// Keeps Emberline in the list of speakers in the Spotify app.
+pub fn keep_spotify(setup: Option<SpotifySetup>, home: str)
+    needs { State, http.SseHub, Programme, Rooms, SpotifyInbox, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let .Some(s) = setup else { return }
+    let login = std.path.join(s.store, "credentials.json")
+    if !(std.sys.Fs.exists(login) ?? false) { tell_account("none", "") }
+    while !(std.sys.Fs.exists(login) ?? false) {
+        if std.tasks.scope_cancelled() { return }
+        let done = try sign_in(s, home)
+        if done is .Err(e) { std.sys.Stdio.eprintln("Spotify sign-in: ${e.kind}") }
+        // Only an attempt that got as far as the link can have failed.
+        if done != .Ok(true) && State.has_text("music.account", "waiting") { tell_account("failed", "") }
+    }
+    tell_account("ready", "")
+    let cmd = librespot(s, home, false)
+    let wait: i64 = 5
+    while !std.tasks.scope_cancelled() {
+        let began = std.sys.Clock.now()
+        if (try run_spotify(cmd)) is .Err(e) { std.sys.Stdio.eprintln("Spotify: ${e.kind}") }
+        if std.tasks.scope_cancelled() { return }
+        // A login that Spotify refuses ends at once. Ask less and less often.
+        wait = if std.sys.Clock.now() - began > 60 * SECOND_NS { 5 } else { std.num.min(wait * 2, 600) }
+        for _ in 0..wait {
+            if std.tasks.scope_cancelled() { return }
+            std.sys.Clock.sleep(std.time.seconds(1))
+        }
+    }
+}

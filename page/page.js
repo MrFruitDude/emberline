@@ -100,6 +100,36 @@ function drawHeat() {
   $("power").textContent = total === null ? "" : `The home is using ${(total / 1000).toFixed(1)} kW, ${Math.round(heating)} W of it for heating.`;
 }
 
+const held = new Map();
+function drawMusic() {
+  const rooms = ids("room.", ".chosen").map(k => k.split(".")[1]).sort(), account = val("music.account");
+  $("music").hidden = !rooms.length && !account;
+  const title = val("music.title"), who = val("music.artists");
+  $("playing").textContent = account === "none" ? "Sign in once, and Emberline appears as a speaker in your Spotify app."
+    : account === "waiting" ? "" : account === "failed" ? "Spotify did not accept that sign-in. Start again."
+    : title && val("music.playing") !== null ? `${val("music.playing") ? "Playing" : "Paused:"} ${title}${who ? ` by ${who}` : ""}.` : "Nothing is playing. Choose Emberline as the speaker in your Spotify app.";
+  $("sign-in").hidden = !["none", "waiting", "failed"].includes(account);
+  $("sign-in-start").hidden = account === "waiting";
+  $("sign-in-end").hidden = account !== "waiting";
+  if (account === "waiting") $("sign-in-link").href = val("music.sign_in");
+  for (const r of rooms) {
+    let e = document.getElementById(`room-${r}`);
+    const name = home.get(`room.${r}.chosen`).name;
+    if (!e) {
+      const level = make("input", { type: "range", min: 0, max: 100, onpointerdown: () => held.set(r, true), onchange: ev => { held.delete(r); send(`/api/room/${r}`, { volume: Number(ev.target.value) }); } });
+      level.setAttribute("aria-label", `Volume in ${name}`);
+      const b = make("button", { type: "button", className: "switch", onclick: () => send(`/api/room/${r}`, { on: !val(`room.${r}.chosen`) }) });
+      b.setAttribute("role", "switch"); b.setAttribute("aria-label", `Play in ${name}`);
+      e = make("div", { className: "row speaker", id: `room-${r}` }, make("span", { textContent: name }), level, b);
+      $("speakers").append(e);
+    }
+    const [, level, b] = e.children, volume = val(`room.${r}.volume`), on = val(`room.${r}.chosen`) === true;
+    level.style.visibility = volume === null || !on ? "hidden" : "";
+    if (!held.has(r) && document.activeElement !== level) level.value = volume ?? 0;
+    b.setAttribute("aria-checked", String(on));
+  }
+}
+
 const WORDS = { clearsky: "clear", fair: "mostly clear", partlycloudy: "partly cloudy", cloudy: "cloudy", fog: "foggy" };
 function weather(symbol) {
   const s = (symbol ?? "").replace(/_.*/, "");
@@ -118,6 +148,7 @@ function draw() {
   const groups = ids("hue.", ".group_on").filter(k => !home.get(k).name.startsWith("hue.")).map(k => [k.split(".")[1], home.get(k).name, val(k)]);
   toggles($("rooms"), groups, (id, on) => send(`/api/hue/group/${id}`, { on }));
   $("scenes").replaceChildren(...ids("hue.", ".scene").map(k => { const b = make("button", { type: "button", textContent: home.get(k).name, onclick: () => send(`/api/hue/scene/${k.split(".")[1]}`) }); b.setAttribute("aria-pressed", String(val(k) === true)); return b; }));
+  drawMusic();
   drawHeat();
 }
 
@@ -161,6 +192,8 @@ async function start() {
 
 $("colours").append(...COLOURS.map(([name, body, colour]) => { const b = make("button", { type: "button", title: name, onclick: () => send(`/api/hue/light/${picked}`, { on: true, ...body }) }); b.style.background = colour; b.setAttribute("aria-label", name); return b; }));
 $("level").onchange = e => { send(`/api/hue/light/${picked}`, { on: true, percent: Number(e.target.value) }); e.target.blur(); };
+$("sign-in-start").onclick = () => send("/api/sign-in/spotify");
+$("sign-in-end").onsubmit = e => { e.preventDefault(); send("/api/sign-in/spotify", { address: $("sign-in-address").value }); $("sign-in-address").value = ""; };
 $("adjust").onsubmit = e => e.preventDefault();
 document.addEventListener("visibilitychange", () => { if (!document.hidden) start(); });
 setInterval(drawHours, 600000);

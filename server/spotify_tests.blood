@@ -1,0 +1,80 @@
+namespace server
+
+/// A 1 kHz tone at 44.1 kHz, half as loud on the right.
+priv fn tone(from: u64, frames: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in from..from + frames {
+        let v = std.f64.sin(i.to_f64() * 1000.0 * 6.283185307179586 / 44_100.0) * 16_000.0
+        put_sample(mut out, v.to_f32())
+        put_sample(mut out, (v / 2.0).to_f32())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "44.1 kHz sound becomes clean 48 kHz chunks, however it arrives" {
+    let s = Smoother.new()
+    let all = tone(0, 44_100)
+    // Pieces that split frames and samples, as a pipe may deliver them.
+    let at: u64 = 0
+    let size: u64 = 1
+    while at < all.len() {
+        let end = std.num.min(at + size, all.len())
+        s.add(all.view_of()[at..end])
+        at = end
+        size = size * 3 % 7_919 + 1
+    }
+    let out: Vec<u8> = []
+    let chunks: u64 = 0
+    while s.take() is .Some(c) {
+        assert c.len() == CHUNK_BYTES
+        out.append_move(move c)
+        chunks += 1
+    }
+    assert chunks == 49
+    // Compare with the ideal tone, letting the filter's start-up pass.
+    let worst: f64 = 0.0
+    let frames = out.len() / 4
+    for i in 2_000..frames {
+        let ideal = std.f64.sin(i.to_f64() * 1000.0 * 6.283185307179586 / 48_000.0) * 16_000.0
+        worst = std.num.max(worst, std.f64.abs(sample(out, i * 4).to_f64() - ideal))
+        worst = std.num.max(worst, std.f64.abs(sample(out, i * 4 + 2).to_f64() - ideal / 2.0))
+    }
+    // Below -66 dB of the tone.
+    assert worst < 8.0
+}
+
+test "a skip silences the old song at once, and the next song in a row does not" {
+    provide { std.sys.Host, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]) } {
+        let p = Player { mode: .Quiet, smooth: Smoother.new(), natural: false }
+        p.smooth.add(tone(0, 44_100))
+        play(mut p)
+        assert Programme.current() != 0 && p.mode == .Playing
+        assert !on_event(mut p, SpotifyEvent { kind: "end_of_track" })
+        assert !on_event(mut p, SpotifyEvent { kind: "track_changed", title: "Next" })
+        assert Programme.current() != 0
+        assert on_event(mut p, SpotifyEvent { kind: "track_changed", title: "Skipped to" })
+        assert Programme.current() == 0 && p.mode == .Quiet
+    }
+}
+
+test "a pause is heard at once and playing goes on" {
+    provide { std.sys.Host, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]) } {
+        let p = Player { mode: .Quiet, smooth: Smoother.new(), natural: false }
+        p.smooth.add(tone(0, 44_100))
+        play(mut p)
+        let _ = on_event(mut p, SpotifyEvent { kind: "playing" })
+        assert Rooms.music()
+        let _ = on_event(mut p, SpotifyEvent { kind: "paused" })
+        assert Programme.current() == 0 && !Rooms.music()
+        let _ = on_event(mut p, SpotifyEvent { kind: "playing" })
+        assert Programme.current() != 0 && p.mode == .Playing
+    }
+}
+
+test "only the end of our own sign-in is passed on" {
+    assert sign_in_answer(" http://127.0.0.1:5588/login?code=AQ-b_c&state=x\n") == .Some("/login?code=AQ-b_c&state=x")
+    assert sign_in_answer("http://127.0.0.1:5588/login?code=a b").is_none()
+    assert sign_in_answer("http://127.0.0.1:5588/login?code=a\r\nHost: x").is_none()
+    assert sign_in_answer("http://evil.example/login?code=a").is_none()
+    assert sign_in_answer("https://accounts.spotify.com/authorize?x").is_none()
+}

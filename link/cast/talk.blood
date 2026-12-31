@@ -1,0 +1,164 @@
+/// The conversation with one Google speaker, without sockets or a clock.
+namespace link.cast
+
+/// The player page that Sendspin's authors run for Google speakers.
+priv const PLAYER_APP: str = "938CBF87"
+priv const PLAYER: str = "urn:x-cast:sendspin"
+priv const CONNECTION: str = "urn:x-cast:com.google.cast.tp.connection"
+priv const HEARTBEAT: str = "urn:x-cast:com.google.cast.tp.heartbeat"
+priv const RECEIVER: str = "urn:x-cast:com.google.cast.receiver"
+priv const US: str = "sender-emberline"
+priv const SPEAKER: str = "receiver-0"
+
+@derive(Eq, Show)
+pub enum News {
+    /// The player page is open and gave this pairing token. Store it, then call `Talk.play`.
+    Token { token: str }
+    /// The speaker's volume, from 0 to 100.
+    Volume { percent: u64 }
+    /// How far the speaker is from the shared time, in milliseconds.
+    Timing { off_ms: f64 }
+    /// Something else took the speaker over, or someone stopped it.
+    Ended
+}
+
+pub struct Talk {
+    priv asked: u64
+    priv launched: bool
+    /// The open player page's address and session. Empty until it has opened.
+    priv page: str
+    priv session: str
+}
+
+pub fn Talk.new() -> Talk { Talk { asked: 0, launched: false, page: "", session: "" } }
+
+priv fn to(whom: str, topic: str, body: str) -> Message {
+    Message { from: US, to: whom.clone(), topic: topic.clone(), body: body.clone() }
+}
+
+priv fn Talk.request(mut t: Talk, kind: str, more: str) -> Message {
+    t.asked += 1
+    to(SPEAKER, RECEIVER, "{\"type\":\"$kind\",\"requestId\":${t.asked}$more}")
+}
+
+/// What to say first.
+pub fn Talk.open(mut t: Talk) -> Vec<Message> {
+    [to(SPEAKER, CONNECTION, "{\"type\":\"CONNECT\"}"), t.request("GET_STATUS", "")]
+}
+
+/// Keeps the connection alive. Send it every few seconds.
+pub fn Talk.ping(_t: Talk) -> Message { to(SPEAKER, HEARTBEAT, "{\"type\":\"PING\"}") }
+
+pub fn Talk.is_open(t: Talk) -> bool { !t.page.is_empty() }
+
+/// Tells the player page where our sound is.
+pub fn Talk.play(t: Talk, server: str, name: str) -> Vec<Message> {
+    if t.page.is_empty() { return [] }
+    [to(t.page, PLAYER, "{\"type\":\"config\",\"serverUrl\":${std.json.encode(server)},\"playerName\":${std.json.encode(name)},\"syncDelay\":0,\"codecs\":[\"pcm\"]}")]
+}
+
+pub fn Talk.set_volume(mut t: Talk, percent: u64) -> Message {
+    let level = std.num.min(percent, 100).to_f64() / 100.0
+    t.request("SET_VOLUME", ",\"volume\":{\"level\":$level}")
+}
+
+/// Closes the player page, so the speaker is as it was.
+pub fn Talk.stop(mut t: Talk) -> Vec<Message> {
+    if t.session.is_empty() { return [] }
+    let session = std.json.encode(t.session)
+    t.page = ""
+    [t.request("STOP", ",\"sessionId\":$session")]
+}
+
+/// Takes one message, and returns what to answer and what was learned.
+pub fn Talk.hear(mut t: Talk, m: Message) -> (Vec<Message>, Vec<News>) fails { Error } {
+    match m.topic {
+        x if x == HEARTBEAT => {
+            let kind = kind_of(m.body) catch { _ => fail .Garbled }
+            (if kind == "PING" { [to(m.from, HEARTBEAT, "{\"type\":\"PONG\"}")] } else { [] }, [])
+        }
+        x if x == CONNECTION => {
+            let kind = kind_of(m.body) catch { _ => fail .Garbled }
+            ([], if kind == "CLOSE" && m.from == t.page { [.Ended] } else { [] })
+        }
+        x if x == RECEIVER => t.on_status(m.body) catch {
+            std.json.Bad { .. } => fail .Garbled
+            Error.Refused => fail .Refused
+            Error.Garbled => fail .Garbled
+            Error.Unreachable => fail .Unreachable
+        }
+        x if x == PLAYER => ([], on_page(m.body) catch { _ => fail .Garbled })
+        _ => ([], [])
+    }
+}
+
+priv fn kind_of(body: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(std.bytes.of_str(body)).field("type")?.as_str()?
+}
+
+priv fn on_page(body: str) -> Vec<News> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    match c.field("type")?.as_str()? {
+        "identity" => [.Token(c.field("pairingToken")?.as_str()?)]
+        "status" => {
+            let .Some(info) = c.opt_field("syncInfo")? else { return [] }
+            let .Some(off) = info.opt_field("syncErrorMs")? else { return [] }
+            // The page sends null until it has measured.
+            let ms = off.as_f64() catch { _ => return [] }
+            [.Timing(ms)]
+        }
+        _ => []
+    }
+}
+
+priv struct App { id: str, session: str, page: str, plays: bool }
+
+priv fn read_app(a: std.json.Cursor) -> App fails { std.json.Bad } {
+    let plays = false
+    if a.opt_field("namespaces")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(n) { if n.field("name")?.as_str()? == PLAYER { plays = true } }
+    }
+    App { id: a.field("appId")?.as_str()?, session: a.field("sessionId")?.as_str()?, page: a.field("transportId")?.as_str()?, plays }
+}
+
+priv fn Talk.on_status(mut t: Talk, body: str) -> (Vec<Message>, Vec<News>) fails { Error, std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    match c.field("type")?.as_str()? {
+        "LAUNCH_ERROR" => fail Error.Refused
+        "RECEIVER_STATUS" => {}
+        _ => return ([], [])
+    }
+    let s = c.field("status")?
+    let news: Vec<News> = []
+    if s.opt_field("volume")? is .Some(v) {
+        if v.opt_field("level")? is .Some(level) {
+            news.push(.Volume((level.as_f64()? * 100.0 + 0.5).to_u64()))
+        }
+    }
+    let ours: Option<App> = .None
+    if s.opt_field("applications")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(a) {
+            let app = read_app(a)?
+            if app.id == PLAYER_APP { ours = .Some(app) }
+        }
+    }
+    let .Some(app) = ours else {
+        if !t.launched {
+            t.launched = true
+            return ([t.request("LAUNCH", ",\"appId\":\"$PLAYER_APP\"")], news)
+        }
+        // Between asking and opening, a speaker reports itself without the page.
+        if !t.page.is_empty() { news.push(.Ended) }
+        return ([], news)
+    }
+    t.launched = true
+    if app.plays && t.page.is_empty() {
+        t.page = app.page.clone()
+        t.session = app.session.clone()
+        return ([to(t.page, CONNECTION, "{\"type\":\"CONNECT\"}"), to(t.page, PLAYER, "{\"type\":\"identify\"}")], news)
+    }
+    if !t.page.is_empty() && app.page != t.page { news.push(.Ended) }
+    ([], news)
+}

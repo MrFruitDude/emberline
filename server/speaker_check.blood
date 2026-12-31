@@ -45,7 +45,7 @@ priv fn make_sound(start: i64, total: u64, is_chime: bool) needs { server.Progra
 
 /// Waits for one speaker and plays to it until it leaves.
 priv fn serve_next(listener: std.os.Fd)
-    needs { server.Programme, server.Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    needs { server.Programme, server.Rooms, server.Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let fd = std.sys.Net.accept(listener) catch { _ => return }
     defer { std.sys.Net.close(move fd) ?? () }
     let who = server.run_speaker(fd, "Emberline") catch {
@@ -59,7 +59,7 @@ priv fn serve_next(listener: std.os.Fd)
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, server.BadConfig } {
-    provide { std.sys.Host, std.tasks.PoolTasks, link.noise.Curve, server.Programme.Memory } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.noise.Curve, server.Programme.Memory, server.Rooms.Memory([]) } {
         let dir = server.config_dir()?
         let keys = server.open_keys(dir)?
         provide { server.Keyring.File(move keys, move dir) } {

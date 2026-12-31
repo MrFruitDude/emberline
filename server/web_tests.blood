@@ -8,7 +8,7 @@ test "a reader who is too far behind or ahead is given the server's position" {
     let access = Access { owner: .None }
     let page_files = Page.empty()
     let zeros: [u8; 16] = [0; 16]
-    provide { State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes(zeros), http.SseHubConfig {}), Web("secret-name", access, page_files) } {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes(zeros), http.SseHubConfig {}), SpotifyInbox.Queue, Rooms.Memory([]), Web("secret-name", "spotify-key", "", access, page_files) } {
         publish(lamp(true), 1)
         let page = http.TestServer.new()?
         let _ = page.call(http.TestReq.get("/api/changes/999999").host("localhost"))
@@ -22,7 +22,7 @@ test "a reader who is too far behind or ahead is given the server's position" {
 test "the snapshot shows names and values, and repeats are not sent" {
     let access = Access { owner: .None }
     let page_files = Page.empty()
-    provide { State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, Web("secret-name", access, page_files) } {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Web("secret-name", "spotify-key", "", access, page_files) } {
         publish(lamp(true), 5)
         publish(lamp(true), 9)
         let home = std.json.decode<Snapshot>(http.TestServer.new()?.call(http.TestReq.get("/api/home").host("localhost")).body_text()?)?
@@ -38,7 +38,7 @@ test "the snapshot shows names and values, and repeats are not sent" {
 test "commands need our header and a sensible value, then wait for the worker" {
     let access = Access { owner: .None }
     let page_files = Page.empty()
-    provide { State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, Web("secret-name", access, page_files) } {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Web("secret-name", "spotify-key", "", access, page_files) } {
         let page = http.TestServer.new()?
         let on = r#"{"on":true}"#
         assert page.call(http.TestReq.post("/api/hue/light/l1").host("localhost").body_text(on)).status == 403
@@ -53,7 +53,7 @@ test "commands need our header and a sensible value, then wait for the worker" {
 test "a thermostat only takes a safe temperature" {
     let access = Access { owner: .None }
     let page_files = Page.empty()
-    provide { State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, Web("secret-name", access, page_files) } {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Web("secret-name", "spotify-key", "", access, page_files) } {
         let page = http.TestServer.new()?
         let post = http.TestReq.post("/api/hilo/target/7").host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json")
         assert page.call(post.clone().body_text(r#"{"celsius":45}"#)).status == 400
@@ -65,7 +65,7 @@ test "a thermostat only takes a safe temperature" {
 test "only the launcher's own address is heard, and strangers cannot tell" {
     let access = Access { owner: .None }
     let page_files = Page.empty()
-    provide { State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, Web("secret-name", access, page_files) } {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Web("secret-name", "spotify-key", "", access, page_files) } {
         let page = http.TestServer.new()?
         let start = r#"{"event":"start"}"#
         let wrong = page.call(http.TestReq.post("/api/webhook/guess").host("localhost").header("Content-Type", "application/json").body_text(start))
@@ -75,5 +75,29 @@ test "only the launcher's own address is heard, and strangers cannot tell" {
         assert right.status == 200
         let .Some(m) = TvInbox.take() else { assert false; return }
         assert m.event == .Some("start")
+    }
+}
+
+test "a room is chosen and set by name, and only librespot reports music" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("rooms")?
+    let rooms_dir = dir.path()
+    defer std.r#test.TempDir.close_quiet(move dir)
+    provide { State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Web("secret-name", "spotify-key", rooms_dir, access, page_files) } {
+        publish([room_switch("Living Room", "chosen", true)], 1)
+        let page = http.TestServer.new()?
+        let post = http.TestReq.post("/api/room/living-room").host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json")
+        assert page.call(post.clone().body_text(r#"{"on":false,"volume":101}"#)).status == 400
+        assert page.call(post.clone().body_text(r#"{"on":false,"volume":30}"#)).status == 202
+        assert !Rooms.is_in("Living Room") && Rooms.order("Living Room", false).percent == 30
+        assert page.call(http.TestReq.post("/api/room/attic").host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json").body_text("{}")).status == 404
+        let event = std.json.encode(SpotifyEvent { kind: "playing" })
+        let wrong = page.call(http.TestReq.post("/api/spotify/guess").host("localhost").header("Content-Type", "application/json").body_text(event))
+        assert wrong.status == 404 && SpotifyInbox.take(0).is_none()
+        let right = page.call(http.TestReq.post("/api/spotify/spotify-key").host("localhost").header("Content-Type", "application/json").body_text(event))
+        assert right.status == 200 && SpotifyInbox.take(0) == .Some(SpotifyEvent { kind: "playing" })
+    }
     }
 }

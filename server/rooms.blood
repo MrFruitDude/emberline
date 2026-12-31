@@ -1,0 +1,163 @@
+/// Which rooms play, and how loud. Rooms go by their speaker's name.
+namespace server
+
+/// A volume that someone asked for. `number` grows with each request, so nobody acts on one twice.
+@derive(Copy, Eq, Show)
+pub struct VolumeOrder { pub number: u64, pub percent: u64 }
+
+@derive(Eq, Show)
+pub struct Room {
+    pub name: str
+    /// Someone switched it off, so it stays quiet while the others play.
+    pub left_out: bool
+    pub volume: Option<u64>
+    pub order: VolumeOrder
+    /// Its volume is set through Google Cast, not through the connection that carries the sound.
+    pub by_cast: bool
+}
+
+pub shareable service Rooms {
+    /// Whether anything is about to play. Google speakers are only woken while it is.
+    fn set_music(on: bool)
+    fn music() -> bool
+    fn is_in(name: str) -> bool
+    fn choose(name: str, on: bool)
+    /// The rooms that were switched off, for storing.
+    fn left_out() -> Vec<str>
+    fn mark_cast(name: str)
+    /// What the speaker says its volume is. Returns whether that is new.
+    fn heard_volume(name: str, percent: u64) -> bool
+    fn set_volume(name: str, percent: u64)
+    /// Makes all rooms that play louder or softer together, keeping their balance. Returns each
+    /// room's new volume.
+    fn set_all(percent: u64) -> Vec<(str, u64)>
+    /// The loudest room that plays, or `None` before any speaker reported.
+    fn loudest() -> Option<u64>
+    fn order(name: str, by_cast: bool) -> VolumeOrder
+}
+
+struct Plan { music: bool, rooms: Vec<Room> }
+
+priv fn Plan.room(mut p: Plan, name: str) -> u64 {
+    for i in 0..p.rooms.len() { if p.rooms[i].name == name { return i } }
+    p.rooms.push(Room { name: name.clone(), left_out: false, volume: .None, order: VolumeOrder { number: 0, percent: 0 }, by_cast: false })
+    p.rooms.len() - 1
+}
+
+priv fn Plan.loudest(p: Plan) -> Option<u64> {
+    let top: Option<u64> = .None
+    for r in p.rooms {
+        if r.left_out { continue }
+        if r.volume is .Some(v) { top = .Some(std.num.max(v, top ?? 0)) }
+    }
+    top
+}
+
+priv fn Plan.ask(mut p: Plan, i: u64, percent: u64) {
+    let v = std.num.min(percent, 100)
+    p.rooms[i].order = VolumeOrder { number: p.rooms[i].order.number + 1, percent: v }
+    p.rooms[i].volume = .Some(v)
+}
+
+priv fn new_plan(left_out: Vec<str>) -> Shared<Mutex<Plan>> {
+    let p = Plan { music: false, rooms: [] }
+    for n in left_out {
+        let i = p.room(n)
+        p.rooms[i].left_out = true
+    }
+    Shared.new_mutex(move p)
+}
+
+pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
+    let plan: Shared<Mutex<Plan>> = new_plan(left_out)
+
+    fn set_music(on: bool) { Shared.with_mutex(plan, { mut p => p.music = on }) }
+    fn music() -> bool { Shared.with_mutex(plan, { p => p.music }) }
+    fn is_in(name: str) -> bool { Shared.with_mutex(plan, { p => !p.rooms.any({ r => r.name == name && r.left_out }) }) }
+    fn choose(name: str, on: bool) {
+        Shared.with_mutex(plan, { mut p =>
+            let i = p.room(name)
+            p.rooms[i].left_out = !on
+        })
+    }
+    fn left_out() -> Vec<str> {
+        Shared.with_mutex(plan, { p =>
+            let out: Vec<str> = []
+            for r in p.rooms { if r.left_out { out.push(r.name.clone()) } }
+            out
+        })
+    }
+    fn mark_cast(name: str) {
+        Shared.with_mutex(plan, { mut p =>
+            let i = p.room(name)
+            p.rooms[i].by_cast = true
+        })
+    }
+    fn heard_volume(name: str, percent: u64) -> bool {
+        Shared.with_mutex(plan, { mut p =>
+            let i = p.room(name)
+            let is_new = p.rooms[i].volume != .Some(percent)
+            p.rooms[i].volume = .Some(percent)
+            is_new
+        })
+    }
+    fn set_volume(name: str, percent: u64) {
+        Shared.with_mutex(plan, { mut p =>
+            let i = p.room(name)
+            p.ask(i, percent)
+        })
+    }
+    fn set_all(percent: u64) -> Vec<(str, u64)> {
+        Shared.with_mutex(plan, { mut p =>
+            let out: Vec<(str, u64)> = []
+            let top = p.loudest() ?? 0
+            for i in 0..p.rooms.len() {
+                if p.rooms[i].left_out { continue }
+                let now = p.rooms[i].volume ?? percent
+                p.ask(i, if top == 0 { percent } else { (now * percent + top / 2) / top })
+                out.push((p.rooms[i].name.clone(), p.rooms[i].order.percent))
+            }
+            out
+        })
+    }
+    fn loudest() -> Option<u64> { Shared.with_mutex(plan, { p => p.loudest() }) }
+    fn order(name: str, by_cast: bool) -> VolumeOrder {
+        Shared.with_mutex(plan, { p =>
+            for r in p.rooms { if r.name == name && r.by_cast == by_cast { return r.order } }
+            VolumeOrder { number: 0, percent: 0 }
+        })
+    }
+}
+
+/// A name as part of an address: lower case, with dashes for everything unusual.
+pub fn slug(name: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if plain { out.push(c) } else if c >= 'A' && c <= 'Z' { out.push(c + 32) } else if out.len() > 0 && out[out.len() - 1] != '-' { out.push('-') }
+    }
+    std.bytes.to_str(out) ?? ""
+}
+
+pub fn room_switch(name: str, what: str, on: bool) -> core.Report {
+    core.Report { id: "room.${slug(name)}.$what", name: .Some(name.clone()), value: .Switch(on) }
+}
+
+pub fn room_volume(name: str, percent: u64) -> core.Report {
+    core.Report { id: "room.${slug(name)}.volume", name: .Some(name.clone()), value: .Number(percent.to_f64()) }
+}
+
+@derive(std.Json)
+priv struct SavedRooms { left_out: Vec<str> }
+
+pub fn save_rooms(dir: str) -> bool needs { Rooms, std.sys.Fs } {
+    (try save_private_in(dir, "rooms.json", std.json.encode(SavedRooms { left_out: Rooms.left_out() }))).is_ok()
+}
+
+/// The rooms that were switched off before.
+pub fn load_rooms() -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let .Some(text) = load_private("rooms.json")? else { return [] }
+    let saved = std.json.decode<SavedRooms>(text) catch { _ => fail BadConfig { why: "rooms.json is damaged" } }
+    saved.left_out
+}

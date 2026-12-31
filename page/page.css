@@ -35,6 +35,14 @@ input[type=range] { width: 100%; height: 2.75rem; margin: 0; accent-color: var(-
 .switch::before { content: ""; position: absolute; top: 4px; left: 4px; width: 1.375rem; height: 1.375rem; border-radius: 50%; background: var(--ink); transition: transform .18s; }
 .switch[aria-checked=true] { background: #E9B65C; border-color: #E9B65C; }
 .switch[aria-checked=true]::before { transform: translateX(1.45rem); background: #15202F; }
+.speaker { display: grid; grid-template-columns: minmax(6rem, 1fr) minmax(5rem, 2fr) auto; }
+.sign-in { padding: 1rem 0; }
+.sign-in form { display: grid; gap: 1rem; }
+.sign-in label { display: grid; gap: .4rem; }
+.sign-in a { color: var(--ink); }
+.sign-in input { min-height: 2.75rem; padding: 0 .75rem; border: 2px solid var(--line); border-radius: .35rem; background: none; }
+.sign-in button { min-height: 2.75rem; padding: 0 1.1rem; border: 2px solid var(--ink); border-radius: .35rem; background: var(--ink); color: var(--sky); justify-self: start; }
+[hidden] { display: none !important; }
 .scenes { display: flex; flex-wrap: wrap; gap: .6rem; padding-top: 1.25rem; }
 .scenes button { min-height: 2.75rem; padding: 0 1.1rem; border: 2px solid var(--line); border-radius: .35rem; background: none; }
 .scenes button[aria-pressed=true] { background: var(--ink); color: var(--sky); border-color: var(--ink); }

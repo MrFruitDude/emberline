@@ -11,7 +11,9 @@ Package {
         Dep { name: "link.hue", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "link.hilo", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "link.noise", allow_ffi: true, caps: [] }
+        Dep { name: "link.cast", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "link.speaker", allow_ffi: true, caps: [] }
+        Dep { name: "audio", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

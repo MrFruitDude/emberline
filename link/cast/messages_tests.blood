@@ -1,0 +1,55 @@
+namespace link.cast
+
+test "an envelope survives the trip, and a partial one waits" {
+    let m = Message { from: "a", to: "receiver-0", topic: "urn:x", body: "{\"é\":\"${"x".repeat(300)}\"}" }
+    let bytes = m.encode()
+    assert decode(bytes)? == .Some((m, bytes.len()))
+    for cut in [0u64, 3, 4, 20, bytes.len() - 1] { assert decode(bytes.view_of()[0..cut])?.is_none() }
+}
+
+test "matches the published wire format" {
+    // Hand-assembled from cast_channel.proto: version 0, a, b, c, text, d.
+    let m = Message { from: "a", to: "b", topic: "c", body: "d" }
+    assert m.encode() == [0, 0, 0, 16, 8, 0, 18, 1, 97, 26, 1, 98, 34, 1, 99, 40, 0, 50, 1, 100]
+}
+
+test "refuses nonsense and sizes no speaker sends" {
+    assert (try decode([255, 255, 255, 255])) == .Err(.Garbled)
+    assert (try decode([0, 0, 0, 2, 18, 9])) == .Err(.Garbled)
+    assert (try decode([0, 0, 0, 1, 255])) == .Err(.Garbled)
+}
+
+priv fn from_speaker(topic: str, body: str) -> Message {
+    Message { from: "receiver-0", to: US, topic: topic.clone(), body: body.clone() }
+}
+
+priv fn from_page(body: str) -> Message { Message { from: "p1", to: US, topic: PLAYER, body: body.clone() } }
+
+test "opens the page, passes on its token, and starts playing" {
+    let t = Talk.new()
+    assert t.open().len() == 2
+    let (say, news) = t.hear(from_speaker(RECEIVER, "{\"type\":\"RECEIVER_STATUS\",\"requestId\":1,\"status\":{\"volume\":{\"level\":0.27,\"muted\":false}}}"))?
+    assert news == [.Volume(27)]
+    assert say.len() == 1 && say[0].body.contains("LAUNCH") && say[0].body.contains(PLAYER_APP)
+    // A second report without the page must not open it twice.
+    let (again, _) = t.hear(from_speaker(RECEIVER, "{\"type\":\"RECEIVER_STATUS\",\"requestId\":0,\"status\":{}}"))?
+    assert again.is_empty()
+    assert t.play("ws://x:1", "Kitchen").is_empty()
+    let open = "{\"type\":\"RECEIVER_STATUS\",\"requestId\":2,\"status\":{\"applications\":[{\"appId\":\"938CBF87\",\"sessionId\":\"s1\",\"transportId\":\"p1\",\"namespaces\":[{\"name\":\"urn:x-cast:sendspin\"}]}]}}"
+    let (meet, _) = t.hear(from_speaker(RECEIVER, open))?
+    assert meet.len() == 2 && meet[1].to == "p1" && meet[1].body.contains("identify")
+    let page = Message { from: "p1", to: US, topic: PLAYER, body: "{\"type\":\"identity\",\"pairingToken\":\"SP:0ABC\"}" }
+    assert t.hear(page)?.1 == [.Token("SP:0ABC")]
+    assert t.play("ws://x:1", "Kit\"chen")[0].body.contains("\"playerName\":\"Kit\\\"chen\"")
+    // Another app taking over is the end.
+    assert t.hear(from_speaker(RECEIVER, "{\"type\":\"RECEIVER_STATUS\",\"requestId\":0,\"status\":{\"applications\":[{\"appId\":\"OTHER\",\"sessionId\":\"s2\",\"transportId\":\"p2\"}]}}"))?.1 == [.Ended]
+    assert t.stop()[0].body.contains("\"sessionId\":\"s1\"")
+}
+
+test "answers heartbeats and reads timing" {
+    let t = Talk.new()
+    assert t.hear(from_speaker(HEARTBEAT, "{\"type\":\"PING\"}"))?.0[0].body == "{\"type\":\"PONG\"}"
+    assert t.hear(from_page("{\"type\":\"status\",\"state\":\"playing\",\"syncInfo\":{\"syncErrorMs\":-1.5}}"))?.1 == [.Timing(-1.5)]
+    assert t.hear(from_page("{\"type\":\"status\",\"state\":\"idle\",\"syncInfo\":{\"syncErrorMs\":null}}"))?.1 == []
+    assert (try t.hear(from_speaker(RECEIVER, "{\"type\":\"LAUNCH_ERROR\",\"requestId\":2}"))) is .Err(.Refused)
+}

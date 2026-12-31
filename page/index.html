@@ -23,6 +23,19 @@
     <div id="rooms" class="rooms"></div>
     <div id="scenes" class="scenes"></div>
   </section>
+  <section id="music" hidden>
+    <h2>Music</h2>
+    <p id="playing"></p>
+    <div id="sign-in" class="sign-in" hidden>
+      <button id="sign-in-start" type="button">Sign in to Spotify</button>
+      <form id="sign-in-end" hidden>
+        <p><a id="sign-in-link" target="_blank" rel="noreferrer">Open Spotify’s sign-in page</a> and agree. It ends on a page that does not load. Copy that page’s address and paste it here.</p>
+        <label>Address of the last page <input id="sign-in-address" type="url" inputmode="url" autocomplete="off" required></label>
+        <button>Finish signing in</button>
+      </form>
+    </div>
+    <div id="speakers"></div>
+  </section>
   <section>
     <h2>Heating</h2>
     <p id="power"></p>

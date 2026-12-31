@@ -1,0 +1,7 @@
+/// `link.cast`: asks a Google speaker to open the page that plays Emberline's sound, and sets its
+/// volume. The sound itself never passes through here.
+Package {
+    name: "link.cast"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [Dep { name: "link.tls", allow_ffi: true, caps: [.Net] }]
+}

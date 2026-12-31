@@ -1,0 +1,133 @@
+/// Carries a conversation with one Google speaker over its secure connection.
+namespace link.cast
+
+@derive(Copy, Eq, Show)
+pub enum Order {
+    Nothing
+    /// From 0 to 100.
+    Volume { percent: u64 }
+    /// Close the player page and end.
+    Stop
+}
+
+pub const PORT: u16 = 8009
+priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+priv const CONNECT_NS: u64 = 10_000_000_000
+/// How long the player page may take to open.
+priv const OPEN_NS: u64 = 40_000_000_000
+priv const PING_NS: u64 = 5_000_000_000
+/// A speaker that has said nothing for this long is gone.
+priv const SILENT_NS: u64 = 20_000_000_000
+/// How often to look for an order while nothing arrives.
+priv const ORDER_NS: u64 = 250_000_000
+
+priv fn wait(mut p: std.sys.Poller, fd: i32, writing: bool, ns: u64) needs { std.sys.Poll } fails { Error } {
+    let flag = if writing { std.sys.InterestFlag.Writable } else { std.sys.InterestFlag.Readable }
+    std.sys.Poll.modify(mut p, fd, TOKEN, std.sys.Interest.of(flag)) catch { _ => fail .Unreachable }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut p, mut events, .Some(ns)) catch { _ => fail .Unreachable }
+}
+
+/// This machine's address on the speaker's network, for the speaker to connect back to.
+pub fn our_address(speaker: str) -> Option<str> needs { std.sys.Net } {
+    let dot = speaker.rfind(".") catch { _ => return .None }
+    let network: str = "${speaker[0..dot + 1]}"
+    let mine = std.sys.Net.local_addrs() catch { _ => return .None }
+    for a in mine { if a.text().starts_with(network) { return .Some(a.text()) } }
+    .None
+}
+
+/// Opens the player page on a speaker, has it play from `server`, and stays connected until
+/// `next_order` says to stop, the speaker leaves, or the program ends.
+///
+/// `on_news` hears of each pairing token before the speaker is sent to `server`, so it can be
+/// stored in time. `next_order` is given the steady time.
+pub fn run(addr: std.sys.SocketAddr, server: str, name: str, on_news: (News) -> (), next_order: (u64) -> Order)
+    needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { _ => fail .Unreachable }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    // The speaker's certificate proves nothing to us. We send it no secret, and the sound has its
+    // own encryption.
+    let conn = link.tls.Conn.start(move fd, .Lan) catch { _ => fail .Unreachable }
+    defer link.tls.Conn.close(move conn)
+    let raw = conn.raw_fd()
+    let poller = std.sys.Poll.open() catch { _ => fail .Unreachable }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, raw, TOKEN, std.sys.Interest.of(.Readable)) catch { _ => fail .Unreachable }
+    let began = std.sys.Clock.now()
+    while true {
+        let step = conn.handshake() catch { _ => fail .Unreachable }
+        if step is .Done(_) { break }
+        if step == .Closed || std.sys.Clock.now() - began > CONNECT_NS || std.tasks.scope_cancelled() { fail .Unreachable }
+        wait(mut poller, raw, step == .WantWrite, ORDER_NS)?
+    }
+
+    let t = Talk.new()
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(4096, 0)
+    for m in t.open() { tx.push_bytes(m.encode()) }
+    let heard = std.sys.Clock.now()
+    let pinged = heard
+    let leaving = false
+    while true {
+        let blocked_writing = false
+        let stuck = false
+        while tx.len() > 0 {
+            match conn.write(tx.view_of()) catch { _ => fail .Unreachable } {
+                .Done(n) => tx.consume(n)
+                .Closed => return
+                .WantWrite => {
+                    blocked_writing = true
+                    stuck = true
+                    break
+                }
+                .WantRead => {
+                    stuck = true
+                    break
+                }
+            }
+        }
+        if leaving && tx.len() == 0 { return }
+        let quiet = false
+        while !quiet {
+            match conn.read(mut chunk.slice_mut(0, 4096)) catch { _ => fail .Unreachable } {
+                .Done(n) => {
+                    rx.push_bytes(chunk.view_of()[0..n])
+                    heard = std.sys.Clock.now()
+                }
+                .Closed => return
+                _ => { quiet = true }
+            }
+        }
+        while decode(rx.view_of())? is .Some(got) {
+            let (m, used) = got
+            rx.consume(used)
+            let (answers, news) = t.hear(m)?
+            for a in answers { tx.push_bytes(a.encode()) }
+            for n in news {
+                on_news(n)
+                if n == .Ended { return }
+                if n is .Token(_) { for p in t.play(server, name) { tx.push_bytes(p.encode()) } }
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now - heard > SILENT_NS || (!t.is_open() && now - began > OPEN_NS) { fail .Unreachable }
+        if now - pinged > PING_NS {
+            pinged = now
+            tx.push_bytes(t.ping().encode())
+        }
+        let order = if std.tasks.scope_cancelled() { Order.Stop } else { next_order(now) }
+        match order {
+            .Nothing => {}
+            .Volume(percent) => tx.push_bytes(t.set_volume(percent).encode())
+            .Stop => {
+                leaving = true
+                for m in t.stop() { tx.push_bytes(m.encode()) }
+                continue
+            }
+        }
+        if tx.len() > 0 && !stuck { continue }
+        wait(mut poller, raw, blocked_writing, ORDER_NS)?
+    }
+}

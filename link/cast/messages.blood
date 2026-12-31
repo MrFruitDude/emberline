@@ -1,0 +1,97 @@
+/// The envelopes Google speakers use: a length, then five numbered fields.
+namespace link.cast
+
+@derive(Eq, Show)
+pub struct Message { pub from: str, pub to: str, pub topic: str, pub body: str }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No connection, or no answer in time.
+    Unreachable
+    /// The speaker sent something that is not a Cast message.
+    Garbled
+    /// The speaker would not open the player page.
+    Refused
+}
+
+/// Speakers send at most this much in one message.
+pub const MAX_MESSAGE: u64 = 65_536
+
+priv fn put_number(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left > 127 {
+        out.push((left & 127).to_u8() | 128)
+        left >>= 7
+    }
+    out.push(left.to_u8())
+}
+
+priv fn put_text(mut out: Vec<u8>, field: u8, text: str) {
+    out.push(field << 3 | 2)
+    put_number(mut out, text.len())
+    out.append_move(std.bytes.of_str(text))
+}
+
+/// A whole envelope, ready to send.
+pub fn Message.encode(m: Message) -> Vec<u8> {
+    // Version 1.0, and later a body that is text.
+    let inner: Vec<u8> = [8, 0]
+    put_text(mut inner, 2, m.from)
+    put_text(mut inner, 3, m.to)
+    put_text(mut inner, 4, m.topic)
+    inner.push(40)
+    inner.push(0)
+    put_text(mut inner, 6, m.body)
+    let n = inner.len()
+    let out: Vec<u8> = [(n >> 24 & 255).to_u8(), (n >> 16 & 255).to_u8(), (n >> 8 & 255).to_u8(), (n & 255).to_u8()]
+    out.append_move(move inner)
+    out
+}
+
+priv fn take_number(from: [u8], mut at: u64) -> u64 fails { Error } {
+    let n: u64 = 0
+    for i in 0..10u64 {
+        if at >= from.len() { fail .Garbled }
+        let b = from[at]
+        at += 1
+        n |= (b & 127).to_u64() << (7 * i)
+        if b < 128 { return n }
+    }
+    fail .Garbled
+}
+
+/// Reads the first whole envelope in `from`, and how many bytes it took. `None` means more must
+/// arrive first.
+pub fn decode(from: [u8]) -> Option<(Message, u64)> fails { Error } {
+    if from.len() < 4 { return .None }
+    let n = from[0].to_u64() << 24 | from[1].to_u64() << 16 | from[2].to_u64() << 8 | from[3].to_u64()
+    if n > MAX_MESSAGE { fail .Garbled }
+    if from.len() < 4 + n { return .None }
+    let body = from[4..4 + n]
+    let m = Message { from: "", to: "", topic: "", body: "" }
+    let at: u64 = 0
+    while at < body.len() {
+        let tag = take_number(body, mut at)?
+        match tag & 7 {
+            0 => { let _ = take_number(body, mut at)? }
+            2 => {
+                let len = take_number(body, mut at)?
+                if len > body.len() - at { fail .Garbled }
+                let part = body[at..at + len]
+                at += len
+                let field = tag >> 3
+                if field == 2 || field == 3 || field == 4 || field == 6 {
+                    let text = std.bytes.to_str(part) catch { _ => fail .Garbled }
+                    match field {
+                        2 => { m.from = text }
+                        3 => { m.to = text }
+                        4 => { m.topic = text }
+                        _ => { m.body = text }
+                    }
+                }
+            }
+            _ => fail .Garbled
+        }
+    }
+    .Some((m, 4 + n))
+}

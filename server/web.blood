@@ -37,6 +37,36 @@ priv fn command(route: u32, mut req: http.Request) -> Option<link.hue.Command> f
 @derive(std.Json, Copy)
 priv struct Target { celsius: f64 }
 
+/// Starts a sign-in, or finishes one with the address where it ended.
+@derive(std.Json)
+priv struct SignIn { address: Option<str> }
+
+@derive(std.Json, Copy)
+pub struct RoomWant {
+    /// Whether the room plays along.
+    pub on: Option<bool>
+    /// From 0 to 100.
+    pub volume: Option<u64>
+}
+
+/// Changes one room, by the name in its address.
+priv fn change_room(place: str, want: RoomWant, dir: str) -> http.Response needs { State, Rooms, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    let found: Option<str> = .None
+    for i in State.snapshot().items { if i.id == "room.$place.chosen" { found = i.name.clone() } }
+    let .Some(name) = found else { return http.Response.text(404, "no such room\n") }
+    if want.on is .Some(on) {
+        Rooms.choose(name, on)
+        publish([room_switch(name, "chosen", on)], unix_ms())
+        if !save_rooms(dir) { return http.Response.text(500, "the choice works now, but could not be stored\n") }
+    }
+    if want.volume is .Some(v) {
+        if v > 100 { return http.Response.text(400, "the volume must be from 0 to 100\n") }
+        Rooms.set_volume(name, v)
+        publish([room_volume(name, v)], unix_ms())
+    }
+    http.Response.empty(202)
+}
+
 /// Everything comes from this server, and no other site may frame the page.
 priv const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
@@ -56,7 +86,7 @@ priv fn page_file(route: u32, page: Page) -> http.Response {
 
 /// `hook` is the secret name the TV launcher posts to. It is empty when there is no launcher.
 /// `access` says who may use everything else.
-pub layer Web(hook: str, access: view Access, page: view Page): http.Exchange needs { State, Forecast, Commands, HeatOrders, TvInbox, http.SseHub } {
+pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page: view Page): http.Exchange needs { State, Forecast, Commands, HeatOrders, TvInbox, SpotifyInbox, Rooms, http.SseHub, std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/home", 1)?
         b.add(.Get, "/api/changes/{since}", 2)?
@@ -68,6 +98,9 @@ pub layer Web(hook: str, access: view Access, page: view Page): http.Exchange ne
         // The address the launcher already uses, so it needs no change.
         b.add(.Post, "/api/webhook/{id}", 8)?
         b.add(.Get, "/api/forecast", 9)?
+        b.add(.Post, "/api/spotify/{key}", 14)?
+        b.add(.Post, "/api/room/{name}", 15)?
+        b.add(.Post, "/api/sign-in/spotify", 16)?
         b.add(.Get, "/", 10)?
         b.add(.Get, "/page.css", 11)?
         b.add(.Get, "/page.js", 12)?
@@ -77,10 +110,17 @@ pub layer Web(hook: str, access: view Access, page: view Page): http.Exchange ne
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if http.unmatched_response(req) is .Some(answer) { return .Reply(answer) }
         // The launcher proves itself with its secret address, checked below.
-        if meta.route_id != 8 && !is_allowed(req.header("host"), req.header("tailscale-user-login"), access.owner) {
+        if meta.route_id != 8 && meta.route_id != 14 && !is_allowed(req.header("host"), req.header("tailscale-user-login"), access.owner) {
             return .Reply(http.Response.text(403, "this account may not use this home\n"))
         }
-        if meta.route_id >= 10 { return .Reply(page_file(meta.route_id, page)) }
+        if meta.route_id == 14 {
+            // Only our own librespot knows the key, which is new each time Emberline starts.
+            let given = std.bytes.of_str(req.param(0) ?? "")
+            if spotify.is_empty() || !std.crypto.ct_eq(given, std.bytes.of_str(spotify)) { return .Reply(http.Response.empty(404)) }
+            if (try req.json<SpotifyEvent>()) is .Ok(e) { let _ = SpotifyInbox.give(e) }
+            return .Reply(http.Response.empty(200))
+        }
+        if meta.route_id >= 10 && meta.route_id <= 13 { return .Reply(page_file(meta.route_id, page)) }
         if meta.route_id == 1 { return .Reply(http.Response.json(200, State.snapshot())) }
         if meta.route_id == 9 { return .Reply(http.Response.json(200, Forecast.get())) }
         if meta.route_id == 8 {
@@ -94,6 +134,20 @@ pub layer Web(hook: str, access: view Access, page: view Page): http.Exchange ne
             // Other websites cannot add this header, so they cannot make a visitor's browser
             // switch the lights.
             if req.header("x-emberline").is_none() { return .Reply(http.Response.text(403, "missing X-Emberline header\n")) }
+            if meta.route_id == 16 {
+                let a = req.json<SignIn>() catch { http.Answered { answer } => return .Reply(answer) }
+                let event = SpotifyEvent { kind: "sign_in" }
+                if a.address is .Some(address) {
+                    if sign_in_answer(address).is_none() { return .Reply(http.Response.text(400, "that is not the address of the last sign-in page\n")) }
+                    event = SpotifyEvent { kind: "signed_in", title: address.clone() }
+                }
+                if !SpotifyInbox.give(event) { return .Reply(http.Response.text(503, "too many commands are waiting\n")) }
+                return .Reply(http.Response.empty(202))
+            }
+            if meta.route_id == 15 {
+                let want = req.json<RoomWant>() catch { http.Answered { answer } => return .Reply(answer) }
+                return .Reply(change_room(req.param(0) ?? "", want, rooms_dir))
+            }
             if meta.route_id == 7 {
                 let device = std.num.parse_u64(req.param(0) ?? "") catch { _ => return .Reply(http.Response.text(404, "no such thermostat\n")) }
                 let t = req.json<Target>() catch { http.Answered { answer } => return .Reply(answer) }

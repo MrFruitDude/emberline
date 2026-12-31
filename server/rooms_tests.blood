@@ -1,0 +1,50 @@
+namespace server
+
+test "rooms keep their balance when all change together" {
+    provide { Rooms.Memory(["Bedroom"]) } {
+        assert !Rooms.is_in("Bedroom") && Rooms.is_in("Kitchen")
+        assert Rooms.loudest().is_none()
+        assert Rooms.heard_volume("Kitchen", 40)
+        assert !Rooms.heard_volume("Kitchen", 40)
+        let _ = Rooms.heard_volume("Portal", 20)
+        let _ = Rooms.heard_volume("Bedroom", 90)
+        // A room that was switched off does not count, and is left alone.
+        assert Rooms.loudest() == .Some(40)
+        assert Rooms.set_all(20) == [("Kitchen", 20), ("Portal", 10)]
+        assert Rooms.order("Kitchen", false) == VolumeOrder { number: 1, percent: 20 }
+        assert Rooms.order("Portal", false).percent == 10
+        assert Rooms.order("Bedroom", false).number == 0
+        let _ = Rooms.set_all(200)
+        assert Rooms.order("Kitchen", false).percent == 100
+        Rooms.choose("Bedroom", true)
+        assert Rooms.left_out().is_empty()
+    }
+}
+
+test "only one connection acts on a volume order" {
+    provide { Rooms.Memory([]) } {
+        Rooms.mark_cast("Kitchen")
+        Rooms.set_volume("Kitchen", 30)
+        assert Rooms.order("Kitchen", true).percent == 30
+        assert Rooms.order("Kitchen", false).number == 0
+    }
+}
+
+test "names become plain addresses" {
+    assert slug("Living Room") == "living-room"
+    assert slug("Paris's  Mac") == "paris-s-mac"
+}
+
+test "a pause continues where the sound stopped" {
+    provide { Programme.Memory } {
+        let _ = Programme.begin(1_000)
+        for n in 0..20u64 { Programme.add([n.to_u8()]) }
+        // Five chunks and a half were heard.
+        Programme.pause(1_000 + 5 * CHUNK_US + CHUNK_US / 2)
+        assert Programme.current() == 0
+        assert Programme.resume(9_000_000) != 0
+        let c = Programme.chunk(0) ?? fail std.NotFound {}
+        assert c.number == 5 && c.at == 9_000_000
+        assert Programme.end_at() == 9_000_000 + 15 * CHUNK_US
+    }
+}

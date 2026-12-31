@@ -20,6 +20,12 @@ pub shareable service Programme {
     /// Starts a new programme whose first chunk is heard at `at`. Returns its number.
     fn begin(at: i64) -> u64
     fn end()
+    /// Stops at once. `resume` continues from the chunk that should be heard at `now`.
+    fn pause(now: i64)
+    /// Continues what `pause` stopped, with its next chunk heard at `at`. Returns the new number.
+    fn resume(at: i64) -> u64
+    /// When the next chunk that is added will be heard.
+    fn end_at() -> i64
     /// The current programme's number, or 0 when nothing plays.
     fn current() -> u64
 }
@@ -27,10 +33,10 @@ pub shareable service Programme {
 /// Ten seconds, which is more than speakers usually hold.
 priv const KEPT: u64 = 500
 
-struct Reel { run: u64, on: bool, start: i64, chunks: Vec<Vec<u8>>, made: u64 }
+struct Reel { run: u64, on: bool, start: i64, chunks: Vec<Vec<u8>>, made: u64, first: u64 }
 
 pub layer Programme.Memory: Programme {
-    let reel: Shared<Mutex<Reel>> = Shared.new_mutex(Reel { run: 0, on: false, start: 0, chunks: [], made: 0 })
+    let reel: Shared<Mutex<Reel>> = Shared.new_mutex(Reel { run: 0, on: false, start: 0, chunks: [], made: 0, first: 0 })
 
     fn begin(at: i64) -> u64 {
         Shared.with_mutex(reel, { mut r =>
@@ -39,9 +45,28 @@ pub layer Programme.Memory: Programme {
             r.start = at
             r.chunks = []
             r.made = 0
+            r.first = 0
             r.run
         })
     }
+    fn pause(now: i64) {
+        Shared.with_mutex(reel, { mut r =>
+            if r.on {
+                let heard = if now > r.start { ((now - r.start) / CHUNK_US).to_u64() } else { 0 }
+                r.first = std.num.min(std.num.max(heard, r.first), r.made)
+                r.on = false
+            }
+        })
+    }
+    fn resume(at: i64) -> u64 {
+        Shared.with_mutex(reel, { mut r =>
+            r.run += 1
+            r.on = true
+            r.start = at - r.first.to_i64() * CHUNK_US
+            r.run
+        })
+    }
+    fn end_at() -> i64 { Shared.with_mutex(reel, { r => r.start + r.made.to_i64() * CHUNK_US }) }
     fn end() { Shared.with_mutex(reel, { mut r => r.on = false }) }
     fn current() -> u64 { Shared.with_mutex(reel, { r => if r.on { r.run } else { 0 } }) }
     fn add(move sound: Vec<u8>) {
@@ -57,7 +82,7 @@ pub layer Programme.Memory: Programme {
     fn chunk(number: u64) -> Option<Chunk> {
         Shared.with_mutex(reel, { r =>
             let oldest = if r.made > KEPT { r.made - KEPT } else { 0 }
-            let n = std.num.max(number, oldest)
+            let n = std.num.max(std.num.max(number, oldest), r.first)
             if n >= r.made {
                 Option<Chunk>.None
             } else {
@@ -107,6 +132,10 @@ fn upgrade(head: str) -> Option<str> {
     .Some("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
 }
 
+/// How often to look for new sound while playing. Each piece lasts 20 ms and leaves seconds early.
+priv const PLAYING_WAIT_NS: u64 = 20_000_000
+/// How often to look for new music while quiet.
+priv const IDLE_WAIT_NS: u64 = 250_000_000
 priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
 priv const MAX_FRAME: u64 = 131_072
 /// A speaker that has not introduced itself by then is dropped.
@@ -116,14 +145,14 @@ priv const SILENT_US: i64 = 40_000_000
 
 /// Runs one speaker's connection until it ends. The caller closes the socket.
 pub fn run_speaker(fd: std.os.Fd, name: str) -> str
-    needs { Programme, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { Programme, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { link.speaker.Ended, std.sys.IoError } {
-    run_speaker_with(fd, name, { _, _ => () })?
+    run_speaker_with(fd, name, { _ => () })?
 }
 
-/// The same, and calls `on_ready` with the speaker's id and name once it can play.
-pub fn run_speaker_with(fd: std.os.Fd, name: str, on_ready: (str, str) -> ()) -> str
-    needs { Programme, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+/// The same, and calls `on_news` once the speaker can play and whenever its volume changes.
+pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker) -> ()) -> str
+    needs { Programme, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { link.speaker.Ended, std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
     let poller = std.sys.Poll.open()?
@@ -139,12 +168,14 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_ready: (str, str) -> ()) ->
     let joined = false
     let run: u64 = 0
     let next: u64 = 0
+    let told: Option<u64> = .None
+    let ordered: u64 = 0
     let opened = steady_us()
     let heard = opened
     let events: Vec<std.sys.PollEvent> = []
     while !std.tasks.scope_cancelled() {
         events.clear()
-        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000))?
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if run != 0 { PLAYING_WAIT_NS } else { IDLE_WAIT_NS }))?
         let arrived = steady_us()
         if !events.is_empty() {
             let got = std.sys.Net.recv_upto(fd, mut rx, 65_536) catch {
@@ -190,7 +221,9 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_ready: (str, str) -> ()) ->
                         queue(mut tx, s.confirm_pairing()?)
                     }
                     if event == .Some(.Ready) {
-                        on_ready(s.speaker.id, s.speaker.name)
+                        told = s.speaker.volume
+                        ordered = Rooms.order(s.speaker.name, false).number
+                        on_news(s.speaker)
                         std.sys.Stdio.eprintln("Speaker joined: ${s.speaker.name}, free: ${s.speaker.available}, holds ${s.speaker.capacity} bytes")
                     }
                 }
@@ -202,7 +235,16 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_ready: (str, str) -> ()) ->
         let now = steady_us()
         if now - heard > SILENT_US || (!s.is_ready() && now - opened > JOIN_US) { return s.speaker.name.clone() }
         if s.is_ready() {
-            let wanted = Programme.current()
+            if s.speaker.volume != told {
+                told = s.speaker.volume
+                on_news(s.speaker)
+            }
+            let order = Rooms.order(s.speaker.name, false)
+            if order.number != ordered {
+                ordered = order.number
+                queue(mut tx, s.set_volume(order.percent)?)
+            }
+            let wanted = if Rooms.is_in(s.speaker.name) { Programme.current() } else { 0 }
             // A new programme, or a speaker that is busy with something else, ends the old stream.
             if wanted != run || !s.speaker.available {
                 queue(mut tx, s.stop()?)
