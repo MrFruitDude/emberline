@@ -1,0 +1,94 @@
+namespace history.bring
+
+/// A made-up recorder with the same tables, as far as they are read. Times count from midnight of
+/// 20 December 2026, UTC. Averages end where changes begin, at 05:30.
+priv const MIDNIGHT: i64 = 1_797_724_800
+priv const MADE_UP: str = r#"
+CREATE TABLE states_meta(metadata_id INTEGER PRIMARY KEY, entity_id TEXT);
+CREATE TABLE state_attributes(attributes_id INTEGER PRIMARY KEY, shared_attrs TEXT);
+CREATE TABLE states(state_id INTEGER PRIMARY KEY, state TEXT, last_updated_ts FLOAT, attributes_id INTEGER, metadata_id INTEGER);
+CREATE TABLE statistics_meta(id INTEGER PRIMARY KEY, statistic_id TEXT, unit_of_measurement TEXT);
+CREATE TABLE statistics(id INTEGER PRIMARY KEY, metadata_id INTEGER, start_ts FLOAT, mean FLOAT, min FLOAT, max FLOAT);
+CREATE TABLE recorder_runs(run_id INTEGER PRIMARY KEY, start DATETIME, "end" DATETIME);
+INSERT INTO recorder_runs VALUES(1,'2026-12-20 00:00:00.000000','2026-12-20 07:00:00.500000'),(2,'2026-12-20 08:00:00.000000',NULL);
+INSERT INTO states_meta VALUES(1,'sensor.hall_temperature'),(2,'sensor.hall_power'),(3,'light.lamp'),(4,'weather.home'),(5,'sensor.wrong_power');
+INSERT INTO state_attributes VALUES(1,'{"unit_of_measurement":"°C"}'),(2,'{"unit_of_measurement":"kW"}'),(3,'{"mode":"normal"}'),(4,'{"temperature":-5.4,"temperature_unit":"°C","humidity":72,"wind_speed":2,"wind_speed_unit":"m/s"}');
+INSERT INTO statistics_meta VALUES(1,'sensor.hall_temperature','°C'),(2,'sensor.hall_power','kW'),(3,'sensor.meter_power','W');
+INSERT INTO statistics VALUES(1,1,1797724800,19.5,19,20),(2,1,1797728400,20,20,20),(3,1,1797735600,21,20.5,21.5),(4,1,1797742800,22,21,23),(5,1,1797746400,99,99,99),(6,2,1797724800,1.5,0,2),(7,3,1797724800,500,400,600),(8,3,1797728400,480,480,480);
+INSERT INTO states VALUES(1,'21.5',1797744600.25,1,1),(2,'21.5',1797744700,1,1),(3,'unavailable',1797745000,1,1),(4,'22',1797745100,1,1),(5,'20',1797753700,1,1),
+ (6,'1.2',1797750000,2,2),(7,'on',1797753600,3,3),(8,'cloudy',1797750000,4,4),(9,'9',1797750000,2,5),(10,'off',1797760800,3,3);
+"#
+
+priv const REGISTRY: str = r#"{"version":1,"data":{"entities":[
+{"entity_id":"sensor.hall_temperature","unique_id":"aa-temperature","platform":"hilo","original_name":"Hall Temperature"},
+{"entity_id":"sensor.hall_power","unique_id":"aa-power","platform":"hilo","original_name":"Hall Power"},
+{"entity_id":"sensor.wrong_power","unique_id":"bb-power","platform":"hilo","original_name":"Attic Power"},
+{"entity_id":"sensor.twin_power","unique_id":"cc-power","platform":"hilo","original_name":"Twin Power"},
+{"entity_id":"sensor.meter_power","unique_id":"m-smart_meter-power","platform":"hilo","original_name":"Meter Power"},
+{"entity_id":"light.lamp","unique_id":"l-1","platform":"hue","original_name":null},
+{"entity_id":"light.unknown","unique_id":"l-2","platform":"hue","original_name":null},
+{"entity_id":"weather.home","unique_id":"home","platform":"met","original_name":"Home"},
+{"entity_id":"sensor.odd","unique_id":7,"platform":"other","original_name":null}]}}"#
+
+priv fn chart(file: Vec<u8>, id: str) -> history.Drawn {
+    let c = history.Chart.new(id, MIDNIGHT * 1000, (MIDNIGHT + 40_000) * 1000, 100)
+    let _ = history.read(file, { e, who => c.see(e, who) })
+    c.draw()
+}
+
+priv fn ours() -> Ours {
+    let w = history.Writer.new(history.Names.new())
+    let at = (MIDNIGHT + 25_200) * 1000
+    w.add(at, history.SELF, "Emberline", .Text("started"))
+    w.add(at, "hilo.7.temperature", "hall", .Number(20.0))
+    w.add(at, "hilo.7.power", "hall", .Number(1190.0))
+    w.add(at, "hilo.8.power", "attic", .Number(100.0))
+    w.add(at, "hilo.9.power", "twin", .Number(1.0))
+    w.add(at, "hilo.10.power", "Twin", .Number(1.0))
+    w.add(at, "hilo.1.power", "meter", .Number(500.0))
+    w.add(at, "hue.l-1.on", "Lamp", .Switch(true))
+    w.add(at, "weather.temperature", "Outside", .Number(-5.0))
+    w.add(at, "weather.wind", "Wind", .Number(7.0))
+    w.add(at + 32_400_000, "sun.up", "Sun is up", .Switch(true))
+    Ours.new([w.take()])
+}
+
+test "a made-up recorder comes over, with averages for old days, units right and gaps left open" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bring")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("copy.db")?
+        let db = bsqlite.Database.open_rw(path)?
+        let made = try db.exec(MADE_UP)
+        bsqlite.Database.close(move db)
+        assert made.is_ok()
+        let before = std.sys.Fs.read(path)?
+        let b = bring(path, REGISTRY, ours())?
+        assert std.sys.Fs.read(path)? == before
+        // Two devices with one name are nobody's, and a device that reads something else is left out.
+        assert b.came.map { c => (c.id.clone(), c.refused) } == [("hilo.7.temperature", false), ("hilo.7.power", false), ("hilo.8.power", true), ("hilo.1.power", false), ("hue.l-1.on", false), ("weather.temperature", false), ("weather.wind", false)]
+        assert b.came[0].hours == 3 && b.came[0].readings == 3 && b.until_ms == (MIDNIGHT + 36_000) * 1000
+
+        let h: i64 = 3600
+        let warmth = chart(b.file, "hilo.7.temperature").points.map { p => (p.at_ms / 1000 - MIDNIGHT, p.number, p.low, p.high) }
+        assert warmth == [
+            // In the second hour the meter stood still, so Hilo was out of reach, and the third is missing.
+            (0, .Some(19.5), .Some(19.0), .Some(20.0)), (h, .None, .None, .None),
+            (3 * h, .Some(21.0), .Some(20.5), .Some(21.5)), (4 * h, .None, .None, .None), (5 * h, .Some(22.0), .Some(21.0), .Some(23.0)),
+            // Every change from here on, once, and nothing while Home Assistant was stopped.
+            (19_800, .Some(21.5), .None, .None), (20_200, .None, .None, .None), (20_300, .Some(22.0), .None, .None), (25_200, .None, .None, .None),
+            (28_900, .Some(20.0), .None, .None), (36_000, .None, .None, .None),
+        ]
+        let power = chart(b.file, "hilo.7.power").points
+        assert power[0].number == .Some(1500.0) && power[0].high == .Some(2000.0) && power[2].number == .Some(1200.0)
+        assert chart(b.file, "weather.temperature").points[0].number == .Some(-5.4) && chart(b.file, "weather.wind").points[0].number == .Some(7.2)
+        assert chart(b.file, "hue.l-1.on").points[0].on == .Some(true)
+    }
+}
+
+test "a list of entities that is something else is refused" {
+    provide { std.sys.Host } {
+        let b: Option<Brought> = try bring("/nonexistent", "[]", Ours.new([]))
+        assert b.is_none()
+    }
+}

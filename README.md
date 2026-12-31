@@ -83,6 +83,7 @@ Room and scene buttons are in the page but have not been tried on real lights ye
 | `link/airplay` | Sound for AirPlay speakers of both generations |
 | `sky` | Sun times and forecasts |
 | `history` | Packs changes into less than 1 MB a month, thins them for charts and tells them in words |
+| `history.bring` | Brings over what Home Assistant knows about the past |
 | `rules` | Decides when a rule is due |
 | `script` | Runs small scripts from agents in a strict part of JavaScript, with hard limits. No I/O |
 | `tvhome` | Shows a clock on displays while a TV launcher runs |
@@ -144,7 +145,7 @@ page says why.
 
 | Address | What it does |
 |---|---|
-| `GET /api/history/ID?from=&to=&points=` | One state over time, in Unix milliseconds. The last day in 300 points unless you say otherwise |
+| `GET /api/history/ID?from=&to=&points=` | One state over time, in Unix milliseconds. The last day in 300 points unless you say otherwise. An average has `low` and `high` too |
 | `GET /api/log?before=&limit=` | What happened, newest first |
 | `GET /api/list`, `POST /api/list` | The list, and one change to it: `{"add": "Milk"}`, `{"add_all": ["Milk", "Tea"]}`, `{"id": 3, "done": true}`, `{"id": 3, "name": "Tea"}`, `{"id": 3, "before": 1}`, `{"id": 3, "remove": true}` or `{"clear_done": true}` |
 | `POST /api/list/import` | Takes over Home Assistant's `.shopping_list.json` |
@@ -210,6 +211,25 @@ blood build music.bring.main -o bring
 
 The copy of `.cache/cache.db` may be left out. It holds the songs of Apple Music's playlists and where you
 stopped in podcasts. Emberline then looks for songs of Apple Music in Spotify, one every 20 seconds.
+
+To keep what Home Assistant remembers, let Emberline run beside it for a day, so that it knows your things. Then
+give `history.bring` a copy of the recorder's database and of the list of entities:
+
+```sh
+blood build history.bring.main -o bring_history
+mkdir -m 700 ha-copy
+docker cp homeassistant:/config/home-assistant_v2.db ha-copy/
+docker cp homeassistant:/config/home-assistant_v2.db-wal ha-copy/
+docker cp homeassistant:/config/.storage/core.entity_registry ha-copy/
+./bring_history ha-copy/home-assistant_v2.db ha-copy/core.entity_registry ~/.config/emberline
+```
+
+It brings thermostats, the meter, the weather and Hue lamps: every change of the last ten days, and the average,
+lowest and highest value of each hour before. Hours in which Home Assistant only repeated old values, because Hilo was
+out of reach, stay open. It compares both histories and leaves out what does not agree. With
+`check` at the end it only tells. Emberline adds the result when it next starts, but only where it knows nothing
+itself. You can run it again right before Home Assistant goes: stop it first, and copy into a new folder. Its
+`-wal` file is then gone, and the rest is enough.
 
 Lyrics, artists and missing pictures are fetched when you look at them, and kept in `facts.cache` in the
 settings folder, at most 3 MB. The directories learn the name of the song or artist and your network

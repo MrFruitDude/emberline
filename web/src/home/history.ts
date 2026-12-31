@@ -7,11 +7,14 @@ export interface Point {
   at_ms: number;
   number?: number;
   on?: boolean;
+  /** The lowest and highest value behind an average. */
+  low?: number;
+  high?: number;
 }
 
 const plain = (p: Point) => p.number ?? (p.on === undefined ? null : Number(p.on));
 
-export const stepsOf = (points: Point[]): Step[] => points.map((p) => ({ at: p.at_ms, value: plain(p) }));
+export const stepsOf = (points: Point[]): Step[] => points.map((p) => ({ at: p.at_ms, value: plain(p), ...(p.low !== undefined && { low: p.low, high: p.high }) }));
 
 /** How bright a lamp was: 0 while it was off, and 100 for a plug, which has no brightness. */
 export function lampSteps(on: Point[], level: Point[]): Step[] {

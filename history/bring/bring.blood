@@ -1,0 +1,287 @@
+/// Turns a copy of Home Assistant's `home-assistant_v2.db` into readings of ours.
+///
+/// Its recorder keeps every change for about ten days, and for older days the average, lowest and
+/// highest value of each hour. Only what our history keeps too is read, and only for things that
+/// Emberline already knows, so it has to have run for a while first.
+namespace history.bring
+
+/// What our own history says: the name of everything in it, and its readings to compare with.
+pub struct Ours { pub names: std.OrderedMap<str, str>, priv days: Vec<Vec<u8>> }
+
+/// `days` are the files of our history, oldest first.
+pub fn Ours.new(days: Vec<Vec<u8>>) -> Ours {
+    let names = std.OrderedMap.new<str, str>()
+    for d in days { for k in history.read(d, { _, _ => {} }).names.list { names.insert(k.id.clone(), k.name.clone()) } }
+    Ours { names, days: days.clone() }
+}
+
+priv fn Ours.line(o: Ours, id: str) -> Vec<(i64, Option<f64>)> {
+    let l = history.Line.new(id)
+    for d in o.days { let _ = history.read(d, { e, who => l.see(e, who) }) }
+    l.close()
+    l.steps.clone()
+}
+
+/// Ours with this end whose device has this name, if there is exactly one.
+priv fn Ours.named(o: Ours, end: str, name: str) -> Option<str> {
+    let found: Vec<str> = []
+    o.names.for_each { id, n => if id.starts_with("hilo.") && id.ends_with(end) && std.text.eq_ignore_ascii_case(n, name) { found.push(id.clone()) } }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+@derive(std.Json)
+struct Entity { entity_id: str, unique_id: std.json.Value, platform: str, original_name: Option<str> }
+@derive(std.Json)
+struct Entities { entities: Vec<Entity> }
+@derive(std.Json)
+struct Registry { data: Entities }
+
+/// One reading there and what it is here. `field` is empty for the state itself, or names one of the
+/// facts beside it.
+@derive(Eq, Show)
+struct Pair { theirs: str, field: str, ours: str, by_hilo: bool }
+
+/// What of ours each entity there is. Light bridge ids are the same on both sides. Hilo's list gives us
+/// other numbers than Home Assistant keeps, so its devices are matched by name and compared afterwards.
+fn pairs(registry: Registry, o: Ours) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for e in registry.data.entities {
+        if !is_plain(e.entity_id) { continue }
+        let id = match e.unique_id { .Str(s) => s.clone(), _ => continue }
+        let add: Vec<(str, str)> = []
+        match e.platform {
+            "hilo" => {
+                let named = e.original_name ?? ""
+                add = if id.ends_with("-outdoor_weather_hilo") { [("", "hilo.weather.temperature"), ("humidity", "hilo.weather.humidity")] }
+                    else if id.ends_with("-target-temperature") { [("", o.named(".target", before(named, " Target Temperature")) ?? "")] }
+                    else if id.ends_with("-temperature") { [("", o.named(".temperature", before(named, " Temperature")) ?? "")] }
+                    else if id.ends_with("-power") { [("", o.named(".power", before(named, " Power")) ?? "")] }
+                    else { [] }
+            }
+            "hue" => { if e.entity_id.starts_with("light.") { add = [("", "hue.$id.on")] } }
+            "met" => { add = [("temperature", "weather.temperature"), ("humidity", "weather.humidity"), ("wind_speed", "weather.wind"), ("cloud_coverage", "weather.cloud")] }
+            _ => {}
+        }
+        for (field, ours) in add {
+            if o.names.contains(ours) && !out.any({ p => p.ours == ours }) { out.push(Pair { theirs: e.entity_id.clone(), field: field.clone(), ours: ours.clone(), by_hilo: e.platform == "hilo" }) }
+        }
+    }
+    out
+}
+
+priv fn before(s: str, end: str) -> str { if s.ends_with(end) { "${s[0..s.len() - end.len()]}" } else { s.clone() } }
+
+/// It goes into questions to the database.
+priv fn is_plain(s: str) -> bool {
+    for c in std.bytes.of_str(s) { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.') { return false } }
+    !s.is_empty()
+}
+
+@derive(std.Json)
+struct Facts {
+    unit_of_measurement: Option<str> = .None
+    temperature: Option<f64> = .None
+    temperature_unit: Option<str> = .None
+    humidity: Option<f64> = .None
+    wind_speed: Option<f64> = .None
+    wind_speed_unit: Option<str> = .None
+    cloud_coverage: Option<f64> = .None
+}
+
+/// Watts, degrees Celsius, kilometres an hour and percent, as we keep them. A wrong number would be
+/// worse than none.
+fn in_our_unit(n: f64, unit: str) -> Option<f64> {
+    match unit {
+        "W" | "°C" | "%" | "km/h" => .Some(n)
+        "kW" => .Some(n * 1000.0)
+        "°F" => .Some((n - 32.0) * 5.0 / 9.0)
+        "m/s" => .Some(n * 3.6)
+        "mph" => .Some(n * 1.609344)
+        _ => .None
+    }
+}
+
+fn value_there(state: str, facts: Facts, field: str) -> core.Value {
+    if state == "unavailable" || state == "unknown" { return .Unknown }
+    let (n, unit): (Option<f64>, str) = match field {
+        "" => {
+            if state == "on" || state == "off" { return .Switch(state == "on") }
+            ((try std.num.parse_f64(state)).ok(), (facts.unit_of_measurement ?? "").clone())
+        }
+        "temperature" => (facts.temperature, (facts.temperature_unit ?? "").clone())
+        "humidity" => (facts.humidity, "%")
+        "wind_speed" => (facts.wind_speed, (facts.wind_speed_unit ?? "").clone())
+        "cloud_coverage" => (facts.cloud_coverage, "%")
+        _ => (.None, "")
+    }
+    let .Some(m) = n else { return .Unknown }
+    match in_our_unit(m, unit) {
+        .Some(v) => history.as_kept(.Number(v))
+        .None => .Unknown
+    }
+}
+
+@derive(Copy)
+struct Hour { at_ms: i64, mean: f64, low: f64, high: f64 }
+
+/// One thing that came over.
+@derive(Eq, Show)
+pub struct Came {
+    pub id: str
+    pub name: str
+    pub hours: u64 = 0
+    pub readings: u64 = 0
+    pub first_ms: i64 = 0
+    pub last_ms: i64 = 0
+    /// Stretches in which nothing was known.
+    pub gaps: u64 = 0
+    /// How it compares with our own readings of the same time.
+    pub same: history.Agreement
+    /// It differs too much, so it was left out.
+    pub refused: bool = false
+}
+
+pub struct Brought { pub file: Vec<u8>, pub came: Vec<Came>, pub until_ms: i64 }
+
+/// How far apart two programs may be that watch the same thing. One hears of a change some seconds later,
+/// which adds up for a meter that jumps every minute, and some round it.
+priv fn is_same(id: str, a: history.Agreement) -> bool {
+    let most = if id.ends_with(".power") { std.num.max(20.0, a.size * 0.25) } else if id.ends_with(".on") { 0.05 } else if id.ends_with(".temperature") || id.ends_with(".target") { 0.5 } else { 5.0 }
+    a.apart <= most
+}
+
+priv struct Row { at_ms: i64, id: str, name: str, value: core.Value, hour: Option<Hour> }
+
+const HOUR_MS: i64 = 3_600_000
+
+priv fn text(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rows.cell(row, col) {
+        .Some(.Text(b)) => std.text.from_utf8_lossy(b)
+        _ => ""
+    }
+}
+
+priv fn real(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<f64> {
+    match rows.cell(row, col) {
+        .Some(.Real(n)) => .Some(n)
+        .Some(.Int(n)) => .Some(n.to_f64())
+        _ => .None
+    }
+}
+
+priv fn ms(seconds: f64) -> i64 { std.f64.round(seconds * 1000.0).to_i64() }
+
+/// Moments when Home Assistant was stopped, until it recorded something again.
+priv fn stops(mut db: bsqlite.Database) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<i64> = []
+    let t = db.query("SELECT CAST(strftime('%s', \"end\") AS INTEGER) FROM recorder_runs WHERE \"end\" IS NOT NULL ORDER BY 1")?
+    for i in 0..t.len() { if real(t, i, 0) is .Some(s) { out.push(ms(s)) } }
+    out
+}
+
+/// Changes of one entity, oldest first, with each value only once.
+priv fn changes(mut db: bsqlite.Database, p: Pair, stopped: Vec<i64>) -> Vec<(i64, core.Value)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let facts: Map<i64, Facts> = Map.new()
+    let t = db.query("SELECT attributes_id, shared_attrs FROM state_attributes WHERE attributes_id IN (SELECT s.attributes_id FROM states s JOIN states_meta m ON m.metadata_id = s.metadata_id WHERE m.entity_id = '${p.theirs}')")?
+    for i in 0..t.len() { if real(t, i, 0) is .Some(id) { facts.insert(id.to_i64(), std.json.decode<Facts>(text(t, i, 1)) catch { _ => Facts {} }) } }
+    let out: Vec<(i64, core.Value)> = []
+    let stop: u64 = 0
+    let put = "SELECT s.last_updated_ts, s.state, s.attributes_id FROM states s JOIN states_meta m ON m.metadata_id = s.metadata_id WHERE m.entity_id = '${p.theirs}' ORDER BY s.last_updated_ts, s.state_id"
+    t = db.query(put)?
+    for i in 0..t.len() {
+        let at = ms(real(t, i, 0) ?? continue)
+        while stop < stopped.len() && stopped[stop] < at {
+            if !out.is_empty() && out[out.len() - 1].1 != .Unknown { out.push((stopped[stop], .Unknown)) }
+            stop += 1
+        }
+        let v = value_there(text(t, i, 1), facts.lookup((real(t, i, 2) ?? -1.0).to_i64()) ?? Facts {}, p.field)
+        if out.is_empty() || out[out.len() - 1].1 != v { out.push((at, v)) }
+    }
+    out
+}
+
+/// Hours in which Home Assistant did not hear from Hilo, and went on with the last values as if they were
+/// new. The meter then stands still, which otherwise it does for a few minutes at most.
+priv fn silences(mut db: bsqlite.Database, registry: Registry) -> Set<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Set<i64> = Set.new()
+    for e in registry.data.entities {
+        let id = match e.unique_id { .Str(s) => s.clone(), _ => continue }
+        if e.platform != "hilo" || !id.ends_with("-smart_meter-power") || !is_plain(e.entity_id) { continue }
+        let t = db.query("SELECT s.start_ts FROM statistics s JOIN statistics_meta m ON m.id = s.metadata_id WHERE m.statistic_id = '${e.entity_id}' AND s.min = s.max")?
+        for i in 0..t.len() { if real(t, i, 0) is .Some(s) { let _ = out.insert(ms(s)) } }
+    }
+    out
+}
+
+/// The hours of one entity that began before `until_ms`.
+priv fn hours(mut db: bsqlite.Database, p: Pair, until_ms: i64, silent: Set<i64>) -> Vec<Hour> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Hour> = []
+    if !p.field.is_empty() { return out }
+    let t = db.query("SELECT s.start_ts, s.mean, s.min, s.max, m.unit_of_measurement FROM statistics s JOIN statistics_meta m ON m.id = s.metadata_id WHERE m.statistic_id = '${p.theirs}' ORDER BY s.start_ts")?
+    for i in 0..t.len() {
+        let unit = text(t, i, 4)
+        let at = ms(real(t, i, 0) ?? continue)
+        if at >= until_ms { break }
+        if p.by_hilo && silent.contains(at) { continue }
+        let mean = in_our_unit(real(t, i, 1) ?? continue, unit) ?? continue
+        out.push(Hour { at_ms: at, mean, low: in_our_unit(real(t, i, 2) ?? continue, unit) ?? continue, high: in_our_unit(real(t, i, 3) ?? continue, unit) ?? continue })
+    }
+    out
+}
+
+/// Reads the copy at `path`. `registry` is the text of `core.entity_registry`.
+pub fn bring(path: str, registry: str, o: Ours) -> Brought needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad } {
+    let known = pairs(std.json.decode<Registry>(registry)?, o)
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let t = db.query("SELECT MAX(last_updated_ts) FROM states")?
+    let until = if t.len() > 0 { ms(real(t, 0, 0) ?? 0.0) } else { 0 }
+    let stopped = stops(mut db)?
+    let silent = silences(mut db, std.json.decode<Registry>(registry)?)?
+    let came: Vec<Came> = []
+    let rows: Vec<Row> = []
+    for p in known {
+        let real_ones = changes(mut db, p, stopped)?
+        let means = hours(mut db, p, if real_ones.is_empty() { until } else { real_ones[0].0 }, silent)?
+        if real_ones.is_empty() && means.is_empty() { continue }
+        let steps: Vec<(i64, Option<f64>)> = real_ones.map { c => (c.0, history.as_number(c.1)) }
+        steps.push((until, .None))
+        let name = o.names.get_cloned(p.ours) ?? ""
+        let c = Came { id: p.ours.clone(), name: name.clone(), same: history.agreement(o.line(p.ours), steps), first_ms: if means.is_empty() { real_ones[0].0 } else { means[0].at_ms }, last_ms: until }
+        if !is_same(p.ours, c.same) {
+            c.refused = true
+            came.push(c)
+            continue
+        }
+        for i in 0..means.len() {
+            let h = means[i]
+            rows.push(Row { at_ms: h.at_ms, id: p.ours.clone(), name: name.clone(), value: .Unknown, hour: .Some(h) })
+            c.hours += 1
+            let end = h.at_ms + HOUR_MS
+            let next = if i + 1 < means.len() { means[i + 1].at_ms } else if !real_ones.is_empty() { real_ones[0].0 } else { until }
+            if next > end {
+                rows.push(Row { at_ms: end, id: p.ours.clone(), name: name.clone(), value: .Unknown, hour: .None })
+                c.gaps += 1
+            }
+        }
+        for (at, v) in real_ones {
+            rows.push(Row { at_ms: at, id: p.ours.clone(), name: name.clone(), value: v.clone(), hour: .None })
+            if v == .Unknown { c.gaps += 1 } else { c.readings += 1 }
+        }
+        rows.push(Row { at_ms: until, id: p.ours.clone(), name, value: .Unknown, hour: .None })
+        came.push(c)
+    }
+    std.sort.sort_by_key(mut rows, { r => r.at_ms })
+    Brought { file: written(rows), came, until_ms: until }
+}
+
+priv fn written(rows: Vec<Row>) -> Vec<u8> {
+    let w = history.Writer.new(history.Names.new())
+    let out: Vec<u8> = []
+    for r in rows {
+        if r.hour is .Some(h) { w.add_mean(r.at_ms, r.id, r.name, h.mean, h.low, h.high) } else { w.add(r.at_ms, r.id, r.name, r.value) }
+        if w.waiting() > 32_768 { out.append_move(w.take()) }
+    }
+    out.append_move(w.take())
+    out
+}

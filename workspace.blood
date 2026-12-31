@@ -1,5 +1,5 @@
 Workspace {
-    members: ["acoustic", "acoustic/*", "core", "history", "rules", "script", "sky", "tvhome", "link/*", "music/*", "server"]
+    members: ["acoustic", "acoustic/*", "core", "history", "history/*", "rules", "script", "sky", "tvhome", "link/*", "music/*", "server"]
     toolchain: "0.0.28"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

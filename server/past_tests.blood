@@ -1,0 +1,75 @@
+namespace server
+
+priv const HOUR: i64 = 3_600_000
+/// 1 January 2027, 09:00 UTC.
+priv const MORNING: i64 = 1_798_794_000_000
+
+/// Two nights and the morning, with the temperature only.
+priv fn readings_from_before() -> Vec<u8> {
+    let w = history.Writer.new(history.Names.new())
+    w.add_mean(MORNING - 40 * HOUR, "hilo.7.temperature", "Hall", 18.0, 17.0, 19.0)
+    w.add_mean(MORNING - 20 * HOUR, "hilo.7.temperature", "Hall", 19.0, 18.0, 20.0)
+    w.add(MORNING - 5 * HOUR, "hilo.7.temperature", "Hall", .Number(20.0))
+    w.add(MORNING + 2 * HOUR, "hilo.7.temperature", "Hall", .Unknown)
+    w.take()
+}
+
+priv fn hall_is(celsius: f64, at_ms: i64) needs { State } { let _ = State.apply([core.Report { id: "hilo.7.temperature", name: .Some("Hall"), value: .Number(celsius) }], at_ms) }
+
+test "readings from before are taken in once, and the backup gets the days that grew" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("past")?
+        let dir = std.path.join(tmp.path(), "settings")
+        let copies = std.path.join(tmp.path(), "copies")
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let past = std.path.join(dir, "history")
+        make_private_dir(dir)?
+        provide { State.Memory, History.Files(past) } {
+            hall_is(25.0, MORNING)
+            hall_is(26.0, MORNING + HOUR)
+            History.catch_up(MORNING + HOUR, true)
+        }
+        let _ = make_backup(dir, copies, MORNING + 24 * HOUR)?
+        let small = std.sys.Fs.stat(std.path.join(copies, "history/2027-01-01.log"))?.len
+        let from = std.path.join(dir, "history.import")
+        std.sys.Fs.write(from, readings_from_before())?
+        take_in_past(dir, MORNING + 3 * HOUR)
+        assert !std.sys.Fs.exists(from)?
+        assert std.sys.Fs.list(past)?.len() == 3
+        assert std.sys.Fs.stat(std.path.join(past, "2026-12-30.log"))?.mode % 0x200 == 0x180
+        provide { State.Memory, History.Files(past) } {
+            hall_is(27.0, MORNING + 3 * HOUR)
+            let d = History.chart("hilo.7.temperature", MORNING - 48 * HOUR, MORNING + 4 * HOUR, 50)
+            assert d.thinned && d.points.map({ p => (p.at_ms - MORNING) / HOUR }) == [-40, -33, -20, -9, -5, 0, 1, 1, 2, 3]
+            assert d.points.map({ p => p.number }) == [.Some(18.0), .Some(18.0), .Some(19.0), .Some(19.0), .Some(20.0), .Some(25.0), .Some(26.0), .Some(20.0), .None, .Some(27.0)]
+            assert d.points[0].low == .Some(17.0) && d.points[4].low.is_none()
+            History.catch_up(MORNING + 3 * HOUR, true)
+        }
+        // A second time it adds nothing, and what is no history stops nobody.
+        let whole = std.sys.Fs.read(std.path.join(past, "2027-01-01.log"))?
+        std.sys.Fs.write(from, readings_from_before())?
+        take_in_past(dir, MORNING + 4 * HOUR)
+        assert std.sys.Fs.read(std.path.join(past, "2027-01-01.log"))? == whole
+        std.sys.Fs.write(from, [1, 2, 3])?
+        take_in_past(dir, MORNING + 4 * HOUR)
+        let _ = make_backup(dir, copies, MORNING + 24 * HOUR)?
+        assert std.sys.Fs.stat(std.path.join(copies, "history/2027-01-01.log"))?.len > small
+        assert std.sys.Fs.read(std.path.join(copies, "history/2027-01-01.log"))? == whole
+    }
+}
+
+test "what the disk refuses is tried again at the next start" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("past")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.write(std.path.join(dir, "history.import"), readings_from_before())?
+        // A file where the folder belongs.
+        std.sys.Fs.write(std.path.join(dir, "history"), [])?
+        take_in_past(dir, MORNING)
+        assert std.sys.Fs.exists(std.path.join(dir, "history.import"))?
+        std.sys.Fs.remove(std.path.join(dir, "history"))?
+        take_in_past(dir, MORNING)
+        assert !std.sys.Fs.exists(std.path.join(dir, "history.import"))? && std.sys.Fs.list(std.path.join(dir, "history"))?.len() == 3
+    }
+}

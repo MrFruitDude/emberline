@@ -49,6 +49,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
         let sources = music.sources(std.sys.Process.self_path()?)
         let ring_dir = dir.clone()
         let past = std.path.join(dir, "history")
+        take_in_past(dir, unix_ms())
         let backups = backup_dir(dir)?
         let wanted = load_shopping()?
         let plans = load_rules(place, dir, unix_ms())?
