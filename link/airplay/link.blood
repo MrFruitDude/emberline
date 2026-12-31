@@ -376,14 +376,19 @@ priv fn Wire.join(mut w: Wire, known: Option<Pairing>) -> Vec<u8>
 
 priv fn upper_hex(b: [u8]) -> str { std.enc.hex_str(b).replace("a", "A").replace("b", "B").replace("c", "C").replace("d", "D").replace("e", "E").replace("f", "F") }
 
+/// Sixteen random bytes as a name in the usual form.
+priv fn as_uuid(r: [u8]) -> str {
+    let h = upper_hex(r)
+    "${h[0..8]}-${h[8..12]}-4${h[13..16]}-A${h[17..20]}-${h[20..32]}"
+}
+
 /// Opens a second-generation connection, with the clock of the first.
 priv fn Wire.open_modern(mut w: Wire, us: str, known: Option<Pairing>, key: Vec<u8>, on_news: (News) -> ())
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let shared = w.join(known)?
     on_news(.Step("trusts us"))
     let r = std.sys.Random.bytes(16) catch { _ => fail Error.Unreachable }
-    let h = upper_hex(r)
-    let session = "${h[0..8]}-${h[8..12]}-4${h[13..16]}-A${h[17..20]}-${h[20..32]}"
+    let session = as_uuid(r)
     let id = w.asker.us
     let mac = "${id[4..6]}:${id[6..8]}:${id[8..10]}:${id[10..12]}:${id[12..14]}:${id[14..16]}"
     let peer = Plist.Dict([("Addresses", .List([.Text(us.clone())])), ("ID", .Text(us.clone())), ("SupportsClockPortMatchingOverride", .No)])
@@ -490,7 +495,10 @@ pub fn run(peer: std.sys.SocketAddr, plan: Plan, on_news: (News) -> (), next_ord
         .Modern => w.open_modern(us, plan.known, key, on_news)?
     }
     let begin = plan.volume
-    if begin.is_none() { begin = w.volume()? }
+    if begin.is_none() {
+        begin = w.volume()?
+        if begin.is_none() { on_news(.Step("does not tell its volume, so it starts at $CAREFUL")) }
+    }
     let _ = w.ask(volume_request(mut w.asker, begin ?? CAREFUL))?
     on_news(.Volume(begin ?? CAREFUL))
     on_news(.Ready)
@@ -501,7 +509,8 @@ pub fn run(peer: std.sys.SocketAddr, plan: Plan, on_news: (News) -> (), next_ord
             fail e
         }
     }
-    let _ = w.ask(w.goodbye())?
+    // It ends here either way, answer or not.
+    let _ = try w.ask(w.goodbye())
 }
 
 priv fn Wire.goodbye(mut w: Wire) -> Vec<u8> {
@@ -599,7 +608,7 @@ pub fn pair(peer: std.sys.SocketAddr, ask_code: () -> str) -> Pairing
     let code = "${ask_code().trim()}"
     let c = CodeProof.new(r.view_of()[32..64].to_vec())
     let secret = r.view_of()[64..96].to_vec()
-    let name = "emberline-${std.enc.hex_str(r.view_of()[8..16])}"
+    let name = as_uuid(r.view_of()[8..24])
     let one = w.must(w.asker.request("POST", "/pair-setup", how, bytes, first_setup(false)))?
     let two = w.must(w.asker.request("POST", "/pair-setup", how, bytes, c.answer(one.body, code)?))?
     c.check(two.body)?

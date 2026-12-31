@@ -60,9 +60,9 @@ pub fn find_airplay(who: str) -> Option<link.airplay.Speaker>
 }
 
 /// Where one speaker is in the programme.
-pub struct Feed { priv run: u64, priv next: u64, priv shift: i64 }
+pub struct AirFeed { priv run: u64, priv next: u64, priv shift: i64 }
 
-pub fn Feed.new() -> Feed { Feed { run: 0, next: 0, shift: 0 } }
+pub fn AirFeed.new() -> AirFeed { AirFeed { run: 0, next: 0, shift: 0 } }
 
 /// Speakers need this long to take in the first sound.
 priv const LATE_US: i64 = 300_000
@@ -70,7 +70,7 @@ priv const LATE_US: i64 = 300_000
 /// The next sound for a speaker that sends everything up to `until` now. `wanted` is the programme
 /// to play, or 0. `shift` is added to the time of every chunk, for a room that is heard early or
 /// late.
-pub fn Feed.take(mut f: Feed, wanted: u64, shift: i64, until: i64) -> link.airplay.Sound needs { CdRate, std.sys.Clock } {
+pub fn AirFeed.take(mut f: AirFeed, wanted: u64, shift: i64, until: i64) -> link.airplay.Sound needs { CdRate, std.sys.Clock } {
     if wanted != f.run || (shift != f.shift && wanted != 0) {
         f.run = wanted
         f.shift = shift
@@ -108,7 +108,7 @@ priv fn trouble(e: link.airplay.Error) -> str {
 /// `was_ready` tells whether it got as far as playing.
 priv fn airplay_once(room: str, addr: std.sys.SocketAddr, plan: link.airplay.Plan, seen_order: u64, mut was_ready: bool)
     needs { State, http.SseHub, Programme, CdRate, Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { link.airplay.Error } {
-    let feed = Feed.new()
+    let feed = AirFeed.new()
     let seen = seen_order
     let last_wanted = std.sys.Clock.now()
     let lost: u64 = 0
@@ -221,7 +221,11 @@ priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
 pub fn keep_airplay(list: Vec<AirplaySpeaker>, pairings: Vec<AirplayPairing>)
     needs { State, http.SseHub, Programme, CdRate, Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
     if list.is_empty() { return }
-    for s in list { publish([room_switch(s.name, "chosen", Rooms.is_in(s.name))], unix_ms()) }
+    for s in list {
+        // Makes the room known, so that groups such as "All speakers" can count it in.
+        Rooms.choose(s.name, Rooms.is_in(s.name))
+        publish([room_switch(s.name, "chosen", Rooms.is_in(s.name))], unix_ms())
+    }
     // One more place, for the clock they may share.
     let places = std.num.min(list.len(), 16) + 1
     std.tasks.for_n_unordered(list.len() + 1, places, { i => if i == 0 { link.airplay.keep_clock() } else { keep_airplay_speaker(list[i - 1], pairings) } })

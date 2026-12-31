@@ -1,8 +1,9 @@
 /// Tries AirPlay speakers one at a time.
 ///
 /// `airplay_check find` lists the speakers on the network and plays nothing.
-/// `airplay_check chime NAME [classic|modern]` plays a few soft notes for twelve seconds on one
-/// speaker, quietly, and puts its volume back. It takes the same path as music.
+/// `airplay_check chime NAME [classic|modern]` plays a few soft notes for ten seconds on one
+/// speaker, quietly, and puts its volume back. It takes the same path as music. An address such as
+/// `192.0.2.10:7000` works in place of the name, and always sends Apple Lossless.
 /// `airplay_check pair NAME` pairs with a speaker that shows a code. Type the code when asked.
 /// `airplay_check prove ADDRESS PIPE classic|modern|plain [LOSS]` is for a test receiver that
 /// writes what it plays to a pipe. It sends numbered samples, loses and swaps LOSS percent of the
@@ -167,7 +168,7 @@ priv fn chime(who: str, only: Option<link.airplay.Way>) -> u8
     for way in ways {
         say("trying the ${way_name(way)} way")
         let began: u64 = 0
-        let feed = server.Feed.new()
+        let feed = server.AirFeed.new()
         let quiet = false
         let result = try link.airplay.run(addr, link.airplay.Plan { way, codec, precise, known: known.clone(), volume: .None }, { news =>
             match news {
@@ -178,7 +179,7 @@ priv fn chime(who: str, only: Option<link.airplay.Way>) -> u8
                 }
                 .Ready => {
                     let _ = server.Programme.begin(server.steady_us() + 2_000_000)
-                    // Twelve seconds of sound, all made at once.
+                    // Ten seconds of sound, all made at once.
                     for n in 0..500u64 { server.Programme.add(server.speaker_check.sound(n, true)) }
                     say("  playing: two soft notes, every two seconds")
                 }

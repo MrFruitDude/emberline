@@ -31,6 +31,8 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
   milliseconds of each other by their own reports. Older Google speakers cannot keep time by
   themselves, so Emberline steers a plain stream for them. That has only run against a made-up
   speaker so far.
+- **AirPlay speakers:** they play along with all other rooms. Tested against an independent receiver
+  program, sample by sample, and not yet on a real speaker.
 - **Music building blocks:** finding beats, matching loudness and blending songs. There is no music
   player yet.
 
@@ -47,6 +49,8 @@ the shopping list have addresses (below) but no place in the page yet.
 | `link/hue`, `link/hilo` | One package per device family |
 | `link/noise`, `link/speaker` | The encrypted connection to synchronised speakers |
 | `link/cast` | Opens the player on Google speakers, and sets their volume |
+| `link/mdns` | Finds devices that announce themselves on the network |
+| `link/airplay` | Sound for AirPlay speakers of both generations |
 | `sky` | Sun times and forecasts |
 | `history` | Packs changes into less than 1 MB a month, thins them for charts and tells them in words |
 | `rules` | Decides when a rule is due |
@@ -120,6 +124,25 @@ Stop Emberline before you restore. Files that would be replaced are moved to a `
 `tools/archive-container.sh` archives the data of a stopped container, such as Home Assistant's, and
 tests that the archive can be restored.
 
+## AirPlay speakers
+
+`blood build server.airplay_check.main -o airplay_check` makes a tool that lists the speakers it finds
+(`./airplay_check find`), plays a quiet chime on one (`./airplay_check chime NAME`) and pairs with one
+that shows a code (`./airplay_check pair NAME`). Name the speakers to use in `airplay.json`:
+
+```json
+{"speakers": [{"name": "Kitchen", "speaker": "001122334455"}]}
+```
+
+`name` is the room. `speaker` is the speaker's hardware number or the name it announces, and can be
+left out when that is the room's name. With an address instead, such as `"addr": "192.0.2.10:7000"`,
+nothing on the network is searched. `"way": "classic"` or `"modern"` tries only that generation.
+
+Speakers may ask for lost packets on UDP ports 8930 to 8993. Emberline speaks first on each, so most
+firewalls need no rule. The more exact clock of the second generation uses UDP ports 319 and 320,
+which Linux reserves: allow them with `setcap cap_net_bind_service=+ep emberline`. Without them,
+speakers are offered the simpler clock, which not all of them accept.
+
 ## Access
 
 Emberline listens on the local machine only. To reach it from a phone, put
@@ -139,8 +162,11 @@ Emberline is under the [MIT licence](LICENSE). The typeface keeps its own licenc
 - Synchronised playback is compatible with the Sendspin protocol. It is written from the
   [Sendspin specification](https://github.com/Sendspin/spec), 1.0.0-rc2 and 1.0.0-rc3, by the Sendspin
   Working Group, under the Community Specification License 1.0. It is not certified or endorsed by them.
+- AirPlay is written from the [Unofficial AirPlay Specification](https://openairplay.github.io/airplay-spec/),
+  the protocol notes of [pyatv](https://pyatv.dev/documentation/protocols/), public standards and
+  captures of our own. No code comes from other AirPlay programs.
 - The typeface is Familjen Grotesk, under the [SIL Open Font License](page/familjen-LICENSE.txt).
 - Weather data is from [MET Norway](https://api.met.no), under CC BY 4.0.
 
 Emberline is an independent project. It is not affiliated with or endorsed by Philips Hue, Signify,
-Hilo, Hydro-Québec or Tailscale.
+Hilo, Hydro-Québec, Apple or Tailscale.
