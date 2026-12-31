@@ -169,3 +169,28 @@ test "a room that is far behind makes the others wait, and turns silence the res
         assert !Rooms.is_hushed("Kitchen", 5, 9)
     }
 }
+
+test "rooms that sleep are waited for, and one that never wakes is left out" {
+    let zero = std.perf.now_ns()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Clock = Hurry(zero), State.Memory, Programme.Memory, http.SseHub.None, Rooms.Memory([]), Tuner.Memory } {
+        publish([room_switch("Kitchen", "chosen", true), room_switch("Hall", "chosen", true), room_switch("Hall", "connected", true)], 1)
+        scope {
+            let job = fork { keep_tuning() }
+            defer std.tasks.Task.cancel(move job)
+            assert Tuner.start(TuneOrder { rooms: .None, reference: .None })
+            while !Rooms.music() {}
+            assert wait_until_over().why == "asleep"
+            assert Tuner.start(TuneOrder { rooms: .None, reference: .None })
+            while !Rooms.music() {}
+            publish([room_switch("Kitchen", "connected", true)], 1)
+            let woke = steady_us()
+            while Tuner.view().stage != "playing" {}
+            // Its clock needs a moment.
+            assert steady_us() - woke > CLOCK_US - 500_000
+            Tuner.stop()
+            let _ = wait_until_over()
+        }
+    }
+    }
+}

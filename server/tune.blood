@@ -10,7 +10,11 @@ priv const LONGEST_S: u64 = 60
 pub const MOST_SOUND: u64 = 4_500_000
 priv const MOST_ROOMS: u64 = 12
 /// From "start recording" to the first sound. Speakers and the page both need a moment.
-priv const READY_US: i64 = 2_500_000
+priv const READY_US: i64 = 1_500_000
+/// Silent turns before the first one. Speakers settle once sound flows.
+priv const SETTLE: u64 = 2
+/// How long a speaker that had to be woken gets to set its clock.
+priv const CLOCK_US: i64 = 6_000_000
 /// The slowest speaker is waited for this long after the last turn.
 priv const TAIL_US: i64 = 2_500_000
 /// How long speakers get to wake up, and the page to send its recording.
@@ -30,6 +34,8 @@ pub struct TunedRoom {
     pub late_ms: Option<f64> = .None
     /// From 0 to 1.
     pub confidence: f64 = 0.0
+    /// How far its sounds disagreed with each other. Speakers on Wi-Fi often wander by 1 to 3 ms.
+    pub spread_ms: f64 = 0.0
     /// The delay it plays with now, and the one that would correct it.
     pub delay_ms: f64 = 0.0
     pub next_ms: f64 = 0.0
@@ -169,11 +175,11 @@ priv fn failed(t: Tuning, why: str) -> Tuning {
 }
 
 /// What is heard in one chunk of a plan. `signals[i]` is the sound of speaker `i`.
-fn turn_chunk(p: acoustic.Plan, signals: [Vec<f32>], chunk: u64) -> Vec<u8> {
+priv fn turn_chunk(p: acoustic.Plan, signals: [Vec<f32>], chunk: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
     let frames = CHUNK_BYTES / 4
     let each = turn_chunks()
-    let who = p.speaker(chunk / each)
+    let who = if chunk / each < SETTLE { Option<u64>.None } else { p.speaker(chunk / each - SETTLE) }
     let from = chunk % each * frames
     for i in 0..frames {
         let v: i64 = match who {
@@ -215,7 +221,10 @@ priv fn run_tuning(o: TuneOrder)
     defer { if Programme.current() == 0 { Rooms.set_music(false) } }
     let began = steady_us()
     let rooms = rooms_to_tune(o)
-    while rooms.any({ r => !r.1 }) && steady_us() - began < WAKE_US {
+    let ready = began
+    while (rooms.any({ r => !r.1 }) && steady_us() - began < WAKE_US) || steady_us() < ready {
+        // One of them is still asleep, so whenever the last one comes, it needs its time.
+        if steady_us() - began < WAKE_US && rooms.any({ r => !r.1 }) { ready = steady_us() + CLOCK_US }
         if Tuner.is_stopped() || std.tasks.scope_cancelled() { return show_stage(failed(t, "stopped")) }
         std.sys.Clock.sleep(std.time.millis(250))
         rooms = rooms_to_tune(o)
@@ -232,7 +241,7 @@ priv fn run_tuning(o: TuneOrder)
     let p = acoustic.plan(names.len())
     let slowest: i64 = 0
     for n in names { slowest = std.num.max(slowest, Rooms.shift(n)) }
-    let length = READY_US + (p.length * turn_chunks()).to_i64() * CHUNK_US + slowest + TAIL_US
+    let length = READY_US + ((SETTLE + p.length) * turn_chunks()).to_i64() * CHUNK_US + slowest + TAIL_US
     t.seconds = length.to_f64() / 1.0e6
     if !play_turns(mut t, p, names, length) { return }
     let .Some(sound) = wait_for_sound() else {
@@ -258,7 +267,9 @@ priv fn play_turns(mut t: Tuning, p: acoustic.Plan, names: Vec<str>, length: i64
     let began = steady_us()
     let start = began + READY_US
     let run = Programme.begin(start)
-    Rooms.take_turns(Turns { run, each: turn_chunks(), rooms: [if p.speaker(n) is .Some(v) { .Some(names[v].clone()) } else { Option<str>.None } for n in 0..p.length] })
+    let turns: Vec<Option<str>> = [Option<str>.None for _ in 0..SETTLE]
+    for n in 0..p.length { turns.push(if p.speaker(n) is .Some(v) { .Some(names[v].clone()) } else { Option<str>.None }) }
+    Rooms.take_turns(Turns { run, each: turn_chunks(), rooms: turns })
     let sent: u64 = 0
     let why = ""
     let end = began + length
@@ -306,12 +317,13 @@ fn judge(before: Tuning, names: Vec<str>, m: acoustic.Measured, wish: Option<str
         for r in 0..t.rooms.len() {
             if t.rooms[r].name != names[i] { continue }
             t.rooms[r].confidence = std.f64.round(h.confidence * 100.0) / 100.0
+            t.rooms[r].spread_ms = std.f64.round(h.spread_ms * 100.0) / 100.0
             if h.confidence >= acoustic.SURE { found.push((r, h)) }
         }
     }
     if found.len() < 2 { return failed(t, "unheard") }
     // The recording has gaps, or someone walked around with the microphone.
-    for f in found { if f.1.spread_ms > 1.0 { return failed(t, "unsteady") } }
+    for f in found { if f.1.spread_ms > 5.0 { return failed(t, "unsteady") } }
     let base = found[0]
     for f in found { if f.1.confidence > base.1.confidence { base = f } }
     if wish is .Some(w) { for f in found { if t.rooms[f.0].room == w { base = f } } }

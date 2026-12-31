@@ -24,6 +24,8 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
 - **The page:** the front of a house, where each lamp is a window glowing in its real colour.
 - **Synchronised sound:** a test chime has played on two Google Home speakers together, within a few
   milliseconds of each other by their own reports.
+- **Speaker timing by microphone:** rooms take turns with a soft sound, and a recording says how late
+  each one is heard. Tested in made-up rooms only, not yet with real speakers.
 - **Music building blocks:** finding beats, matching loudness and blending songs. There is no music
   player yet.
 
@@ -41,6 +43,7 @@ Room and scene buttons are in the page but have not been tried on real lights ye
 | `sky` | Sun times and forecasts |
 | `tvhome` | Shows a clock on displays while a TV launcher runs |
 | `music` | Audio analysis and mixing |
+| `acoustic` | Finds when each speaker is heard in a recording. `acoustic/trial` tests it in made-up rooms |
 | `server`, `page` | The program, its HTTP API and the web page |
 
 ## Build

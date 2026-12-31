@@ -28,6 +28,11 @@ pub const SURE: f64 = 0.5
 
 /// More than any working sound device is off by.
 priv const MAX_DRIFT: f64 = 0.0005
+/// Speakers that follow a shared clock over Wi-Fi keep correcting themselves by a few milliseconds.
+/// Two sounds of one speaker may disagree by this much and still count, in seconds.
+priv const WOBBLE: f64 = 0.006
+/// What sound clocks are typically off by. A larger estimate needs better evidence.
+priv const USUAL_DRIFT: f64 = 0.00005
 /// An echo may be louder than the direct sound, but not by more than this factor (15 dB) ...
 priv const WEAKEST: f64 = 0.032
 /// ... and not later than this, which is 13 m of detour.
@@ -116,7 +121,7 @@ pub fn Rough.find(traces: [Vec<f32>], part: Part, middle: f64) -> Rough requires
                 let score = 0.0f64
                 for q in 0..part.at.len() {
                     let k = if traces.len() == 1 { 0 } else { q }
-                    let reach = (MAX_DRIFT * std.f64.abs(part.at[q] - part.at[r]) + 0.0015) * rate
+                    let reach = (MAX_DRIFT * std.f64.abs(part.at[q] - part.at[r]) + WOBBLE) * rate
                     score += strongest(traces[k], (x + part.at[q]) * rate, reach) / floors[k]
                 }
                 tried.push((x, score))
@@ -175,7 +180,106 @@ fn Rough.top(r: Rough, drift: f64) -> (f64, f64) {
     top
 }
 
-/// How much faster than the programme's clock the microphone's ran, as a share of 1.
+/// Places all speakers of one recording. Returns the microphone's clock error too, as a share of 1.
+pub fn place_all(all: [Rough]) -> (Vec<Option<Heard>>, f64) {
+    let drift = drift_of(all)
+    let out: Vec<Option<Heard>> = [r.place(drift) for r in all]
+    // Speakers with a steady clock are done. The rest are taken one sound at a time.
+    let steady = true
+    for i in 0..all.len() {
+        if !all[i].is_clear() { continue }
+        steady = steady && (if out[i] is .Some(h) { h.times == all[i].cuts.len() } else { false })
+    }
+    if steady { return (out, drift) }
+    drift = loose_drift(all)
+    for i in 0..all.len() {
+        let together = all[i].place(drift)
+        let apart = all[i].place_apart(drift)
+        let more = match (together, apart) {
+            (.Some(a), .Some(b)) => b.times > a.times
+            (.None, .Some(_)) => true
+            _ => false
+        }
+        out[i] = if more { apart } else { together }
+    }
+    (out, drift)
+}
+
+/// The first arrival of one sound by itself, if it is strong enough for that.
+priv fn Rough.arrival(r: Rough, i: u64, drift: f64) -> Option<f64> {
+    let c = r.cuts[i]
+    let step = 1.0 / RATE.to_f64()
+    let n = ((r.reach() + WOBBLE) / step).to_i64()
+    let (loudest, most) = (0.0f64, 0.0f64)
+    for k in -n..=n {
+        let v = c.value(k.to_f64() * step, drift)
+        if v > most {
+            most = v
+            loudest = k.to_f64() * step
+        }
+    }
+    if most < 25.0 { return .None }
+    let y = first_peak(loudest - ECHO, loudest, std.f64.max(most * WEAKEST, 16.0)) { t => c.value(t, drift) } ?? loudest
+    .Some(peak(y, step) { t => c.value(t, drift) })
+}
+
+/// The clock error that explains the sounds best when each may be a little off by itself.
+priv fn loose_drift(all: [Rough]) -> f64 {
+    // Pairs of when a sound was played and how late it was, both against its speaker's average.
+    let pairs: Vec<(f64, f64)> = []
+    for r in all {
+        if !r.is_clear() { continue }
+        let mine: Vec<(f64, f64)> = []
+        for i in 0..r.cuts.len() { if r.arrival(i, 0.0) is .Some(y) { mine.push((r.cuts[i].from_middle, y)) } }
+        if mine.len() < 2 { continue }
+        let (t, y) = (0.0f64, 0.0f64)
+        for m in mine {
+            t += m.0 / mine.len().to_f64()
+            y += m.1 / mine.len().to_f64()
+        }
+        for m in mine { pairs.push((m.0 - t, m.1 - y)) }
+    }
+    let drift = 0.0f64
+    // The more the sounds disagree with a straight line, the less it is believed.
+    for _ in 0..4 {
+        let off = 1.0e-10f64
+        for p in pairs { off += std.f64.pow(p.1 - drift * p.0, 2.0) / std.num.max(pairs.len(), 1).to_f64() }
+        let (up, down) = (0.0f64, off / (USUAL_DRIFT * USUAL_DRIFT))
+        for p in pairs {
+            up += p.0 * p.1
+            down += p.0 * p.0
+        }
+        drift = std.f64.clamp(up / down, -MAX_DRIFT, MAX_DRIFT)
+    }
+    drift
+}
+
+/// The average moment of a speaker whose sounds do not line up exactly.
+priv fn Rough.place_apart(r: Rough, drift: f64) -> Option<Heard> {
+    if !r.is_clear() { return .None }
+    let ys: Vec<f64> = []
+    for i in 0..r.cuts.len() { if r.arrival(i, drift) is .Some(y) { ys.push(y) } }
+    // Leave out a sound that is far from most others, such as one that a noise covered.
+    ys.sort_by({ (a: f64, b: f64) -> std.Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    if ys.len() < 2 { return .None }
+    let usual = ys[ys.len() / 2]
+    let near = ys.filter { y => std.f64.abs(y - usual) <= WOBBLE * 1.5 }
+    if near.len() < 2 { return .None }
+    let n = near.len().to_f64()
+    let (sum, off) = (0.0f64, 0.0f64)
+    for y in near { sum += y / n }
+    for y in near { off += (y - sum) * (y - sum) / n }
+    let clear = 1.0 - std.f64.exp(-r.evidence() / 25.0)
+    .Some(Heard {
+        at: r.x + sum, confidence: clear * std.f64.sqrt(n / r.cuts.len().to_f64()) * r.alone(),
+        spread_ms: std.f64.sqrt(off) * 1000.0, times: near.len(), echo_db: 0.0,
+    })
+}
+
+/// Near 1 when no other place in the recording fits as well.
+priv fn Rough.alone(r: Rough) -> f64 { std.f64.clamp((1.0 - r.rival / r.score) * 3.0, 0.0, 1.0) }
+
+/// How much faster than the programme's clock the microphone's ran, if all sounds keep exact time.
 pub fn drift_of(all: [Rough]) -> f64 {
     let best = 0.0f64
     // First in steps that cannot miss the peak, then finer around it.
@@ -233,9 +337,8 @@ pub fn Rough.place(r: Rough, drift: f64) -> Option<Heard> {
     let spread = std.f64.sqrt(off / times.to_f64())
     let clear = 1.0 - std.f64.exp(-r.evidence() / 25.0)
     let agree = times.to_f64() / n
-    let alone = std.f64.clamp((1.0 - r.rival / r.score) * 3.0, 0.0, 1.0)
     .Some(Heard {
-        at: r.x + y, confidence: clear * std.f64.sqrt(agree) * alone, spread_ms: spread * 1000.0, times,
+        at: r.x + y, confidence: clear * std.f64.sqrt(agree) * r.alone(), spread_ms: spread * 1000.0, times,
         echo_db: 10.0 * std.f64.log10(std.f64.max(most / std.f64.max(first, 1.0e-9), 1.0)),
     })
 }

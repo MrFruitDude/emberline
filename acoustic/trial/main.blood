@@ -44,6 +44,8 @@ pub struct Setting {
     pub drift: f64 = 0.0001
     pub rate: Option<u32> = .None
     pub level: f64 = 0.3
+    /// How unsteady each speaker's own clock is, in milliseconds.
+    pub wobble_ms: f64 = 0.0
 }
 
 const RATES: [u32; 6] = [8_000, 16_000, 22_050, 44_100, 48_000, 96_000]
@@ -74,8 +76,8 @@ pub fn one_room(s: Setting, seed: u64, mut tally: Tally, mut errors: Vec<f64>) f
         let x: Vec<f32> = Vec.filled((length * RATE).to_u64(), 0.0)
         let mine = if s.kind == .Rush { acoustic.signal(v) } else { sweep(48_000) }
         for t in p.turns[v] {
-            let from = (t.to_f64() * acoustic.TURN_SECONDS * RATE).to_u64()
-            for i in 0..mine.len() { x[from + i] = mine[i] }
+            let from = t.to_f64() * acoustic.TURN_SECONDS * RATE + bell(mut d) * s.wobble_ms * 48.0
+            for i in 0..mine.len() { if from + i.to_f64() >= 0.0 && from.to_i64().to_u64() + i < x.len() { x[from.to_u64() + i] = mine[i] } }
         }
         dry.push(move x)
         let gain = if v == silent { 0.0 } else { std.f64.pow(10.0, d.roll() * s.quiet_db / 20.0) }
@@ -119,8 +121,7 @@ priv fn with_sweeps(h: acoustic.Hearing, p: acoustic.Plan) -> Vec<Option<acousti
     let middle = p.length.to_f64() * acoustic.TURN_SECONDS / 2.0
     let same = [h.trace(acoustic.Shape.new(sweep(acoustic.RATE)))]
     let rough: Vec<acoustic.Rough> = [acoustic.Rough.find(same, p.part(v), middle) for v in 0..p.turns.len()]
-    let drift = acoustic.drift_of(rough)
-    [r.place(drift) for r in rough]
+    acoustic.place_all(rough).0
 }
 
 pub fn at_share(sorted: Vec<f64>, share: f64) -> f64 {
@@ -197,6 +198,7 @@ pub fn main() -> u8 fails { std.Malformed, std.Overflow, std.sys.IoError, acoust
                 report("echo louder than direct", Setting { direct: Range { low: 0.2, high: 0.5 } }, trials)?
                 report("clipped", Setting { level: 6.0 }, trials)?
                 report("clock 400 ppm off", Setting { drift: 0.0004 }, trials)?
+                for wobble_ms in [0.5f64, 1.0, 2.0] { report("speakers that wander by $wobble_ms ms", Setting { wobble_ms }, trials)? }
                 for rate in RATES { report("microphone at $rate Hz", Setting { rate: .Some(rate) }, trials)? }
                 report("everything at once", Setting { noise: .Voices, noise_db: 3.0, quiet_db: -12.0, ring: Range { low: 0.3, high: 0.9 }, direct: Range { low: 0.4, high: 1.2 }, drift: 0.0003, level: 1.5 }, trials)?
             }

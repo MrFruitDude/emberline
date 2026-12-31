@@ -45,3 +45,11 @@ test "music that rooms take turns with places them too" {
     one_tune(TuneSetting { speakers: 2 }, song(16.1, false, mut d), 8, mut t, mut errors)?
     assert t.heard == 2 && errors[0] < 0.5
 }
+
+test "speakers that keep correcting their own clocks are placed at their average" {
+    let t = Tally {}
+    let errors: Vec<f64> = []
+    for n in 0..2u64 { one_room(Setting { speakers: 3, wobble_ms: 1.0 }, 2_000 + n, mut t, mut errors)? }
+    assert t.heard == t.asked && t.imagined == 0
+    for e in errors { assert e < 3.0 }
+}

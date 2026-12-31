@@ -59,23 +59,20 @@ pub fn measure_music(h: Hearing, p: Programme, solos: Vec<Solo>) -> Measured {
         high = std.f64.max(high, s.to)
     }
     let middle = (low + high) / 2.0
-    let rough: Vec<Option<Rough>> = []
-    let clear: Vec<Rough> = []
-    for s in solos {
-        let (shapes, part) = p.pieces(s)
+    // Which speaker each one belongs to.
+    let whose: Vec<u64> = []
+    let rough: Vec<Rough> = []
+    for i in 0..solos.len() {
+        let (shapes, part) = p.pieces(solos[i])
         // Fewer cannot tell a repeated bar from the real place.
-        if shapes.len() < 3 {
-            rough.push(.None)
-            continue
-        }
-        let r = Rough.find([h.trace(x) for x in shapes], part, middle)
-        clear.push(r.clone())
-        rough.push(.Some(r))
+        if shapes.len() < 3 { continue }
+        rough.push(Rough.find([h.trace(x) for x in shapes], part, middle))
+        whose.push(i)
     }
-    let drift = drift_of(clear)
-    let out: Vec<Option<Heard>> = []
-    for r in rough { out.push(if r is .Some(x) { x.place(drift) } else { Option<Heard>.None }) }
-    Measured { speakers: out, drift_ppm: drift * 1.0e6, clipped: h.clipped }
+    let (found, drift) = place_all(rough)
+    let speakers: Vec<Option<Heard>> = [Option<Heard>.None for _ in solos]
+    for i in 0..whose.len() { speakers[whose[i]] = found[i] }
+    Measured { speakers, drift_ppm: drift * 1.0e6, clipped: h.clipped }
 }
 
 /// The traces of all pieces of a stretch, laid over each other.
