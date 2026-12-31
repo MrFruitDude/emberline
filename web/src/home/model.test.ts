@@ -1,0 +1,140 @@
+import { expect, test } from 'bun:test';
+import type { Item, Value } from '@/lib/home';
+import { blocked, challenge, dayName, duration, ember, evenly, groups, heardFor, lamps, nowPlaying, power, ruleWords, spotifyLink, screenColour, sentence, speakerKind, speakers, spells, val } from './model';
+
+const home = (all: Record<string, [string, Value]>, asked: Record<string, Value> = {}) => ({
+  items: new Map(Object.entries(all).map(([id, [name, value]]): [string, Item] => [id, { id, name, value }])),
+  asked: new Map(Object.entries(asked)),
+});
+
+test('what was just asked for counts until the home answers', () => {
+  const h = home({ 'hue.a.on': ['Desk', false] }, { 'hue.a.on': true });
+  expect(val(h, 'hue.a.on')).toBe(true);
+});
+
+test('lamps without power go last', () => {
+  const h = home({ 'hue.a.on': ['Attic', null], 'hue.b.on': ['Lamp 10', true], 'hue.c.on': ['Lamp 2', false] });
+  expect(lamps(h).map((l) => l.name)).toEqual(['Lamp 2', 'Lamp 10', 'Attic']);
+});
+
+test('a colour temperature wins over a colour, and warm is warmer than cold', () => {
+  expect(screenColour(500, 0.2, 0.2)).toBe('rgb(255 166 70)');
+  expect(screenColour(153, null, null)).toBe('rgb(255 240 226)');
+});
+
+test('the meter and the heaters are told apart, also when the meter is lower', () => {
+  const h = home({
+    'hilo.1.power': ['Meter', 900],
+    'hilo.2.target': ['den', 20],
+    'hilo.2.power': ['den', 1400],
+  });
+  expect(power(h)).toBe('The meter reads 0.9\u00A0kW. The heaters report 1.4\u00A0kW.');
+});
+
+test('the sentence names a few rooms and counts many', () => {
+  const room = (id: string): [string, [string, Value]] => [`room.${id}.chosen`, [id, true]];
+  const two = home({ ...Object.fromEntries(['Den', 'Loft'].map(room)), 'music.playing': ['', true] });
+  expect(sentence([], speakers(two))).toBe('Music in Den and Loft');
+  const three = home({ ...Object.fromEntries(['Den', 'Loft', 'Hall'].map(room)), 'music.playing': ['', true] });
+  expect(sentence([], speakers(three))).toBe('Music in three rooms');
+  expect(sentence([], [])).toBe('All quiet at home');
+});
+
+test('the ember is out without a home, low at rest and bright with loud music', () => {
+  const h = home({ 'room.a.chosen': ['A', true], 'room.a.volume': ['A', 100], 'music.playing': ['', true] });
+  expect(ember('down', speakers(h))).toBe(0);
+  expect(ember('up', [])).toBe(0.3);
+  expect(ember('up', speakers(h))).toBeCloseTo(1);
+});
+
+test('a speaker is drawn as what its name says, unless the server knows better', () => {
+  expect(speakerKind('Den TV')).toBe('tv');
+  expect(speakerKind('Bedroom display')).toBe('display');
+  expect(speakerKind('Kitchen', 'soundbar')).toBe('soundbar');
+});
+
+test('hours with the same weather become one spell', () => {
+  const at = (h: number) => new Date(2027, 0, 1, h).toISOString();
+  const all = spells([
+    { time: at(1), temperature: -2, symbol: 'lightsnow', rain: 0.4 },
+    { time: at(2), temperature: -5, symbol: 'lightsnow', rain: 0.4 },
+    { time: at(3), temperature: -6, symbol: 'clearsky_night' },
+  ]);
+  expect(all.map((s) => [s.sky, s.when, s.low])).toEqual([
+    ['Light snow', '01:00 to 03:00', -5],
+    ['Clear', '03:00 to 04:00', -6],
+  ]);
+});
+
+test('a group is chosen when exactly its speakers play, also with a comma in a name', () => {
+  const rooms = {
+    'room.a.chosen': ['Den', true],
+    'room.b.chosen': ['Loft, upper', true],
+    'room.c.chosen': ['Hall', false],
+    'group.up.rooms': ['Up', 'Den, Loft, upper'],
+    'group.all-speakers.rooms': ['All speakers', 'Den, Loft, upper, Hall'],
+    'group.gone.rooms': ['Gone', null],
+  } satisfies Record<string, [string, Value]>;
+  expect(groups(home(rooms)).map((g) => [g.name, g.rooms.length, g.chosen])).toEqual([
+    ['All speakers', 3, false],
+    ['Up', 2, true],
+  ]);
+});
+
+test('a challenge is told by what happens next', () => {
+  const at = (h: number) => new Date(2027, 0, 5, h).toISOString();
+  const h = (phase: string) =>
+    home({
+      'hilo.challenge.phase': ['', phase],
+      'hilo.challenge.start': ['', at(17)],
+      'hilo.challenge.end': ['', at(21)],
+    });
+  const now = new Date(2027, 0, 5, 9);
+  expect(challenge(h('none'), now)).toBeNull();
+  expect(challenge(h('planned'), now)?.about).toBe('Planned today, 17:00 to 21:00');
+  expect(challenge(h('reduction'), now)?.about).toBe('Heating less until 21:00');
+});
+
+test('readings are spread evenly, and gaps stay gaps', () => {
+  const parts = evenly([{ at_ms: 0, number: 10 }, { at_ms: 15, number: 20 }, { at_ms: 20 }], 0, 40, 4);
+  expect(parts.map((p) => p.value)).toEqual([10, 15, null, null]);
+});
+
+test('days have the names people use', () => {
+  const now = new Date(2027, 0, 5, 9);
+  expect(dayName(+new Date(2027, 0, 5, 1), now)).toBe('Today');
+  expect(dayName(+new Date(2027, 0, 4, 23), now)).toBe('Yesterday');
+  expect(dayName(+new Date(2027, 0, 6, 1), now)).toBe('Tomorrow');
+});
+
+test('a rule says when it runs', () => {
+  const h = home({ 'hue.s.motion': ['Hall sensor', false] });
+  const rule = (r: object) => ruleWords(h, { id: 'x', on: true, rule: { name: 'x', ...r } });
+  expect(rule({ at: 'sunset', offset_min: -20 })).toBe('20 minutes before sunset');
+  expect(rule({ at: '23:30', days: ['sun', 'mon'] })).toBe('At 23:30, Sun and Mon');
+  expect(rule({ when: { id: 'hue.s.motion', on: true } })).toBe('When Hall sensor sees movement');
+});
+
+test('songs that cannot start here are known by their address', () => {
+  expect(blocked('apple:track:1', 'ready')).toBe('apple');
+  expect(blocked('spotify:track:1', 'none')).toBe('spotify');
+  expect(blocked('spotify:track:1', 'ready')).toBeNull();
+  expect(blocked('stream:https://radio.example/a', 'none')).toBeNull();
+  expect(spotifyLink('spotify:track:4abC')).toBe('https://open.spotify.com/track/4abC');
+  expect(spotifyLink('apple:track:1')).toBeNull();
+});
+
+test('a station shows its song, or else itself, and only counts forward while it plays', () => {
+  const h = (playing: boolean, song: string) =>
+    nowPlaying(home({
+      'music.playing': ['', playing], 'music.title': ['', song], 'music.station': ['', 'Radio One'], 'music.source': ['', 'spotify'],
+      'music.length': ['', 200], 'music.started_ms': ['', 1000], 'music.position': ['', 42],
+    }));
+  expect([h(true, '').title, h(true, '').about]).toEqual(['Radio One', '']);
+  expect([h(true, 'Song').title, h(true, 'Song').about]).toEqual(['Song', 'Radio One']);
+  expect(heardFor(h(true, ''), 31_000)).toBe(30);
+  expect(heardFor(h(true, ''), 999_000)).toBe(200);
+  expect(heardFor(h(false, ''), 31_000)).toBe(42);
+  expect(h(true, '').canSkip).toBe(false);
+  expect([duration(65), duration(3671)]).toEqual(['1:05', '1:01:11']);
+});

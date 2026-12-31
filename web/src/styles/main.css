@@ -1,0 +1,240 @@
+/*
+ * The look of MrFruitDude/cliproxy-panel: a calm grey workspace, white cards edged by a 1px ring,
+ * rows split by hairlines, ink for what is on, and one orange action. Token names follow
+ * ObsidianUI, so its components work unchanged. See NOTICE.txt for both licences.
+ */
+@import 'tailwindcss';
+
+@font-face {
+  font-family: 'Inter Variable';
+  font-display: swap;
+  font-weight: 100 900;
+  src: url(@fontsource-variable/inter/files/inter-latin-wght-normal.woff2) format('woff2-variations');
+}
+/* Only for what is compared letter by letter, so a browser rarely fetches it. */
+@font-face {
+  font-family: 'Geist Mono Variable';
+  font-display: swap;
+  font-weight: 100 900;
+  src: url(@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2) format('woff2-variations');
+}
+
+:root {
+  color-scheme: light dark;
+  --bg-secondary: #fbfbfb;
+  --bg-primary: #ffffff;
+  --bg-tertiary: #f3f3f3;
+  --bg-hover: #ececec;
+  --bg-quinary: #f8f8f8;
+  --text-primary: #171717;
+  --text-secondary: #525252;
+  --text-tertiary: #6b6b6b;
+  --border-color: #e9e9e9;
+  --primary-solid: #c94a0a;
+  --primary-solid-hover: #b84207;
+  --control-ring: 0 0 0 1px rgb(10 10 10 / 0.1), 0 1px 2px rgb(0 0 0 / 0.05);
+  --card-ring: 0 0 0 1px rgb(10 10 10 / 0.06), 0 1px 2px 0 rgb(0 0 0 / 0.05);
+  --floating-shadow: 0 0 0 1px rgb(10 10 10 / 0.08), 0 12px 28px rgb(10 10 10 / 0.1);
+  --cta-shadow:
+    0 0 0 1px #a83c06, inset 0 1px 3px rgb(255 214 170 / 0.24), inset 0 0.5px 0.5px rgb(255 214 170 / 0.32),
+    0 6px 10px -4px rgb(201 74 10 / 0.24), 0 2px 4px -1px rgb(201 74 10 / 0.12);
+  --status-up: oklch(0.596 0.145 163.2);
+  --status-degraded: oklch(0.74 0.16 84);
+  --status-down: oklch(0.54 0.22 27);
+  --status-empty: color-mix(in oklab, var(--text-primary) 8%, transparent);
+  --scrim: rgb(0 0 0 / 0.45);
+  --ease-out-strong: cubic-bezier(0.19, 1, 0.22, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg-secondary: #050505;
+    --bg-primary: #0f0f0f;
+    --bg-tertiary: #1a1a1a;
+    --bg-hover: #222222;
+    --bg-quinary: #151515;
+    --text-primary: #f5f5f5;
+    --text-secondary: #d4d4d4;
+    --text-tertiary: #a1a1a1;
+    --border-color: #262626;
+    --control-ring: 0 0 0 1px rgb(255 255 255 / 0.1), 0 1px 2px rgb(0 0 0 / 0.4);
+    --card-ring: 0 0 0 1px rgb(255 255 255 / 0.08);
+    --floating-shadow: 0 0 0 1px rgb(255 255 255 / 0.1), 0 16px 40px rgb(0 0 0 / 0.7);
+    --cta-shadow:
+      0 0 0 1px #e0611f, inset 0 1px 3px rgb(255 214 170 / 0.2), inset 0 0.5px 0.5px rgb(255 214 170 / 0.3),
+      0 6px 14px -4px rgb(0 0 0 / 0.6);
+    --status-up: oklch(0.765 0.177 163.2);
+    --status-degraded: oklch(0.852 0.18 91);
+    --status-down: oklch(0.68 0.2 22);
+    --status-empty: color-mix(in oklab, var(--text-primary) 14%, transparent);
+    --scrim: rgb(0 0 0 / 0.68);
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --text-tertiary: var(--text-secondary);
+    --border-color: var(--text-tertiary);
+  }
+}
+
+@theme inline {
+  --font-sans: 'Inter Variable', -apple-system, system-ui, sans-serif;
+  --font-mono: 'Geist Mono Variable', ui-monospace, 'SF Mono', Menlo, monospace;
+  --color-background: var(--bg-secondary);
+  --color-foreground: var(--text-primary);
+  --color-card: var(--bg-primary);
+  --color-card-foreground: var(--text-primary);
+  --color-popover: var(--bg-primary);
+  --color-popover-foreground: var(--text-primary);
+  --color-primary: var(--primary-solid);
+  --color-primary-foreground: #ffffff;
+  --color-secondary: var(--bg-tertiary);
+  --color-secondary-foreground: var(--text-primary);
+  --color-muted: var(--bg-tertiary);
+  --color-muted-foreground: var(--text-tertiary);
+  --color-accent: var(--bg-hover);
+  --color-accent-foreground: var(--text-primary);
+  --color-destructive: var(--status-down);
+  --color-border: var(--border-color);
+  --color-ring: var(--text-tertiary);
+  --color-status-up: var(--status-up);
+  --color-status-degraded: var(--status-degraded);
+  --color-status-down: var(--status-down);
+  --color-status-empty: var(--status-empty);
+  --shadow-ring: var(--control-ring);
+  --shadow-card: var(--card-ring);
+}
+
+@layer base {
+  * {
+    border-color: var(--border-color);
+    -webkit-tap-highlight-color: transparent;
+  }
+  html {
+    background: var(--bg-secondary);
+  }
+  body {
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    font-feature-settings: 'cv11';
+    -webkit-font-smoothing: antialiased;
+  }
+  button {
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+  h2:focus {
+    outline: none;
+  }
+}
+
+/* The one glossy action a screen may have. */
+@layer components {
+  .cta-gloss {
+    background: var(--primary-solid);
+    color: #ffffff;
+    box-shadow: var(--cta-shadow);
+  }
+  @media (hover: hover) {
+    .cta-gloss:hover {
+      background: var(--primary-solid-hover);
+    }
+  }
+}
+.press {
+  transition:
+    scale 360ms var(--ease-out-strong),
+    background-color 200ms var(--ease-out-strong),
+    color 200ms var(--ease-out-strong);
+}
+.press:active:not(:disabled) {
+  scale: 0.965;
+  transition-duration: 80ms;
+}
+
+/* A thing of the home, and its own light as a second layer. */
+.thing {
+  position: relative;
+  display: block;
+  aspect-ratio: 1;
+  isolation: isolate;
+}
+.thing img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.thing-light {
+  opacity: var(--light, 0);
+  mix-blend-mode: plus-lighter;
+  transition: opacity 600ms var(--ease-out-strong);
+}
+/* A lamp's light is a mask, filled with the colour the real lamp has. */
+.lamp-light {
+  position: absolute;
+  inset: 0;
+  opacity: var(--light, 0);
+  transition: opacity 600ms var(--ease-out-strong);
+  background: radial-gradient(
+    ellipse 34% 24% at 50% 36%,
+    color-mix(in srgb, var(--colour) 28%, #fff),
+    var(--colour)
+  );
+  -webkit-mask: var(--lamp-mask) center / 100% 100% no-repeat;
+  mask: var(--lamp-mask) center / 100% 100% no-repeat;
+}
+
+/* The slider: the panel's segment meter, made for a finger. The real input lies on top, unseen. */
+.segments {
+  --cell: calc((100% + 3px) / var(--count));
+  background: linear-gradient(90deg, var(--fill, var(--text-primary)) var(--at), var(--status-empty) 0);
+  -webkit-mask: linear-gradient(90deg, #000 calc(100% - 3px), transparent 0) 0 0 / var(--cell) 100%;
+  mask: linear-gradient(90deg, #000 calc(100% - 3px), transparent 0) 0 0 / var(--cell) 100%;
+}
+
+.scroll-quiet {
+  scrollbar-width: none;
+}
+.scroll-quiet::-webkit-scrollbar {
+  display: none;
+}
+
+dialog.sheet {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: none;
+  color: inherit;
+}
+dialog.sheet::backdrop {
+  background: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+:root {
+  --lamp-mask: url('/things/lamp-day-light.avif?2');
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --lamp-mask: url('/things/lamp-night-light.avif?2');
+  }
+}

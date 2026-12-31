@@ -67,23 +67,6 @@ priv fn change_room(place: str, want: RoomWant, dir: str) -> http.Response needs
     http.Response.empty(202)
 }
 
-/// Everything comes from this server, and no other site may frame the page.
-priv const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-
-priv fn page_file(route: u32, page: Page) -> http.Response {
-    let (kind, body) = match route {
-        10 => ("text/html; charset=utf-8", page.html.clone())
-        11 => ("text/css; charset=utf-8", page.css.clone())
-        12 => ("text/javascript; charset=utf-8", page.js.clone())
-        _ => ("font/woff2", page.font.clone())
-    }
-    http.Response.bytes(200, move body)
-        .with_content_type(kind)
-        .with_header("Content-Security-Policy", POLICY)
-        .with_header("X-Content-Type-Options", "nosniff")
-        .with_header("Cache-Control", if route == 13 { "max-age=31536000" } else { "no-cache" })
-}
-
 /// `hook` is the secret name the TV launcher posts to. It is empty when there is no launcher.
 /// `access` says who may use everything else.
 pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page: view Page): http.Exchange needs { State, History, Shopping, Rules, Forecast, Commands, HeatOrders, TvInbox, SpotifyInbox, Rooms, Groups, Tuner, http.SseHub, std.sys.Fs, std.sys.Clock } {
@@ -105,9 +88,8 @@ pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page
         add_home_routes(mut b)?
         add_tuning(mut b)?
         b.add(.Get, "/", 10)?
-        b.add(.Get, "/page.css", 11)?
-        b.add(.Get, "/page.js", 12)?
-        b.add(.Get, "/familjen.woff2", 13)?
+        b.add(.Get, "/{file}", 11)?
+        b.add(.Get, "/things/{name}", 13)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -125,7 +107,10 @@ pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page
         }
         if meta.route_id >= HOME_ROUTES { return .Reply(home_answer(meta.route_id, mut req)) }
         if is_tuning(meta.route_id) { return .Reply(answer_tuning(meta.route_id, mut req, rooms_dir)) }
-        if meta.route_id >= 10 && meta.route_id <= 13 { return .Reply(page_file(meta.route_id, page)) }
+        if meta.route_id == 13 { return .Reply(picture(page, req.param(0) ?? "")) }
+        if meta.route_id == 10 || meta.route_id == 11 {
+            return .Reply(page_file(page, req.param(0) ?? "index.html", req.header("accept-encoding"), req.header("if-none-match")))
+        }
         if meta.route_id == 1 { return .Reply(http.Response.json(200, State.snapshot())) }
         if meta.route_id == 9 { return .Reply(http.Response.json(200, Forecast.get())) }
         if meta.route_id == 8 {
@@ -151,7 +136,10 @@ pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page
             }
             if meta.route_id == 17 {
                 let want = req.json<GroupWant>() catch { http.Answered { answer } => return .Reply(answer) }
-                return .Reply(change_group(req.param(0) ?? "", want, rooms_dir))
+                // A new group's name comes in its address, where a space is written as %20.
+                let name = ""
+                std.url.decode_segment(req.param(0) ?? "", mut name) catch { _ => return .Reply(http.Response.text(400, "that is not a name\n")) }
+                return .Reply(change_group(name, want, rooms_dir))
             }
             if meta.route_id == 15 {
                 let want = req.json<RoomWant>() catch { http.Answered { answer } => return .Reply(answer) }
