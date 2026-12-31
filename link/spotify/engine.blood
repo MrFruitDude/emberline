@@ -978,6 +978,8 @@ priv fn Engine.list_failed(mut e: Engine, uri: str, why: Problem) {
 /// Reads on in a long list, and asks for songs that go with it when it runs out.
 priv fn Engine.read_lists(mut e: Engine) {
     if e.active.is_none() || e.shown.ours || e.pass.is_none() { return }
+    // One at a time.
+    for u in e.underway.items_view() { if u.starts_with("list:") { return } }
     let thirsty = e.rows.left() < LIST_AHEAD || e.pending.is_some() || (e.rows.shuffled && e.rows.len() < 500)
     if thirsty && e.rest.front() is .Some(u) && e.may("list:$u") {
         if e.rest.pop_front() is .Some(uri) { e.ask_list(uri, false) }
@@ -1073,6 +1075,8 @@ priv fn Engine.begin(mut e: Engine, ms: u64, follows: bool) {
     e.shown.at_ms = e.wall_ms
     e.shown.loading = true
     e.shown.playback = e.random_name()
+    // Its questions go out before any other, and what is here already can be heard at once.
+    e.move_slots()
     e.warm_up()
     e.changed()
 }
