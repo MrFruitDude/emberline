@@ -94,7 +94,7 @@ pub fn music_actions() -> Vec<Action> {
             shorts: [
                 Short { name: "playRadio", args: ["station"], sounds: true }
                 Short { name: "stopRadio", fixed: r#"{"station":""}"# }
-                Short { name: "setRadio", args: ["every", "blend", "level_songs", "level_clips"] }
+                Short { name: "setRadio", args: ["every", "blend", "level_songs", "level_clips"], loose: true }
             ]
         }
         Action { name: "music.played", about: "The last 200 things played, newest first", effect: .Read, gives: "{time: string, item: $ITEM}[]", words: "history yesterday heard" }

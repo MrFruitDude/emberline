@@ -106,12 +106,15 @@ priv fn talk(first: Vec<f32>, join: Join, second: Vec<f32>) -> Vec<f32> {
 test "a voice is at full level from its first to its last word, and the music makes room" {
     // Tones of the same shape add up, so the music is what goes beyond the voice.
     let into = talk(tone(10_000, 0.4), .TalkIn(4_000), tone(10_000, 0.5))
-    assert near(duration(into), 16.0, 0.001)
-    assert loudest(into, 5_000, 6_000) < 0.401
+    // The music makes room first, and only then somebody speaks.
+    assert near(duration(into), 16.4, 0.001)
+    assert loudest(into, 5_000, 6_390) < 0.401 && loudest(into, 6_380, 6_399) < 0.15
     assert loudest(into, 6_500, 7_500) > 0.55 && loudest(into, 6_500, 7_500) < 0.64
     assert near(loudest(into, 10_100, 16_000).to_f64(), 0.5, 0.001)
     let out = talk(tone(10_000, 0.5), .TalkOut(4_000), tone(10_000, 0.4))
     assert near(loudest(out, 0, 6_000).to_f64(), 0.5, 0.001)
-    assert loudest(out, 8_000, 9_500) > 0.59 && loudest(out, 8_000, 9_500) < 0.64
-    assert near(loudest(out, 10_100, 16_000).to_f64(), 0.4, 0.001)
+    // Up to the last word it stays 10 dB down, and it comes back without a jump.
+    assert loudest(out, 8_000, 9_990) > 0.59 && loudest(out, 8_000, 9_990) < 0.64
+    assert loudest(out, 10_010, 10_060) < 0.2 && loudest(out, 10_180, 10_220) > 0.25 && loudest(out, 10_180, 10_220) < 0.29
+    assert near(loudest(out, 10_500, 16_000).to_f64(), 0.4, 0.001)
 }

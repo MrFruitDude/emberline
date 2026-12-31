@@ -59,7 +59,16 @@ test "nobody talks over a singer" {
     assert best_join(clip, song([span(0.0, 30.0)], []), .OutOfClip, 0.0) is .TalkOut(400)
     // A jingle without words is faded like music.
     let jingle = music.beat.Ends { last: 8.0, end: 8.0, heard: 8.0, ..beatless([], []) }
-    assert best_join(song([], []), jingle, .IntoClip, 0.0) is .Overlap(4_000)
+    assert best_join(song([], []), jingle, .IntoClip, 0.0) is .Overlap(2_000)
+}
+
+test "a short clip never has the music of both sides under it at once" {
+    for ms in [900u64, 2_000, 4_410, 6_430, 9_000, 14_000, 60_000] {
+        let long = ms.to_f64() / 1_000.0
+        let clip = music.beat.Ends { last: long, end: long, heard: long, ..beatless([span(0.0, long)], [span(0.0, long)]) }
+        let (before, after) = (lasts(best_join(song([], []), clip, .IntoClip, 0.0)), lasts(best_join(clip, song([], []), .OutOfClip, 0.0)))
+        assert before + after <= long && before >= 0.4 && after >= 0.4
+    }
 }
 
 test "a song that is still arriving is only trusted as far as it was heard" {

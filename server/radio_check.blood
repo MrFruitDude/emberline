@@ -121,7 +121,7 @@ pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig } {
             let first = worked()
             std.sys.Stdio.eprintln("before the first song:${memory()}")
             let ear = Ear { run: 0, next: 0, quiet: 0, longest: 0, sum: 0.0, count: 0, peak: 0, breaks: 0 }
-            let (last, jumped) = ("", true)
+            let (last, jumped, told) = ("", true, start)
             while server.steady_us() < start + (minutes * 60_000_000).to_i64() && !std.tasks.scope_cancelled() {
                 ear.hear()
                 let source = text_of("music.source")
@@ -132,6 +132,10 @@ pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig } {
                     std.sys.Stdio.eprintln("${(server.steady_us() - start) / 100_000}/10 s  $line")
                     last = line
                     jumped = source == "clip"
+                }
+                if server.steady_us() > told + 5_000_000 {
+                    told = server.steady_us()
+                    std.sys.Stdio.eprintln("         ${(told - start) / 1_000_000} s:${memory()}")
                 }
                 let length = std.num.parse_u64(text_of("music.length")) ?? 0
                 // Not at once, for a jump is a break of its own.

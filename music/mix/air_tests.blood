@@ -55,7 +55,7 @@ test "without blending, songs follow each other sample by sample" {
     want.append_copy(acts[1].sound)
     let (out, began, _) = rehearse(Manner { blend: false }, acts, 4_410)
     assert out == want
-    assert began == [Begins { number: 1, at: 0, skipped: 0.0, shared: 0.0 }, Begins { number: 2, at: 70 * SAMPLE_RATE, skipped: 0.0, shared: 0.0 }]
+    assert began == [Begins { number: 1, at: 0, skipped: 0.0, shared: 0.0, turn: 0.0 }, Begins { number: 2, at: 70 * SAMPLE_RATE, skipped: 0.0, shared: 0.0, turn: 0.0 }]
 }
 
 test "a first song is heard at once, and songs overlap once each" {

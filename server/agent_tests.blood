@@ -293,6 +293,13 @@ test "music, the shopping list, rules and the past are in reach of a script" {
         assert ask("home.shopping.remove(99)", .Act).contains("not on the list anymore")
         assert ask("home.shopping.add()", .Act).contains("add is missing")
         assert ask("home.shopping.change({clear_done: true})", .Act).contains("\"change\" is not part of this")
+        // The radio: one setting alone, by its name.
+        assert ask("home.music.setRadio({every: 1})", .Act).contains("Done")
+        let .Some(n) = Radio.take(0) else { fail std.NotFound {} }
+        assert n is .Set { every: .Some(1), blend: .None, .. }
+        assert ask("home.music.setRadio({often: 1})", .Act).contains("\"often\" is not known here")
+        assert ask("home.music.setRadio()", .Act).contains("at least one of: every, blend") && ask("home.music.setRadio(1)", .Act).contains("give an object")
+        assert Radio.take(0).is_none()
         // Rules.
         assert ask("const r = home.rule('night'); return [r.enabled, r.details().at, r.details().then[0].celsius]", .Act) == r#"[true,"23:30",17]"#
         assert ask("home.rule('night').run(); home.rule('night').setEnabled(false); return home.rule('night').enabled", .Act) == "false\nDone: Night: run; Night: not enabled"

@@ -29,6 +29,7 @@ enum Curve { Even, TalkIn, TalkOut }
 const UNDER: f32 = 0.32
 /// Seconds in which music makes room, and in which a voice comes in without a click.
 const DUCK: f32 = 0.4
+const DUCK_MS: u64 = 400
 const EDGE: f32 = 0.02
 
 pub struct Blender {
@@ -51,6 +52,14 @@ pub struct Blender {
     priv longest: u64
     /// Frame of the current item from which everything is held back.
     priv stop: Option<u64>
+    /// Samples of the previous item that still have to be heard before the current one joins in, and how
+    /// many there were. Music makes room first, and then somebody speaks.
+    priv lead: u64
+    priv led: u64
+    /// Samples in which music comes back to its own level after somebody spoke over it, and how many of
+    /// them are over.
+    priv rise: u64
+    priv risen: u64
     /// Before this frame the end is still far away, and nothing is held back.
     priv far: u64
 }
@@ -60,7 +69,7 @@ pub struct Blender {
 pub fn Blender.new(longest_ms: u64) -> Blender {
     Blender {
         fading: [], faded: 0, curve: .Even, together: .None, held: Blender.room(samples(longest_ms)), sent: 0, seen: 0, clean: 0,
-        waiting: true, gain: 1.0, longest: samples(longest_ms), stop: .None, far: 0,
+        waiting: true, gain: 1.0, longest: samples(longest_ms), stop: .None, far: 0, lead: 0, led: 0, rise: 0, risen: 0,
     }
 }
 
@@ -73,6 +82,16 @@ priv fn samples(ms: u64) -> u64 { ms * SAMPLE_RATE / 1000 * 2 }
 /// join is reached, as soon as the next item is known. The last call counts.
 pub fn Blender.expect(mut b: Blender, join: Join) {
     b.stop = if join is .Beats(m) { .Some(std.num.max(frame_at(m.old_from), 0).to_u64()) } else { .None }
+    if join is .Beats(m) {
+        // All of the blend is held back. Room for it now saves a buffer that doubles again and again.
+        let whole = samples((m.length() * 1_000.0).to_u64()) + samples(2_000) + b.held.len()
+        if whole > b.held.cap() {
+            let roomy: Vec<f32> = Vec.with_capacity(whole)
+            for s in b.held.view_of()[b.sent..b.held.len()] { roomy.push(s) }
+            b.held = roomy
+            b.sent = 0
+        }
+    }
 }
 
 /// How far into the current item the audio is final, in seconds. A join cannot start before this.
@@ -88,6 +107,11 @@ pub fn Blender.goes_on_until(mut b: Blender, seconds: f64) { b.far = frame_at(st
 /// Keeps the silence at the start of the current item. For one that follows nothing.
 pub fn Blender.keep_silence(mut b: Blender) { b.waiting = false }
 
+/// Seconds in which the previous item can still be heard, counted from the last `next` on, and after how
+/// many of them somebody starts to speak.
+pub fn Blender.shared(b: Blender) -> f64 { (b.fading.len() / 2).to_f64() / SAMPLE_RATE.to_f64() }
+pub fn Blender.speaks_after(b: Blender) -> f64 { (b.lead / 2).to_f64() / SAMPLE_RATE.to_f64() }
+
 /// Gives out what is held back, because nothing else is there to be heard.
 pub fn Blender.let_go(mut b: Blender, mut out: Vec<f32>) { b.release(0, mut out) }
 
@@ -98,6 +122,10 @@ pub fn Blender.expect_nothing(mut b: Blender) { b.stop = .None }
 /// the beats are matched: that needs the whole blend to be still held back.
 pub fn Blender.next(mut b: Blender, join: Join, gain: f32, mut out: Vec<f32>) -> bool {
     b.play_together(true)
+    b.lead = 0
+    b.led = 0
+    b.rise = 0
+    b.risen = 0
     let matched = match join {
         .Beats(m) => b.start_together(m, mut out)
         _ => false
@@ -111,6 +139,9 @@ pub fn Blender.next(mut b: Blender, join: Join, gain: f32, mut out: Vec<f32>) ->
         }
         b.start_overlap(ms, mut out)
         b.curve = curve
+        let room = std.num.min(samples(DUCK_MS), b.fading.len() / 4 * 2)
+        b.lead = if curve is .TalkIn { room } else { 0 }
+        b.rise = if curve is .TalkOut { room } else { 0 }
     }
     b.held.clear()
     b.sent = 0
@@ -168,6 +199,13 @@ priv fn Blender.overlap(mut b: Blender, stereo: [f32]) {
         if from == stereo.len() { return }
         b.waiting = false
     }
+    while b.lead > 0 && b.faded < b.fading.len() {
+        let old = b.levels(b.faded).0
+        b.held.push(b.fading[b.faded] * old)
+        b.faded += 1
+        b.lead -= 1
+        b.led += 1
+    }
     let mixed = std.num.min(b.fading.len() - b.faded, stereo.len() - from)
     for i in 0..mixed {
         let at = b.faded + i
@@ -176,7 +214,14 @@ priv fn Blender.overlap(mut b: Blender, stereo: [f32]) {
     }
     b.faded += mixed
     if mixed > 0 { b.clean = b.seen - (stereo.len() - from - mixed) / 2 }
-    for s in stereo[from + mixed..stereo.len()] { b.held.push(s * b.gain) }
+    for s in stereo[from + mixed..stereo.len()] {
+        let level = b.gain
+        if b.risen < b.rise {
+            level *= UNDER + (1.0 - UNDER) * ((b.risen / 2 * 2).to_f32() / b.rise.to_f32())
+            b.risen += 1
+        }
+        b.held.push(s * level)
+    }
 }
 
 priv fn Blender.add_to_together(mut b: Blender, stereo: [f32]) {
@@ -217,12 +262,12 @@ priv fn Blender.levels(b: Blender, at: u64) -> (f32, f32) {
         .Even => (std.f32.sqrt(1.0 - far), std.f32.sqrt(far))
         .TalkIn => {
             let down = 1.0 - (1.0 - UNDER) * std.f32.min(passed / rate / DUCK, 1.0)
-            (down * std.f32.sqrt(1.0 - far), std.f32.min(passed / rate / EDGE, 1.0))
+            (down * std.f32.sqrt(1.0 - far), std.f32.min(std.f32.max(passed - b.led.to_f32(), 0.0) / rate / EDGE, 1.0))
         }
         .TalkOut => {
             let left = (b.fading.len().to_f32() - passed) / rate
-            let up = 1.0 - (1.0 - UNDER) * std.f32.min(left / DUCK, 1.0)
-            (std.f32.min(left / EDGE, 1.0), up * std.f32.min(std.f32.sqrt(far * 2.0), 1.0))
+            // It stays down until the last word is over, and then comes up: see `overlap`.
+            (std.f32.min(left / EDGE, 1.0), UNDER * std.f32.min(std.f32.sqrt(far * 2.0), 1.0))
         }
     }
 }

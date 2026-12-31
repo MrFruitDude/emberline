@@ -23,11 +23,20 @@ pub enum Meeting {
 pub fn best_join(old: music.beat.Ends, new: music.beat.Ends, meeting: Meeting, position: f64) -> Join {
     let last: Join = .Overlap(400)
     for join in choices(old, new, meeting) {
-        if starts_at(join, old) < position { continue }
+        if starts_at(join, old) < position || !leaves_room(join, old, new, meeting) { continue }
         if both_at_once(join, old, new) <= BOTH_AT_ONCE { return join }
         last = join
     }
     last
+}
+
+/// Whether a clip keeps some time for itself. The music on both sides of a short one would otherwise be
+/// heard at once, under all of its words.
+priv fn leaves_room(join: Join, old: music.beat.Ends, new: music.beat.Ends, meeting: Meeting) -> bool {
+    let clip = match meeting { .TwoSongs => return true, .IntoClip => new.last - new.start, .OutOfClip => old.last - old.start }
+    let share: f64 = if meeting == .IntoClip { 0.35 } else { 0.45 }
+    let seconds = match join { .Beats(m) => m.length(), .Overlap(ms) | .TalkIn(ms) | .TalkOut(ms) => ms.to_f64() / 1_000.0 }
+    seconds <= std.f64.max(clip * share, 0.4)
 }
 
 /// Where the join starts, in seconds from the first sample of the old item.

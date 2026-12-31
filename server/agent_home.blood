@@ -274,6 +274,10 @@ priv fn Visit.arguments(v: Visit, a: Action, short: Option<u64>, args: Vec<scrip
     if count == 1 && args[0] is .Record { .. } {
         let given = json_of(v, args[0])
         if short.is_none() { return check_args(a, given, true)? }
+        if short is .Some(s) && a.shorts[s].loose {
+            if given is .Object { keys, .. } { for i in 0..given.len() { if !names.contains(std.buf.get(keys, i)) { fail WrongArgs { why: "\"${std.buf.get(keys, i)}\" is not known here.${script.hint(std.buf.get(keys, i), names)}" } } } }
+            return check_args(a, given, true)?
+        }
         // Only the arguments that are still open may be given to a short name.
         for n in names {
             let .Some(x) = given.get_view(n) else { fail WrongArgs { why: "$n is missing. Write: (${std.text.join(names, ", ")})" } }
@@ -282,9 +286,10 @@ priv fn Visit.arguments(v: Visit, a: Action, short: Option<u64>, args: Vec<scrip
         return check_args(a, o.finish(), true)?
     }
     // One value for an action of several arguments says nothing about which one is meant.
-    let first_only = a.in_order() || short.is_some()
+    let first_only = if short is .Some(s) { !a.shorts[s].loose } else { a.in_order() }
     if count > names.len() || (count > 0 && !first_only) { fail WrongArgs { why: "give an object, such as {${names[0]}: ...}. It takes: ${std.text.join(names, ", ")}" } }
     for i in 0..count { o.push(names[i], json_of(v, args[i])) }
+    if count == 0 && !first_only && short.is_some() { fail WrongArgs { why: "nothing to change. Give an object with at least one of: ${std.text.join(names, ", ")}" } }
     if count < names.len() && short.is_some() { fail WrongArgs { why: "${names[count]} is missing" } }
     // Nothing at all is fine where nothing is needed, as for the newest entries of a log.
     if count + fixed_count == 0 && a.effect == .Read { return check_args(a, std.json.object().finish(), false)? }

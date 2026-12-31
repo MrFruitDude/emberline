@@ -125,6 +125,17 @@ pub fn Queue.go_on_to(mut q: Queue, id: u64) -> bool {
     true
 }
 
+/// A row was taken out when it was too late to stop it, and is heard now. Puts it back as the current one,
+/// behind the one before, so that the queue goes on from there.
+pub fn Queue.put_back(mut q: Queue, id: u64, item: u32, radio: bool) {
+    if q.index(id).is_some() || id == 0 || id >= q.next_id || q.rows.len() >= MOST_IN_LIST { return }
+    let at = std.num.min(q.now + 1, q.rows.len())
+    q.insert([item], at)
+    q.rows[at].id = id
+    q.rows[at].radio = radio
+    q.now = at
+}
+
 /// Goes to the next row because someone asked to skip. `One` repeats a song that ends by itself,
 /// but does not hold on to one that is skipped.
 pub fn Queue.skip(mut q: Queue) -> Option<Row> {
