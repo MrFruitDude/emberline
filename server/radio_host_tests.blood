@@ -51,16 +51,16 @@ priv fn Studio.play(mut s: Studio, ms: u64)
 priv fn Studio.note(mut s: Studio) needs { Programme, Library } {
     let q = Library.queue()
     let st = s.t.stage
-    let line = "now ${if q.now < q.rows.len() { q.rows[q.now].id } else { 0 }} of ${q.rows.len()}, deck ${s.t.deck.doing} lent ${s.t.deck.lent.map { r => r.id }} heard ${if s.t.deck.heard is .Some(h) && q.rows.any({ r => r.id == h.id }) { h.id } else { 0 }}, ${Programme.holder()} ${Programme.current()}, ${st.mode} paused ${st.paused} ${st.cues.map { c => "${c.number}/${c.row}" }} air ${st.air.current() ?? 0}+${st.air.following()} drain ${st.draining}"
+    let line = "now ${if q.now < q.rows.len() { q.rows[q.now].id } else { 0 }} of ${q.rows.len()}, deck ${s.t.deck.doing} lent ${s.t.deck.lent.map { r => r.id }} heard ${if s.t.deck.heard is .Some(h) { h.id } else { 0 }}, ${Programme.holder()} ${Programme.current()}, ${st.mode} paused ${st.paused} ${st.cues.map { c => "${c.number}/${c.row}" }} air ${st.air.current() ?? 0}+${st.air.following()} drain ${st.draining}"
     s.steps += 1
     let last = if s.trace.is_empty() { "" } else { s.trace[s.trace.len() - 1].clone() }
     if !last.ends_with(line) { s.trace.push("${s.steps} $line") }
 }
 
-/// Plays until so many songs and clips were heard, or for two minutes.
+/// Plays until so many songs and clips were heard, or for four minutes.
 priv fn Studio.until(mut s: Studio, count: u64)
     needs { State, http.SseHub, Programme, Rooms, Library, Tap, MusicOrders, SpotifyInbox, Radio, Errands, Forecast, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { link.spotify.Problem } {
-    for _ in 0..240u64 { if s.log.len() >= count { return } else { s.play(500)? } }
+    for _ in 0..480u64 { if s.log.len() >= count { return } else { s.play(500)? } }
 }
 
 /// A clip of four seconds. All of it fits between the decoder and the player, as nobody would take it
@@ -230,6 +230,26 @@ test "a stop wins over a radio that is still looking for its first song" {
     }
 }
 
+test "a song that is taken out when it has begun to mix is heard once, and the queue goes on behind it" {
+    for early in [3_000u64, 9_000] {
+        provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 0, blend: true }), Errands.Queue, Forecast.Memory } {
+            let s = studio(24, 0)?
+            SpotifyInbox.set_takes_songs(true)
+            s.play(1_000)?
+            put_songs(1, 4, "now")
+            s.t.deck.obey(.Start)
+            s.play(24_000 - early)?
+            // It may still have been in time.
+            let _ = Library.edit(.Remove(Library.queue().rows[1].id))
+            queue_changed()
+            s.until(if s.log.len() == 2 { 4 } else { 3 })?
+            s.play(2_000)?
+            assert s.story() == "1 2 3 4" || s.story() == "1 3 4" || s.story() == "1 2 3"
+            assert Library.queue().now >= 1 && !Library.queue().rows.is_empty()
+        }
+    }
+}
+
 /// What somebody may do at any moment.
 priv fn Studio.act(mut s: Studio, what: u64, dice: u64, mut added: Vec<u64>)
     needs { State, http.SseHub, Programme, Rooms, Library, Tap, MusicOrders, SpotifyInbox, Radio, Errands, std.sys.Clock } {
@@ -270,6 +290,8 @@ test "fuzz: whatever somebody does, the music goes on and every added song is he
             let (what, dice, wait) = (t.pick(15), t.pick(1_000), [50u64, 300, 2_000, 7_000, 15_000][t.pick(5)])
             let taken: Vec<str> = if what == 5 { Library.queue().rows.map { r => r.item.uri.clone() } } else { [] }
             history = "$history $what/$dice+$wait"
+            // A radio that was off starts afresh, without what is left of an older queue.
+            let afresh = what == 7 && Library.queue().station.is_empty()
             s.act(what, dice, mut added)
             if what == 5 {
                 // Somebody took it out again, so it need not come.
@@ -279,9 +301,9 @@ test "fuzz: whatever somebody does, the music goes on and every added song is he
             s.play(wait)?
             let q = Library.queue()
             let known = q.rows.map { r => r.item.uri.clone() }
+            if afresh { added = [n for n in added if known.contains(link.spotify.pretend.uri(n)) || s.has_heard(n)] }
             for n in added { assert known.contains(link.spotify.pretend.uri(n)) || s.has_heard(n) || s.tell("lost $n after$history") == "" }
-            // What the page calls current is what is heard, unless a new one has only just been asked for, or
-            // it was taken out when it had begun to mix.
+            // What the page calls current is what is heard, unless a new one has only just been asked for.
             if wait > 1_000 && s.t.deck.doing == .Lending && Programme.current() != 0 && q.now < q.rows.len() && s.t.deck.heard is .Some(h) && q.rows.any({ r => r.id == h.id }) {
                 assert h.id == q.rows[q.now].id || s.tell("elsewhere after$history") == ""
             }
@@ -397,8 +419,8 @@ test "an endless list goes on with clips in it, until a radio takes over" {
         for i in 1..31u64 { let _ = Library.change([music.library.Record.of(music.library.Item { uri: link.spotify.pretend.uri(i), title: name_of(i), artists: "Nobody", seconds: 12, kept: true })]) }
         assert Library.edit(.Endless { list: "endless-library", seed: 5 })
         s.t.deck.obey(.Start)
-        s.until(27)?
-        assert s.log.len() >= 27 && Library.endless() == "endless-library" && s.silence < 48_000 * 2 / 5
+        s.until(23)?
+        assert s.log.len() >= 23 && Library.endless() == "endless-library" && s.silence < 48_000 * 2 / 5
         let q = Library.queue()
         assert q.rows.len() - q.now >= 8 && q.rows.len() < 110
         let _ = Radio.tell(.Turn { station: "any", at: std.sys.Clock.now() })

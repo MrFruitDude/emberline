@@ -59,6 +59,8 @@ pub struct Short {
     pub name: str
     /// The arguments that the caller still gives, in order. All are needed.
     pub args: Vec<str> = []
+    /// They come as an object instead, and only those that are to change.
+    pub loose: bool = false
     /// The arguments that are filled in, as JSON.
     pub fixed: str = "{}"
     /// Stronger than the action's own, for the one that loses something.

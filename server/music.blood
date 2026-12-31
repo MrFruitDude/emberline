@@ -212,6 +212,7 @@ fn Deck.obey(mut d: Deck, o: MusicOrder)
             queue_changed()
         }
         .Seek(ms) => {
+            if connect && d.doing == .Lending { d.lent_us = steady_us() - (ms * 1_000).to_i64() }
             if connect && SpotifyInbox.takes_songs() { let _ = SpotifyInbox.give(SpotifyEvent { kind: "seek", length_ms: ms }); return }
             let .Some(h) = d.heard else { return }
             if h.item.kind != .Recording || (d.doing != .Playing && d.doing != .Paused) { return }
@@ -690,7 +691,14 @@ priv fn Deck.lend(mut d: Deck, row: Queued) needs { State, http.SseHub, Programm
 /// The last row that was lent is complete, though it is still heard for a while. Says what follows.
 priv fn Deck.lend_more(mut d: Deck) needs { Library, SpotifyInbox } {
     let last = d.lent[d.lent.len() - 1].clone()
-    let more: Vec<Queued> = if Library.follow(last.id) is .Some(n) { lendable(n) } else { [] }
+    // Somebody may have taken it out, though it is about to be heard.
+    let q = Library.queue()
+    let next = if q.rows.any({ r => r.id == last.id }) { Library.follow(last.id) } else if q.now < q.rows.len() {
+        // The one that took its turn was not heard yet.
+        let now = q.rows[q.now].clone()
+        if d.lent.any({ r => r.id == now.id }) { row_after(q, now.id) } else { Option.Some(now) }
+    } else { Option<Queued>.None }
+    let more: Vec<Queued> = if next is .Some(n) { lendable(n) } else { [] }
     d.draining = more.is_empty()
     let _ = SpotifyInbox.give(if d.draining { SpotifyEvent { kind: "drain" } } else { lending("follow", more) })
     d.lent.append_move(move more)
@@ -733,6 +741,12 @@ priv fn Deck.tell_went(d: Deck) needs { Programme, Radio, std.sys.Clock } {
     let _ = Radio.tell(.Went { item: h.item.clone(), by_radio: h.radio, seconds })
 }
 
+/// The same for a song that ended by itself. Who jumped about in it did not dislike it.
+priv fn Deck.tell_heard_whole(d: Deck) needs { Radio } {
+    let .Some(h) = d.heard else { return }
+    if h.item.kind == .Track || h.item.kind == .Clip { let _ = Radio.tell(.Went { item: h.item.clone(), by_radio: h.radio, seconds: std.num.max(h.item.seconds, 30).to_f64() }) }
+}
+
 /// Follows Spotify's player through the songs it was asked to play.
 priv fn Deck.on_spotify(mut d: Deck, kind: str, track: str, row: u64) needs { State, http.SseHub, Programme, Rooms, Library, Radio, Tap, SpotifyInbox, Errands, std.sys.Clock } {
     if d.doing != .Lending { return }
@@ -745,12 +759,16 @@ priv fn Deck.on_spotify(mut d: Deck, kind: str, track: str, row: u64) needs { St
                 return
             }
             let r = d.lent[i].clone()
-            if d.heard is .Some(h) && h.id != r.id { d.tell_went() }
+            // One that begins again at another place still counts from its own start.
+            let again = d.heard is .Some(h) && h.id == r.id
+            if !again {
+                d.tell_heard_whole()
+                d.lent_us = steady_us()
+            }
             d.heard = .Some(r.clone())
-            d.lent_us = steady_us()
             if row != 0 { d.lent = d.lent.slice(i, d.lent.len()) }
-            let _ = Library.edit(.GoOnTo(r.id))
-            if r.item.kind == .Track { let _ = Library.change([music.library.Record { op: "played", uri: r.item.uri.clone(), at: .Some(unix_ms() / 1000) }]) }
+            if !Library.edit(.GoOnTo(r.id)) { let _ = Library.edit(.PutBack(r.clone())) }
+            if r.item.kind == .Track && !again { let _ = Library.change([music.library.Record { op: "played", uri: r.item.uri.clone(), at: .Some(unix_ms() / 1000) }]) }
             queue_changed()
         }
         "end_of_track" => {

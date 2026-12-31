@@ -35,6 +35,8 @@ pub enum QueueChange {
     Finish
     /// The player went on to this row by itself. See `Queue.go_on_to`.
     GoOnTo { id: u64 }
+    /// A row that is heard though somebody just took it out. See `Queue.put_back`.
+    PutBack { row: Queued }
     /// Turns a radio on or off. See `Queue.station`.
     Station { id: str }
     /// A new order from position `from` on. See `Queue.arrange`.
@@ -231,6 +233,10 @@ priv fn Drawer.edit(mut d: Drawer, c: QueueChange, seed: u64) -> bool needs { st
         .GoOnTo(id) => {
             whole = !(d.shelf.queue.after(d.shelf.queue.current_id()) is .Some(r) && r.id == id)
             done = d.shelf.queue.go_on_to(id)
+        }
+        .PutBack(row) => {
+            let .Some(item) = d.shelf.place(row.item.uri) else { return false }
+            d.shelf.queue.put_back(row.id, item, row.radio)
         }
         .Station(id) => {
             // A radio has songs of its own to go on with.

@@ -7,10 +7,10 @@
 /// What has not begun to mix yet can still be taken back, for when somebody changes the queue.
 namespace music.mix
 
-/// From here on, before its end, all of an item is wanted: 40 seconds.
-priv const EARLY: u64 = SAMPLE_RATE * 40
+/// From here on, before its end, all of an item is wanted: 34 seconds.
+priv const EARLY: u64 = SAMPLE_RATE * 34
 /// How much of the item after it has to be known: more than the longest blend.
-priv const KNOWN: u64 = SAMPLE_RATE * 30
+priv const KNOWN: u64 = SAMPLE_RATE * 26
 /// Sound in hand when nothing is near.
 priv const BIT: u64 = SAMPLE_RATE / 2
 /// The most of an item whose length nobody knows.
@@ -71,6 +71,9 @@ pub struct Begins {
     pub skipped: f64
     /// Seconds in which the one before it can still be heard.
     pub shared: f64
+    /// Seconds until this one is what people listen to: half of what two songs share, the first word of
+    /// a clip, and the time after its last.
+    pub turn: f64
 }
 
 /// What a song sounds like, judged by ear. See `music.beat.Listener.style`.
@@ -290,7 +293,7 @@ priv fn Air.open(mut a: Air, at: u64) -> Begins {
     let _ = a.blender.next(.Overlap(0), a.gain_of(0), mut none)
     if !a.parts[0].is_clip { a.blender.keep_silence() }
     a.blender.goes_on_until(a.calm())
-    Begins { number: a.parts[0].number, at: at / 2, skipped: 0.0, shared: 0.0 }
+    Begins { number: a.parts[0].number, at: at / 2, skipped: 0.0, shared: 0.0, turn: 0.0 }
 }
 
 priv fn Air.gain_of(a: Air, i: u64) -> f32 { if a.parts[i].is_clip && a.manner.level { a.parts[i].meter.gain(a.level ?? SPOTIFY_POWER) } else { a.parts[i].gain } }
@@ -359,7 +362,9 @@ priv fn Air.go_over(mut a: Air, before: u64, mut out: Vec<f32>) -> Begins {
         .Beats(_) => (new.start, FALLBACK_MS.to_f64() / 1000.0)
         .Overlap(ms) | .TalkIn(ms) | .TalkOut(ms) => (if from_start { new.start } else { 0.0 }, ms.to_f64() / 1000.0)
     }
-    let _ = a.parts.remove(0) catch { _ => return Begins { number: 0, at: 0, skipped: 0.0, shared: 0.0 } }
+    if !matched && a.manner.blend { shared = a.blender.shared() }
+    let turn = match meeting { .TwoSongs => shared / 2.0, .IntoClip => if join is .TalkIn(_) { a.blender.speaks_after() } else { shared / 2.0 }, .OutOfClip => shared }
+    let _ = a.parts.remove(0) catch { _ => return Begins { number: 0, at: 0, skipped: 0.0, shared: 0.0, turn: 0.0 } }
     a.blender.goes_on_until(a.calm())
-    Begins { number: a.parts[0].number, at: (out.len() - before) / 2, skipped, shared }
+    Begins { number: a.parts[0].number, at: (out.len() - before) / 2, skipped, shared, turn }
 }

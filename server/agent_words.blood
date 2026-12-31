@@ -58,7 +58,8 @@ priv fn Action.brief(a: Action) -> str {
     for s in a.shorts {
         let own: Vec<str> = []
         for w in s.args { if a.args.find_index({ x => x.name == w }) is .Some(i) { own.push(if !a.only_shorts { w.clone() } else if a.args[i].form.is_empty() { w.clone() } else { "$w: ${a.args[i].form}" }) } }
-        calls.push("${s.name}(${std.text.join(own, ", ")})")
+        let all = std.text.join(own, ", ")
+        calls.push(if s.loose { "${s.name}({$all})" } else { "${s.name}($all)" })
     }
     std.text.join(calls, ", ")
 }
@@ -88,9 +89,10 @@ priv fn Action.full(a: Action, start: str) -> str {
     if !a.only_shorts { out.push("$start${verb_of(a.name)}($inner): $gives\n") }
     for s in a.shorts {
         let own: Vec<str> = []
-        for w in s.args { if a.args.find_index({ x => x.name == w }) is .Some(i) { own.push("$w: ${type_of(a.args[i].kind)}${a.args[i].told()}") } }
+        for w in s.args { if a.args.find_index({ x => x.name == w }) is .Some(i) { own.push("$w${if s.loose { "?" } else { "" }}: ${type_of(a.args[i].kind)}${a.args[i].told()}") } }
         let note = if s.effect == .Some(.Disruptive) { "  // needs allow_disruptive" } else { "" }
-        out.push("$start${s.name}(${std.text.join(own, ", ")}): $gives$note\n")
+        let all = if s.loose { "want: {${std.text.join(own, "; ")}}" } else { std.text.join(own, ", ") }
+        out.push("$start${s.name}($all): $gives$note\n")
     }
     out
 }

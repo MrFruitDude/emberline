@@ -136,7 +136,7 @@ test "fuzz: no change to the queue loses its place or a row" (seed: u64, mut t: 
     for _ in 0..t.pick(60) {
         let id = if q.rows().is_empty() { 1 } else { q.rows()[t.pick(q.rows().len())].id }
         let playing = if q.current() is .Some(r) { r.id } else { 0 }
-        match t.pick(11) {
+        match t.pick(12) {
             0 => { q.add([next, next + 1]); next += 2; count += 2 }
             1 => { q.add_next([next]); next += 1; count += 1 }
             2 => { if q.remove(id) { count -= 1 } }
@@ -156,6 +156,16 @@ test "fuzz: no change to the queue loses its place or a row" (seed: u64, mut t: 
                     assert (q.current() ?? Row { id: 0, item: 0, place: 0 }).id == id
                     for r in q.rows().to_vec().slice(q.now_index().to_u64() + 1, count) { coming.retain { c => c != r.id } }
                     assert coming == [id]
+                }
+            }
+            10 => {
+                // Taken out when it was too late.
+                let q_row = q.rows().to_vec().filter { r => r.id == id }
+                if q_row.len() == 1 && q.remove(id) {
+                    let at = q.now_index().to_u64()
+                    q.put_back(id, q_row[0].item, true)
+                    q.put_back(id, q_row[0].item, true)
+                    assert (q.current() ?? Row { id: 0, item: 0, place: 0 }).id == id && q.now_index().to_u64() <= at + 1
                 }
             }
             _ => {

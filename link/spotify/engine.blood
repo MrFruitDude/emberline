@@ -335,6 +335,8 @@ pub fn Engine.turn(mut e: Engine, now: u64, wall_ms: i64) {
     e.sign_in()
     e.link_up()
     e.read_lists()
+    // A song may be over before anybody knew what follows, as when its list is slow to come.
+    if !e.shown.ours && e.is_complete() { e.go_on() }
     e.move_slots()
     if !e.list_wanted.is_empty() && e.pass.is_some() {
         let uri = std.mem.take(mut e.list_wanted)

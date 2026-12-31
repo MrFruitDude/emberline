@@ -209,7 +209,6 @@ priv fn Turntable.announce(mut s: Turntable, mut e: link.spotify.Engine, m: Begi
             s.song = .Some(b.song.clone())
             s.uri = b.uri.clone()
             s.ours = (b.uri.clone(), m.row)
-            Radio.set_from_app(!e.is_ours())
             tell_title(b.song)
             tell_problem("")
             s.tell_place()
@@ -545,6 +544,8 @@ fn Turntable.play(mut s: Turntable, mut e: link.spotify.Engine) -> i64 needs { S
         s.tell_place()
         if s.fix_at.is_none() { e.told(true, s.app_place_ms()) }
     }
+    // Known before the first sound, for whoever decides between now and then.
+    if e.is_active() { Radio.set_from_app(!e.is_ours()) }
     let manner = Radio.settings()
     s.air.set_manner(music.mix.Manner { blend: manner.blend, level: manner.level_clips })
     s.keep_order(mut e)
@@ -639,6 +640,8 @@ priv fn Turntable.supply(mut s: Turntable, mut e: link.spotify.Engine) -> u64 ne
         came += s.pcm.len() / 2
     }
     while s.air.judged.pop_front() is .Some(j) {
+        // The song goes on for a while without a blend, so what the last one took is free again.
+        let _ = std.mem.trim_heap()
         for c in s.cues { if c.number == j.number && c.what is .Song(b) { let _ = Radio.tell(.Heard { uri: b.uri.clone(), shares: j.shares.clone() }) } }
     }
     came
@@ -659,8 +662,8 @@ priv fn Turntable.mix(mut s: Turntable) {
         let at = ((s.taken + b.at) * 1_000_000 / link.spotify.RATE).to_i64()
         let ms: u64 = if s.cues[i].what is .Song(x) { x.ms } else { 0 }
         let from = at - (b.skipped * 1_000_000.0).to_i64() - (ms * 1000).to_i64()
-        // Two songs change their names half way through what they share.
-        let turn = at + (b.shared * 500_000.0).to_i64()
+        // The page names what people listen to.
+        let turn = at + (b.turn * 1_000_000.0).to_i64()
         let c = s.cues[i].clone()
         s.marks.push_back(Begin { at: turn, from, row: c.row, what: c.what })
         // What came before it is only of interest to the page now.
@@ -794,6 +797,8 @@ priv fn run_player(setup: SpotifySetup, move login: link.spotify.Login, is_new: 
             // The speakers leave the app's list at once, and not when Spotify notices.
             defer say_goodbye(mut e, mut w)
             let renew = false
+            // How many items there had been when the memory was last given back.
+            let tidied: u64 = 0
             while !std.tasks.scope_cancelled() {
                 e.tick(std.sys.Clock.now())
                 if Rooms.expected() != hoped {
@@ -819,6 +824,10 @@ priv fn run_player(setup: SpotifySetup, move login: link.spotify.Login, is_new: 
                     if e.news.is_empty() { break }
                 }
                 if renew && s.mode != .Playing { return .Renew }
+                if s.mode == .Quiet && s.cues.is_empty() && s.numbers != tidied {
+                    tidied = s.numbers
+                    let _ = std.mem.trim_heap()
+                }
                 w.wait(mut e, std.num.min(e.wake_at(), std.num.max(wake, 0).to_u64() * 1000))
             }
             .Stopped
