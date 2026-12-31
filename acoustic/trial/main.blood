@@ -120,7 +120,7 @@ pub fn one_room(s: Setting, seed: u64, mut tally: Tally, mut errors: Vec<f64>) f
 priv fn with_sweeps(h: acoustic.Hearing, p: acoustic.Plan) -> Vec<Option<acoustic.Heard>> {
     let middle = p.length.to_f64() * acoustic.TURN_SECONDS / 2.0
     let same = [h.trace(acoustic.Shape.new(sweep(acoustic.RATE)))]
-    let rough: Vec<acoustic.Rough> = [acoustic.Rough.find(same, p.part(v), middle) for v in 0..p.turns.len()]
+    let rough: Vec<acoustic.Rough> = [acoustic.Rough.find(same, p.part(v), middle, []) for v in 0..p.turns.len()]
     acoustic.place_all(rough).0
 }
 

@@ -39,6 +39,25 @@ priv fn new_shape(samples: [f32], level: bool) -> Shape requires samples.len() <
     s
 }
 
+/// Samples of delay that `likeness` covers: 60 ms.
+pub const LIKE: u64 = 720
+
+/// How much a sound resembles itself a little earlier or later, for each sample of delay, against 1
+/// for no delay. Music does so a lot: a held note repeats with every wave, and a mix may hold
+/// echoes of its own. Those must not be taken for an early arrival.
+pub fn likeness(shapes: [Shape]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(LIKE, 0.0)
+    for s in shapes {
+        let re: Vec<f32> = Vec.filled(BLOCK, 0.0)
+        let im: Vec<f32> = Vec.filled(BLOCK, 0.0)
+        for k in 0..BINS { re[k] = s.re[k] * s.re[k] + s.im[k] * s.im[k] }
+        audio.ifft_radix2_inplace(mut re, mut im, BLOCK)
+        let whole = (re[0] * re[0]).to_f64() + 1.0e-30
+        for i in 0..LIKE { out[i] = out[i] + (re[i] * re[i] + im[i] * im[i]).to_f64() / whole / shapes.len().to_f64() }
+    }
+    out
+}
+
 /// Divides spectra by the smoothed root of `power`, so that no frequency drowns the others.
 priv fn flatten(mut re: Vec<f32>, mut im: Vec<f32>, blocks: u64, power: Vec<f32>) {
     // About 90 Hz wide: narrower than a hum's neighbourhood, wider than the detail that matters.

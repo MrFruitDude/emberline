@@ -49,7 +49,7 @@ pub fn measure(h: Hearing, p: Plan) -> Measured {
     let middle = p.length.to_f64() * TURN_SECONDS / 2.0
     let rough: Vec<Rough> = []
     // One trace at a time, because each is as long as the recording.
-    for v in 0..p.turns.len() { rough.push(Rough.find([h.trace(signal_shape(v))], p.part(v), middle)) }
+    for v in 0..p.turns.len() { rough.push(Rough.find([h.trace(signal_shape(v))], p.part(v), middle, [])) }
     let (speakers, drift) = place_all(rough)
     Measured { speakers, drift_ppm: drift * 1.0e6, clipped: h.clipped }
 }

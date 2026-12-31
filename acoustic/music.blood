@@ -66,7 +66,7 @@ pub fn measure_music(h: Hearing, p: Programme, solos: Vec<Solo>) -> Measured {
         let (shapes, part) = p.pieces(solos[i])
         // Fewer cannot tell a repeated bar from the real place.
         if shapes.len() < 3 { continue }
-        rough.push(Rough.find([h.trace(x) for x in shapes], part, middle))
+        rough.push(Rough.find([h.trace(x) for x in shapes], part, middle, likeness(shapes)))
         whose.push(i)
     }
     let (found, drift) = place_all(rough)
@@ -91,6 +91,8 @@ priv fn Overlay.fit(o: Overlay, x: f64) -> f64 {
     sum
 }
 
+/// Echoes of a loud speaker may reach this share of its first arrival (-10 dB).
+priv const HIDDEN: f64 = 0.1
 priv const STEP: f64 = 1.0 / 12_000.0
 
 priv fn Overlay.best_near(o: Overlay, x: f64, within: f64) -> f64 {
@@ -113,8 +115,11 @@ pub fn follow_music(h: Hearing, p: Programme, s: Solo, known: Vec<f64>, within: 
     if shapes.len() < 3 || known.is_empty() { return out }
     let middle = (s.from + s.to) / 2.0
     let traces = [h.trace(x) for x in shapes]
-    let r = Rough.find(traces, part, middle)
-    if !r.is_clear() { return out }
+    let like = likeness(shapes)
+    let r = Rough.find(traces, part, middle, like)
+    if r.evidence() <= 0.0 { return out }
+    // Several places fit here, one for each speaker, so that is no reason for doubt.
+    r.rival = 0.0
     let drift = drift_of([r.clone()])
     let loudest = r.x + r.top(drift).0
     let o = Overlay { floors: [chance(t) for t in traces], traces, part, middle, drift }
@@ -133,14 +138,17 @@ pub fn follow_music(h: Hearing, p: Programme, s: Solo, known: Vec<f64>, within: 
     }
     if known.len() > 1 && second > best * 0.95 { return out }
     let n = o.part.at.len().to_f64()
+    let most = o.fit(loudest)
     for i in 0..known.len() {
         let alone = true
         for k in 0..known.len() { if k != i && std.f64.abs(known[k] - known[i]) < within * 2.0 { alone = false } }
         if !alone { continue }
         let want = loudest - known[guess] + known[i]
         let top = o.best_near(want, within)
+        // A faint speaker just after a loud one cannot be told from the loud one's echoes.
+        if top < most * HIDDEN && want > loudest - within && want < loudest + 0.1 { continue }
         let bar = std.f64.max(top * 0.1, 12.0 + 4.0 * n)
-        if first_peak(want - within, want + within, bar, { x => o.fit(x) }) is .Some(x) { out[i] = .Some(peak(x, STEP) { t => o.fit(t) }) }
+        if first_peak(want - within, want + within, bar, like, { x => o.fit(x) }) is .Some(x) { out[i] = .Some(peak(x, STEP) { t => o.fit(t) }) }
     }
     out
 }

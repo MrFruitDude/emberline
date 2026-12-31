@@ -42,6 +42,8 @@ priv const ECHO: f64 = 0.040
 /// worst, a faint first arrival is then missed by that time.
 priv const RIPPLE: f64 = 0.0012
 priv const RIPPLE_SHARE: f64 = 0.16
+/// An arrival must be this much stronger than what the sound's likeness to itself explains.
+priv const UNLIKE: f64 = 4.0
 /// A match this many times above chance stands out from it.
 priv const STANDS_OUT: f64 = 8.0
 
@@ -103,15 +105,15 @@ priv fn Cut.value(c: Cut, y: f64, drift: f64) -> f64 {
 }
 
 /// Roughly where a speaker is. Everything that is not near it has been dropped.
-pub struct Rough { priv x: f64, priv score: f64, priv rival: f64, priv cuts: Vec<Cut> }
+pub struct Rough { priv x: f64, priv score: f64, priv rival: f64, priv cuts: Vec<Cut>, priv like: Vec<f64> }
 
 /// Finds the place where most sounds of a speaker fit. `traces` holds one trace for each time in
 /// the part, or a single one if it always plays the same sound. `middle` must be the same for all
-/// speakers of a recording.
-pub fn Rough.find(traces: [Vec<f32>], part: Part, middle: f64) -> Rough requires traces.len() == 1 || traces.len() == part.at.len() {
+/// speakers of a recording. `like` is the sound's likeness to itself, or empty if it has none.
+pub fn Rough.find(traces: [Vec<f32>], part: Part, middle: f64, like: Vec<f64>) -> Rough requires traces.len() == 1 || traces.len() == part.at.len() {
     let rate = RATE.to_f64()
     let floors: Vec<f64> = [chance(t) for t in traces]
-    let best = Rough { x: 0.0, score: 0.0, rival: 0.0, cuts: [] }
+    let best = Rough { x: 0.0, score: 0.0, rival: 0.0, cuts: [], like: like.clone() }
     let tried: Vec<(f64, f64)> = []
     for t in 0..traces.len() {
         for m in best_moments(traces[t], if traces.len() == 1 { 40 } else { 12 }) {
@@ -136,7 +138,7 @@ pub fn Rough.find(traces: [Vec<f32>], part: Part, middle: f64) -> Rough requires
     for q in 0..part.at.len() {
         let k = if traces.len() == 1 { 0 } else { q }
         let want = (best.x + part.at[q]) * rate
-        let half = (ECHO * 2.0 + reach_of(part, middle) * 2.0) * rate
+        let half = (ECHO * 2.5 + reach_of(part, middle) * 2.0) * rate
         let first = std.f64.floor(want - half)
         let z: Vec<f32> = []
         for i in 0..(half * 2.0).to_u64() {
@@ -219,7 +221,7 @@ priv fn Rough.arrival(r: Rough, i: u64, drift: f64) -> Option<f64> {
         }
     }
     if most < 25.0 { return .None }
-    let y = first_peak(loudest - ECHO, loudest, std.f64.max(most * WEAKEST, 16.0)) { t => c.value(t, drift) } ?? loudest
+    let y = first_peak(loudest - ECHO, loudest, std.f64.max(most * WEAKEST, 16.0), r.like, { t => c.value(t, drift) }) ?? loudest
     .Some(peak(y, step) { t => c.value(t, drift) })
 }
 
@@ -305,7 +307,7 @@ pub fn drift_of(all: [Rough]) -> f64 {
 fn Rough.is_clear(r: Rough) -> bool { r.evidence() > 0.0 && r.rival < r.score * 0.8 }
 
 /// How far the score is above what the best of many chance places reaches.
-priv fn Rough.evidence(r: Rough) -> f64 {
+fn Rough.evidence(r: Rough) -> f64 {
     let n = r.cuts.len().to_f64()
     r.score - (12.0 + 8.0 * n)
 }
@@ -316,8 +318,7 @@ pub fn Rough.place(r: Rough, drift: f64) -> Option<Heard> {
     let step = 1.0 / RATE.to_f64()
     let n = r.cuts.len().to_f64()
     let (loudest, most) = r.top(drift)
-    let bar = std.f64.max(most * WEAKEST, 8.0 + 3.0 * n)
-    let y = first_peak(loudest - ECHO, loudest, bar) { t => r.together(t, drift) } ?? loudest
+    let y = first_peak(loudest - ECHO, loudest, std.f64.max(most * WEAKEST, 8.0 + 3.0 * n), r.like, { t => r.together(t, drift) }) ?? loudest
     y = peak(y, step) { t => r.together(t, drift) }
     let first = r.together(y, drift)
     let times: u64 = 0
@@ -343,17 +344,28 @@ pub fn Rough.place(r: Rough, drift: f64) -> Option<Heard> {
     })
 }
 
+/// How far around a place its surroundings are searched for what may explain it, in samples.
+priv const AROUND: u64 = 480
+
 /// Walks from `from` to `to`, and returns the first peak above `bar` that is an arrival of its own.
-fn first_peak(from: f64, to: f64, bar: f64, value: f64 -> f64) -> Option<f64> {
+/// `like` is the sound's likeness to itself, or empty.
+fn first_peak(from: f64, to: f64, bar: f64, like: Vec<f64>, value: f64 -> f64) -> Option<f64> {
     let step = 1.0 / RATE.to_f64()
-    let ahead = (RIPPLE / step).to_u64()
+    let ripple = (RIPPLE / step).to_u64()
     let n = ((to - from) / step).to_u64() + 1
-    let v: Vec<f64> = [value(from + (i.to_f64() - 1.0) * step) for i in 0..n + ahead + 2]
-    for i in 1..=n {
+    let start = from - AROUND.to_f64() * step
+    let v: Vec<f64> = [value(start + i.to_f64() * step) for i in 0..n + AROUND * 2]
+    // The width of one arrival, so that its samples are not counted several times.
+    let width = 1.0f64
+    for k in 1..std.num.min(ripple, like.len()) { width += like[k] * 2.0 }
+    for i in AROUND..AROUND + n {
         if v[i] < bar || v[i] < v[i - 1] || v[i] < v[i + 1] { continue }
         let near = 0.0f64
-        for j in i..=i + ahead { near = std.f64.max(near, v[j]) }
-        if v[i] >= near * RIPPLE_SHARE { return .Some(from + (i.to_f64() - 1.0) * step) }
+        for j in i..=i + ripple { near = std.f64.max(near, v[j]) }
+        if v[i] < near * RIPPLE_SHARE { continue }
+        let explained = 0.0f64
+        for k in ripple..std.num.min(AROUND, like.len()) { explained += (v[i - k] + v[i + k]) * like[k] / width }
+        if v[i] >= explained * UNLIKE { return .Some(start + i.to_f64() * step) }
     }
     .None
 }
