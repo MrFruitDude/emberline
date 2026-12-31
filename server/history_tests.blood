@@ -1,0 +1,110 @@
+namespace server
+
+priv const DAY: i64 = 86_400_000
+/// 1 January 2027, 23:00 UTC.
+priv const LATE: i64 = 1_798_844_400_000
+
+priv fn lamp_is(on: bool, at_ms: i64) needs { State } {
+    let _ = State.apply([core.Report { id: "hue.a.on", name: .Some("Desk"), value: .Switch(on) }], at_ms)
+}
+
+test "history outlives a restart and turns the page at midnight" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("history")?
+        let dir = std.path.join(tmp.path(), "history")
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { State.Memory, History.Files(dir) } {
+            lamp_is(true, LATE)
+            // Sign-in pages and colours have no business on the disk.
+            let _ = State.apply([core.Report { id: "music.sign_in", name: .None, value: .Text("https://secret.example") }], LATE + 5)
+            History.catch_up(LATE + 1000, false)
+            assert !std.sys.Fs.exists(dir)?
+            lamp_is(false, LATE + 60_000)
+            History.catch_up(LATE + 1_000_000, false)
+            assert std.sys.Fs.list(dir)?.len() == 1
+            // Nothing changes over midnight, and the new day still knows how things stand.
+            History.catch_up(LATE + 2 * 3_600_000, true)
+            assert std.sys.Fs.list(dir)?.len() == 2
+            let d = History.chart("hue.a.on", LATE + 90 * 60_000, LATE + 100 * 60_000, 10)
+            assert d.points.len() == 1 && d.points[0].on == .Some(false)
+        }
+        // What the disk held may show through behind the last block after a power cut.
+        let last = std.path.join(dir, "2027-01-02.log")
+        let torn = std.sys.Fs.read(last)?
+        let whole = torn.len()
+        torn.append_move([9, 0, 0, 0, 1, 2, 3])
+        std.sys.Fs.write(last, torn)?
+        provide { State.Memory, History.Files(dir) } {
+            lamp_is(true, LATE + 3 * 3_600_000)
+            lamp_is(false, LATE + 3 * 3_600_000 + 5000)
+            History.catch_up(LATE + 4 * 3_600_000, true)
+            assert std.sys.Fs.read(last)?.len() > whole
+            let told = History.told(LATE + DAY, 10).map { t => t.text.clone() }
+            assert told == ["Desk turned off", "Emberline started", "Desk turned off", "Emberline started"]
+            assert History.told(LATE + DAY, 1).len() == 1
+            assert std.sys.Fs.stat(last)?.mode % 0x200 == 0x180 && std.sys.Fs.stat(dir)?.mode % 0x200 == 0x1c0
+        }
+    }
+}
+
+test "days older than 13 months are forgotten, and nothing else is touched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("history")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for name in ["2025-11-01.log", "2026-11-01.log", "notes.log", "2025-11-01.txt"] { std.sys.Fs.write(std.path.join(dir, name), [])? }
+        provide { State.Memory, History.Files(dir) } {
+            lamp_is(true, LATE)
+            History.catch_up(LATE, true)
+        }
+        let left = std.sys.Fs.list(dir)?.map { e => e.name.clone() }
+        assert !left.contains("2025-11-01.log") && left.contains("2026-11-01.log")
+        assert left.contains("notes.log") && left.contains("2025-11-01.txt")
+    }
+}
+
+test "a disk that refuses loses nothing once it works again" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("history")?
+        let dir = std.path.join(tmp.path(), "history")
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // A file where the folder belongs.
+        std.sys.Fs.write(dir, [])?
+        provide { State.Memory, History.Files(dir) } {
+            lamp_is(true, LATE)
+            lamp_is(false, LATE + 1000)
+            History.catch_up(LATE + 1000, true)
+            assert History.told(LATE + DAY, 10).len() == 2
+            std.sys.Fs.remove(dir)?
+            lamp_is(true, LATE + 9000)
+            History.catch_up(LATE + 9000, true)
+        }
+        let texts: Vec<str> = []
+        let _ = history.read(std.sys.Fs.read(std.path.join(dir, "2027-01-01.log"))?, { e, who => texts.push(who.id.clone()) })
+        assert texts.len() == 4
+    }
+}
+
+test "history and the log are asked for by address" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("history")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { State.Memory, History.Files(dir), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Web("", "", "", access, page_files) } {
+            lamp_is(true, LATE)
+            lamp_is(false, LATE + 1000)
+            let page = http.TestServer.new()?
+            let chart = page.call(http.TestReq.get("/api/history/hue.a.on?from=${LATE - 5000}&to=${LATE + 5000}").host("localhost"))
+            assert chart.status == 200
+            let d = std.json.decode<history.Drawn>(chart.body_text()?)?
+            assert d.points.len() == 2 && d.points[1].on == .Some(false)
+            let log = page.call(http.TestReq.get("/api/log?limit=5&before=${LATE + 5000}").host("localhost"))
+            assert std.json.decode<Vec<history.Told>>(log.body_text()?)?[0].text == "Desk turned off"
+            assert page.call(http.TestReq.get("/api/log?limit=many").host("localhost")).status == 400
+            assert page.call(http.TestReq.get("/api/history/x?from=5&to=1").host("localhost")).status == 400
+            assert page.call(http.TestReq.get("/api/log").host("elsewhere.example")).status == 403
+        }
+    }
+}

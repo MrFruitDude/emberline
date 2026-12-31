@@ -1,0 +1,154 @@
+/// One entity over a stretch of time, with no more points than a chart can show.
+namespace history
+
+/// The entity that says when Emberline itself started. Nothing is known about the time before it.
+pub const SELF: str = "emberline"
+
+/// The value from `at_ms` until the next point. None of the fields is present while the device was
+/// out of reach or Emberline was not running.
+@derive(std.Json, Eq, Show)
+pub struct Point {
+    pub at_ms: i64
+    /// The average, when points were thinned. For a switch it is then the share of the time it was
+    /// on, from 0 to 1.
+    @std.Json(omit_empty)
+    pub number: Option<f64>
+    /// The lowest and highest value behind an average.
+    @std.Json(omit_empty)
+    pub low: Option<f64>
+    @std.Json(omit_empty)
+    pub high: Option<f64>
+    @std.Json(omit_empty)
+    pub on: Option<bool>
+    @std.Json(omit_empty)
+    pub text: Option<str>
+}
+
+priv fn plain_point(at_ms: i64, value: core.Value) -> Point {
+    let p = Point { at_ms, number: .None, low: .None, high: .None, on: .None, text: .None }
+    match value {
+        .Unknown => {}
+        .Switch(on) => { p.on = .Some(on) }
+        .Number(n) => { p.number = .Some(n) }
+        .Text(s) => { p.text = .Some(s.clone()) }
+    }
+    p
+}
+
+priv struct Slot { weight: f64, sum: f64, low: f64, high: f64 }
+
+/// Takes in changes in order and never holds more than `most` points.
+pub struct Chart {
+    priv id: str
+    priv from_ms: i64
+    priv to_ms: i64
+    priv most: u64
+    priv plain: Vec<Point>
+    priv slots: Vec<Slot>
+    /// More changes came than fit, so averages are needed.
+    priv full: bool
+    priv holds: core.Value
+    priv since_ms: i64
+    priv heard_ms: i64
+}
+
+pub fn Chart.new(id: str, from_ms: i64, to_ms: i64, most: u64) -> Chart requires most > 0 && to_ms > from_ms {
+    Chart {
+        id: id.clone(), from_ms, to_ms, most, plain: [], full: false, holds: .Unknown, since_ms: from_ms, heard_ms: from_ms,
+        slots: Vec.filled(most, Slot { weight: 0.0, sum: 0.0, low: 0.0, high: 0.0 }),
+    }
+}
+
+priv fn Chart.slot_start(c: Chart, i: u64) -> i64 {
+    c.from_ms + ((c.to_ms - c.from_ms).to_f64() * i.to_f64() / c.most.to_f64()).to_i64()
+}
+
+/// Counts the present value for the time from `since_ms` to `until`.
+priv fn Chart.weigh(mut c: Chart, until: i64) {
+    let n = match c.holds { .Number(n) => n, .Switch(on) => if on { 1.0 } else { 0.0 }, _ => return }
+    let at = std.num.max(c.since_ms, c.from_ms)
+    let end = std.num.min(until, c.to_ms)
+    if at >= end { return }
+    let i = std.num.min(((at - c.from_ms).to_f64() * c.most.to_f64() / (c.to_ms - c.from_ms).to_f64()).to_u64(), c.most - 1)
+    while at < end && i < c.most {
+        let stop = if i + 1 == c.most { end } else { std.num.min(c.slot_start(i + 1), end) }
+        if stop > at {
+            let s = c.slots[i]
+            let w = (stop - at).to_f64()
+            c.slots[i] = Slot {
+                weight: s.weight + w, sum: s.sum + n * w,
+                low: if s.weight == 0.0 || n < s.low { n } else { s.low },
+                high: if s.weight == 0.0 || n > s.high { n } else { s.high },
+            }
+            at = stop
+        }
+        i += 1
+    }
+}
+
+priv fn Chart.turn(mut c: Chart, at_ms: i64, value: core.Value) {
+    if value == c.holds { return }
+    // What is known from before the start is where the chart begins.
+    if at_ms <= c.from_ms {
+        c.holds = value.clone()
+        return
+    }
+    if c.plain.is_empty() && c.holds != .Unknown { c.plain.push(plain_point(c.from_ms, c.holds)) }
+    c.weigh(at_ms)
+    c.holds = value.clone()
+    c.since_ms = at_ms
+    if at_ms >= c.to_ms { return }
+    if c.plain.len() == c.most {
+        c.full = true
+        // Averages take over from here. Words cannot be averaged, so the newest ones win.
+        if !(value is .Text(_)) { return }
+        c.plain.remove(0) ?? return
+    }
+    c.plain.push(plain_point(at_ms, value))
+}
+
+/// Give every change of every entity, in order. The others show when Emberline was alive.
+pub fn Chart.see(mut c: Chart, e: Entry, who: Known) {
+    if who.id == SELF {
+        // It was running at least until the last thing it heard.
+        c.turn(c.heard_ms, .Unknown)
+    } else if who.id == c.id {
+        c.turn(e.at_ms, e.value)
+    }
+    c.heard_ms = e.at_ms
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Drawn {
+    pub id: str
+    pub from_ms: i64
+    pub to_ms: i64
+    /// Whether points are averages, or old ones were left out.
+    pub thinned: bool
+    pub points: Vec<Point>
+}
+
+pub fn Chart.draw(move c: Chart) -> Drawn {
+    let last = c.holds.clone()
+    c.weigh(c.to_ms)
+    let averaged = c.full && c.slots.any({ s => s.weight > 0.0 })
+    let points: Vec<Point> = []
+    if averaged {
+        for i in 0..c.most {
+            let s = c.slots[i]
+            let p = plain_point(c.slot_start(i), .Unknown)
+            if s.weight > 0.0 {
+                p.number = .Some(std.f64.round(s.sum / s.weight * 100.0) / 100.0)
+                p.low = .Some(s.low)
+                p.high = .Some(s.high)
+            } else if points.is_empty() || points[points.len() - 1].number.is_none() {
+                continue
+            }
+            points.push(p)
+        }
+    } else {
+        if c.plain.is_empty() && last != .Unknown { points.push(plain_point(c.from_ms, last)) }
+        for p in c.plain { points.push(p.clone()) }
+    }
+    Drawn { id: c.id.clone(), from_ms: c.from_ms, to_ms: c.to_ms, thinned: c.full, points }
+}
