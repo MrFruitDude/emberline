@@ -76,8 +76,14 @@ pub fn Bridge.read_all(b: Bridge) -> Vec<core.Report>
 priv fn Bridge.listing(b: Bridge) -> std.bytes.Bytes
     needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
     if !is_plain(b.app_key.expose()) { fail .Refused(401) }
+    b.read_whole("/clip/v2/resource")?
+}
+
+/// Fails with nothing that shows the path: the older interface has our key in it.
+priv fn Bridge.read_whole(b: Bridge, path: str) -> std.bytes.Bytes
+    needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
     let all = std.bytes.Bytes.new()
-    let head = head_text("GET", "/clip/v2/resource", b, "application/json")
+    let head = head_text("GET", path, b, "application/json")
     let request = "${head}\r\n"
     let too_long = false
     let _ = exchange(b.addr, .Pinned(b.pin.clone()), request, REPLY_MS, { part =>
@@ -99,6 +105,7 @@ priv fn Bridge.stream_part(b: Bridge, part: [u8], mut parser: http.SseParser, mu
         reach.set_groups(groups)
         let now = reach.pass(read_all(all.view_of()) catch { _ => fail .Garbled })
         now.append_move(group_reports(groups))
+        now.append_move(b.older_scenes(all.view_of()))
         return now
     }
     let out: Vec<core.Report> = []
@@ -134,6 +141,26 @@ pub fn Bridge.follow(b: Bridge, on_reports: Vec<core.Report> -> ())
     if trouble is .Some(e) { fail e }
 }
 
+/// Scenes that only the older interface has. They are an extra, so a bridge without them is fine.
+priv fn Bridge.older_scenes(b: Bridge, listing: [u8]) -> Vec<core.Report>
+    needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        read_older_scenes(b.read_whole("/api/${b.app_key.expose()}/scenes")?.view_of(), read_links(listing)?)?
+    } catch { _ => [] }
+}
+
+priv fn Bridge.show_older_scene(b: Bridge, body: str)
+    needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
+    if !is_plain(b.app_key.expose()) { fail .Refused(401) }
+    let head = head_text("PUT", "/api/${b.app_key.expose()}/groups/0/action", b, "application/json")
+    let answer = std.bytes.Bytes.new()
+    let _ = exchange(b.addr, .Pinned(b.pin.clone()), "${head}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body", REPLY_MS, { part =>
+        answer.push_bytes(part)
+        answer.len() < MAX_ANSWER
+    })?
+    if older_refused(answer.view_of()) { fail .Refused(404) }
+}
+
 priv fn Bridge.send(b: Bridge, kind: str, rid: str, body: str)
     needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
     if !is_plain(kind) || !is_plain(rid) || !is_plain(b.app_key.expose()) { fail .Garbled }
@@ -145,6 +172,7 @@ priv fn Bridge.send(b: Bridge, kind: str, rid: str, body: str)
 pub fn Bridge.run(b: Bridge, c: Command)
     needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError, BadCommand } {
     let (kind, rid, body) = c.message()?
+    if kind == "scene" { if older_scene_body(rid) is .Some(older) { return b.show_older_scene(older)? } }
     b.send(kind, rid, body)?
 }
 

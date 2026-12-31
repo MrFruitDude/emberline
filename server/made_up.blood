@@ -114,6 +114,9 @@ fn first_reports() -> Vec<core.Report> {
     }
     for s in [("s1", "Living room relax"), ("s2", "Living room bright"), ("s3", "Bedroom nightlight")] { out.push(on("hue.${s.0}.scene", s.1, false)) }
     out.push(text("hue.s1.scene_room", "Living room relax", "Living room"))
+    out.push(text("hue.s1.old_id", "Living room relax", "Ab3dEfGh1jK"))
+    // One that only the bridge's older interface has.
+    out.push(on("hue.v1-q-Zx9_LmN2pQrSt.scene", "GA Wakeup", false))
     out.push(text("hue.s1.colors", "Living room relax", "#ff8800 #ffd7a0"))
     out.push(on("hue.a1.enabled", "Wake up", true))
     out.push(on("hue.a2.enabled", "Lights off at midnight", false))
