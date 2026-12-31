@@ -800,7 +800,8 @@ fn eval_turned(t: Tree, mut r: Run, scope: u32, id: u32, how: Turn, of: u32) -> 
     match how {
         .Not => .Yes(!r.is_true(v))
         .Minus => .Num(-to_number(r, v)?)
-        .Plus => .Num(to_number(r, v)?)
+        // `+text` is how many write Number(text).
+        .Plus => .Num(if v is .Text(at) { read_number(r.texts[at.to_u64()], true) } else { to_number(r, v)? })
         _ => r.text(match v {
             .Undefined => "undefined"
             .Yes(_) => "boolean"

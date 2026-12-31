@@ -30,7 +30,7 @@ priv fn same_as_javascript() -> Vec<(str, str)> {
         ("['  x '.trim(), '7'.padStart(3, '0'), 'ab'.repeat(3), 'abc'.substring(2, 0)]", r#"["x","007","ababab","ab"]"#)
         ("['b', 'a', 'C'].sort((a, b) => a.localeCompare(b))", r#"["a","b","C"]"#)
         ("[(19.456).toFixed(1), (20).toString(), Number('12.5'), Number('x') === NaN, isNaN(Number('x'))]", r#"["19.5","20",12.5,false,true]"#)
-        ("[parseInt('42px'), parseFloat('3.5 kW'), Number(''), +true]", "[42,3.5,0,1]")
+        ("[parseInt('42px'), parseFloat('3.5 kW'), Number(''), +true, +(0.449).toFixed(1), +'x']", "[42,3.5,0,1,0.4,null]")
         // Truth and choice.
         ("[0 || 'a', 0 ?? 'a', null ?? 'b', '' && 'c', !0, !!'x']", r#"["a",0,"b","",true,true]"#)
         ("[null == undefined, null == 0, 1 === 1, 'a' !== 'b', 'a' < 'b', 2 >= 2]", "[true,false,true,true,true,true]")
