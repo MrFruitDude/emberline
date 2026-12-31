@@ -34,9 +34,20 @@ pub shareable service Rooms {
     /// The loudest room that plays, or `None` before any speaker reported.
     fn loudest() -> Option<u64>
     fn order(name: str, by_cast: bool) -> VolumeOrder
+    /// How much later or earlier each room plays than the others. See `timing.blood`.
+    fn delays() -> Vec<RoomDelay>
+    fn set_delays(list: Vec<RoomDelay>)
+    /// What to add to the time of every chunk for this room, in microseconds.
+    fn shift(name: str) -> i64
+    /// How long after its time the programme is heard, because all rooms wait for the slowest.
+    fn held_back() -> i64
+    /// For a measurement. `Turns.none()` ends it.
+    fn take_turns(move t: Turns)
+    /// Whether this room must send silence instead of this chunk.
+    fn is_hushed(name: str, run: u64, chunk: u64) -> bool
 }
 
-struct Plan { music: bool, rooms: Vec<Room> }
+struct Plan { music: bool, rooms: Vec<Room>, delays: Vec<RoomDelay>, turns: Turns }
 
 priv fn Plan.room(mut p: Plan, name: str) -> u64 {
     for i in 0..p.rooms.len() { if p.rooms[i].name == name { return i } }
@@ -59,8 +70,12 @@ priv fn Plan.ask(mut p: Plan, i: u64, percent: u64) {
     p.rooms[i].volume = .Some(v)
 }
 
+priv fn us(ms: f64) -> i64 { std.f64.round(ms * 1000.0).to_i64() }
+
+priv fn Plan.held_back(p: Plan) -> i64 { held_back(p.delays.map { d => us(d.ms) }) }
+
 priv fn new_plan(left_out: Vec<str>) -> Shared<Mutex<Plan>> {
-    let p = Plan { music: false, rooms: [] }
+    let p = Plan { music: false, rooms: [], delays: [], turns: Turns.none() }
     for n in left_out {
         let i = p.room(n)
         p.rooms[i].left_out = true
@@ -127,6 +142,21 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
             VolumeOrder { number: 0, percent: 0 }
         })
     }
+    fn delays() -> Vec<RoomDelay> { Shared.with_mutex(plan, { p => p.delays.clone() }) }
+    fn set_delays(list: Vec<RoomDelay>) { Shared.with_mutex(plan, { mut p => p.delays = list.clone() }) }
+    fn shift(name: str) -> i64 {
+        Shared.with_mutex(plan, { p =>
+            let own: i64 = 0
+            for d in p.delays { if d.name == name { own = us(d.ms) } }
+            own + p.held_back()
+        })
+    }
+    fn held_back() -> i64 { Shared.with_mutex(plan, { p => p.held_back() }) }
+    fn take_turns(move t: Turns) {
+        let fresh = move t
+        Shared.with_mutex(plan, { mut p => std.mem.swap(mut p.turns, mut fresh) })
+    }
+    fn is_hushed(name: str, run: u64, chunk: u64) -> bool { Shared.with_mutex(plan, { p => p.turns.hushes(name, run, chunk) }) }
 }
 
 /// A name as part of an address: lower case, with dashes for everything unusual.

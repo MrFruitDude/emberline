@@ -149,7 +149,7 @@ priv fn on_event(mut p: Player, e: SpotifyEvent) -> bool needs { State, http.Sse
         }
         "paused" => {
             if p.mode == .Playing {
-                Programme.pause(steady_us())
+                Programme.pause(steady_us() - Rooms.held_back())
                 p.mode = .Paused
             }
             Rooms.set_music(false)

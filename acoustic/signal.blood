@@ -1,0 +1,76 @@
+/// The sound that a speaker plays to be found: a soft rush, like a brush over cloth.
+///
+/// Each speaker has its own. A sweep would be found just as well, but all sweeps are alike, so they
+/// would need seconds of silence between them in case one speaker is far behind. These can follow
+/// each other closely, because none is mistaken for another.
+namespace acoustic
+
+/// Everything is compared at this rate. It holds the whole band and keeps the work small.
+pub const RATE: u32 = 12_000
+/// What speakers play.
+pub const SOUND_RATE: u32 = 48_000
+/// From what small speakers still play to what telephone microphones still hear.
+priv const LOW: f64 = 700.0
+priv const HIGH: f64 = 5_000.0
+/// Samples of a signal at `RATE`: 0.68 s.
+pub const SIGNAL_SIZE: u64 = 8_192
+pub const SIGNAL_SECONDS: f64 = 0.6826666666666666
+/// Fades in and out, so that it does not click.
+priv const FADE: f64 = 0.05
+
+/// A small, repeatable source of numbers from 0 to 1. Both sides must draw the same ones.
+pub struct Dice { priv x: u64 }
+
+pub fn Dice.new(seed: u64) -> Dice {
+    let d = Dice { x: seed.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(0x632be59bd9b4e019) }
+    for _ in 0..4 { let _ = d.roll() }
+    d
+}
+
+pub fn Dice.roll(mut d: Dice) -> f64 {
+    d.x = d.x ^ (d.x >> 12)
+    d.x = d.x ^ (d.x << 25)
+    d.x = d.x ^ (d.x >> 27)
+    (d.x.wrapping_mul(0x2545f4914f6cdd1d) >> 11).to_f64() / 9_007_199_254_740_992.0
+}
+
+/// How strong each frequency is. Lower ones are stronger, which sounds softer than plain noise, and
+/// the soft edges keep the match from ringing.
+priv fn strength(f: f64) -> f64 {
+    if f <= LOW || f >= HIGH { return 0.0 }
+    let up = std.f64.smoothstep(LOW, LOW + 300.0, f)
+    let down = 1.0 - std.f64.smoothstep(HIGH - 1_200.0, HIGH, f)
+    up * down * std.f64.sqrt(LOW / f)
+}
+
+/// The signal of one voice at `RATE * times`, with an average power of 1.
+priv fn draw(voice: u64, times: u64) -> Vec<f32> {
+    let n = SIGNAL_SIZE * times
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let dice = Dice.new(voice + 1)
+    let power = 0.0f64
+    for k in 1..SIGNAL_SIZE / 2 {
+        let a = strength(k.to_f64() * RATE.to_f64() / SIGNAL_SIZE.to_f64())
+        let (s, c) = std.f64.sin_cos(dice.roll() * std.f64.TAU)
+        re[k] = (a * c).to_f32()
+        im[k] = (a * s).to_f32()
+        power += a * a / 2.0
+    }
+    audio.ifft_radix2_inplace(mut re, mut im, n)
+    let gain = n.to_f64() / std.f64.sqrt(power)
+    let fade = FADE * (RATE.to_u64() * times).to_f64()
+    for i in 0..n {
+        let edge = std.num.min(i, n - 1 - i).to_f64()
+        let g = if edge < fade { 0.5 - 0.5 * std.f64.cos(std.f64.PI * edge / fade) } else { 1.0 }
+        re[i] = (re[i].to_f64() * gain * g).to_f32()
+    }
+    re
+}
+
+/// What voice number `voice` plays, at `SOUND_RATE`. Its average power is 1 and its peaks reach
+/// about 4, so scale it down before playing.
+pub fn signal(voice: u64) -> Vec<f32> { draw(voice, (SOUND_RATE / RATE).to_u64()) }
+
+/// The same sound as the listener looks for it.
+pub fn signal_shape(voice: u64) -> Shape { Shape.new(draw(voice, 1)) }

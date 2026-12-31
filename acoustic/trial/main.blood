@@ -1,0 +1,175 @@
+/// `trial signal TRIALS`   compares two kinds of test sound in made-up rooms.
+/// `trial rooms TRIALS`    measures how far off the results are, one disturbance at a time.
+namespace acoustic.trial
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Rush, Sweep }
+
+/// The same band and length as the real signal, as a rising whistle.
+priv fn sweep(rate: u32) -> Vec<f32> {
+    let n = (acoustic.SIGNAL_SECONDS * rate.to_f64() + 0.5).to_u64()
+    let out: Vec<f32> = []
+    for i in 0..n {
+        let t = i.to_f64() / rate.to_f64()
+        let x = t / acoustic.SIGNAL_SECONDS
+        let turns = 700.0 * t + (5_000.0 - 700.0) * t * x / 2.0
+        let edge = std.f64.min(x, 1.0 - x) / 0.15
+        let g = if edge < 1.0 { 0.5 - 0.5 * std.f64.cos(std.f64.PI * edge) } else { 1.0 }
+        out.push((1.5 * g * std.f64.sin(std.f64.TAU * turns)).to_f32())
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Noise { None, Hiss, Voices, Song }
+
+@derive(Copy)
+pub struct Range { pub low: f64, pub high: f64 }
+
+/// The ranges that rooms are drawn from.
+@derive(Copy)
+pub struct Setting {
+    pub kind: Kind = .Rush
+    pub noise: Noise = .Hiss
+    pub noise_db: f64 = -20.0
+    pub speakers: u64 = 4
+    /// The latest speaker, in seconds.
+    pub late: f64 = 2.0
+    /// The quietest speaker, in decibels.
+    pub quiet_db: f64 = 0.0
+    pub ring: Range = Range { low: 0.2, high: 0.6 }
+    pub direct: Range = Range { low: 0.7, high: 1.2 }
+    pub drift: f64 = 0.0001
+    pub rate: Option<u32> = .None
+    pub level: f64 = 0.3
+}
+
+const RATES: [u32; 6] = [8_000, 16_000, 22_050, 44_100, 48_000, 96_000]
+
+@derive(Copy)
+pub struct Tally {
+    pub asked: u64 = 0
+    pub heard: u64 = 0
+    /// Results that were given with confidence and are more than 1 ms off.
+    pub wrong: u64 = 0
+    /// Silent speakers that were "heard".
+    pub imagined: u64 = 0
+    pub silent: u64 = 0
+}
+
+priv fn between(r: Range, mut d: acoustic.Dice) -> f64 { r.low + (r.high - r.low) * d.roll() }
+
+/// One recording of several speakers and one that stays silent.
+pub fn one_room(s: Setting, seed: u64, mut tally: Tally, mut errors: Vec<f64>) fails { acoustic.Unusable } {
+    let d = acoustic.Dice.new(seed)
+    let all = s.speakers + 1
+    let p = acoustic.plan(all)
+    let silent = (d.roll() * all.to_f64()).to_u64() % all
+    let length = p.length.to_f64() * acoustic.TURN_SECONDS
+    let dry: Vec<Vec<f32>> = []
+    let placed: Vec<Placed> = []
+    for v in 0..all {
+        let x: Vec<f32> = Vec.filled((length * RATE).to_u64(), 0.0)
+        let mine = if s.kind == .Rush { acoustic.signal(v) } else { sweep(48_000) }
+        for t in p.turns[v] {
+            let from = (t.to_f64() * acoustic.TURN_SECONDS * RATE).to_u64()
+            for i in 0..mine.len() { x[from + i] = mine[i] }
+        }
+        dry.push(move x)
+        let gain = if v == silent { 0.0 } else { std.f64.pow(10.0, d.roll() * s.quiet_db / 20.0) }
+        placed.push(Placed { delay: d.roll() * s.late, gain, ring: between(s.ring, mut d), direct: between(s.direct, mut d) })
+    }
+    let before = 0.4 + d.roll()
+    let x = in_room(dry, placed, before, before + length + s.late + 0.5, mut d)
+    let seconds = x.len().to_f64() / RATE
+    match s.noise {
+        .None => {}
+        .Hiss => add_noise(mut x, hiss(seconds, mut d), s.noise_db)
+        .Voices => add_noise(mut x, voices(seconds, 3, mut d), s.noise_db)
+        .Song => add_noise(mut x, song(seconds, false, mut d), s.noise_db)
+    }
+    let rate = s.rate ?? RATES[(d.roll() * 6.0).to_u64() % 6]
+    let h = acoustic.Hearing.new(record(x, Mic { rate, drift: (d.roll() * 2.0 - 1.0) * s.drift, level: s.level }), rate)?
+    let got = if s.kind == .Rush { acoustic.measure(h, p).speakers } else { with_sweeps(h, p) }
+    let base: Option<(f64, f64)> = .None
+    for v in 0..all {
+        let sure = if got[v] is .Some(g) { g.confidence >= acoustic.SURE } else { false }
+        if v == silent {
+            tally.silent += 1
+            if sure { tally.imagined += 1 }
+            continue
+        }
+        tally.asked += 1
+        if !sure { continue }
+        let .Some(g) = got[v] else { continue }
+        tally.heard += 1
+        let .Some(b) = base else {
+            base = .Some((g.at, placed[v].delay))
+            continue
+        }
+        let off = std.f64.abs((g.at - b.0) - (placed[v].delay - b.1)) * 1000.0
+        errors.push(off)
+        if off > 1.0 { tally.wrong += 1 }
+    }
+}
+
+priv fn with_sweeps(h: acoustic.Hearing, p: acoustic.Plan) -> Vec<Option<acoustic.Heard>> {
+    let middle = p.length.to_f64() * acoustic.TURN_SECONDS / 2.0
+    let same = [h.trace(acoustic.Shape.new(sweep(acoustic.RATE)))]
+    let rough: Vec<acoustic.Rough> = [acoustic.Rough.find(same, p.part(v), middle) for v in 0..p.turns.len()]
+    let drift = acoustic.drift_of(rough)
+    [r.place(drift) for r in rough]
+}
+
+pub fn at_share(sorted: Vec<f64>, share: f64) -> f64 {
+    if sorted.is_empty() { return -1.0 }
+    sorted[std.num.min((share * sorted.len().to_f64()).to_u64(), sorted.len() - 1)]
+}
+
+priv fn ms(v: f64) -> str { audio.fmt_fixed(v.to_f32(), 3) }
+
+priv fn report(name: str, s: Setting, trials: u64) needs { std.sys.Stdio } fails { acoustic.Unusable } {
+    let tally = Tally {}
+    let errors: Vec<f64> = []
+    for n in 0..trials { one_room(s, n * 7 + 1, mut tally, mut errors)? }
+    errors.sort_by({ (a: f64, b: f64) -> std.Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let share = 100.0 * tally.heard.to_f64() / std.num.max(tally.asked, 1).to_f64()
+    std.sys.Stdio.eprintln("$name | heard ${audio.fmt_fixed(share.to_f32(), 1)}% of ${tally.asked} | off by ms: half ${ms(at_share(errors, 0.5))}, 90% ${ms(at_share(errors, 0.9))}, 99% ${ms(at_share(errors, 0.99))}, worst ${ms(at_share(errors, 1.0))} | over 1 ms: ${tally.wrong} | silent but heard: ${tally.imagined} of ${tally.silent}")
+}
+
+pub fn main() -> u8 fails { std.Malformed, std.Overflow, acoustic.Unusable } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 { return 2 }
+        let trials = std.num.parse_u64(args[1])?
+        match args[0] {
+            "signal" => {
+                for db in [0.0f64, 10.0, 15.0, 20.0, 25.0] {
+                    for kind in [Kind.Rush, .Sweep] {
+                        report("$kind, all within 50 ms, hiss $db dB above", Setting { kind, noise_db: db, late: 0.05 }, trials)?
+                    }
+                }
+                for kind in [Kind.Rush, .Sweep] {
+                    report("$kind, up to 2 s apart, hiss 10 dB below", Setting { kind, noise_db: -10.0 }, trials)?
+                    report("$kind, within 50 ms, voices as loud", Setting { kind, noise: .Voices, noise_db: 0.0, late: 0.05 }, trials)?
+                    report("$kind, within 50 ms, heavy clipping", Setting { kind, level: 6.0, late: 0.05 }, trials)?
+                }
+            }
+            "rooms" => {
+                report("quiet room", Setting {}, trials)?
+                for db in [0.0f64, 6.0, 12.0, 18.0, 24.0] { report("hiss $db dB above", Setting { noise_db: db }, trials)? }
+                for db in [0.0f64, 6.0, 12.0, 18.0] { report("voices $db dB above", Setting { noise: .Voices, noise_db: db }, trials)? }
+                for db in [0.0f64, 12.0] { report("other music $db dB above", Setting { noise: .Song, noise_db: db }, trials)? }
+                report("speakers up to 30 dB apart", Setting { quiet_db: -30.0 }, trials)?
+                report("long echo", Setting { ring: Range { low: 0.8, high: 1.4 } }, trials)?
+                report("echo louder than direct", Setting { direct: Range { low: 0.2, high: 0.5 } }, trials)?
+                report("clipped", Setting { level: 6.0 }, trials)?
+                report("clock 400 ppm off", Setting { drift: 0.0004 }, trials)?
+                for rate in RATES { report("microphone at $rate Hz", Setting { rate: .Some(rate) }, trials)? }
+                report("everything at once", Setting { noise: .Voices, noise_db: 3.0, quiet_db: -12.0, ring: Range { low: 0.3, high: 0.9 }, direct: Range { low: 0.4, high: 1.2 }, drift: 0.0003, level: 1.5 }, trials)?
+            }
+            _ => return 2
+        }
+        0
+    }
+}
