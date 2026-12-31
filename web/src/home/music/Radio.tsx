@@ -83,7 +83,7 @@ export function Between({ home }: { home: Home }) {
               <span className="text-[15px]">Clips as loud as the song before</span>
               <Switch on={radio.levelClips ?? data.level_clips} onChange={(level_clips) => void act.setRadio({ level_clips })} label="Clips as loud as the song before" className="-mr-1.5" />
             </div>
-                <div className={row}>
+            <div className={row}>
               <span className="text-[15px]">All songs equally loud</span>
               <Switch on={radio.levelSongs ?? data.level_songs} onChange={(level_songs) => void act.setRadio({ level_songs })} label="All songs equally loud" className="-mr-1.5" />
             </div>
