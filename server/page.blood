@@ -1,0 +1,98 @@
+/// The files of the web page. They are built in `web/` and committed in `page/`, so running Emberline
+/// needs no build. They stay on disk until a browser asks.
+namespace server
+
+pub struct PageFile {
+    pub name: str
+    /// Changes with the content, so a browser can ask whether its copy is still good.
+    pub tag: str
+    /// A Brotli copy lies beside it, with `.br` added to its name.
+    pub small: bool
+}
+
+/// Only names from these lists are ever opened.
+pub struct Page {
+    pub dir: str
+    pub files: Vec<PageFile>
+    pub pictures: Vec<str>
+}
+
+/// Everything comes from this server, no script may be written into the page, and no other site may
+/// frame it. Pictures of songs and stations are the exception: they lie wherever the music comes
+/// from. The three hashes allow the fixed styles of NumberFlow's rolling digits and nothing
+/// else. `web/pack.mjs` checks that they still fit.
+priv const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self' 'sha256-IRGtDaJoWUyd8zoPZ2Rl1Ad5ErPWovCmj1jXl1LdmQA=' 'sha256-Kf7/sUbgqFJXjmEU4ouAuE2GpLidyjTxmVez5zPkWyQ=' 'sha256-HR6/MuuYfB8aijiNP5MPm3YOR8WqVmL7UkE3Q8OslTs='; font-src 'self'; img-src 'self' https:; manifest-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+priv fn kind_of(name: str) -> str {
+    if name.ends_with(".html") { return "text/html; charset=utf-8" }
+    if name.ends_with(".css") { return "text/css; charset=utf-8" }
+    if name.ends_with(".js") { return "text/javascript; charset=utf-8" }
+    if name.ends_with(".woff2") { return "font/woff2" }
+    if name.ends_with(".avif") { return "image/avif" }
+    if name.ends_with(".png") { return "image/png" }
+    if name.ends_with(".webmanifest") { return "application/manifest+json" }
+    if name.ends_with(".txt") { return "text/plain; charset=utf-8" }
+    ""
+}
+
+pub fn load_page(dir: str) -> Page needs { std.sys.Fs } fails { std.sys.IoError } {
+    let there: Vec<str> = []
+    for f in std.sys.Fs.list(dir)? { there.push(f.name.clone()) }
+    let files: Vec<PageFile> = []
+    for n in there {
+        if kind_of(n).is_empty() { continue }
+        let digest = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(std.path.join(dir, n))?))
+        files.push(PageFile { name: n.clone(), tag: "${digest[0..16]}", small: there.any({ o => o == "$n.br" }) })
+    }
+    if !files.any({ f => f.name == "index.html" }) { fail std.sys.IoError { kind: .NotFound, path: "$dir/index.html" } }
+    let pictures: Vec<str> = []
+    for f in std.sys.Fs.list(std.path.join(dir, "things"))? { if !kind_of(f.name).is_empty() { pictures.push(f.name.clone()) } }
+    Page { dir: dir.clone(), files, pictures }
+}
+
+pub fn Page.empty() -> Page { Page { dir: "", files: [], pictures: [] } }
+
+priv fn answer(name: str, move body: Vec<u8>) -> http.Response {
+    http.Response.bytes(200, move body)
+        .with_content_type(kind_of(name))
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+/// Whether a browser takes Brotli. `br;q=0` is a refusal.
+pub fn takes_brotli(accept: Option<str>) -> bool {
+    let .Some(a) = accept else { return false }
+    for part in std.text.split(a, ",") {
+        let p = "${part.trim()}"
+        if p == "br" { return true }
+        if p.starts_with("br;") { return !(p.ends_with("q=0") || p.ends_with("q=0.0")) }
+    }
+    false
+}
+
+/// One of the built files. Their names stay the same, so a browser asks each time, and an
+/// unchanged file costs only a short answer.
+pub fn page_file(p: Page, name: str, accept: Option<str>, has: Option<str>) -> http.Response needs { std.sys.Fs } {
+    for f in p.files {
+        if f.name != name { continue }
+        let small = f.small && takes_brotli(accept)
+        let tag = if small { "\"${f.tag}-br\"" } else { "\"${f.tag}\"" }
+        let out = if has == .Some(tag.clone()) {
+            http.Response.empty(304)
+        } else {
+            let path = std.path.join(p.dir, name)
+            answer(name, std.sys.Fs.read(if small { "$path.br" } else { path }) catch { _ => return http.Response.empty(404) })
+        }
+        out = out.with_header("ETag", tag).with_header("Cache-Control", "no-cache").with_header("Vary", "Accept-Encoding")
+        if small { out = out.with_header("Content-Encoding", "br") }
+        return if name.ends_with(".html") { out.with_header("Content-Security-Policy", POLICY).with_header("Referrer-Policy", "no-referrer") } else { out }
+    }
+    http.Response.empty(404)
+}
+
+/// A picture of a thing in the home. The page asks for it with a version number, so a browser may
+/// keep it for good.
+pub fn picture(p: Page, name: str) -> http.Response needs { std.sys.Fs } {
+    if !p.pictures.any({ n => n == name }) { return http.Response.empty(404) }
+    let body = std.sys.Fs.read(std.path.join(std.path.join(p.dir, "things"), name)) catch { _ => return http.Response.empty(404) }
+    answer(name, move body).with_header("Cache-Control", "max-age=31536000, immutable")
+}
