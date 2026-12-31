@@ -138,7 +138,7 @@ pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page
                 let a = req.json<SignIn>() catch { http.Answered { answer } => return .Reply(answer) }
                 let event = SpotifyEvent { kind: "sign_in" }
                 if a.address is .Some(address) {
-                    if sign_in_answer(address).is_none() { return .Reply(http.Response.text(400, "that is not the address of the last sign-in page\n")) }
+                    if sign_in_answer(address).is_none() { return .Reply(http.Response.text(400, "there is no sign-in code in that. Copy the whole address of the last page\n")) }
                     event = SpotifyEvent { kind: "signed_in", title: address.clone() }
                 }
                 if !SpotifyInbox.give(event) { return .Reply(http.Response.text(503, "too many commands are waiting\n")) }

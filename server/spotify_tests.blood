@@ -71,10 +71,15 @@ test "a pause is heard at once and playing goes on" {
     }
 }
 
-test "only the end of our own sign-in is passed on" {
-    assert sign_in_answer(" http://127.0.0.1:5588/login?code=AQ-b_c&state=x\n") == .Some("/login?code=AQ-b_c&state=x")
+test "a sign-in works however the address was copied, and nothing else is passed on" {
+    let code = "AQ-b_c".repeat(10)
+    let want = Option<str>.Some("/login?code=$code")
+    assert sign_in_answer(" http://127.0.0.1:5588/login?code=$code&state=x\n") == want
+    assert sign_in_answer("127.0.0.1:5588/login?state=x&code=$code") == want
+    assert sign_in_answer("code=$code") == want
+    assert sign_in_answer(code) == want
+    assert sign_in_answer("127.0.0.1").is_none()
+    assert sign_in_answer("https://accounts.spotify.com/authorize?client_id=x&state=y").is_none()
     assert sign_in_answer("http://127.0.0.1:5588/login?code=a b").is_none()
     assert sign_in_answer("http://127.0.0.1:5588/login?code=a\r\nHost: x").is_none()
-    assert sign_in_answer("http://evil.example/login?code=a").is_none()
-    assert sign_in_answer("https://accounts.spotify.com/authorize?x").is_none()
 }

@@ -230,13 +230,27 @@ priv const SIGN_IN_PAGE: str = "https://accounts.spotify.com/authorize?"
 /// How long someone has to sign in.
 priv const SIGN_IN_NS: u64 = 900_000_000_000
 
-/// The part of the last sign-in address that librespot needs, or `None` if it is something else.
-pub fn sign_in_answer(address: str) -> Option<str> {
-    let a = "${address.trim()}"
-    let start = "http://127.0.0.1:$SIGN_IN_PORT"
-    if !a.starts_with("$start/login?") || a.len() > 4_096 { return .None }
-    for i in 0..a.len() { if a.byte(i) <= ' ' || a.byte(i) > '~' { return .None } }
-    .Some("${a[start.len()..a.len()]}")
+/// Finds the sign-in code in what someone pasted, and makes the request librespot waits for.
+/// Phones copy the address with or without its start, and some people copy only the code.
+pub fn sign_in_answer(pasted: str) -> Option<str> {
+    let a = "${pasted.trim()}"
+    if a.len() > 4_096 { return .None }
+    let code = a.clone()
+    let marked = false
+    for part in a.replace("?", "&").split("&") {
+        if part.starts_with("code=") {
+            code = "${part[5..part.len()]}"
+            marked = true
+        }
+    }
+    // Spotify's codes are long. Anything shorter was copied by mistake.
+    if code.len() < (if marked { 1 } else { 40 }) { return .None }
+    for i in 0..code.len() {
+        let c = code.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !plain && c != '-' && c != '_' && c != '.' && c != '~' && c != '%' { return .None }
+    }
+    .Some("/login?code=$code")
 }
 
 priv fn tell_account(state: str, link: str) needs { State, http.SseHub, std.sys.Clock } {
