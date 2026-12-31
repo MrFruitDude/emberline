@@ -16,8 +16,10 @@ struct Home { e: link.spotify.Engine, n: link.spotify.pretend.Net, fresh: u64 }
 
 priv const MS: u64 = 1_000_000
 
-priv fn home(ogg: Vec<u8>, delays: link.spotify.pretend.Delays) -> Home fails { link.spotify.Problem } {
-    let e = link.spotify.Engine.new(link.spotify.Login.read(link.spotify.pretend.LOGIN)?, [link.spotify.Speaker { id: "a", name: "A" }], 20_000, 77)
+priv fn home(ogg: Vec<u8>, delays: link.spotify.pretend.Delays, names: u64) -> Home fails { link.spotify.Problem } {
+    let speakers: Vec<link.spotify.Speaker> = []
+    for i in 0..names { speakers.push(link.spotify.Speaker { id: "speaker$i", name: "Group $i" }) }
+    let e = link.spotify.Engine.new(link.spotify.Login.read(link.spotify.pretend.LOGIN)?, speakers, 20_000, 77)
     let n = link.spotify.pretend.Net.new(link.spotify.pretend.Pretend.new(ogg, 1), delays)
     Home { e, n, fresh: 1 }
 }
@@ -97,7 +99,7 @@ pub fn main() -> u8 fails { std.sys.IoError, link.spotify.Problem } {
 
         let cold: Vec<Start> = []
         for _ in 0..runs {
-            let h = home(ogg.clone(), delays)?
+            let h = home(ogg.clone(), delays, 1)?
             let from = h.n.now
             h.e.tick(h.n.now)
             // The wish is there before anyone has signed in.
@@ -106,9 +108,9 @@ pub fn main() -> u8 fails { std.sys.IoError, link.spotify.Problem } {
         }
         tell("the program starts with a song", cold)
 
-        let h = home(ogg.clone(), delays)?
+        let h = home(ogg.clone(), delays, 1)?
         h.rest(5_000 * MS)?
-        let (rested, hoped, others, found, skips, queued, again, seeks) = (few(), few(), few(), few(), few(), few(), few(), few())
+        let (rested, hoped, others, found, shown, skips, queued, again, seeks) = (few(), few(), few(), few(), few(), few(), few(), few(), few())
         for i in 0..runs {
             // An hour in which nothing plays.
             h.e.stop()
@@ -136,12 +138,22 @@ pub fn main() -> u8 fails { std.sys.IoError, link.spotify.Problem } {
             h.rest(3_000 * MS)?
 
             let seen = h.new_song()
-            h.e.wish([seen.clone()])
+            h.e.wish([seen.clone()], true)
             h.rest(3_000 * MS)?
             from = h.n.now
             h.e.tick(h.n.now)
             h.e.play_here(seen, 0, [])
             found.push(h.start(from)?)
+
+            // A list on the page, and someone chooses one from the middle.
+            let list: Vec<str> = []
+            for _ in 0..50u64 { list.push(h.new_song()) }
+            h.e.wish(list, false)
+            h.rest(3_000 * MS)?
+            from = h.n.now
+            h.e.tick(h.n.now)
+            h.e.play_here(list[25], 0, [])
+            shown.push(h.start(from)?)
             let next = h.new_song()
             h.e.expect(next)
             h.rest(3_000 * MS)?
@@ -181,12 +193,19 @@ pub fn main() -> u8 fails { std.sys.IoError, link.spotify.Problem } {
         tell("the first song after an hour of rest", rested)
         tell("the same, with the page opened before", hoped)
         tell("any other song", others)
+        tell("a song that the page shows", shown)
         tell("a song that was just found by searching", found)
         tell("a skip to the next song", skips)
         tell("the next song by itself", queued)
         tell("another place in the song", seeks)
         tell("the song from its start again", again)
-        cost(ogg, delays)?
+        cost(ogg.clone(), delays)?
+        for names in [1u64, 2, 4, 8] {
+            let r = home(ogg.clone(), delays, names)?
+            r.rest(5_000 * MS)?
+            let (steps, us) = idle(mut r, 3_600)?
+            std.sys.Stdio.eprintln("$names in the app's list, an hour of rest: woken $steps times, $us us of work")
+        }
         0
     }
 }
@@ -195,20 +214,26 @@ priv fn few() -> Vec<Start> { [] }
 
 priv fn each(ns: u64, seconds: u64) -> str { tenth(ns.to_f64() / 1_000_000.0 / seconds.to_f64()).trim() }
 
-/// What playing and resting cost, without the network and the speakers.
-priv fn cost(ogg: Vec<u8>, delays: link.spotify.pretend.Delays) needs { std.sys.Stdio } fails { link.spotify.Problem } {
-    let h = home(ogg, delays)?
-    h.rest(5_000 * MS)?
+/// Lets so many seconds pass. Returns how often there was something to do, and how long that took.
+priv fn idle(mut h: Home, seconds: u64) -> (u64, u64) fails { link.spotify.Problem } {
     let steps: u64 = 0
-    let end = h.n.now + 3_600_000 * MS
+    let end = h.n.now + seconds * 1_000 * MS
     let began = std.perf.now_ns()
     while h.n.step(mut h.e, end)? { steps += 1 }
-    std.sys.Stdio.eprintln("An hour of rest: woken $steps times, ${(std.perf.now_ns() - began) / 1000} us of work")
+    (steps, (std.perf.now_ns() - began) / 1000)
+}
+
+/// What playing and resting cost, without the network and the speakers.
+priv fn cost(ogg: Vec<u8>, delays: link.spotify.pretend.Delays) needs { std.sys.Stdio } fails { link.spotify.Problem } {
+    let h = home(ogg, delays, 1)?
+    h.rest(5_000 * MS)?
+    let (steps, us) = idle(mut h, 60)?
+    std.sys.Stdio.eprintln("A minute of rest: woken $steps times, $us us of work")
     h.e.play_here(link.spotify.pretend.uri(60_000), 0, [])
     let smooth = server.Smoother.new()
     let pcm: Vec<f32> = []
     let (frames, decoding, turning, other, bytes) = (0u64, 0u64, 0u64, 0u64, 0u64)
-    while frames < 180 * link.spotify.RATE {
+    while frames < 60 * link.spotify.RATE {
         let at = std.perf.now_ns()
         pcm.clear()
         let got = h.e.pull(mut pcm)

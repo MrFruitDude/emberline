@@ -317,17 +317,22 @@ priv fn Pretend.serve_api(mut p: Pretend, ask: link.web.Ask) -> (u16, str, Vec<u
         return (200, "", link.spotify.Writer.done(move w))
     }
     if path == "/extended-metadata/v0/extended-metadata" {
-        let e = link.spotify.Message.read(ask.bytes)?.part(2)?
-        let uri = e.text(1)?
-        if e.part(2)?.number(1) != .Some(10) || !ask.path.contains("?product=0&country=CA&salt=") { fail .Garbled }
-        let empty = p.missing.contains(uri)
+        let wanted: Vec<(str, bool)> = []
+        for e in link.spotify.Message.read(ask.bytes)?.parts(2)? {
+            if e.part(2)?.number(1) != .Some(10) || !ask.path.contains("?product=0&country=CA&salt=") { fail .Garbled }
+            wanted.push((e.text(1)?, p.missing.contains(e.text(1)?)))
+        }
+        if wanted.is_empty() { fail .Garbled }
         let length_ms = p.length_ms()
         w.part(2, { mut all =>
             all.number(2, 10)
-            all.part(3, { mut one => one.part(3, { mut any =>
-                any.text(1, "type.googleapis.com/spotify.metadata.Track")
-                any.part(2, { mut t => fill_track(mut t, uri, empty, length_ms) })
-            }) })
+            for (uri, empty) in wanted { all.part(3, { mut one =>
+                one.text(2, uri)
+                one.part(3, { mut any =>
+                    any.text(1, "type.googleapis.com/spotify.metadata.Track")
+                    any.part(2, { mut t => fill_track(mut t, uri, empty, length_ms) })
+                })
+            }) }
         })
         return (200, "", link.spotify.Writer.done(move w))
     }

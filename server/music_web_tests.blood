@@ -72,6 +72,13 @@ test "music is found, played and arranged through the page" {
         assert page.call(get("/api/music/found/$id")).body_text()?.contains("Jazz")
         assert page.call(post("/api/music/play", r#"{"uris":["radio:x"]}"#)).status == 202
         assert (Library.find("radio:x") ?? file_item("", "")).address == "https://radio.example/j"
+        // Our own Spotify player hears which of its songs the page shows, once it wants to know.
+        let song = "spotify:track:4iV5W9uYEdYUVa79Axb7Rh"
+        let _ = Library.change([music.library.Record.of(music.library.Item { uri: song.clone(), title: "A", kept: true })])
+        assert page.call(get("/api/music/library")).status == 200 && SpotifyInbox.take(0).is_none()
+        SpotifyInbox.set_takes_songs(true)
+        assert page.call(get("/api/music/library")).status == 200
+        assert SpotifyInbox.take(0) == .Some(SpotifyEvent { kind: "seen", uris: [song] })
     }
     // All of it is still there after a restart.
     let again = open_library(root)?

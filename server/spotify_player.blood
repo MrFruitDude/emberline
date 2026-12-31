@@ -171,7 +171,8 @@ fn Turntable.obey(mut s: Turntable, mut e: link.spotify.Engine, v: SpotifyEvent)
             tell_music(true)
             e.play_here(v.uris[0], v.length_ms, rest_of_queue())
         }
-        "soon" => e.wish(v.uris)
+        "soon" => e.wish(v.uris, true)
+        "seen" => e.wish(v.uris, false)
         "next" => { s.asked_us = steady_us(); let _ = e.next("", "") }
         "back" => { s.asked_us = steady_us(); e.back() }
         "seek" => { s.asked_us = steady_us(); e.seek(v.length_ms) }
