@@ -85,6 +85,7 @@ pub fn record_actions() -> Vec<Action> {
             name: "shopping.change", about: "Changes the shopping list. An id comes from items()", path: "/api/list", route: 43, only_shorts: true, words: "groceries buy list tick"
             args: [
                 Arg { name: "add", kind: .Text, about: "a new item" }
+                Arg { name: "add_all", kind: .Texts, count: 500, about: "several new items" }
                 Arg { name: "id", kind: .Whole, most: MOST_ID }
                 Arg { name: "name", kind: .Text }
                 Arg { name: "before", kind: .Whole, most: MOST_ID, about: "the id of the item that follows, or 0 for the end" }
@@ -94,6 +95,7 @@ pub fn record_actions() -> Vec<Action> {
             ]
             shorts: [
                 Short { name: "add", args: ["add"] }
+                Short { name: "addAll", args: ["add_all"] }
                 Short { name: "tick", args: ["id"], fixed: r#"{"done":true}"# }
                 Short { name: "untick", args: ["id"], fixed: r#"{"done":false}"# }
                 Short { name: "rename", args: ["id", "name"] }

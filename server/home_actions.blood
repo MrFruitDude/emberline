@@ -28,6 +28,14 @@ pub fn home_things() -> Vec<Thing> {
             fields: [Field { name: "enabled", from: "enabled", kind: .Yes }]
         }
         Thing {
+            name: "motionSensors", one: "motionSensor", about: "A sensor that sees movement", prefix: "hue.", key: "motion", words: "movement presence hall"
+            fields: [Field { name: "motion", from: "motion", kind: .Yes, about: "Whether it sees movement now" }]
+        }
+        Thing {
+            name: "lightButtons", one: "lightButton", about: "A button of a dimmer or switch for the lights", prefix: "hue.", key: "button", words: "dimmer switch remote press"
+            fields: [Field { name: "pressed", from: "button", kind: .Text, about: "What happened last, such as initial_press or long_release, and when" }]
+        }
+        Thing {
             name: "thermostats", one: "thermostat", about: "The heating of one room", prefix: "hilo.", key: "target", words: "heating temperature warm cold climate"
             fields: [
                 Field { name: "temperature", from: "temperature", about: "Measured now, in °C" }

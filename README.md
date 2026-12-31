@@ -129,7 +129,7 @@ page says why.
 |---|---|
 | `GET /api/history/ID?from=&to=&points=` | One state over time, in Unix milliseconds. The last day in 300 points unless you say otherwise |
 | `GET /api/log?before=&limit=` | What happened, newest first |
-| `GET /api/list`, `POST /api/list` | The list, and one change to it: `{"add": "Milk"}`, `{"id": 3, "done": true}`, `{"id": 3, "name": "Tea"}`, `{"id": 3, "before": 1}`, `{"id": 3, "remove": true}` or `{"clear_done": true}` |
+| `GET /api/list`, `POST /api/list` | The list, and one change to it: `{"add": "Milk"}`, `{"add_all": ["Milk", "Tea"]}`, `{"id": 3, "done": true}`, `{"id": 3, "name": "Tea"}`, `{"id": 3, "before": 1}`, `{"id": 3, "remove": true}` or `{"clear_done": true}` |
 | `POST /api/list/import` | Takes over Home Assistant's `.shopping_list.json` |
 | `GET /api/rules`, `POST /api/rule/ID`, `POST /api/rule/ID/run` | The rules, switching one with `{"enabled": false}`, and running one now |
 | `POST /api/rules`, `POST /api/rule/ID/change`, `POST /api/rule/ID/remove` | Makes a rule from the JSON above, replaces one, and deletes one. The first two answer `{"id"}`, which follows the name |
@@ -148,6 +148,8 @@ disk, write `{"folder": "/path"}` to `backup.json`.
 ./emberline backup
 ./emberline restore ~/.config/emberline-backups/emberline-DATE.tar.gz
 ```
+
+The page shows when the last one was made and whether it still opens, and can make one at once.
 
 Stop Emberline before you restore. Files that would be replaced are moved to a `before-restore` folder.
 
@@ -205,6 +207,18 @@ you have heard that opening the page is silent on yours, add `"opens_silently": 
 # Real speakers, with nothing but silence. They fetch it from port 8929 here.
 ./start_check real 8929 20 silent page=192.0.2.10 stream=192.0.2.11 air=Kitchen joins=1
 ```
+
+## New speakers
+
+A speaker that connects by itself asks to join. The page shows it with a card, where you let it in and
+name its room, or turn it away. Until then it plays nothing. If it has a screen, both show the same six
+digits. Being let in is only about sound: it never lets a device control the home. Speakers in `cast.json`
+and `airplay.json` were added by you, so they do not ask.
+
+Who was let in is kept in `guests.json`, by the key that the speaker proves. When there is no such file yet,
+speakers that played here before are let in once by their name. The addresses are described in
+`server/house_web.blood`. A speaker shows the digits when its greeting (`client/hello`) has
+`"shows_join_code": true`: they are `join_code` in `link/speaker/session.blood`.
 
 ## AirPlay speakers
 
