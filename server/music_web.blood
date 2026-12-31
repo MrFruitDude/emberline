@@ -318,6 +318,10 @@ priv fn play_want(want: PlayWant, setup: MusicSetup) -> http.Response needs { St
     } else if want.playlist is .Some(id) {
         let .Some(l) = Library.list(id) else { return refuse(404, "no such playlist") }
         uris = l.1.map { i => i.uri.clone() }
+        // Spotify keeps the songs of its own playlists to itself, but its player takes the whole list.
+        if uris.is_empty() && is_spotify_uri(l.0.uri, "playlist") && (want.when ?? "now") == "now" {
+            return if MusicOrders.give(.SpotifyAll(l.0.uri.clone())) { http.Response.empty(202) } else { busy() }
+        }
         if uris.is_empty() { return refuse(409, "this playlist is empty, or its songs are not here yet") }
     } else if want.address is .Some(typed) {
         let at = link.stream.parse_address(typed) catch { _ => return refuse(400, "that is not the address of a stream") }

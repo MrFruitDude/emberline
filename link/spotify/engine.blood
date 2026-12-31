@@ -898,6 +898,15 @@ pub fn Engine.play_here(mut e: Engine, uri: str, ms: u64, rows: Vec<str>) {
     e.begin(ms, false)
 }
 
+/// Plays a whole list by its address, as an app would. Spotify says what is in it, and it goes its
+/// own way from there.
+pub fn Engine.play_list(mut e: Engine, uri: str) {
+    e.shown.ours = false
+    let seat = e.active ?? 0
+    e.take(seat, true)
+    e.start_list(Wanted { uri: uri.clone() })
+}
+
 /// The song that follows the end of the last one, after `SongOver`.
 pub fn Engine.follow(mut e: Engine, uri: str, rows: Vec<str>) {
     let _ = rows

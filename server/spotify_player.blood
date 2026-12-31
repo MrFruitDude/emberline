@@ -43,12 +43,14 @@ struct Turntable {
     fix_at: Option<i64>
     /// The programme whose place the page was last told.
     told_run: u64
+    /// The page asked for a whole list, and nothing of it was heard yet.
+    list_asked: bool
 }
 
 fn Turntable.new(rooms: Vec<Option<Vec<str>>>) -> Turntable {
     Turntable {
         mode: .Quiet, paused: false, smooth: Smoother.new(), pcm: [], taken: 0, song_from: 0, marks: std.VecDeque.new(), held: 0, song: .None, uri: "", at_end: .None
-        rooms: rooms.clone(), asked_us: 0, broke_us: 0, fix_at: .None, told_run: 0
+        rooms: rooms.clone(), asked_us: 0, broke_us: 0, fix_at: .None, told_run: 0, list_asked: false
     }
 }
 
@@ -172,6 +174,15 @@ fn Turntable.obey(mut s: Turntable, mut e: link.spotify.Engine, v: SpotifyEvent)
             tell_music(true)
             e.play_here(v.uris[0], v.length_ms, rest_of_queue())
         }
+        "play_all" => {
+            if v.uris.is_empty() || Programme.holder() != .Spotify { return }
+            s.asked_us = steady_us()
+            s.at_end = .None
+            s.paused = false
+            s.list_asked = true
+            tell_music(true)
+            e.play_list(v.uris[0])
+        }
         "soon" => e.wish(v.uris, true)
         "seen" => e.wish(v.uris, false)
         "next" => { s.asked_us = steady_us(); let _ = e.next("", "") }
@@ -186,6 +197,7 @@ fn Turntable.obey(mut s: Turntable, mut e: link.spotify.Engine, v: SpotifyEvent)
 priv fn Turntable.pause(mut s: Turntable, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, std.sys.Clock } {
     if s.paused { return }
     s.paused = true
+    s.list_asked = false
     if s.mode == .Playing {
         let ahead = s.ahead()
         if Programme.pause_for(.Spotify, steady_us() - Rooms.held_back()) {
@@ -223,6 +235,7 @@ priv fn Turntable.resume(mut s: Turntable, mut e: link.spotify.Engine) needs { S
 fn Turntable.on_news(mut s: Turntable, mut e: link.spotify.Engine, n: link.spotify.News) needs { State, http.SseHub, Programme, Rooms, MusicOrders, std.sys.Clock } {
     match n {
         .Taken { speaker, here } => {
+            if !here { s.list_asked = false }
             // Someone picked the speaker in the app, so all its rooms play. They can still be
             // switched off on the page. A song started on the page keeps the rooms chosen there.
             if !here { bring_in(s.rooms[speaker]) }
@@ -376,13 +389,14 @@ priv fn Turntable.deliver(mut s: Turntable) needs { Programme, std.sys.Clock } {
             let _ = Programme.begin_for(.Spotify, now + Programme.lead())
         }
         s.mode = .Playing
+        s.list_asked = false
         let _ = Programme.add_for(.Spotify, move chunk)
     }
 }
 
 /// Another source plays now, or nothing is wanted anymore. The programme is not ours to stop.
 priv fn Turntable.is_withdrawn(s: Turntable, e: link.spotify.Engine) -> bool needs { Programme } {
-    s.mode == .Quiet && s.at_end.is_none() && e.is_ours() && Programme.holder() != .Spotify
+    s.mode == .Quiet && s.at_end.is_none() && (e.is_ours() || s.list_asked) && Programme.holder() != .Spotify
 }
 
 priv fn Turntable.step_back(mut s: Turntable, mut e: link.spotify.Engine) {
@@ -393,6 +407,7 @@ priv fn Turntable.step_back(mut s: Turntable, mut e: link.spotify.Engine) {
     s.fix_at = .None
     s.broke_us = s.taken_us()
     s.paused = true
+    s.list_asked = false
     e.stop()
 }
 
