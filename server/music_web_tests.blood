@@ -1,0 +1,132 @@
+namespace server
+
+priv fn post(path: str, body: str) -> http.TestReq {
+    http.TestReq.post(path).host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json").body_text(body)
+}
+priv fn get(path: str) -> http.TestReq { http.TestReq.get(path).host("localhost") }
+
+test "music is found, played and arranged through the page" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("music")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.path()
+    std.sys.Fs.make_dir_all(std.path.join(root, "tapes/May"))?
+    std.sys.write_text(std.path.join(root, "tapes/Evening show.mp3"), "x")?
+    std.sys.write_text(std.path.join(root, "tapes/notes.txt"), "x")?
+    std.sys.write_text(std.path.join(root, "tapes/May/First.flac"), "x")?
+    std.sys.write_text(std.path.join(root, "secret.mp3"), "x")?
+    let setup = MusicSetup { recordings: std.path.join(root, "tapes") }
+    let library = open_library(root)?
+    provide { State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Web("", "", "", access, page_files), MusicPages(access, setup) } {
+        let page = http.TestServer.new()?
+        // The rest of the interface still answers.
+        assert page.call(get("/api/home")).status == 200
+        // Strangers and other websites stay out.
+        assert page.call(http.TestReq.get("/api/music/queue").host("evil.example")).status == 403
+        assert page.call(http.TestReq.post("/api/music/control").host("localhost").header("Content-Type", "application/json").body_text(r#"{"op":"stop"}"#)).status == 403
+
+        let tapes = page.call(get("/api/music/browse?place=recordings")).body_text()?
+        assert tapes.contains("Evening show") && tapes.contains(r#""folders":["May"]"#) && !tapes.contains("notes")
+        assert page.call(get("/api/music/browse?place=recordings&path=May")).body_text()?.contains("file:May/First.flac")
+        for bad in ["..", "May/../..", "/etc", ".", "%2e%2e", "nowhere"] {
+            assert page.call(get("/api/music/browse?place=recordings&path=$bad")).status == 404
+        }
+        assert page.call(get("/api/music/browse?place=ambient")).body_text()?.contains("ambient:rain")
+
+        assert page.call(post("/api/music/play", r#"{"uris":["file:Evening show.mp3","ambient:rain"]}"#)).status == 202
+        assert MusicOrders.take(0) is .Some(.Start)
+        for bad in [r#"{"uris":["file:../secret.mp3"]}"#, r#"{"uris":["spotify:track:unknown"]}"#, r#"{"playlist":77}"#] {
+            assert page.call(post("/api/music/play", bad)).status == 404
+        }
+        for bad in [r#"{"address":"file:///etc/passwd"}"#, r#"{"address":"http://a:b@radio.example/"}"#, "{}", r#"{"uris":[]}"#] {
+            assert page.call(post("/api/music/play", bad)).status == 400
+        }
+        assert page.call(post("/api/music/play", r#"{"address":"https://radio.example/live","when":"next"}"#)).status == 202
+        let q = Library.queue()
+        assert q.rows.map { r => r.item.uri.clone() } == ["file:Evening show.mp3", "stream:https://radio.example/live", "ambient:rain"]
+        assert page.call(post("/api/music/queue", "{\"op\":\"move\",\"id\":${q.rows[2].id},\"to\":0}")).status == 202
+        assert page.call(post("/api/music/queue", "{\"op\":\"remove\",\"id\":${q.rows[1].id}}")).status == 202
+        assert page.call(post("/api/music/queue", r#"{"op":"remove","id":999}"#)).status == 404
+        assert page.call(post("/api/music/queue", r#"{"op":"repeat","how":"twice"}"#)).status == 400
+        assert page.call(get("/api/music/queue")).body_text()?.contains("ambient:rain") && Library.queue().rows.len() == 2
+
+        assert page.call(post("/api/music/favourite", r#"{"uri":"ambient:rain","on":true}"#)).status == 202
+        let loved = page.call(get("/api/music/library?favourites=1")).body_text()?
+        assert loved.contains("ambient:rain") && !loved.contains("Evening")
+        assert page.call(post("/api/music/playlist", r#"{"name":"Night","uris":["ambient:rain"]}"#)).status == 202
+        assert page.call(post("/api/music/playlist", r#"{"id":1,"add":["file:May/First.flac"]}"#)).status == 202
+        assert page.call(get("/api/music/playlist/1")).body_text()?.contains("First") && Library.lists()[0].name == "Night"
+        assert page.call(post("/api/music/playlist", r#"{"id":1,"remove":true}"#)).status == 202 && Library.lists().is_empty()
+
+        assert page.call(post("/api/music/control", r#"{"op":"seek","seconds":-1}"#)).status == 400
+        assert page.call(post("/api/music/control", r#"{"op":"seek","seconds":1.5}"#)).status == 202
+        assert MusicOrders.take(0) is .Some(.Seek(1_500))
+
+        let look = page.call(post("/api/music/look", r#"{"place":"stations","text":"jazz"}"#))
+        assert look.status == 202
+        let .Some(.FindStations { id, text }) = Errands.take(0) else { assert false; return }
+        assert text == "jazz" && page.call(get("/api/music/found/$id")).status == 404
+        Errands.answer(Answer { id, items: [music.library.Item { uri: "radio:x", kind: .Station, title: "Jazz", address: "https://radio.example/j" }], problem: "" })
+        assert page.call(get("/api/music/found/$id")).body_text()?.contains("Jazz")
+        assert page.call(post("/api/music/play", r#"{"uris":["radio:x"]}"#)).status == 202
+        assert (Library.find("radio:x") ?? file_item("", "")).address == "https://radio.example/j"
+    }
+    // All of it is still there after a restart.
+    let again = open_library(root)?
+    provide { Library.File(move again) } {
+        assert Library.queue().rows.len() == 1 && (Library.find("ambient:rain") ?? file_item("", "")).favourite
+    }
+    }
+}
+
+test "a torn file is repaired, a damaged one is kept, and old lines are cleared away" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("library")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("library.log")?
+        let first = open_library(dir.path())?
+        provide { Library.File(move first) } { put("a:1", .Recording); put("a:2", .Recording) }
+        let whole = std.sys.Fs.read(path)?
+        std.sys.Fs.write(path, whole.view_of()[0..whole.len() - 5].to_vec())?
+        let torn = open_library(dir.path())?
+        provide { Library.File(move torn) } {
+            assert Library.find("a:1").is_some() && Library.find("a:2").is_none()
+            put("a:3", .Recording)
+        }
+        assert !std.sys.Fs.exists("$path.damaged")?
+        let hurt = std.sys.Fs.read(path)?
+        hurt[3] = '!'
+        std.sys.Fs.write(path, hurt)?
+        let mended = open_library(dir.path())?
+        provide { Library.File(move mended) } { assert Library.find("a:1").is_none() && Library.find("a:3").is_some() }
+        assert std.sys.Fs.exists("$path.damaged")?
+
+        // Two megabytes of favourites switched on and off are worth nothing.
+        let long = std.bytes.Bytes.new()
+        music.library.Record.of(music.library.Item { uri: "a:1", kept: true }).write(mut long)
+        while long.len() < 2_500_000 { music.library.Record { op: "love", uri: "a:1", on: .Some(true) }.write(mut long) }
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move long))?
+        let short = open_library(dir.path())?
+        assert std.sys.Fs.read(path)?.len() < 1_000
+        provide { Library.File(move short) } { assert (Library.find("a:1") ?? file_item("", "")).favourite }
+    }
+}
+
+test "recordings and loops cannot lead out of their folder" {
+    assert recording_path("/music", "file:a/b.mp3") == .Some("/music/a/b.mp3")
+    for bad in ["file:", "file:/etc/passwd", "file:../x", "file:a/../../x", "file:a//b", "file:.hidden", "file:./x", "radio:x", "file:a/."] {
+        assert recording_path("/music", bad).is_none()
+    }
+    assert recording_path("", "file:a").is_none()
+}
+
+test "a directory's answer is checked before anything is kept" {
+    let good = r#"{"stationuuid":"d28420a4-eccf-47a2-ace1-088c7e7cb7e0","name":" One\nTwo ","url":"http://radio.example/a.m3u","url_resolved":"https://radio.example/a","favicon":"http://radio.example/i.png","tags":"jazz,calm","votes":3}"#
+    let bad = good.replace("https://radio.example/a", "file:///etc/passwd")
+    let odd = good.replace("d28420a4", "../../x4")
+    let all = read_stations(std.bytes.of_str("[$good,$bad,$odd]"))?
+    assert all.len() == 1 && all[0].title == "One Two" && all[0].art.is_empty() && all[0].artists == "jazz, calm"
+    assert (try read_stations("<html>")).is_err()
+}

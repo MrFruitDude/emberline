@@ -241,7 +241,7 @@ priv fn Deck.pause(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Li
 }
 
 /// Lets go of the decoder and the connection, but knows where to go on.
-priv fn Deck.put_away(mut d: Deck) needs { Programme, Tap, std.sys.Clock } {
+fn Deck.put_away(mut d: Deck) needs { Programme, Tap, std.sys.Clock } {
     d.remember_place()
     d.drop_sound()
     d.doing = .Nothing
@@ -377,6 +377,7 @@ priv fn Deck.go_to_next(mut d: Deck) needs { State, http.SseHub, Programme, Room
     d.blend.finish(mut out)
     d.send(out)
     if next is .Some(n) { d.start_row(n, 0); return }
+    if !d.begun { d.the_end(); return }
     d.over = true
     d.marks.push_back(Mark { chunk: d.made, news: .TheEnd })
 }
@@ -506,14 +507,15 @@ fn Deck.news(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library,
                 tell_changed("queue")
             }
             .Title { artists, title } => publish([now_text("title", "Title", title), now_text("artists", "Artists", artists)], unix_ms())
-            .TheEnd => {
-                let _ = Library.edit(.Finish)
-                d.stop()
-                tell_changed("queue")
-                return
-            }
+            .TheEnd => { d.the_end(); return }
         }
     }
+}
+
+priv fn Deck.the_end(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library, Tap, std.sys.Clock } {
+    let _ = Library.edit(.Finish)
+    d.stop()
+    tell_changed("queue")
 }
 
 fn now_text(what: str, name: str, value: str) -> core.Report {

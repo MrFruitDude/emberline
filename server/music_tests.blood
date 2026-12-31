@@ -1,0 +1,194 @@
+namespace server
+
+/// Stands in for the worker that decodes: every item is a tone that lasts `pieces` times 93 ms.
+struct FakeTap { number: u64, left: u64, pieces: u64, at: u64, jobs: u64, broken: bool }
+
+priv fn FakeTap.new(pieces: u64) -> FakeTap { FakeTap { number: 0, left: 0, pieces, at: 0, jobs: 0, broken: false } }
+
+priv fn FakeTap.work(mut f: FakeTap) needs { Tap } {
+    if Tap.next_job(0) is .Some(j) {
+        f.number = j.0
+        f.jobs += 1
+        f.left = f.pieces
+        f.at = 0
+        if f.broken {
+            f.left = 0
+            assert Tap.give(f.number, .Failed("it is broken"))
+        } else if j.1.item.kind == .Station { assert Tap.give(f.number, .Title { artists: "Someone", title: "On air" }) }
+    }
+    if f.left == 0 { return }
+    assert Tap.give(f.number, .Sound(tone(f.at, 4_096)))
+    f.at += 4_096
+    f.left -= 1
+    if f.left == 0 { assert Tap.give(f.number, .End) }
+}
+
+/// Plays for `ms` of pretended time.
+priv fn play_for(mut d: Deck, mut f: FakeTap, ms: u64)
+    needs { State, http.SseHub, Programme, Rooms, Library, Tap, MusicOrders, SpotifyInbox, Errands, std.sys.Clock, std.sys.Clock.TestControl } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    let rounds: u64 = 0
+    while std.sys.Clock.now() < end && rounds < 20_000 {
+        rounds += 1
+        if d.doing != .Playing || d.over || (d.begun && Programme.end_at() - steady_us() > 3_900_000) {
+            std.sys.Clock.Test.advance(std.time.millis(20))
+            d.news()
+        } else {
+            // Not more than the player takes, or giving would wait for ever.
+            if d.waiting.is_empty() || !d.level.known { f.work() }
+            d.step()
+        }
+    }
+}
+
+priv fn put(uri: str, kind: music.library.Kind) needs { Library } {
+    let _ = Library.change([music.library.Record.of(music.library.Item { uri: uri.clone(), kind, title: "Title of $uri" })])
+}
+
+test "recordings follow each other without a gap, and are remembered" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        put("file:a.mp3", .Recording)
+        put("file:b.mp3", .Recording)
+        assert Library.edit(.Replace { uris: ["file:a.mp3", "file:b.mp3"], first: 0 })
+        let d = Deck.new(0)
+        // 23.2 seconds each.
+        let f = FakeTap.new(250)
+        d.obey(.Start)
+        assert Rooms.music()
+        play_for(mut d, mut f, 5_000)
+        let run = Programme.current()
+        assert run != 0 && State.has_text("music.title", "Title of file:a.mp3") && State.has_switch("music.playing", true)
+        assert State.has_text("music.source", "recording")
+        play_for(mut d, mut f, 22_000)
+        // One programme from start to end means that nothing had to start afresh.
+        assert Programme.current() == run && State.has_text("music.title", "Title of file:b.mp3")
+        assert Library.queue().now == 1 && f.jobs == 2
+        play_for(mut d, mut f, 24_000)
+        assert d.doing == .Nothing && Programme.current() == 0 && !Rooms.music() && State.has_switch("music.playing", false)
+        assert Library.history(9).map { h => h.0.uri.clone() } == ["file:b.mp3", "file:a.mp3"]
+        assert Library.queue().now == 2
+        // The tone is a little louder than wanted, or softer, and that is known from now on.
+        assert (Library.find("file:a.mp3") ?? file_item("", "")).gain > 0.0
+        // Play begins again at the top.
+        d.obey(.Play)
+        play_for(mut d, mut f, 3_000)
+        assert Library.queue().now == 0 && Programme.current() != 0
+    }
+}
+
+test "a pause is heard at once, and playing goes on where the sound stopped" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        put("file:a.mp3", .Recording)
+        assert Library.edit(.Replace { uris: ["file:a.mp3"], first: 0 })
+        let d = Deck.new(0)
+        let f = FakeTap.new(400)
+        d.obey(.Start)
+        play_for(mut d, mut f, 11_200)
+        let at = d.position_ms()
+        assert at > 9_800 && at < 10_300
+        d.obey(.Pause)
+        assert Programme.current() == 0 && !Rooms.music() && State.has_switch("music.playing", false)
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        assert d.position_ms() == at
+        d.obey(.Play)
+        play_for(mut d, mut f, 1_300)
+        let on = d.position_ms()
+        assert on >= at && on < at + 300 && State.has_switch("music.playing", true) && f.jobs == 1
+        // A very long pause lets the decoder go, and the item is started again at the same place.
+        d.obey(.Pause)
+        d.put_away()
+        d.obey(.Play)
+        let .Some((_, job)) = Tap.next_job(0) else { assert false; return }
+        assert job.from_ms >= at && job.from_ms < at + 300
+        d.obey(.Seek(5_000))
+        let .Some((_, sought)) = Tap.next_job(0) else { return }
+        assert sought.from_ms == 5_000
+    }
+}
+
+test "a source that starts stops the other one" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        put("radio:one", .Station)
+        assert Library.edit(.Replace { uris: ["radio:one"], first: 0 })
+        let d = Deck.new(0)
+        let f = FakeTap.new(100_000)
+        d.obey(.Start)
+        play_for(mut d, mut f, 6_000)
+        assert Programme.holder() == .Queue && State.has_text("music.station", "Title of radio:one")
+        assert State.has_text("music.title", "On air") && State.has_text("music.artists", "Someone")
+
+        // A song that starts in the Spotify app is heard, and the station is not.
+        let p = Player { mode: .Quiet, smooth: Smoother.new(), natural: false }
+        assert on_event(mut p, SpotifyEvent { kind: "track_changed", title: "From the app" })
+        assert State.has_text("music.title", "On air")
+        let _ = on_event(mut p, SpotifyEvent { kind: "playing" })
+        p.smooth.add(tone(0, 44_100))
+        play(mut p)
+        assert Programme.holder() == .Spotify && State.has_text("music.title", "From the app") && State.has_text("music.station", "")
+        d.step()
+        assert d.doing == .Nothing && Programme.current() != 0 && Programme.holder() == .Spotify
+
+        // The page can hold it, and the station takes over again.
+        d.obey(.Pause)
+        assert SpotifyInbox.take(0) == .Some(SpotifyEvent { kind: "hold" })
+        let _ = on_event(mut p, SpotifyEvent { kind: "hold" })
+        assert Programme.current() == 0 && p.held
+        d.obey(.Start)
+        play_for(mut d, mut f, 5_000)
+        assert Programme.holder() == .Queue && Programme.current() != 0
+        let run = Programme.current()
+        // Nothing Spotify still does can reach the speakers now.
+        play(mut p)
+        let _ = on_event(mut p, SpotifyEvent { kind: "stopped" })
+        assert Programme.current() == run && Rooms.music()
+    }
+}
+
+test "items that fail are skipped, and a broken queue ends" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        put("radio:one", .Station)
+        assert Library.edit(.Replace { uris: ["radio:one"], first: 0 })
+        let _ = Library.edit(.Repeat("all"))
+        let d = Deck.new(0)
+        let f = FakeTap.new(1)
+        f.broken = true
+        d.obey(.Start)
+        for _ in 0..200u64 {
+            if d.doing != .Playing { break }
+            f.work()
+            d.step()
+        }
+        assert d.doing == .Nothing && f.jobs == 5 && !Rooms.music()
+        assert State.has_text("music.problem", "Title of radio:one: it is broken")
+    }
+}
+
+test "songs go to Spotify's player, and the queue goes on behind them" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        put("spotify:track:one", .Track)
+        put("spotify:track:two", .Track)
+        put("ambient:rain", .Ambient)
+        assert Library.edit(.Replace { uris: ["spotify:track:one", "spotify:track:two", "ambient:rain"], first: 0 })
+        let d = Deck.new(3_000)
+        let f = FakeTap.new(100_000)
+        d.obey(.Start)
+        let .Some(.PlaySpotify(uris)) = Errands.take(0) else { assert false; return }
+        assert uris == ["spotify:track:one", "spotify:track:two"] && d.doing == .Lending
+        let p = Player { mode: .Quiet, smooth: Smoother.new(), natural: false }
+        let _ = on_event(mut p, SpotifyEvent { kind: "track_changed", title: "One" })
+        d.obey(.Spotify { kind: "track_changed", track: "one" })
+        p.smooth.add(tone(0, 44_100 * 3))
+        play(mut p)
+        let run = Programme.current()
+        d.obey(.Spotify { kind: "end_of_track", track: "one" })
+        d.obey(.Spotify { kind: "track_changed", track: "two" })
+        assert Library.queue().now == 1 && d.doing == .Lending
+        d.obey(.Spotify { kind: "end_of_track", track: "two" })
+        assert Programme.holder() == .Queue && Programme.current() == run
+        let end = Programme.end_at()
+        play_for(mut d, mut f, 6_000)
+        // The rain follows the song in the same programme.
+        assert Programme.current() == run && Programme.end_at() > end && State.has_text("music.source", "ambient")
+        assert Library.history(9).len() == 3
+    }
+}
