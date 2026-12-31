@@ -1,11 +1,36 @@
 /// A make-believe Google speaker for tests: it gathers sound, starts late, plays by a clock that
 /// runs a little wrong, stops when it runs dry, and reports its position with some error.
 ///
+/// There are two kinds. `Lite` does what a real older speaker did, as written down with
+/// `cast_trace` on 2026-12-31. `Pipeline` does what the source of Chromium's Cast pipeline says.
+/// No speaker here was seen to do that, but others may.
+///
 /// The test sound says in every sample when it is due, so the speaker can tell to a fraction of a
 /// millisecond how far off it is heard.
 namespace server.fake_speaker
 
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// It says where it is in steps of 5120 samples, and never says that it ran dry. Its position
+    /// runs on through the gap, and then creeps back for six times as long as the gap was. After a
+    /// minute with little sound in hand it plays too slowly until it gets another stream.
+    Lite
+    /// It counts exactly, and says BUFFERING when it runs dry.
+    Pipeline
+}
+
+/// How far the position of a `Lite` moves at a time.
+priv const STEP: f64 = 5_120.0
+/// How much slower than the sound its position runs while it creeps back.
+priv const CREEP: f64 = 0.17
+/// With 2 seconds in hand the real one failed after 60 seconds, with 4.3 too, and with 8.3 it did not.
+/// What lies between was not tried. From then on it was this much slower.
+priv const LITTLE: f64 = 240_000.0
+priv const MINUTE: f64 = 2_880_000.0
+priv const TIRED: f64 = 0.18
+
 pub struct Fake {
+    kind: Kind
     /// How much longer its clock takes for a second than ours, as a fraction.
     slower: f64
     /// How much sound it wants before it starts, and with how little left it stops, in samples.
@@ -17,6 +42,16 @@ pub struct Fake {
     got: u64
     dropped: u64
     pub heard: f64
+    /// How far a `Lite` believes it is ahead of what was heard.
+    ahead: f64
+    /// It has nothing to play, whatever it says.
+    pub dry: bool
+    /// Samples in a row that it played with little in hand.
+    short: f64
+    /// How long it takes to start once it has enough, and when that will be.
+    pub wait: f64
+    ready: f64
+    pub tired: bool
     header: u64
     now: f64
     pub playing: bool
@@ -27,9 +62,11 @@ pub struct Fake {
 }
 
 /// `slower` in millionths.
-pub fn Fake.new(now: f64, slower: f64, seed: u64) -> Fake {
-    // 256 KiB of 48 kHz stereo less one packet, as in Chromium's Cast pipeline, and a third.
-    Fake { slower: slower / 1_000_000.0, start_with: 57_344.0, stop_with: 19_114.0, waiting: std.bytes.Bytes.new(), got: 0, dropped: 0, heard: 0.0, header: 0, now, playing: false, stops: 0, most: 0.0, least: 1.0e12, random: seed }
+pub fn Fake.new(kind: Kind, now: f64, slower: f64, seed: u64) -> Fake {
+    // 256 KiB of 48 kHz stereo less one packet, and a third of that for the pipeline.
+    // The real one took 190 to 330 ms from the fetch, mostly about 260.
+    let wait = if kind == .Lite { if seed % 5 == 4 { 325_000.0 } else { 220_000.0 + (seed * 7_919 % 60).to_f64() * 1_000.0 } } else { 0.0 }
+    Fake { kind, wait, ready: 0.0, ahead: 0.0, dry: false, short: 0.0, tired: false, slower: slower / 1_000_000.0, start_with: 57_344.0, stop_with: if kind == .Lite { 0.0 } else { 19_114.0 }, waiting: std.bytes.Bytes.new(), got: 0, dropped: 0, heard: 0.0, header: 0, now, playing: false, stops: 0, most: 0.0, least: 1.0e12, random: seed }
 }
 
 /// From 0 to 1.
@@ -51,15 +88,30 @@ pub fn Fake.take(mut s: Fake, bytes: [u8]) {
 pub fn Fake.pass(mut s: Fake, now: f64) {
     let left = s.got.to_f64() - s.heard
     if s.playing {
-        s.heard += (now - s.now) * 0.048 / (1.0 + s.slower)
-        left = s.got.to_f64() - s.heard
+        let step = (now - s.now) * 0.048 / (1.0 + s.slower) * if s.tired { 1.0 - TIRED } else { 1.0 }
+        let real = std.f64.min(step, std.f64.max(left - s.stop_with, 0.0))
+        if s.kind == .Lite {
+            s.short = if left > LITTLE { 0.0 } else { s.short + real }
+            if s.short > MINUTE { s.tired = true }
+        }
+        s.heard += real
+        left -= real
         s.least = std.f64.min(s.least, left)
-        if left <= s.stop_with {
-            s.playing = false
-            s.stops += 1
+        let dry = real < step
+        if dry && !s.dry { s.stops += 1 }
+        s.dry = dry
+        if s.kind == .Pipeline {
+            s.playing = !dry
+        } else {
+            s.ahead = std.f64.max(s.ahead + step - real - if dry { 0.0 } else { step * CREEP }, 0.0)
         }
     } else if left >= s.start_with {
-        s.playing = true
+        if s.ready == 0.0 { s.ready = now + s.wait }
+        if now >= s.ready {
+            s.playing = true
+            s.dry = false
+            s.ready = 0.0
+        }
     }
     s.most = std.f64.max(s.most, left)
     s.now = now
@@ -70,17 +122,27 @@ pub fn Fake.pass(mut s: Fake, now: f64) {
 
 /// What the speaker says when asked `later` microseconds after the last `pass`, in microseconds.
 pub fn Fake.position(mut s: Fake, later: f64) -> f64 {
-    let truth = s.heard + if s.playing { later * 0.048 / (1.0 + s.slower) } else { 0.0 }
-    // The real pipeline counts in blocks of sound and looks at its clock every quarter second.
-    std.f64.max(truth / 0.048 + (s.chance() - 0.5) * 30_000.0, 0.0)
+    let truth = s.heard + s.ahead + if s.playing { later * 0.048 / (1.0 + s.slower) } else { 0.0 }
+    let said = if s.kind == .Lite {
+        // Some answers come from a little before or after the step. That the steps lie half a step
+        // late on average is part of the delay that `CastSpeaker.late_ms` stands for.
+        let at = truth + (s.chance() - 0.5) * 400.0
+        if s.tired { at } else if at < STEP / 2.0 { 0.0 } else { std.f64.floor(at / STEP) * STEP + STEP / 2.0 }
+    } else {
+        // The pipeline counts in blocks of sound and looks at its clock every quarter second.
+        truth + (s.chance() - 0.5) * 1_440.0
+    }
+    std.f64.max(said / 0.048, 0.0)
 }
 
 /// How late the sound being heard now is, in microseconds, or `None` in silence. `late_us` is how
 /// long the sound takes from the reported position to the ear.
 pub fn Fake.off(s: Fake, late_us: f64) -> Option<f64> {
-    if !s.playing || s.waiting.len() < 8 { return .None }
+    if !s.playing || s.dry || s.waiting.len() < 8 { return .None }
     let b = s.waiting.view_of()
     if sample(b, 2) != MARK || sample(b, 6) != MARK { return .None }
+    // Where the numbers start again, a sample between two others says nothing.
+    if std.f64.abs(sample(b, 4) - sample(b, 0) - 1.0) > 2.0 { return .None }
     let part = s.heard - s.dropped.to_f64()
     let heard = sample(b, 0) + 24_000.0 + part
     let due = std.f64.rem_euclid((s.now + late_us) * 0.048, 48_000.0)

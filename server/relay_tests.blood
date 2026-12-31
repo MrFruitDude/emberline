@@ -7,6 +7,8 @@ test "only a plain request for a whole token asks for a stream" {
     for bad in ["GET /room/ HTTP/1.1\r\n\r\n", "POST /room/$TOKEN_A HTTP/1.1\r\n\r\n", "GET /room/${TOKEN_A}0 HTTP/1.1\r\n\r\n", "GET /sendspin HTTP/1.1\r\n\r\n", "GET /room/", ""] {
         assert relay_token(bad).is_none()
     }
+    // A speaker that loads it afresh gets another address for it.
+    assert relay_token("GET /room/$TOKEN_A?12 HTTP/1.1\r\n\r\n") == .Some(TOKEN_A)
     assert relay_url("192.0.2.1", 8929, TOKEN_A) == "http://192.0.2.1:8929/room/$TOKEN_A"
 }
 
@@ -44,9 +46,9 @@ test "a stream is served to its own speaker while its session lasts, and to no o
         let got = fetch(listener, TOKEN_A, 300_000)?
         assert std.bytes.to_str(got.view_of()[0..15])? == "HTTP/1.1 200 OK"
         // A second fetch takes over from the first.
-        assert Relays.guide(TOKEN_A, 1).is_some()
+        assert Relays.guide(TOKEN_A, 1, 0, 0).is_some()
         let _ = fetch(listener, TOKEN_A, 100)?
-        assert Relays.guide(TOKEN_A, 1).is_none() && Relays.guide(TOKEN_A, 2).is_some()
+        assert Relays.guide(TOKEN_A, 1, 0, 0).is_none() && Relays.guide(TOKEN_A, 2, 0, 0).is_some()
         Relays.close(TOKEN_A)
         assert fetch(listener, TOKEN_A, 12)?.to_str()?.starts_with("HTTP/1.1 404")
     }

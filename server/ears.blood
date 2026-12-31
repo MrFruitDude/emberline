@@ -42,6 +42,8 @@ priv linear struct Ear {
     sound: bool
     /// What it needs to play now, if it is a speaker.
     need: HeadStart
+    /// It has to hold more sound than others.
+    deep: bool
 }
 
 pub linear struct Ears { priv list: Vec<Ear>, priv last: u64 }
@@ -50,7 +52,7 @@ pub fn Ears.new() -> Ears { Ears { list: [], last: 0 } }
 
 pub fn Ears.add(mut e: Ears, move c: Caller) -> u64 {
     e.last += 1
-    e.list.push(Ear { id: e.last, caller: move c, sound: false, need: HeadStart.none() })
+    e.list.push(Ear { id: e.last, caller: move c, sound: false, need: HeadStart.none(), deep: false })
     e.last
 }
 
@@ -70,6 +72,16 @@ pub fn Ears.want_sound(mut e: Ears, id: u64, on: bool) {
 
 pub fn Ears.set_need(mut e: Ears, id: u64, n: HeadStart) {
     for i in 0..e.list.len() { if e.list[i].id == id { e.list[i].need = n } }
+}
+
+pub fn Ears.want_store(mut e: Ears, id: u64) {
+    for i in 0..e.list.len() { if e.list[i].id == id { e.list[i].deep = true } }
+}
+
+/// Whether anybody has to hold more sound than others.
+pub fn Ears.is_deep(e: Ears) -> bool {
+    for i in 0..e.list.len() { if e.list[i].deep { return true } }
+    false
 }
 
 /// What the speakers that can play now need.

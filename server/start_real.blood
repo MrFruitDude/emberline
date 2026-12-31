@@ -43,7 +43,7 @@ priv layer Tape.Memory: Tape {
 priv fn make_sound(notes: bool) needs { server.Programme, Tape, std.sys.Clock } {
     let n: u64 = 0
     while !std.tasks.scope_cancelled() {
-        while Tape.on() && server.Programme.end_at() < server.steady_us() + 4_000_000 {
+        while Tape.on() && server.Programme.end_at() < server.steady_us() + 9_500_000 {
             // Silence is made of zeros, so nothing can be heard at any volume.
             server.Programme.add(if notes { server.speaker_check.sound(n, true) } else { Vec.filled(server.CHUNK_BYTES, 0u8) })
             n += 1

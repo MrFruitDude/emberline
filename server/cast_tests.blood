@@ -7,7 +7,8 @@ fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
     std.sys.Net.local_port(fd)?
 }
 
-/// Plays the test sound to one speaker for a while, then switches its room off.
+/// Plays the test sound to one speaker for a while, skips after six seconds, and at the end switches
+/// its room off.
 fn play_to(s: CastSpeaker, listener: std.os.Fd, seconds: i64)
     needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     let port = std.sys.Net.local_port(listener)?
@@ -19,8 +20,15 @@ fn play_to(s: CastSpeaker, listener: std.os.Fd, seconds: i64)
         Rooms.set_music(true)
         let _ = Programme.begin((steady_us() / 1_000 + 1_200) * 1_000)
         let until = steady_us() + seconds * 1_000_000
+        let skip = steady_us() + 6_000_000
+        let skipped = false
         while steady_us() < until {
-            while Programme.end_at() < steady_us() + 4_000_000 { Programme.add(server.fake_speaker.test_chunk(Programme.end_at())) }
+            if !skipped && steady_us() > skip {
+                skipped = true
+                Programme.end()
+                let _ = Programme.begin((steady_us() / 1_000 + 300) * 1_000)
+            }
+            while Programme.end_at() < steady_us() + 9_500_000 { Programme.add(server.fake_speaker.test_chunk(Programme.end_at())) }
             std.sys.Clock.sleep(std.time.millis(100))
         }
         Rooms.choose(s.name, false)
@@ -47,8 +55,10 @@ test "an older speaker is woken, plays in time with the others and is let go" {
                 defer std.tasks.Task.cancel(move player)
                 server.fake_receiver.serve(port, 25, 50.0, { _ => () })?
             }
-            assert r.seconds > 4.0 && r.stops == 0
-            assert r.typical < 15.0
+            // One stream to wake it, one for the music and one after the skip, and perhaps one more when
+            // it did not start as expected.
+            assert r.stops == 0 && r.loads >= 3 && r.loads <= 5
+            assert r.seconds > 5.0 && r.typical < 45.0
             assert State.snapshot().items.any({ i => i.id == "room.hall.connected" && i.on == .Some(false) })
         }
     }

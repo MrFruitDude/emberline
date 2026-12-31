@@ -23,7 +23,7 @@ priv const CAN_MUTE: u64 = 8
 pub enum News {
     /// The player page is open and gave this pairing token. Store it, then call `Talk.play`.
     Token { token: str }
-    /// Google's receiver is open. Call `Talk.load`.
+    /// Google's receiver is open and plays nothing of ours. Call `Talk.load`.
     Opened
     /// The speaker's volume, from 0 to 100.
     Volume { percent: u64 }
@@ -38,7 +38,8 @@ pub enum News {
     Position { seconds: f64, asked: u64 }
     /// The stream is being heard.
     Playing
-    /// The speaker ran out of sound, or has not gathered enough to start.
+    /// The speaker says that it gathers sound. It may have run out, or not have enough to start, or
+    /// this may be old news.
     Waiting
     /// Something else took the speaker over, or someone stopped it.
     Ended
@@ -61,6 +62,10 @@ pub struct Talk {
     priv question: u64
     priv question_at: u64
     priv playing: bool
+    /// We have stopped our stream, to load it afresh when it has ended.
+    priv swapping: bool
+    /// We have closed it. What still arrives is about how it was.
+    priv left: bool
     /// Not to open anything yet, and whether the speaker has told us how it is.
     priv held: bool
     priv met: bool
@@ -70,7 +75,7 @@ pub struct Talk {
 }
 
 priv fn talk_to(app: str, topic: str) -> Talk {
-    Talk { app: app.clone(), topic: topic.clone(), asked: 0, launched: false, page: "", session: "", loading: 0, url: "", media: .None, question: 0, question_at: 0, playing: false, held: false, met: false, can_mute: false, muted_all: false }
+    Talk { app: app.clone(), topic: topic.clone(), asked: 0, launched: false, page: "", session: "", loading: 0, url: "", media: .None, question: 0, question_at: 0, playing: false, swapping: false, left: false, held: false, met: false, can_mute: false, muted_all: false }
 }
 
 /// For the page that keeps time by itself.
@@ -121,7 +126,8 @@ pub fn Talk.play(t: Talk, server: str, name: str) -> Vec<Message> {
     [to(t.page, PLAYER, "{\"type\":\"config\",\"serverUrl\":${std.json.encode(server)},\"playerName\":${std.json.encode(name)},\"syncDelay\":0,\"codecs\":[\"pcm\"]}")]
 }
 
-/// Has Google's receiver play an endless stream.
+/// Has Google's receiver play an endless stream, in place of what it plays now. An address it has
+/// had before is taken for the old stream.
 pub fn Talk.load(mut t: Talk, url: str, kind: str, title: str) -> Vec<Message> {
     if t.page.is_empty() { return [] }
     let session = std.json.encode(t.session)
@@ -130,7 +136,17 @@ pub fn Talk.load(mut t: Talk, url: str, kind: str, title: str) -> Vec<Message> {
     t.loading = t.asked
     t.url = url.clone()
     t.media = .None
+    t.playing = false
     [m]
+}
+
+/// Ends our stream and leaves the receiver open. `News.Opened` follows when it has ended.
+pub fn Talk.end_stream(mut t: Talk) -> Vec<Message> {
+    let .Some(media) = t.media else { return [] }
+    t.swapping = true
+    t.media = .None
+    t.loading = 0
+    [t.ask_media("STOP", ",\"mediaSessionId\":$media")]
 }
 
 /// Asks how much of the stream has been heard. `now` comes back with the answer.
@@ -161,6 +177,7 @@ pub fn Talk.stop(mut t: Talk) -> Vec<Message> {
     if t.session.is_empty() { return [] }
     let session = std.json.encode(t.session)
     t.page = ""
+    t.left = true
     let out = [t.request("STOP", ",\"sessionId\":$session")]
     if t.muted_all { out.push(t.request("SET_VOLUME", ",\"volume\":{\"muted\":false}")) }
     out
@@ -234,6 +251,12 @@ priv fn Talk.on_media(mut t: Talk, body: str) -> Vec<News> fails { Error, std.js
         _ => return []
     }
     let list = c.field("status")?
+    if t.swapping {
+        // Only its end counts now.
+        if list.next_elem()? is .Some(s) { if s.field("playerState")?.as_str()? != "IDLE" { return [] } }
+        t.swapping = false
+        return [.Opened]
+    }
     let .Some(s) = list.next_elem()? else {
         return if t.media.is_some() { [.Ended] } else { [] }
     }
@@ -302,6 +325,7 @@ priv fn Talk.on_status(mut t: Talk, body: str) -> (Vec<Message>, Vec<News>) fail
         }
     }
     t.met = true
+    if t.left { return ([], news) }
     let ours: Option<App> = .None
     let busy = false
     if s.opt_field("applications")? is .Some(found) {

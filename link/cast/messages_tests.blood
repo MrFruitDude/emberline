@@ -128,6 +128,32 @@ test "a stream is muted by itself, or with the whole speaker if it must be" {
     assert bye.len() == 2 && bye[0].body.contains("STOP") && bye[1].to == "receiver-0" && bye[1].body.contains("\"muted\":false")
 }
 
+test "after a stop, late news about the open receiver does not open it again" {
+    let t = playing_talk()?
+    let _ = t.hear(report(3, "PLAYING", ""))?
+    assert t.stop().len() == 1
+    // The speaker says so when its volume changes, for one, and before it has closed the receiver.
+    let (answers, news) = t.hear(from_speaker(RECEIVER, MEDIA_OPEN))?
+    assert answers.is_empty() && news.is_empty() && !t.is_open()
+}
+
+test "a stream ends before it is loaded afresh, and is told from the one before" {
+    let t = playing_talk()?
+    let _ = t.hear(report(3, "PLAYING", ""))?
+    let end = t.end_stream()
+    assert end.len() == 1 && end[0].to == "p1" && end[0].body.contains("\"STOP\"") && end[0].body.contains("\"mediaSessionId\":7")
+    // It still plays for a moment. Then it has ended, which is nobody else's doing.
+    assert t.hear(report(0, "PLAYING", ",\"currentTime\":9"))?.1.is_empty() && t.ask_position(5).is_empty()
+    assert t.hear(report(4, "IDLE", ",\"idleReason\":\"CANCELLED\""))?.1 == [.Opened]
+    let again = t.load("http://192.0.2.1:8929/room/x?2", "audio/wav", "Emberline")
+    assert again.len() == 1 && again[0].body.contains("room/x?2")
+    // Late news of the old one means nothing.
+    assert t.hear(report(0, "IDLE", ",\"idleReason\":\"CANCELLED\""))?.1.is_empty()
+    let fresh = from_media("{\"type\":\"MEDIA_STATUS\",\"requestId\":0,\"status\":[{\"mediaSessionId\":8,\"playerState\":\"PLAYING\",\"media\":{\"contentId\":\"http://192.0.2.1:8929/room/x?2\"},\"currentTime\":0.5}]}")
+    assert t.hear(fresh)?.1 == [.Playing, .Position { seconds: 0.5, asked: 0 }]
+    assert t.ask_position(6)[0].body.contains("\"mediaSessionId\":8")
+}
+
 test "whoever takes the speaker over keeps it" {
     // A pause by voice, another sound in the same receiver, a stop, and another app.
     for end in [

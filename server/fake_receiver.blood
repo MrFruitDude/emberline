@@ -6,7 +6,7 @@ namespace server.fake_receiver
 
 /// What was heard, in milliseconds. Silence and muted sound do not count.
 @derive(Copy, Show)
-pub struct Result { pub seconds: f64, pub mean: f64, pub typical: f64, pub most: f64, pub first: f64, pub stops: u64, pub least_left: f64 }
+pub struct Result { pub seconds: f64, pub mean: f64, pub typical: f64, pub most: f64, pub first: f64, pub stops: u64, pub least_left: f64, pub loads: u64 }
 
 priv struct Desk {
     speaker: server.fake_speaker.Fake
@@ -15,10 +15,19 @@ priv struct Desk {
     stopped: bool
     url: str
     muted: bool
+    /// Its volume, from 0 to 1.
+    level: f64
     /// When a request will have had its effect: launching and loading take a moment.
     launch_at: i64
     load_at: i64
     asked: u64
+    /// How many streams it has begun. The last one has this number.
+    loads: u64
+    /// The last one is over.
+    ended: bool
+    /// Gaps in the streams before.
+    old_stops: u64
+    slower: f64
     offs: Vec<i64>
     sum: f64
     first: i64
@@ -33,14 +42,22 @@ priv fn Desk.say(mut d: Desk, from: str, topic: str, body: str) {
 
 priv fn Desk.tell_apps(mut d: Desk, id: u64) {
     let apps = if d.app { "[{\"appId\":\"CC1AD845\",\"sessionId\":\"s1\",\"transportId\":\"p1\",\"namespaces\":[{\"name\":\"$MEDIA\"}]}]" } else { "[]" }
-    d.say("receiver-0", "urn:x-cast:com.google.cast.receiver", "{\"type\":\"RECEIVER_STATUS\",\"requestId\":$id,\"status\":{\"applications\":$apps,\"volume\":{\"level\":0.2,\"muted\":false}}}")
+    d.say("receiver-0", "urn:x-cast:com.google.cast.receiver", "{\"type\":\"RECEIVER_STATUS\",\"requestId\":$id,\"status\":{\"applications\":$apps,\"volume\":{\"level\":${d.level},\"muted\":false}}}")
 }
 
 /// `late` is how long after the last look at the clock this is, in microseconds.
 priv fn Desk.tell_media(mut d: Desk, id: u64, late: f64) {
-    let state = if d.speaker.playing { "PLAYING" } else { "BUFFERING" }
+    if d.loads == 0 { return }
+    let state = if d.load_at != 0 { "IDLE" } else if d.speaker.playing { "PLAYING" } else { "BUFFERING" }
     let at = d.speaker.position(late) / 1_000_000.0
-    d.say("p1", MEDIA, "{\"type\":\"MEDIA_STATUS\",\"requestId\":$id,\"status\":[{\"mediaSessionId\":1,\"playerState\":\"$state\",\"currentTime\":$at,\"supportedMediaCommands\":15,\"volume\":{\"level\":1,\"muted\":${d.muted}}}]}")
+    d.say("p1", MEDIA, "{\"type\":\"MEDIA_STATUS\",\"requestId\":$id,\"status\":[{\"mediaSessionId\":${d.loads},\"playerState\":\"$state\",\"currentTime\":$at,\"supportedMediaCommands\":15,\"volume\":{\"level\":1,\"muted\":${d.muted}}}]}")
+}
+
+/// What it had is gone at once.
+priv fn Desk.end_stream(mut d: Desk, id: u64, why: str) {
+    d.ended = true
+    d.speaker.playing = false
+    d.say("p1", MEDIA, "{\"type\":\"MEDIA_STATUS\",\"requestId\":$id,\"status\":[{\"mediaSessionId\":${d.loads},\"playerState\":\"IDLE\",\"idleReason\":\"$why\",\"currentTime\":0}]}")
 }
 
 priv fn Desk.hear(mut d: Desk, m: link.cast.Message, now: i64) fails { std.json.Bad } {
@@ -53,10 +70,18 @@ priv fn Desk.hear(mut d: Desk, m: link.cast.Message, now: i64) fails { std.json.
         match kind {
             "LOAD" => {
                 d.url = c.field("media")?.field("contentId")?.as_str()?
-                d.load_at = now + 400_000
+                d.load_at = now + 150_000
                 d.asked = id
+                if d.loads > 0 && !d.ended { d.end_stream(0, "INTERRUPTED") }
+                d.old_stops += d.speaker.stops
+                d.loads += 1
+                d.ended = false
+                d.speaker = server.fake_speaker.Fake.new(.Lite, now.to_f64(), d.slower, 11 + d.loads)
+                // Right after its receiver was opened, the real one took up to half a second longer.
+                if d.loads == 1 { d.speaker.wait += 300_000.0 }
             }
             "GET_STATUS" => d.tell_media(id, 0.0)
+            "STOP" => d.end_stream(id, "CANCELLED")
             "SET_VOLUME" => {
                 d.muted = c.field("volume")?.field("muted")?.as_bool()?
                 d.tell_media(id, 0.0)
@@ -78,7 +103,11 @@ priv fn Desk.hear(mut d: Desk, m: link.cast.Message, now: i64) fails { std.json.
                 d.stopped = true
                 d.tell_apps(id)
             }
-            "GET_STATUS" | "SET_VOLUME" => d.tell_apps(id)
+            "SET_VOLUME" => {
+                if c.field("volume")?.opt_field("level")? is .Some(level) { d.level = level.as_f64()? }
+                d.tell_apps(id)
+            }
+            "GET_STATUS" => d.tell_apps(id)
             _ => {}
         }
     }
@@ -92,14 +121,22 @@ priv fn Desk.measure(mut d: Desk, began: i64, now: i64) {
     d.sum += off
 }
 
-pub fn nothing() -> Result { Result { seconds: 0.0, mean: 0.0, typical: 0.0, most: 0.0, first: 0.0, stops: 0, least_left: 0.0 } }
+pub fn nothing() -> Result { Result { seconds: 0.0, mean: 0.0, typical: 0.0, most: 0.0, first: 0.0, stops: 0, least_left: 0.0, loads: 0 } }
 
 pub fn Desk.result(d: Desk) -> Result {
     let sizes = d.offs.map { o => std.num.max(o, -o) }
     std.sort.sort_by_key(mut sizes, { o => o })
     let n = sizes.len()
-    if n == 0 { return Result { seconds: 0.0, mean: 0.0, typical: 0.0, most: 0.0, first: 0.0, stops: d.speaker.stops, least_left: 0.0 } }
-    Result { seconds: n.to_f64() * 0.1, mean: d.sum / n.to_f64() / 1_000.0, typical: sizes[n * 95 / 100].to_f64() / 1_000.0, most: sizes[n - 1].to_f64() / 1_000.0, first: d.first.to_f64() / 1_000.0, stops: d.speaker.stops, least_left: d.speaker.least / 48.0 }
+    let stops = d.old_stops + d.speaker.stops
+    if n == 0 { return Result { seconds: 0.0, mean: 0.0, typical: 0.0, most: 0.0, first: 0.0, stops, least_left: 0.0, loads: d.loads } }
+    Result { seconds: n.to_f64() * 0.1, mean: d.sum / n.to_f64() / 1_000.0, typical: sizes[n * 95 / 100].to_f64() / 1_000.0, most: sizes[n - 1].to_f64() / 1_000.0, first: d.first.to_f64() / 1_000.0, stops, least_left: d.speaker.least / 48.0, loads: d.loads }
+}
+
+priv fn let_go(move stream: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move stream {
+        .Some(s) => std.sys.Net.close_quiet(move s)
+        .None => {}
+    }
 }
 
 /// The host, port and path in `http://192.0.2.1:80/path`.
@@ -146,25 +183,33 @@ pub fn serve_watched(dir: str, port: u16, seconds: u64, slower: f64, on_look: (R
 
     let began = server.steady_us()
     let until = began + seconds.to_i64() * 1_000_000
-    let d = Desk { speaker: server.fake_speaker.Fake.new(began.to_f64(), slower, 11), out: std.bytes.Bytes.new(), app: false, stopped: false, url: "", muted: false, launch_at: 0, load_at: 0, asked: 0, offs: [], sum: 0.0, first: 0 }
+    let d = Desk { speaker: server.fake_speaker.Fake.new(.Lite, began.to_f64(), slower, 11), out: std.bytes.Bytes.new(), app: false, stopped: false, url: "", muted: false, level: 0.2, launch_at: 0, load_at: 0, asked: 0, loads: 0, ended: false, old_stops: 0, slower, offs: [], sum: 0.0, first: 0 }
     let rx = std.bytes.Bytes.new()
-    while d.url.is_empty() || d.load_at != 0 {
-        if server.steady_us() > until || !d.talk(mut child, mut rx)? { return d.result() }
-    }
-    let stream = open_stream(d.url)?
-    defer std.sys.Net.close_quiet(move stream)
-    d.tell_media(d.asked, 0.0)
-
+    let stream: Option<std.os.Fd> = .None
+    defer let_go(move stream)
+    let playing: u64 = 0
     let body = std.bytes.Bytes.new()
     let past_head = false
     let was_playing = false
     let looked = began
     let told = began
     while server.steady_us() < until && d.talk(mut child, mut rx)? {
-        loop {
-            let n = std.sys.Net.recv_upto(stream, mut body, 65_536) catch { _ => break }
-            if n == 0 { break }
+        if d.load_at == 0 && d.loads != playing {
+            playing = d.loads
+            let fresh = open_stream(d.url)?
+            if std.mem.replace(mut stream, .Some(move fresh)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+            body.clear()
+            past_head = false
+            was_playing = false
+            d.tell_media(d.asked, 0.0)
         }
+        if stream is .Some(s) {
+            loop {
+                let n = std.sys.Net.recv_upto(s, mut body, 65_536) catch { _ => break }
+                if n == 0 { break }
+            }
+        }
+        if d.load_at != 0 || playing == 0 || d.ended { continue }
         if !past_head {
             let seen: u64 = 0
             if (try http.scan_head(body.view_of(), mut seen)) is .Ok(end) {

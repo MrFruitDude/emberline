@@ -554,7 +554,8 @@ fn Turntable.play(mut s: Turntable, mut e: link.spotify.Engine) -> i64 needs { S
         let came = s.supply(mut e)
         made += came
         let ahead = s.ahead()
-        let full = s.mode == .Playing && ahead > AHEAD_US
+        let store = Programme.store()
+        let full = s.mode == .Playing && ahead > store
         s.pcm.clear()
         if !full { s.mix() }
         // When time runs out, a plain join or none is better than a hole.
@@ -581,7 +582,7 @@ fn Turntable.play(mut s: Turntable, mut e: link.spotify.Engine) -> i64 needs { S
         made += given
         if made >= MOST_AT_ONCE { wake = now; break }
         if came > 0 || given > 0 { continue }
-        if full { wake = now + ahead - AHEAD_US + REST_US } else if s.mode == .Playing {
+        if full { wake = now + std.num.min(ahead - store, REST_US) + REST_US } else if s.mode == .Playing {
             // Late sound cannot be played in time, so after a gap everyone starts afresh together.
             let left = Programme.end_at() - steady_us()
             if left <= 0 {
@@ -719,7 +720,7 @@ priv fn Turntable.is_withdrawn(s: Turntable, e: link.spotify.Engine) -> bool nee
 
 priv fn Turntable.step_back(mut s: Turntable, mut e: link.spotify.Engine) needs { Programme, Rooms, Library, Tap, std.sys.Clock } {
     // Somebody else has the programme by now, so nobody can say how much of ours was heard.
-    s.keep_place(if s.mode == .Playing { (AHEAD_US / 1_000).to_u64() } else { 0 })
+    s.keep_place(if s.mode == .Playing { (Programme.store() / 1_000).to_u64() } else { 0 })
     s.mode = .Quiet
     s.smooth.reset()
     s.clear_air()

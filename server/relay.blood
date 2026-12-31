@@ -5,9 +5,23 @@
 /// only the speaker's own address may fetch the stream, and a new fetch ends the one before.
 ///
 /// The sound is plain 16-bit WAV. Google's receiver starts once it holds six seconds of sound or
-/// 256 KiB, whichever comes first, and pauses when a third of that is left. Uncompressed sound
-/// reaches 256 KiB after 1.2 seconds. FLAC takes 2 to 6 seconds, and MP3 and Opus take all six.
-/// WAV also needs no encoder, and has no frames that could blur what "position" means.
+/// 256 KiB, whichever comes first. Uncompressed sound reaches 256 KiB after 1.4 seconds. FLAC takes
+/// 2 to 6 seconds, and MP3 and Opus take all six. WAV also needs no encoder, and has no frames that
+/// could blur what "position" means.
+///
+/// A real speaker, which calls itself "Cast Lite", was watched with `cast_trace` on 2026-12-31. With
+/// two seconds of sound in hand it played well for a minute, and from then on a fifth too slowly,
+/// until it got another stream. Four seconds were mostly too little as well. With eight it kept
+/// time, and so it did with two radio stations, which begin with a big piece of 6 to 14 seconds. It is
+/// not known why. The format, silence, muting and how often it is asked made no difference.
+///
+/// The big piece has the music in it already, before the speaker has said when it is heard. It
+/// starts almost the same time after each fetch, so that can be foretold. Only the first stream after
+/// its receiver was opened starts at no certain time, so that one just wakes it.
+///
+/// What was sent cannot be taken back. So when the music changes, the speaker loads the stream
+/// afresh. It also does when it lost its time: after running dry its reports are wrong for six times
+/// as long as the gap was, and it never says that it ran dry.
 namespace server
 
 pub const RELAY_KIND: str = "audio/wav"
@@ -15,11 +29,16 @@ priv const RELAY_PATH: str = "/room/"
 
 /// What the connection that carries the sound needs to know.
 @derive(Copy, Eq, Show)
-pub struct Guide { pub line: Option<Line>, pub late_us: f64, pub stalls: u64 }
+pub struct Guide {
+    pub line: Option<Line>
+    /// What the line will be, before the speaker has said enough.
+    pub guess: Option<Line>
+    pub late_us: f64
+}
 
 /// How a session went.
 @derive(Copy, Eq, Show)
-pub struct Account { pub line: Option<Line>, pub jumpy_us: f64, pub off_us: f64, pub worst_us: f64, pub slid: u64, pub places: u64, pub stalls: u64 }
+pub struct Account { pub line: Option<Line>, pub jumpy_us: f64, pub off_us: f64, pub worst_us: f64, pub slid: u64, pub places: u64, pub stalls: u64, pub renewals: u64 }
 
 struct Relay {
     token: str
@@ -39,6 +58,27 @@ struct Relay {
     slid: u64
     off_us: f64
     worst_us: f64
+    /// How much is in the stream, and where in it the present programme took over.
+    made: u64
+    since: u64
+    /// When the present stream was asked for, and how often it was asked for again.
+    loaded: i64
+    renewals: u64
+    /// How many streams it has fetched, and how long after a fetch it usually starts.
+    fetches: u64
+    habit: f64
+    /// How often in a row it started at another time than expected, and whether it just did.
+    misses: u64
+    missed: bool
+    /// It lost its time, and has not got the stream afresh since.
+    lost: bool
+    /// Sums over the streams before this one.
+    old_places: u64
+    old_slid: u64
+}
+
+fn Relay.new(token: str, peer: str, room: str) -> Relay {
+    Relay { token: token.clone(), peer: peer.clone(), room: room.clone(), hearing: Hearing.new(), late_us: 0.0, turn: 0, asked: 0, stalls: 0, loud: 0, stale: 0, run: 0, places: 0, slid: 0, off_us: 0.0, worst_us: 0.0, made: 0, since: 0, loaded: 0, renewals: 0, fetches: 0, habit: USUAL_START_US, misses: 0, missed: false, lost: false, old_places: 0, old_slid: 0 }
 }
 
 pub shareable service Relays {
@@ -48,20 +88,26 @@ pub shareable service Relays {
     /// The room this stream is for.
     fn room(token: str) -> str
     /// Starts a fetch. `None` if the token or the caller is wrong.
-    fn claim(token: str, caller: std.os.Fd) -> Option<u64>
-    /// `None` once this fetch is over.
-    fn guide(token: str, turn: u64) -> Option<Guide>
+    fn claim(token: str, caller: std.os.Fd, now: i64) -> Option<u64>
+    /// `None` once this fetch is over. `unsent` samples of the stream could not be sent yet.
+    fn guide(token: str, turn: u64, unsent: u64, now: i64) -> Option<Guide>
     fn wrote(token: str, f: Feed)
     /// How much later than it reports the speaker is really heard, in microseconds.
     fn set_late(token: str, late_us: f64)
-    /// Whether to ask for the position now.
-    fn ask(token: str, now: i64) -> bool
+    /// In how many microseconds to ask for the position. 0 means now, and counts as asked.
+    fn ask(token: str, now: i64) -> i64
     /// The speaker's answer. See `Hearing.heard`.
     fn heard(token: str, asked: i64, answered: i64, at_us: f64)
     /// Whether enough answers agree to play by them.
     fn is_sure(token: str) -> bool
-    /// The speaker ran out of sound.
-    fn stalled(token: str)
+    /// The speaker says that it gathers sound. One did so while it played on, so only its position
+    /// can tell.
+    fn doubt(token: str)
+    /// Whether the speaker should load the stream afresh now. If so, everything starts again.
+    /// `playing` is the present programme.
+    fn renew(token: str, now: i64, playing: u64) -> bool
+    /// Whether it has said how far it is since the stream was last loaded.
+    fn is_heard(token: str) -> bool
     /// Whether what is heard now should not be. `playing` is the present programme.
     fn quiet(token: str, now: i64, playing: u64) -> bool
     /// How the session with this token is going, or the one with the speaker at this address.
@@ -84,6 +130,103 @@ fn Relay.quiet(r: Relay, now: i64, playing: u64) -> bool {
 fn Relay.stall(mut r: Relay) {
     r.stalls += 1
     r.stale = r.loud
+    r.lost = true
+}
+
+fn Relay.take(mut r: Relay, f: Feed) {
+    r.loud = f.loud
+    r.stale = std.num.max(f.stale, r.stale)
+    r.run = f.run
+    r.places = f.places
+    r.slid = f.slid
+    r.made = f.made
+    r.since = f.since
+    r.off_us = f.off_us
+    r.worst_us = std.f64.max(r.worst_us, std.f64.abs(f.off_us))
+}
+
+/// So long after a fetch the real speaker started, mostly within 35 ms, and at worst 75 ms off.
+priv const USUAL_START_US: f64 = 258_000.0
+/// Further off than this, two rooms could be heard apart. Then the speaker loads the stream once more,
+/// before any of it is heard, and after a few tries it waits until the sound is right.
+priv const MISS_US: f64 = 30_000.0
+priv const MOST_MISSES: u64 = 3
+/// New music that would be heard later than this is heard sooner in a fresh stream.
+priv const PATIENT_US: f64 = 2_000_000.0
+/// A stream that is lost sooner than this after it was loaded is given time.
+priv const RENEW_US: i64 = 10_000_000
+
+/// Forgets the present stream. The next one starts from nothing.
+fn Relay.start_over(mut r: Relay) {
+    r.hearing.restart()
+    r.turn += 1
+    r.old_places += r.places
+    r.old_slid += r.slid
+    r.places = 0
+    r.slid = 0
+    r.loud = 0
+    r.stale = 0
+    r.run = 0
+    r.made = 0
+    r.since = 0
+    r.lost = false
+    r.missed = false
+}
+
+/// It fetches the stream.
+fn Relay.fetched(mut r: Relay, now: i64) {
+    r.start_over()
+    r.loaded = now
+    r.fetches += 1
+}
+
+/// It has said how far it is. See `Hearing.heard`.
+fn Relay.heard(mut r: Relay, asked: f64, answered: f64, at_us: f64) {
+    let knew = r.hearing.line is .Some(l) && l.sure
+    if r.hearing.heard(asked, answered, at_us) { r.stall() }
+    if knew || r.fetches < 2 || r.loaded == 0 { return }
+    let l = r.hearing.line ?? return
+    if !l.sure { return }
+    let off = std.num.clamp(l.zero - r.loaded.to_f64(), 0.0, 2_000_000.0) - r.habit
+    r.habit += off / 2.0
+    r.missed = std.f64.abs(off) > MISS_US && r.misses < MOST_MISSES
+    r.misses = if r.missed { r.misses + 1 } else { 0 }
+}
+
+/// With less than this on its side, the speaker is about to run dry, or already has.
+priv const DRY_US: f64 = 300_000.0
+
+/// Notices when the speaker runs dry because the network hangs. The speaker itself does not say so.
+fn Relay.sent(mut r: Relay, unsent: u64, now: i64) {
+    let l = r.hearing.line ?? return
+    if !l.sure || r.lost || r.made < unsent { return }
+    if l.when(frames_us(r.made - unsent)) - now.to_f64() < DRY_US { r.stall() }
+}
+
+fn Relay.guide(r: Relay) -> Guide {
+    // A guess is good for the first seconds only, and there is nothing to go by for the first stream.
+    let guess = if r.fetches < 2 || r.loaded == 0 { Option<Line>.None } else { Option<Line>.Some(Line { zero: r.loaded.to_f64() + r.habit, slower: 0.0, sure: true }) }
+    Guide { line: r.hearing.line, guess, late_us: r.late_us }
+}
+
+fn Relay.renew(mut r: Relay, now: i64, playing: u64) -> bool {
+    // It has not even fetched the last one.
+    if r.turn == 0 || r.loaded == 0 { return false }
+    let l = r.hearing.line ?? return false
+    if r.fetches == 1 {
+        // The first one has done its work: the speaker is awake.
+        r.start_over()
+        r.loaded = 0
+        return true
+    }
+    // The stream may not have caught up with the change yet.
+    let begins = l.when(frames_us(if r.run == playing { r.since } else { r.made }))
+    let slow = playing != 0 && begins - now.to_f64() > PATIENT_US
+    if !slow && !r.missed && !(r.lost && now - r.loaded > RENEW_US) { return false }
+    r.start_over()
+    r.loaded = 0
+    r.renewals += 1
+    true
 }
 
 priv fn find_relay(all: Vec<Relay>, token: str) -> Option<u64> {
@@ -98,7 +241,7 @@ pub layer Relays.Memory: Relays needs { std.os.Libc } {
 
     fn open(token: str, peer: str, room: str) {
         Shared.with_mutex(relays, { mut all =>
-            all.push(Relay { token: token.clone(), peer: peer.clone(), room: room.clone(), hearing: Hearing.new(), late_us: 0.0, turn: 0, asked: 0, stalls: 0, loud: 0, stale: 0, run: 0, places: 0, slid: 0, off_us: 0.0, worst_us: 0.0 })
+            all.push(Relay.new(token, peer, room))
         })
     }
     fn close(token: str) {
@@ -107,54 +250,44 @@ pub layer Relays.Memory: Relays needs { std.os.Libc } {
     fn room(token: str) -> str {
         Shared.with_mutex(relays, { all => if find_relay(all, token) is .Some(i) { all[i].room.clone() } else { "" } })
     }
-    fn claim(token: str, caller: std.os.Fd) -> Option<u64> {
+    fn claim(token: str, caller: std.os.Fd, now: i64) -> Option<u64> {
         let bits = std.os.peer_addr(caller) catch { _ => return .None }
         let from = std.sys.Ipv4Addr.from_bits(bits).text()
         Shared.with_mutex(relays, { mut all =>
             let i = find_relay(all, token) ?? return Option<u64>.None
             if all[i].peer != from { return .None }
-            all[i].turn += 1
-            all[i].hearing.restart()
-            all[i].loud = 0
-            all[i].stale = 0
-            all[i].run = 0
+            all[i].fetched(now)
             .Some(all[i].turn)
         })
     }
-    fn guide(token: str, turn: u64) -> Option<Guide> {
-        Shared.with_mutex(relays, { all =>
+    fn guide(token: str, turn: u64, unsent: u64, now: i64) -> Option<Guide> {
+        Shared.with_mutex(relays, { mut all =>
             let i = find_relay(all, token) ?? return Option<Guide>.None
             if all[i].turn != turn { return .None }
-            .Some(Guide { line: all[i].hearing.line, late_us: all[i].late_us, stalls: all[i].stalls })
+            all[i].sent(unsent, now)
+            .Some(all[i].guide())
         })
     }
     fn wrote(token: str, f: Feed) {
         Shared.with_mutex(relays, { mut all =>
-            if find_relay(all, token) is .Some(i) {
-                all[i].loud = f.loud
-                all[i].stale = std.num.max(f.stale, all[i].stale)
-                all[i].run = f.run
-                all[i].places = f.places
-                all[i].slid = f.slid
-                all[i].off_us = f.off_us
-                all[i].worst_us = std.f64.max(all[i].worst_us, std.f64.abs(f.off_us))
-            }
+            if find_relay(all, token) is .Some(i) { all[i].take(f) }
         })
     }
     fn set_late(token: str, late_us: f64) {
         Shared.with_mutex(relays, { mut all => if find_relay(all, token) is .Some(i) { all[i].late_us = late_us } })
     }
-    fn ask(token: str, now: i64) -> bool {
+    fn ask(token: str, now: i64) -> i64 {
         Shared.with_mutex(relays, { mut all =>
-            let i = find_relay(all, token) ?? return false
-            if now - all[i].asked < all[i].hearing.ask_again_us() { return false }
+            let i = find_relay(all, token) ?? return LONG_US
+            let left = all[i].asked + all[i].hearing.ask_again_us() - now
+            if left > 0 { return left }
             all[i].asked = now
-            true
+            0
         })
     }
     fn heard(token: str, asked: i64, answered: i64, at_us: f64) {
         Shared.with_mutex(relays, { mut all =>
-            if find_relay(all, token) is .Some(i) { if all[i].hearing.heard(asked.to_f64(), answered.to_f64(), at_us) { all[i].stall() } }
+            if find_relay(all, token) is .Some(i) { all[i].heard(asked.to_f64(), answered.to_f64(), at_us) }
         })
     }
     fn is_sure(token: str) -> bool {
@@ -164,12 +297,19 @@ pub layer Relays.Memory: Relays needs { std.os.Libc } {
             l.sure
         })
     }
-    fn stalled(token: str) {
+    fn doubt(token: str) {
+        Shared.with_mutex(relays, { mut all => if find_relay(all, token) is .Some(i) { all[i].hearing.doubt() } })
+    }
+    fn renew(token: str, now: i64, playing: u64) -> bool {
         Shared.with_mutex(relays, { mut all =>
-            if find_relay(all, token) is .Some(i) { if all[i].hearing.line.is_some() {
-                all[i].hearing.restart()
-                all[i].stall()
-            } }
+            let i = find_relay(all, token) ?? return false
+            all[i].renew(now, playing)
+        })
+    }
+    fn is_heard(token: str) -> bool {
+        Shared.with_mutex(relays, { all =>
+            let i = find_relay(all, token) ?? return false
+            all[i].hearing.line.is_some()
         })
     }
     fn quiet(token: str, now: i64, playing: u64) -> bool {
@@ -181,23 +321,24 @@ pub layer Relays.Memory: Relays needs { std.os.Libc } {
     fn account(who: str) -> Option<Account> {
         Shared.with_mutex(relays, { all =>
             for r in all {
-                if r.token == who || r.peer == who { return .Some(Account { line: r.hearing.line, jumpy_us: r.hearing.jumpiness(), off_us: r.off_us, worst_us: r.worst_us, slid: r.slid, places: r.places, stalls: r.stalls }) }
+                if r.token == who || r.peer == who { return .Some(Account { line: r.hearing.line, jumpy_us: r.hearing.jumpiness(), off_us: r.off_us, worst_us: r.worst_us, slid: r.old_slid + r.slid, places: r.old_places + r.places, stalls: r.stalls, renewals: r.renewals }) }
             }
             Option<Account>.None
         })
     }
 }
 
-/// How far ahead of the ear the stream is written. More survives a longer network hiccup, but is
-/// also what this room misses after a skip, because it cannot be taken back.
-priv const SILENT_LEAD_US: f64 = 1_000_000.0
-priv const SOUND_LEAD_US: f64 = 2_000_000.0
+/// How far ahead of the ear the stream is written. See above.
+priv const LEAD_US: f64 = 8_300_000.0
+/// The stream begins with this much silence. Meanwhile the speaker says when it is really heard, and
+/// if the guess was bad, there is time to mute it.
+priv const HUSH_US: f64 = 1_300_000.0
 /// With this little left, the stream goes on without waiting for the programme.
-priv const LAST_LEAD_US: f64 = 700_000.0
-/// Added each time a speaker ran dry, up to four times.
-priv const STALL_LEAD_US: f64 = 500_000.0
-/// Before the speaker starts, it gets this much at once, and then more until it does.
-priv const FIRST_US: f64 = 2_000_000.0
+priv const LAST_LEAD_US: f64 = 600_000.0
+/// The stream that only wakes the speaker has this much at once. See above why so much. If it has not
+/// started after a while it wants more, and gets that until it does.
+priv const FIRST_US: f64 = 8_000_000.0
+priv const WHILE_US: f64 = 2_000_000.0
 priv const MOST_FIRST_US: f64 = 14_000_000.0
 
 /// Decides when the next 20 ms must be written.
@@ -210,26 +351,31 @@ pub struct Pace {
 
 pub fn Pace.new(now: f64) -> Pace { Pace { from: 0.0, since: now, moving: false } }
 
+/// The line to place the next sound by. `None` means that silence comes first.
+pub fn Guide.line_for(g: Guide, f: Feed) -> Option<Line> { if frames_us(f.made) < HUSH_US { .None } else { g.best() } }
+
 @derive(Copy, Eq, Show)
 pub enum Need { Nothing, Sound, Hurry }
 
+/// What the stream is written by: what the speaker said, or else the guess.
+pub fn Guide.best(g: Guide) -> Option<Line> { if g.line is .Some(l) && l.sure { g.line } else if g.guess.is_some() { g.guess } else { g.line } }
+
 pub fn Pace.need(mut p: Pace, g: Guide, f: Feed, now: f64) -> Need {
     let made = frames_us(f.made)
-    let .Some(l) = g.line else {
+    let .Some(l) = g.best() else {
         if p.moving {
             p.moving = false
             p.from = made
             p.since = now
         }
-        let more = std.f64.min(FIRST_US + 4.0 * (now - p.since), MOST_FIRST_US)
+        let more = std.f64.min(FIRST_US + 4.0 * std.f64.max(now - p.since - WHILE_US, 0.0), MOST_FIRST_US)
         return if made - p.from < more { .Hurry } else { .Nothing }
     }
     p.moving = true
-    let extra = std.num.min(g.stalls, 4).to_f64() * STALL_LEAD_US
     let lead = l.when(made) - now
-    if lead < LAST_LEAD_US + extra {
+    if lead < LAST_LEAD_US {
         .Hurry
-    } else if lead < extra + if f.run == 0 { SILENT_LEAD_US } else { SOUND_LEAD_US } {
+    } else if lead < LEAD_US {
         .Sound
     } else {
         .Nothing
@@ -254,25 +400,33 @@ pub fn wav_start() -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// The token in a request for a stream, or `None` if it asks for something else.
+/// The token in a request for a stream, or `None` if it asks for something else. After the token
+/// may come a `?` and a number, so that a speaker takes the same stream for another one.
 pub fn relay_token(head: str) -> Option<str> {
     let line = head.split("\r\n")[0]
     let start = "GET $RELAY_PATH"
     if !line.starts_with(start) || !(line.ends_with(" HTTP/1.1") || line.ends_with(" HTTP/1.0")) { return .None }
-    let token: str = "${line[start.len()..line.len() - 9]}"
+    let place: str = "${line[start.len()..line.len() - 9]}"
+    let parts = place.split("?")
+    let token: str = "${parts[0]}"
     if token.len() != 32 { return .None }
     .Some(token)
 }
 
 pub fn relay_url(us: str, port: u16, token: str) -> str { "http://$us:$port$RELAY_PATH$token" }
 
-/// How often the stream is topped up.
-priv const TOP_UP_NS: u64 = 100_000_000
+/// How often the stream is topped up, before anything is known about the speaker's time and after.
+priv const TOP_UP_FIRST_NS: u64 = 60_000_000
+priv const TOP_UP_NS: u64 = 300_000_000
+/// The most that is made in one go, half a second.
+priv const BURST_BYTES: u64 = 96_000
+/// Longer than any wait here.
+priv const LONG_US: i64 = 1_000_000
 
 /// Sends the stream until the speaker hangs up or its session ends. The caller closes the socket.
 pub fn serve_relay(fd: std.os.Fd, token: str)
     needs { Programme, Rooms, Relays, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    let .Some(turn) = Relays.claim(token, fd) else {
+    let .Some(turn) = Relays.claim(token, fd, steady_us()) else {
         std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))?
         return
     }
@@ -291,20 +445,36 @@ pub fn serve_relay(fd: std.os.Fd, token: str)
     let f = Feed.new()
     f.room = Relays.room(token)
     let p = Pace.new(steady_us().to_f64())
+    let writing = false
     while !std.tasks.scope_cancelled() {
         flush(fd, mut tx)?
-        while tx.len() == 0 {
-            let .Some(g) = Relays.guide(token, turn) else { return }
-            let need = p.need(g, f, steady_us().to_f64())
-            if need == .Nothing { break }
-            let .Some(sound) = f.next(g.line, g.late_us, need == .Hurry) else { break }
-            tx.push_bytes(sound)
-            Relays.wrote(token, f)
-            flush(fd, mut tx)?
+        let .Some(g) = Relays.guide(token, turn, tx.len() / 4, steady_us()) else { return }
+        // Whether there may be more to send at once.
+        let more = false
+        if tx.len() == 0 {
+            // All that is due goes out in one piece.
+            let now = steady_us().to_f64()
+            while tx.len() < BURST_BYTES {
+                let need = p.need(g, f, now)
+                if need == .Nothing { break }
+                let .Some(sound) = f.next(g.line_for(f), g.late_us, need == .Hurry) else { break }
+                tx.push_bytes(sound)
+            }
+            more = tx.len() >= BURST_BYTES
+            if tx.len() > 0 {
+                Relays.wrote(token, f)
+                flush(fd, mut tx)?
+            }
         }
-        if Relays.guide(token, turn).is_none() { return }
+        // Only the first stream has to wait and see.
+        let known = g.best().is_some()
+        // At first the speaker takes sound faster than it fits here, and waits for all of it.
+        if (tx.len() > 0) != writing {
+            writing = !writing
+            std.sys.Poll.modify(mut poller, raw, TOKEN, if writing { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) })?
+        }
         events.clear()
-        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TOP_UP_NS))?
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if more && tx.len() == 0 { 0 } else if known { TOP_UP_NS } else { TOP_UP_FIRST_NS }))?
         if events.any({ e => e.token == TOKEN }) {
             ignored.clear()
             let got = std.sys.Net.recv_upto(fd, mut ignored, 4_096) catch {

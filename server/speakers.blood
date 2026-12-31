@@ -58,6 +58,11 @@ pub shareable service Programme {
     fn want_sound(id: u64, on: bool)
     /// Says what this speaker needs to play now. `HeadStart.none()` says that it cannot.
     fn set_need(id: u64, n: HeadStart)
+    /// This speaker has to hold more sound than others, until it leaves. See `relay.blood`.
+    fn want_store(id: u64)
+    /// How far ahead sound should be made now, in microseconds. That is also how long a network hiccup
+    /// may last. More of it would fix the next song longer before the present one ends.
+    fn store() -> i64
     /// From a press to the first sound, for the speakers that can play now. See `lead.blood`.
     fn lead() -> i64
     /// Sound with less time in hand than this can no longer reach them all.
@@ -68,8 +73,12 @@ pub shareable service Programme {
     fn rewind(run: u64, now: i64, at: i64) -> u64
 }
 
-/// Ten seconds, which is more than speakers usually hold.
-priv const KEPT: u64 = 500
+/// Sound is made in goes of a second, so there is up to a second less than this.
+priv const STORE_US: i64 = 4_000_000
+/// `relay.blood` keeps over eight seconds.
+priv const DEEP_STORE_US: i64 = 9_500_000
+/// Fifteen seconds: what is made ahead, and some for a speaker that joins late.
+priv const KEPT: u64 = 750
 
 /// `taken` is whether a speaker has had any of its sound since it last started.
 struct Reel { holder: Source, run: u64, on: bool, start: i64, chunks: Vec<Vec<u8>>, made: u64, first: u64, taken: bool }
@@ -209,6 +218,11 @@ pub layer Programme.Memory: Programme {
     fn leave(id: u64) { Shared.with_mutex(ears, { mut e => e.remove(id) }) }
     fn want_sound(id: u64, on: bool) { Shared.with_mutex(ears, { mut e => e.want_sound(id, on) }) }
     fn set_need(id: u64, n: HeadStart) { Shared.with_mutex(ears, { mut e => e.set_need(id, n) }) }
+    fn want_store(id: u64) {
+        Shared.with_mutex(ears, { mut e => e.want_store(id) })
+        ring(ears, false)
+    }
+    fn store() -> i64 { if Shared.with_mutex(ears, { e => e.is_deep() }) { DEEP_STORE_US } else { STORE_US } }
     fn lead() -> i64 {
         let needs = Shared.with_mutex(ears, { e => e.needs() })
         lead_for(needs)

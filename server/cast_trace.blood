@@ -1,0 +1,504 @@
+/// Writes down how an older Google speaker really behaves, so that `fake_speaker` can do the same.
+///
+/// `cast_trace ADDRESS[:PORT] OUR_PORT PART [PART…]` plays nothing anyone can hear, which the speaker
+/// fetches from OUR_PORT on this machine. It leaves the volume alone. Each part loads a stream of
+/// its own, one after the other, and is written as
+///
+///   RATE,CHANNELS,LEAD_MS,FIRST_MS,SECONDS[,gap=AT_MS:FOR_MS][,mute=AT_MS:FOR_MS]…
+///
+/// The stream gets FIRST_MS at once, more until it plays, and from then on stays LEAD_MS ahead of
+/// what is heard. With a lead of 0 it is written as fast as the speaker takes it. `gap` writes
+/// nothing for a while, `mute` mutes the stream, `hush` the whole speaker, and `soft` turns the
+/// stream's own volume to nothing. `lead=AT_MS:LEAD_MS` changes the lead at that time, and `slow`
+/// writes a tenth less than is heard for a while. `follow` stays ahead of the newest report instead
+/// of the first one for a while. `file=0:0` offers the stream as a very long file that can be read
+/// from any place, `chunked=0:0` in pieces, and `kept=0:0` says that it is not live. `noise` writes
+/// the softest noise there is instead of silence, one step of 32,768 up or down. `flac=0:0` sends
+/// FLAC whose samples are not packed, so it has as many bytes as WAV. Only for two channels.
+/// `stopped=0:0` first stops the stream before, instead of loading over it. `burst=0:MS` writes only
+/// so often. `finish=AT_MS:0` ends the stream there: the speaker says when it
+/// has played all of it, which shows whether the position it reported was true.
+///
+/// A part can also be a stream from elsewhere, such as a radio station, written as
+/// `ADDRESS,TYPE,SECONDS[,mute=AT_MS:FOR_MS]`. Then `volume=PERCENT` must come before the parts, 10 at
+/// most. The speaker gets it before anything opens, and its old volume back at the end. The
+/// check ends early when the file `/dev/shm/cast_trace.stop` appears.
+///
+/// Every line begins with the time in milliseconds since this part's stream was asked for:
+///   raw     what the speaker said, word for word
+///   answer  how long its answer about the position took
+///   stream  how much was written, and how much of that the speaker's side has not taken yet
+/// All lengths of sound are in milliseconds.
+namespace server.cast_trace
+
+priv struct Change { kind: str, at: i64, long: i64, begun: bool, over: bool }
+
+priv struct Part { url: str, kind: str, rate: u64, channels: u64, lead: i64, first: i64, long: i64, changes: Vec<Change> }
+
+/// Bytes that hold `ms` of sound, whole samples only.
+priv fn Part.bytes_of(p: Part, ms: i64) -> u64 { (std.num.max(ms, 0).to_u64() * p.rate / 1_000) * p.channels * 2 }
+priv fn Part.ms_of(p: Part, bytes: u64) -> u64 { bytes * 1_000 / (p.rate * p.channels * 2) }
+
+priv fn tell(began: i64, text: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${(server.steady_us() - began) / 1_000}\t$text\n"))
+}
+
+priv fn Part.has(p: Part, kind: str) -> bool { p.changes.any({ c => c.kind == kind }) }
+
+/// The start of a FLAC file that never ends, with 20 ms in every frame.
+priv fn Part.flac_header(p: Part) -> Vec<u8> {
+    let block = p.rate / 50
+    let b = std.bytes.Bytes.new()
+    b.push_str("fLaC")
+    // The last of the opening blocks, of kind 0 and 34 bytes long.
+    b.push_bytes([128, 0, 0, 34])
+    b.push_bytes([(block >> 8).to_u8(), (block & 255).to_u8(), (block >> 8).to_u8(), (block & 255).to_u8()])
+    b.push_bytes([0, 0, 0, 0, 0, 0])
+    // 20 bits of rate, 3 of channels less one, 5 of bits less one, and 36 of length, 0 if unknown.
+    b.push_bytes([(p.rate >> 12).to_u8(), (p.rate >> 4 & 255).to_u8(), ((p.rate & 15) << 4 | 2).to_u8(), 240, 0, 0, 0, 0])
+    let sum: Vec<u8> = Vec.filled(16, 0)
+    b.push_bytes(sum)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn crc8(of: [u8]) -> u8 {
+    let c: u64 = 0
+    for x in of {
+        c = c ^ x.to_u64()
+        for _ in 0..8u64 { c = if c & 128 != 0 { (c << 1 ^ 7) & 255 } else { c << 1 } }
+    }
+    c.to_u8()
+}
+
+priv fn crc16(of: [u8]) -> u64 {
+    let c: u64 = 0
+    for x in of {
+        c = c ^ x.to_u64() << 8
+        for _ in 0..8u64 { c = if c & 32_768 != 0 { (c << 1 ^ 0x8005) & 65_535 } else { c << 1 } }
+    }
+    c
+}
+
+/// One frame from 16-bit stereo samples, lowest byte first.
+priv fn flac_frame(number: u64, sound: [u8]) -> Vec<u8> {
+    let frames = sound.len() / 4
+    let b = std.bytes.Bytes.new()
+    // A fixed size that follows as 16 bits, the rate as at the start, two channels, 16 bits.
+    b.push_bytes([255, 248, 112, 24])
+    if number < 128 {
+        b.push_bytes([number.to_u8()])
+    } else if number < 2_048 {
+        b.push_bytes([(192 | number >> 6).to_u8(), (128 | number & 63).to_u8()])
+    } else {
+        b.push_bytes([(224 | number >> 12).to_u8(), (128 | number >> 6 & 63).to_u8(), (128 | number & 63).to_u8()])
+    }
+    b.push_bytes([((frames - 1) >> 8).to_u8(), ((frames - 1) & 255).to_u8()])
+    b.push_bytes([crc8(b.view_of())])
+    for channel in 0..2u64 {
+        // The samples as they are.
+        b.push_bytes([2])
+        for i in 0..frames { b.push_bytes([sound[i * 4 + channel * 2 + 1], sound[i * 4 + channel * 2]]) }
+    }
+    let sum = crc16(b.view_of())
+    b.push_bytes([(sum >> 8).to_u8(), (sum & 255).to_u8()])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// How far ahead to write now, in milliseconds.
+priv fn Part.lead_at(p: Part, us: i64) -> i64 {
+    let lead = p.lead
+    for c in p.changes {
+        if us < c.at { continue }
+        if c.kind == "lead" { lead = c.long / 1_000 }
+        if c.kind == "slow" { lead -= std.num.min(us - c.at, c.long) / 10_000 }
+    }
+    lead
+}
+
+/// Asks for one of the changes, or takes it back.
+priv fn order(mut talk: link.cast.Talk, kind: str, on: bool, page: str, media: u64) -> Option<link.cast.Message> {
+    match kind {
+        "mute" => .Some(talk.mute(on))
+        "hush" => .Some(link.cast.Message { from: "sender-emberline", to: "receiver-0", topic: "urn:x-cast:com.google.cast.receiver", body: "{\"type\":\"SET_VOLUME\",\"requestId\":90001,\"volume\":{\"muted\":$on}}" })
+        "soft" => .Some(link.cast.Message { from: "sender-emberline", to: page.clone(), topic: "urn:x-cast:com.google.cast.media", body: "{\"type\":\"SET_VOLUME\",\"requestId\":90002,\"mediaSessionId\":$media,\"volume\":{\"level\":${if on { "0" } else { "1" }}}}" })
+        _ => .None
+    }
+}
+
+/// The number the speaker gave the stream it speaks of.
+priv fn number_in(body: str) -> Option<u64> {
+    let parts = body.split("\"mediaSessionId\":")
+    if parts.len() < 2 { return .None }
+    let digits = parts[1].split(",")[0]
+    (try std.num.parse_u64(digits)).ok()
+}
+
+/// Bytes the other side has not confirmed yet.
+priv fn left_behind(fd: std.os.Fd) -> u64 needs { std.os.Libc } {
+    let v = std.os.SockValue { bytes: [0; 128] }
+    let _ = try std.os.Libc.ioctl(fd.borrow().raw_fd(), 0x5411, mut v)
+    v.bytes[0].to_u64() | v.bytes[1].to_u64() << 8 | v.bytes[2].to_u64() << 16
+}
+
+priv fn Part.header(p: Part) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(0xFFFF_FFFF)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(p.channels.to_u16())
+    b.push_u32_le(p.rate.to_u32())
+    b.push_u32_le((p.rate * p.channels * 2).to_u32())
+    b.push_u16_le((p.channels * 2).to_u16())
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(0xFFFF_FFFF)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn read_part(text: str) -> Part fails { std.Malformed, std.Overflow } {
+    let words = text.split(",")
+    let far = text.starts_with("http")
+    let fixed: u64 = if far { 3 } else { 5 }
+    if words.len() < fixed { fail std.Malformed { at: 0 } }
+    let changes: Vec<Change> = []
+    for i in fixed..words.len() {
+        let eq = words[i].split("=")
+        if eq.len() != 2 { fail std.Malformed { at: i } }
+        let times = eq[1].split(":")
+        if times.len() != 2 { fail std.Malformed { at: i } }
+        changes.push(Change { kind: "${eq[0]}", at: std.num.parse_i64(times[0])? * 1_000, long: std.num.parse_i64(times[1])? * 1_000, begun: false, over: false })
+    }
+    if far { return Part { url: "${words[0]}", kind: "${words[1]}", rate: 48_000, channels: 2, lead: 0, first: 0, long: std.num.parse_i64(words[2])? * 1_000_000, changes } }
+    Part { url: "", kind: "", rate: std.num.parse_u64(words[0])?, channels: std.num.parse_u64(words[1])?, lead: std.num.parse_i64(words[2])?, first: std.num.parse_i64(words[3])?, long: std.num.parse_i64(words[4])? * 1_000_000, changes }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, link.cast.Error, link.tls.Error } {
+    provide { std.sys.Host, std.os.Libc, link.tls.Native } {
+        let args = std.os.args()
+        if args.len() < 3 { return 2 }
+        let parts: Vec<Part> = []
+        let percent: Option<u64> = .None
+        for i in 2..args.len() {
+            if args[i].starts_with("volume=") {
+                percent = .Some(std.num.min(std.num.parse_u64(args[i].split("=")[1])?, 10))
+            } else {
+                parts.push(read_part(args[i])?)
+            }
+        }
+        if parts.is_empty() || (percent.is_none() && parts.any({ p => !p.url.is_empty() })) { return 2 }
+        run(args[0], std.num.parse_u64(args[1])?.to_u16(), mut parts, percent)?
+    }
+}
+
+priv const STOP: str = "/dev/shm/cast_trace.stop"
+
+priv fn run(place: str, port: u16, mut parts: Vec<Part>, percent: Option<u64>) -> u8
+    needs { link.tls.Native, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, link.cast.Error, link.tls.Error } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(port), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let address: str = "${place.split(":")[0]}"
+    let .Some(us) = link.cast.our_address(address) else { fail link.cast.Error.Unreachable }
+    let addr = std.sys.SocketAddr.parse(if address == place { "$place:8009" } else { place.clone() }) catch { _ => fail link.cast.Error.Unreachable }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let conn = link.tls.Conn.start(move fd, .Lan)?
+    defer link.tls.Conn.close(move conn)
+    let began = server.steady_us()
+    while true {
+        let step = conn.handshake()?
+        if step is .Done(_) { break }
+        if step == .Closed || server.steady_us() - began > 10_000_000 { fail link.cast.Error.Unreachable }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let talk = link.cast.Talk.for_stream()
+    talk.hold()
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    for m in talk.open() { tx.push_bytes(m.encode()) }
+    let chunk: Vec<u8> = Vec.filled(4_096, 0)
+
+    let stream: Option<std.os.Fd> = .None
+    defer { match move stream { .Some(s) => std.sys.Net.close_quiet(move s), .None => {} } }
+    let spare: Option<std.os.Fd> = .None
+    defer { match move spare { .Some(s) => std.sys.Net.close_quiet(move s), .None => {} } }
+    let spare_head = std.bytes.Bytes.new()
+    let head = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    // Bytes of sound written since the header.
+    let made: u64 = 0
+    // A place in the stream in microseconds, and when it was first heard.
+    let heard: Option<(f64, i64)> = .None
+    let which: u64 = 0
+    let loaded: i64 = 0
+    let served: i64 = 0
+    let asked: i64 = 0
+    let noted: i64 = 0
+    let pinged = began
+    let leaving: i64 = 0
+    let page: str = ""
+    let media: u64 = 0
+    let random: u64 = 7
+    // Its volume before we came, and whether it may open now.
+    let before: Option<u64> = .None
+    let free = false
+    let opened = false
+    let looked: i64 = 0
+    let wrote: i64 = 0
+    let waits: i64 = 0
+    loop {
+        let now = server.steady_us()
+        let p = parts[which]
+        // Something never came. Do not wait for ever.
+        if loaded == 0 && now - began > 25_000_000 {
+            tell(began, "it did not open")
+            return 1
+        }
+        while tx.len() > 0 {
+            match conn.write(tx.view_of())? {
+                .Done(k) => tx.consume(k)
+                .Closed => { tell(began, "closed while writing"); return 1 }
+                _ => break
+            }
+        }
+        while true {
+            match conn.read(mut chunk.slice_mut(0, 4_096))? {
+                .Done(k) => rx.push_bytes(chunk.view_of()[0..k])
+                .Closed => { tell(began, "it closed the connection"); return 1 }
+                _ => break
+            }
+        }
+        let load = false
+        let idle = false
+        let failed = false
+        while link.cast.decode(rx.view_of())? is .Some(got) {
+            let (m, used) = got
+            rx.consume(used)
+            if m.topic.ends_with(".media") {
+                tell(began, "raw\t${m.body}")
+                page = m.from.clone()
+                if waits != 0 {
+                    // Its end is what we asked for, not somebody else's doing.
+                    if m.body.contains("\"playerState\":\"IDLE\"") || m.body.contains("\"status\":[]") { idle = true }
+                    continue
+                }
+                if number_in(m.body) is .Some(k) { media = k }
+            }
+            let none: (Vec<link.cast.Message>, Vec<link.cast.News>) = ([], [])
+            let (answers, news) = talk.hear(m) catch { e => {
+                tell(began, "failed\t$e")
+                failed = true
+                none
+            } }
+            for a in answers { tx.push_bytes(a.encode()) }
+            for x in news {
+                match x {
+                    .Busy(on) => {
+                        if on {
+                            tell(began, "somebody else plays there, so it is left alone")
+                            return 1
+                        }
+                        free = true
+                    }
+                    .Volume(v) => {
+                        tell(began, "volume\t$v")
+                        if before.is_none() {
+                            before = .Some(v)
+                            if percent is .Some(p) { if p != v { tx.push_bytes(talk.set_volume(p).encode()) } }
+                        }
+                        if free && !opened && (percent.is_none() || percent == .Some(v)) {
+                            opened = true
+                            for a in talk.go_ahead() { tx.push_bytes(a.encode()) }
+                        }
+                    }
+                    .Opened => { load = true }
+                    .Position { seconds, asked: when } => {
+                        if when != 0 { tell(began, "answer\t${(now - when.to_i64()) / 1_000}") }
+                        let follows = loaded != 0 && parts[which].changes.any({ c => c.kind == "follow" && now >= began + c.at && now < began + c.at + c.long })
+                        if heard.is_none() || (follows && seconds > 0.0) { heard = .Some((seconds * 1_000_000.0, now)) }
+                    }
+                    .Ended => {
+                        tell(began, "ended")
+                        // After a stop it still has to take its old volume.
+                        if leaving != 0 { continue }
+                        return 1
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Volume and use are told in one breath, in either order.
+        if free && !opened && before.is_some() && percent.is_none() {
+            opened = true
+            for a in talk.go_ahead() { tx.push_bytes(a.encode()) }
+        }
+        let halt = false
+        if now - looked > 300_000 {
+            looked = now
+            halt = std.sys.Fs.exists(STOP) ?? true
+        }
+        if waits != 0 && (idle || now - waits > 1_500_000) {
+            waits = 0
+            load = true
+        }
+        if loaded != 0 && leaving == 0 && waits == 0 && !load && (halt || failed || now - loaded > p.long) {
+            if which + 1 < parts.len() && !halt {
+                which += 1
+                if parts[which].has("stopped") && !failed && media != 0 {
+                    // The next one is loaded once this one says that it has ended.
+                    tell(began, "stop")
+                    waits = now
+                    tx.push_bytes(link.cast.Message { from: "sender-emberline", to: page.clone(), topic: "urn:x-cast:com.google.cast.media", body: "{\"type\":\"STOP\",\"requestId\":90003,\"mediaSessionId\":$media}" }.encode())
+                } else {
+                    load = true
+                }
+            } else {
+                leaving = now
+                for m in talk.stop() { tx.push_bytes(m.encode()) }
+                if percent.is_some() && before is .Some(v) { tx.push_bytes(talk.set_volume(v).encode()) }
+            }
+        }
+        if load {
+            loaded = now
+            began = now
+            heard = .None
+            if std.mem.take(mut stream) is .Some(old) { std.sys.Net.close_quiet(move old) }
+            served = 0
+            let q = parts[which]
+            tell(began, "part\t$which\t${q.rate} Hz, ${q.channels} channels, lead ${q.lead}, first ${q.first}")
+            let url: str = if q.url.is_empty() { "http://$us:$port/trace/$which" } else { q.url.clone() }
+            for m in talk.load(url, if !q.url.is_empty() { q.kind.clone() } else if q.has("flac") { "audio/flac" } else { "audio/wav" }, "Test") {
+                let said = if q.has("kept") { m.body.replace("\"LIVE\"", "\"BUFFERED\"") } else { m.body.clone() }
+                tx.push_bytes(link.cast.Message { from: m.from.clone(), to: m.to.clone(), topic: m.topic.clone(), body: said }.encode())
+            }
+            continue
+        }
+        if leaving != 0 && now - leaving > 1_500_000 { return 0 }
+        if now - pinged > 5_000_000 {
+            pinged = now
+            tx.push_bytes(talk.ping().encode())
+        }
+        if loaded != 0 && now - asked > 250_000 && leaving == 0 {
+            asked = now
+            for m in talk.ask_position(now.to_u64()) { tx.push_bytes(m.encode()) }
+        }
+
+        if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(caller) {
+            let from = std.sys.Ipv4Addr.from_bits(std.os.peer_addr(caller) catch { _ => 0 }).text()
+            if from != address {
+                std.sys.Net.close_quiet(move caller)
+            } else {
+                tell(began, "fetch, with one going on: ${served != 0}")
+                spare_head.clear()
+                if std.mem.replace(mut spare, .Some(move caller)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+            }
+        }
+        // It sometimes connects a second time and then asks for nothing.
+        let asks = false
+        if spare is .Some(s) {
+            let _ = std.sys.Net.recv_upto(s, mut spare_head, 8_192) catch { _ => 0 }
+            asks = spare_head.len() > 0
+        }
+        if asks {
+            if std.mem.replace(mut stream, std.mem.take(mut spare)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+            served = 0
+            made = 0
+            body.clear()
+            head.clear()
+            head.push_bytes(spare_head.view_of())
+        }
+        if stream is .Some(s) {
+            let got = std.sys.Net.recv_upto(s, mut head, 8_192) catch {
+                std.sys.IoError { kind, .. } if kind is .WouldBlock => 1
+                _ => 0
+            }
+            let gone = got == 0
+            if served == 0 && !gone {
+                let seen: u64 = 0
+                if (try http.scan_head(head.view_of(), mut seen)) is .Ok(_) {
+                    tell(began, "request\t${std.json.encode(std.bytes.to_str(head.view_of()) catch { _ => "" })}")
+                    served = now
+                    let kind = if p.has("flac") { "audio/flac" } else { "audio/wav" }
+                    let extra = if p.has("file") { "Accept-Ranges: bytes\r\nContent-Length: 4294967295\r\n" } else if p.has("chunked") { "Transfer-Encoding: chunked\r\n" } else { "Accept-Ranges: none\r\n" }
+                    body.push_str("HTTP/1.1 200 OK\r\nContent-Type: $kind\r\nCache-Control: no-store\r\n${extra}Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+                    if p.has("chunked") { body.push_str("2c\r\n") }
+                    if p.has("flac") { body.push_bytes(p.flac_header()) } else { body.push_bytes(p.header()) }
+                    if p.has("chunked") { body.push_str("\r\n") }
+                }
+            }
+            if served != 0 && !gone {
+                let hung = p.changes.any({ c => c.kind == "gap" && now >= began + c.at && now < began + c.at + c.long })
+                let want: u64 = if p.lead == 0 {
+                    made + 400_000
+                } else if heard is .Some(h) {
+                    p.bytes_of(((h.0 + (now - h.1).to_f64()) / 1_000.0).to_i64() + p.lead_at(now - began))
+                } else {
+                    p.bytes_of(p.first + 4 * (now - served) / 1_000)
+                }
+                // Only whole 20 ms, as the real server writes them.
+                let piece = p.bytes_of(20)
+                if p.changes.any({ c => c.kind == "finish" && now >= began + c.at }) {
+                    tell(began, "finish\t${p.ms_of(made)}")
+                    gone = true
+                }
+                let pause: i64 = 0
+                for c in p.changes { if c.kind == "burst" { pause = c.long } }
+                if heard.is_some() && now - wrote < pause { hung = true }
+                if !hung { wrote = now }
+                while !gone && !hung && made + piece <= want && body.len() < 100_000 {
+                    let silence: Vec<u8> = Vec.filled(piece, 0)
+                    if p.has("chunked") {
+                        let size: [u8] = [(piece >> 8).to_u8(), (piece & 255).to_u8()]
+                        body.push_str("${std.enc.hex_str(size)}\r\n")
+                    }
+                    if p.changes.any({ c => c.kind == "noise" && now >= began + c.at && now < began + c.at + c.long }) {
+                        for i in 0..piece / 2 {
+                            random = (random * 1_103_515_245 + 12_345) % 2_147_483_648
+                            let step = random / 65_536 % 3
+                            if step == 1 { silence[i * 2] = 1 }
+                            if step == 2 {
+                                silence[i * 2] = 255
+                                silence[i * 2 + 1] = 255
+                            }
+                        }
+                    }
+                    if p.has("flac") { body.push_bytes(flac_frame(made / piece, silence)) } else { body.push_bytes(silence) }
+                    if p.has("chunked") { body.push_str("\r\n") }
+                    made += piece
+                }
+                while body.len() > 0 {
+                    let sent = std.sys.Net.send_from(s, body, 0) catch {
+                        std.sys.IoError { kind, .. } if kind is .WouldBlock => break
+                        _ => {
+                            gone = true
+                            break
+                        }
+                    }
+                    body.consume(sent)
+                }
+                if now - noted > 100_000 {
+                    noted = now
+                    tell(began, "stream\t${p.ms_of(made)}\t${p.ms_of(body.len() + left_behind(s))}")
+                }
+            }
+            if gone {
+                tell(began, "it hung up")
+                if std.mem.take(mut stream) is .Some(old) { std.sys.Net.close_quiet(move old) }
+            }
+        }
+        for i in 0..parts[which].changes.len() {
+            let c = parts[which].changes[i].clone()
+            if loaded == 0 { continue }
+            let on = !c.begun && now >= began + c.at
+            if !on && (c.over || !c.begun || now < began + c.at + c.long) { continue }
+            if on { parts[which].changes[i].begun = true } else { parts[which].changes[i].over = true }
+            if order(mut talk, c.kind, on, page, media) is .Some(m) {
+                tell(began, "${c.kind}\t$on")
+                tx.push_bytes(m.encode())
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+}
