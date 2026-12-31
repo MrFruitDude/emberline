@@ -11,6 +11,7 @@ Package {
         Dep { name: "history", caps: [] }
         Dep { name: "rules", caps: [] }
         Dep { name: "acoustic", caps: [] }
+        Dep { name: "acoustic.tone", caps: [] }
         Dep { name: "tvhome", caps: [] }
         Dep { name: "sky", caps: [] }
         Dep { name: "link.web", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -30,6 +31,7 @@ Package {
         Dep { name: "music.match", caps: [] }
         Dep { name: "music.mix", caps: [] }
         Dep { name: "music.radio", caps: [] }
+        Dep { name: "music.shape", caps: [] }
         Dep { name: "audio", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "mcp", source: .Blood }
