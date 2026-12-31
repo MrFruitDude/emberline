@@ -108,7 +108,9 @@ test "mistakes with the home are explained" {
         assert ask("home.room('kitchen').setVolume(20.5)", .Act).contains("volume must be a whole number from 0 to 100")
         assert ask("home.light('desk').turnOf()", .Act).contains("Did you mean \"turnOff\"?")
         let said = ask("home.light('desk').turnOff();\nhome.light('shelf').turnOff();\nhome.lamp('x')", .Act)
-        assert said == "Line 3: \"lamp\" is not part of home. There is: lights, lightGroups, scenes, automations, thermostats, meters, rooms, speakerGroups, music, weather, sun, light(), lightGroup(), scene(), automation(), thermostat(), meter(), room(), speakerGroup(), addSpeakerGroup(), waitFor(), sleep().\n  home.lamp('x')\nAlready done before the error, so do not repeat it: Desk lamp: off; Shelf lamp: off"
+        // Which things there are grows with the program, so only the ends of the list are compared.
+        assert said.starts_with("Line 3: \"lamp\" is not part of home. There is: lights, lightGroups, ")
+        assert said.ends_with("waitFor(), sleep().\n  home.lamp('x')\nAlready done before the error, so do not repeat it: Desk lamp: off; Shelf lamp: off")
         assert ask("for (let i = 0; i < 999; i++) home.room('kitchen').setVolume(1)", .Act).contains("at most 200 things")
     }
 }
