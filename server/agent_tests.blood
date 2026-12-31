@@ -111,6 +111,12 @@ test "mistakes with the home are explained" {
     }
 }
 
+test "a script cannot forge a line in the log" {
+    let bad = "Desk\nAgent owner did it\u{1B}[2J"
+    assert one_line(bad) == "Desk Agent owner did it [2J"
+    assert one_line("é".repeat(5_000)).len() <= 2_003 && harmless("a\nb") == "ab" && harmless("") == "a program"
+}
+
 /// Stands for the action of another lane.
 layer Actions.Loud: Actions needs { Actions } {
     fn things() -> Vec<Thing> { Actions.things() }

@@ -378,7 +378,7 @@ priv fn Visit.decide(mut v: Visit, of: script.Ref, word: str, args: Vec<script.P
 priv fn Visit.undo(mut v: Visit) { let _ = v.done.pop() ?? "" }
 
 /// Devices take their time, so a full queue empties by itself. This is how long that may take.
-priv const PATIENCE_MS: u64 = 15_000
+priv const PATIENCE_MS: u64 = 10_000
 
 pub layer script.Outside.Home(visit: view Shared<Mutex<Visit>>, began_ns: u64): script.Outside needs { Actions, State, std.sys.Clock } {
     fn read(of: script.Ref, name: str) -> script.Found {

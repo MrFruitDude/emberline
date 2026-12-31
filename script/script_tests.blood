@@ -277,6 +277,8 @@ layer Outside.Pretend: Outside needs { Pretend } {
     fn fields(of: Ref) -> Vec<str> { if of.kind == 0 { ["lights"] } else { ["name", "on"] } }
     fn actions(of: Ref) -> Vec<str> { if of.kind == 0 { [] } else { ["turnOn", "turnOff"] } }
     fn act(of: Ref, name: str, args: Vec<Plain>) -> Result<Plain, str> {
+        // This home is slow.
+        Pretend.pass(300)
         if !args.is_empty() { return .Err("$name takes nothing") }
         Pretend.set(lamp_number(of), name == "turnOn")
         .Ok(.Undefined)
@@ -323,6 +325,13 @@ test "a script waits for a change, or until its time is up" {
         assert answer("home.waitFor(true)").contains("waitFor needs a function")
         let e = run("while (true) await home.sleep(40)", Limits { total_ms: 50_000 })
         assert (e.fault ?? fail std.NotFound {}).why.contains("waited too long")
+    }
+}
+
+test "a slow device is not held against a script, until its whole time is up" {
+    provide { Pretend.Two, Outside.Pretend } {
+        assert answer("for (let i = 0; i < 100; i++) home.lights[1].turnOn(); let n = 0; for (let i = 0; i < 9999; i++) n += i; return n") == "49985001"
+        assert answer("while (true) home.lights[1].turnOn()").contains("took too long")
     }
 }
 

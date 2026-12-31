@@ -131,9 +131,17 @@ fn call_thing(t: Tree, mut r: Run, of: Ref, word: str, args: Vec<Value>) -> Valu
         .Action => {
             let given: Vec<Plain> = []
             for a in args { given.push(to_plain(mut r, a)?) }
-            match Outside.act(of, word, given) {
-                .Ok(p) => return from_plain(mut r, p)?
+            let began = Outside.spent_ms()
+            let done = Outside.act(of, word, given)
+            // A device that takes its time is not work of the script.
+            let now = Outside.spent_ms()
+            r.waited_ms += now.saturating_sub(began)
+            match done {
                 .Err(why) => fail r.trouble(why)
+                .Ok(p) => {
+                    if now > r.limits.total_ms { fail r.over("the script took too long and was stopped") }
+                    return from_plain(mut r, p)?
+                }
             }
         }
         .Value(_) => fail r.trouble("\"$word\" is a value, not a function. Write it without ()")

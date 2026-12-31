@@ -145,6 +145,14 @@ priv fn harmless(name: str) -> str {
     if out.is_empty() { "a program" } else { out }
 }
 
+/// One line for the log, whatever a script put into its texts.
+priv fn one_line(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    for c in b { if out.len() < 2_000 { out.push_byte(if c < ' ' || c == 0x7F { ' ' } else { c }) } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 priv fn listed(list: Vec<str>) -> str {
     let some: Vec<str> = []
     for x in list { if some.len() < 40 { some.push(x.clone()) } }
@@ -188,8 +196,7 @@ pub fn run_agent_script(code: str, leave: Leave, who: str) -> (str, bool) needs 
     let trial = leave == .Trial
     let what = if done.is_empty() { "and changed nothing" } else if trial { "as a trial, without doing: ${listed(done)}" } else { "and did: ${listed(done)}" }
     let end = if e.fault is .Some(f) { ". It stopped at line ${f.line}: ${f.why}" } else { "" }
-    // A script may name things over several lines, but the log has one line for each run.
-    std.sys.Stdio.eprintln("Agent ${harmless(who)} ran a script $what$end ($ms ms)".replace("\n", " "))
+    std.sys.Stdio.eprintln(one_line("Agent ${harmless(who)} ran a script $what$end ($ms ms)"))
     (report(code, e, done, trial), e.fault.is_some())
 }
 
