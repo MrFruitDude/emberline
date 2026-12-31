@@ -194,9 +194,6 @@ pub fn Queue.shuffle(mut q: Queue, on: bool, seed: u64) {
     }
 }
 
-/// A new order for the next round of a shuffled queue that repeats.
-pub fn Queue.new_round(mut q: Queue, seed: u64) { if q.is_shuffled { q.mix(0, seed) } }
-
 /// Fisher and Yates, from row `from` on.
 priv fn Queue.mix(mut q: Queue, from: u64, seed: u64) {
     let state = seed | 1
@@ -216,4 +213,17 @@ priv fn scramble(s: u64) -> u64 {
     let x = s ^ s << 13
     x = x ^ x >> 7
     x ^ x << 17
+}
+
+/// The row to play after `id` ends by itself. Starts a new round when a shuffled queue repeats, so
+/// this changes the queue, unlike `after`.
+pub fn Queue.follow(mut q: Queue, id: u64, seed: u64) -> Option<Row> {
+    let last = !q.rows.is_empty() && q.rows[q.rows.len() - 1].id == id
+    if last && q.again == .All && q.is_shuffled {
+        let playing = if q.now < q.rows.len() { q.rows[q.now].id } else { 0 }
+        q.mix(0, seed)
+        if q.index(playing) is .Some(n) { q.now = n }
+        return .Some(q.rows[0])
+    }
+    q.after(id)
 }

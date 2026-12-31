@@ -1,0 +1,256 @@
+/// The music library, shared by the web page and the player, and its file.
+///
+/// The file only grows: each change adds one line, flushed to the disk before anyone is told that
+/// it worked. So a power cut can lose no more than a change that was not yet confirmed. When most
+/// of the file is out of date, it is written anew beside the old one, which it then replaces.
+namespace server
+
+/// An item in the queue, with its number there.
+@derive(Eq, Show)
+pub struct Queued { pub id: u64, pub item: music.library.Item }
+
+@derive(Eq, Show)
+pub struct QueueView { pub rows: Vec<Queued>, pub now: u64, pub shuffled: bool, pub repeat: str }
+
+@derive(Eq, Show)
+pub struct ListView { pub id: u64, pub name: str, pub uri: str, pub favourite: bool, pub items: u64 }
+
+pub enum QueueChange {
+    Replace { uris: Vec<str>, first: u64 }
+    Add { uris: Vec<str> }
+    Next { uris: Vec<str> }
+    Remove { id: u64 }
+    Move { id: u64, to: u64 }
+    Clear { keep_current: bool }
+    Shuffle { on: bool }
+    Repeat { how: str }
+    GoTo { id: u64 }
+    Skip
+    Back
+    Finish
+}
+
+pub shareable service Library {
+    /// Makes changes and stores them. False when they could not be stored: they then only last
+    /// until Emberline stops.
+    fn change(records: Vec<music.library.Record>) -> bool
+    fn find(uri: str) -> Option<music.library.Item>
+    fn search(text: str, kind: Option<music.library.Kind>, only_favourites: bool, most: u64) -> Vec<music.library.Item>
+    fn lists() -> Vec<ListView>
+    fn list(id: u64) -> Option<(ListView, Vec<music.library.Item>)>
+    fn new_list_id() -> u64
+    /// Newest first, with the time in seconds since 1970.
+    fn history(most: u64) -> Vec<(music.library.Item, i64)>
+    fn queue() -> QueueView
+    /// Returns whether it could be done, such as when the row it names exists.
+    fn edit(c: QueueChange) -> bool
+    fn current() -> Option<Queued>
+    /// What plays after this row ends by itself.
+    fn follow(id: u64) -> Option<Queued>
+}
+
+/// The library in memory, and what is known about its file.
+pub struct Drawer {
+    priv shelf: music.library.Shelf
+    /// Empty to keep nothing, for tests.
+    priv path: str
+    /// Bytes in the file that are good.
+    priv size: u64
+    /// What the file would take if it were written anew, when that was last known.
+    priv clean: u64
+}
+
+/// The most a library file may take, far more than any real one.
+priv const MOST_BYTES: u64 = 134_217_728
+/// Writing the file anew is worth it when it doubled and grew by this much.
+priv const GROWTH: u64 = 1_048_576
+
+/// Reads the library, or starts an empty one.
+pub fn open_library(dir: str) -> Drawer needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { BadConfig, std.sys.IoError } {
+    let key = fresh_key()?
+    let path = std.path.join(dir, "library.log")
+    if !std.sys.Fs.exists(path)? { return Drawer { shelf: music.library.Shelf.new(key), path, size: 0, clean: 0 } }
+    let data = std.sys.Fs.read_regular_bounded(path, MOST_BYTES)?
+    let r = music.library.read_log(data, key)
+    if r.damaged > 0 {
+        // No power cut does this, so keep the evidence.
+        std.sys.Stdio.eprintln("The music library had ${r.damaged} damaged lines. The old file is kept as library.log.damaged")
+        std.sys.Fs.write("$path.damaged", data.view_of().to_vec())?
+    }
+    let music.library.Reading { shelf, good, .. } = move r
+    if good < data.len() {
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, good)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let d = Drawer { shelf, path, size: good, clean: 0 }
+    let line = std.bytes.Bytes.new()
+    let clean: u64 = 0
+    d.shelf.records({ r =>
+        line.clear()
+        r.write(mut line)
+        clean += line.len()
+    })
+    d.clean = clean
+    d.tidy()
+    d
+}
+
+priv fn fresh_key() -> std.crypto.SipKey needs { std.sys.Random } fails { BadConfig } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail BadConfig { why: "no secure random numbers" } }
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16u64 { key[i] = bytes[i] }
+    std.crypto.SipKey.from_bytes(key)
+}
+
+/// An empty library that is not stored.
+pub fn no_library() -> Drawer {
+    Drawer { shelf: music.library.Shelf.new(std.crypto.SipKey.from_bytes([0; 16])), path: "", size: 0, clean: 0 }
+}
+
+/// Writes the file anew when much of it is out of date.
+priv fn Drawer.tidy(mut d: Drawer) needs { std.sys.Fs } {
+    if d.path.is_empty() || d.size < d.clean * 2 + GROWTH { return }
+    let out = std.bytes.Bytes.new()
+    d.shelf.records({ r => r.write(mut out) })
+    let size = out.len()
+    // If this fails, the old file is still whole and goes on growing.
+    if (try std.sys.Fs.write(d.path, std.bytes.Bytes.into_vec(move out))).is_ok() { d.size = size }
+    d.clean = size
+}
+
+priv fn Drawer.store(mut d: Drawer, records: Vec<music.library.Record>) -> bool needs { std.sys.Fs } {
+    if d.path.is_empty() || records.is_empty() { return true }
+    let out = std.bytes.Bytes.new()
+    for r in records { r.write(mut out) }
+    let done = (try append(d.path, d.size, out)).is_ok()
+    if done { d.size += out.len() }
+    d.tidy()
+    done
+}
+
+/// Writes at the end of what is good, so the rest of an earlier attempt that failed is overwritten.
+priv fn append(path: str, at: u64, out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.size(fd)? > at { std.sys.Fs.truncate(fd, at)? }
+    let _ = std.sys.Fs.write_at(fd, at, out)?
+    std.sys.Fs.sync(fd, .Ordered)?
+    if at == 0 { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))? }
+}
+
+priv fn Drawer.view_list(d: Drawer, l: music.library.Playlist) -> ListView {
+    ListView { id: l.id, name: l.name.clone(), uri: l.uri.clone(), favourite: l.favourite, items: l.items.len() }
+}
+
+priv fn Drawer.queued(d: Drawer, r: Option<music.library.Row>) -> Option<Queued> {
+    let .Some(row) = r else { return .None }
+    .Some(Queued { id: row.id, item: d.shelf.item(row.item).to_owned() })
+}
+
+priv fn Drawer.places(d: Drawer, uris: Vec<str>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for u in uris { if d.shelf.place(u) is .Some(p) { out.push(p) } }
+    out
+}
+
+priv fn Drawer.edit(mut d: Drawer, c: QueueChange, seed: u64) -> bool needs { std.sys.Fs } {
+    let done = true
+    // Going to another row happens with every song. A short line is enough for that.
+    let whole = true
+    match c {
+        .Replace { uris, first } => {
+            let places = d.places(uris)
+            done = !places.is_empty()
+            if done { d.shelf.queue.replace(places, std.num.min(first, places.len() - 1), seed) }
+        }
+        .Add(uris) => d.shelf.queue.add(d.places(uris))
+        .Next(uris) => d.shelf.queue.add_next(d.places(uris))
+        .Remove(id) => { done = d.shelf.queue.remove(id) }
+        .Move { id, to } => { done = d.shelf.queue.move_to(id, to) }
+        .Clear(keep) => d.shelf.queue.clear(keep)
+        .Shuffle(on) => d.shelf.queue.shuffle(on, seed)
+        .Repeat(how) => d.shelf.queue.set_repeat(music.library.Repeat.from_word(how))
+        .GoTo(id) => { done = d.shelf.queue.go_to(id); whole = false }
+        .Skip => { done = d.shelf.queue.skip().is_some(); whole = false }
+        .Back => { done = d.shelf.queue.back().is_some(); whole = false }
+        .Finish => { d.shelf.queue.finish(); whole = false }
+    }
+    let r = if whole { d.shelf.queue_record() } else { music.library.Record { op: "at", at: .Some(d.shelf.queue.now_index()) } }
+    let _ = d.store([r])
+    done
+}
+
+pub layer Library.File(move drawer: Drawer): Library needs { std.sys.Fs, std.sys.Clock } {
+    let held: Shared<Mutex<Drawer>> = Shared.new_mutex(move drawer)
+
+    fn change(records: Vec<music.library.Record>) -> bool {
+        Shared.with_mutex(held, { mut d =>
+            for r in records { d.shelf.apply(r) }
+            d.store(records)
+        })
+    }
+    fn find(uri: str) -> Option<music.library.Item> { Shared.with_mutex(held, { d => d.shelf.find(uri) }) }
+    fn search(text: str, kind: Option<music.library.Kind>, only_favourites: bool, most: u64) -> Vec<music.library.Item> {
+        Shared.with_mutex(held, { d =>
+            let out: Vec<music.library.Item> = []
+            for p in d.shelf.search(text, kind, only_favourites, most) { out.push(d.shelf.item(p).to_owned()) }
+            out
+        })
+    }
+    fn lists() -> Vec<ListView> { Shared.with_mutex(held, { d =>
+            let out: Vec<ListView> = []
+            for l in d.shelf.playlists { out.push(d.view_list(l)) }
+            out
+        }) }
+    fn list(id: u64) -> Option<(ListView, Vec<music.library.Item>)> {
+        Shared.with_mutex(held, { d =>
+            match d.shelf.playlist(id) {
+                .Some(i) => {
+                    let l = d.shelf.playlists[i]
+                    let items: Vec<music.library.Item> = []
+                    for p in l.items { items.push(d.shelf.item(p).to_owned()) }
+                    .Some((d.view_list(l), items))
+                }
+                .None => Option<(ListView, Vec<music.library.Item>)>.None
+            }
+        })
+    }
+    fn new_list_id() -> u64 { Shared.with_mutex(held, { d => d.shelf.new_list_id() }) }
+    fn history(most: u64) -> Vec<(music.library.Item, i64)> {
+        Shared.with_mutex(held, { d =>
+            let out: Vec<(music.library.Item, i64)> = []
+            let n = d.shelf.history.len()
+            for i in 0..std.num.min(n, most) {
+                let h = d.shelf.history[n - 1 - i]
+                out.push((d.shelf.item(h.item).to_owned(), h.at))
+            }
+            out
+        })
+    }
+    fn queue() -> QueueView {
+        Shared.with_mutex(held, { d =>
+            let rows: Vec<Queued> = []
+            for r in d.shelf.queue.rows() { rows.push(Queued { id: r.id, item: d.shelf.item(r.item).to_owned() }) }
+            QueueView { rows, now: d.shelf.queue.now_index().to_u64(), shuffled: d.shelf.queue.shuffled(), repeat: d.shelf.queue.repeat().word() }
+        })
+    }
+    fn edit(c: QueueChange) -> bool {
+        let seed = std.sys.Clock.now()
+        Shared.with_mutex(held, { mut d => d.edit(c, seed) })
+    }
+    fn current() -> Option<Queued> { Shared.with_mutex(held, { d => d.queued(d.shelf.queue.current()) }) }
+    fn follow(id: u64) -> Option<Queued> {
+        let seed = std.sys.Clock.now()
+        Shared.with_mutex(held, { mut d =>
+            let first = if d.shelf.queue.rows().is_empty() { 0 } else { d.shelf.queue.rows()[0].id }
+            let row = d.shelf.queue.follow(id, seed)
+            // A new round has a new order, and positions in the file must fit it.
+            if row.is_some() && d.shelf.queue.rows()[0].id != first {
+                let _ = d.store([d.shelf.queue_record()])
+            }
+            d.queued(row)
+        })
+    }
+}

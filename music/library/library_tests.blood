@@ -148,7 +148,7 @@ test "fuzz: no change to the queue loses its place or a row" (seed: u64, mut t: 
             5 => { let _ = q.skip() }
             6 => { let _ = q.back() }
             7 => { q.set_repeat([Repeat.Off, Repeat.All, Repeat.One][t.pick(3)]) }
-            _ => { q.new_round(t.pick(1000)) }
+            _ => { let _ = q.follow(id, t.pick(1000)) }
         }
         assert q.rows().len() == count && q.now_index() >= 0 && q.now_index().to_u64() <= count
         // Every row has a place of its own.

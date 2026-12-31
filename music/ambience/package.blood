@@ -1,0 +1,6 @@
+/// `music.ambience`: endless calm sounds, made on the spot. They need no files, and as each moment
+/// is new, no loop can be heard.
+Package {
+    name: "music.ambience"
+    caps: []
+}
