@@ -38,8 +38,8 @@ pub fn Dice.roll(mut d: Dice) -> f64 {
 /// the soft edges keep the match from ringing.
 priv fn strength(f: f64) -> f64 {
     if f <= LOW || f >= HIGH { return 0.0 }
-    let up = std.f64.smoothstep(LOW, LOW + 300.0, f)
-    let down = 1.0 - std.f64.smoothstep(HIGH - 1_200.0, HIGH, f)
+    let up = std.f64.smoothstep(LOW, LOW + 700.0, f)
+    let down = 1.0 - std.f64.smoothstep(HIGH - 1_800.0, HIGH, f)
     up * down * std.f64.sqrt(LOW / f)
 }
 
