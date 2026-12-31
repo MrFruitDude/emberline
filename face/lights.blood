@@ -1,0 +1,108 @@
+/// Lamps, rooms of lamps, scenes, and the sensors and buttons of the light bridge.
+namespace face
+
+const WARM: str = "#ffce8a"
+
+fn hex(r: f64, g: f64, b: f64) -> str {
+    let digits = "0123456789abcdef"
+    let out = "#"
+    for part in [r, g, b] {
+        let n = std.num.clamp(whole(part), 0, 255).to_u64()
+        out.push(digits[n / 16..n / 16 + 1])
+        out.push(digits[n % 16..n % 16 + 1])
+    }
+    out
+}
+
+/// What a lamp looks like: CIE x and y, or a colour temperature, as a screen colour.
+pub fn screen_colour(mirek: Option<f64>, x: Option<f64>, y: Option<f64>) -> str {
+    if mirek is .Some(m) && m != 0.0 {
+        let t = std.f64.clamp((m - 153.0) / 347.0, 0.0, 1.0)
+        return hex(255.0, 240.0 - 74.0 * t, 226.0 - 156.0 * t)
+    }
+    let (cx, cy) = (x ?? 0.0, y ?? 0.0)
+    if cx == 0.0 || cy == 0.0 { return WARM.clone() }
+    let big_x = cx / cy
+    let big_z = (1.0 - cx - cy) / cy
+    let r = std.f64.max(0.0, 3.2406 * big_x - 1.5372 - 0.4986 * big_z)
+    let g = std.f64.max(0.0, -0.9689 * big_x + 1.8758 + 0.0415 * big_z)
+    let b = std.f64.max(0.0, 0.0557 * big_x - 0.204 + 1.057 * big_z)
+    let top = std.f64.max(r, std.f64.max(g, b))
+    if top == 0.0 { return hex(0.0, 0.0, 0.0) }
+    let gamma = 1.0 / 2.2
+    hex(255.0 * std.f64.pow(r / top, gamma), 255.0 * std.f64.pow(g / top, gamma), 255.0 * std.f64.pow(b / top, gamma))
+}
+
+@derive(std.Json)
+pub struct Lamp {
+    pub id: str
+    pub name: str
+    /// Missing while it is out of reach.
+    pub on: Option<bool>
+    pub level: Option<f64>
+    pub state: str
+    pub colour: str
+    /// How strongly its picture glows, from 0 to 1. Even a dimmed lamp is plainly on.
+    pub glow: f64
+    /// It stands for every lamp in a room.
+    pub group: bool
+    pub has_colour: bool
+    pub has_warmth: bool
+}
+
+fn lamp_state(on: Option<bool>, level: Option<f64>) -> str {
+    match (on, level) {
+        (.None, _) => "Out of reach"
+        (.Some(false), _) => "Off"
+        (.Some(true), .None) => "On"
+        (.Some(true), .Some(n)) => "${std.num.max(1i64, whole(n))}%"
+    }
+}
+
+pub fn Home.lamps(h: Home) -> Vec<Lamp> {
+    let near: Vec<Lamp> = []
+    // Lamps without power go last, so they do not sit between the ones that work.
+    let far: Vec<Lamp> = []
+    for n in h.each("hue.", ".on") {
+        let k = "hue.${n.id}"
+        let on = h.flag("$k.on")
+        let level = h.number("$k.brightness")
+        let lamp = Lamp {
+            id: n.id.clone(), name: n.name.clone(), on, level, state: lamp_state(on, level),
+            colour: screen_colour(h.number("$k.mirek"), h.number("$k.color_x"), h.number("$k.color_y")),
+            glow: if on == .Some(true) { 0.62 + 0.38 * (level ?? 100.0) / 100.0 } else { 0.0 },
+            group: false, has_colour: h.has("$k.color_x"), has_warmth: h.has("$k.mirek"),
+        }
+        if on.is_some() { near.push(move lamp) } else { far.push(move lamp) }
+    }
+    near.append_move(move far)
+    near
+}
+
+pub fn Home.light_rooms(h: Home) -> Vec<Lamp> {
+    let out: Vec<Lamp> = []
+    for n in h.each("hue.", ".group_on") {
+        if n.name.starts_with("hue.") { continue }
+        let on = h.flag("hue.${n.id}.group_on")
+        let state = match on { .None => "Out of reach", .Some(true) => "On", .Some(false) => "Off" }
+        out.push(Lamp { id: n.id.clone(), name: n.name.clone(), on, level: h.number("hue.${n.id}.group_brightness"), state, colour: WARM.clone(), glow: 0.0, group: true, has_colour: true, has_warmth: true })
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct Scene { pub id: str, pub name: str, pub on: bool }
+
+/// Rooms often have scenes of the same name, so those say which room they are for.
+pub fn Home.scenes(h: Home) -> Vec<Scene> {
+    let all = h.each("hue.", ".scene")
+    let out: Vec<Scene> = []
+    for n in all {
+        let room = h.words("hue.${n.id}.scene_room")
+        let twice = false
+        for o in all { if o.id != n.id && o.name == n.name { twice = true } }
+        let name = if twice && !room.is_empty() { "${n.name}, $room" } else { n.name.clone() }
+        out.push(Scene { id: n.id.clone(), name, on: h.flag("hue.${n.id}.scene") == .Some(true) })
+    }
+    out
+}

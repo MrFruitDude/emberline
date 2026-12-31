@@ -1,0 +1,7 @@
+/// `face.tell`: says in a terminal what `face` makes of a home, for the checks that compare it.
+Package {
+    name: "face.tell"
+    entry: "face.tell.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [Dep { name: "face", caps: [] }]
+}

@@ -1,0 +1,180 @@
+/// The home as the server tells it: everything once, then what changes. What was just asked for counts
+/// as true until the home answers, so a touch shows at once.
+namespace face
+
+@derive(std.Json)
+pub struct Sent {
+    pub id: str
+    pub name: Option<str> = .None
+    pub on: Option<bool> = .None
+    pub number: Option<f64> = .None
+    pub text: Option<str> = .None
+}
+@derive(std.Json)
+pub struct News { pub seq: u64, pub items: Vec<Sent> }
+
+pub struct Item { pub id: str, pub name: str, pub value: core.Value }
+
+/// Something asked for that the home has not confirmed yet.
+pub struct Hope { pub id: str, pub value: core.Value, pub until_ms: i64, pub order: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Link { Connecting, Up, Down }
+
+/// Hopes are given up after this long.
+const PATIENCE_MS: i64 = 4000
+const NOTICE_MS: i64 = 5000
+
+pub struct Home {
+    pub items: std.OrderedMap<str, Item>
+    pub hopes: Vec<Hope>
+    pub link: Link
+    pub notice: str
+    /// 0 while it stays until something else happens.
+    pub notice_until_ms: i64
+    /// The notice is about the lost connection, so it goes when the home is back.
+    pub told_lost: bool
+    pub seq: u64
+    /// How often everything was read afresh. 0 means that nothing is known yet.
+    pub loads: u64
+    pub orders: u64
+}
+
+pub fn Home.new() -> Home {
+    Home { items: std.OrderedMap.new<str, Item>(), hopes: [], link: .Connecting, notice: "", notice_until_ms: 0, told_lost: false, seq: 0, loads: 0, orders: 0 }
+}
+
+pub fn Home.say(mut h: Home, notice: str, now_ms: i64) {
+    h.notice = notice.clone()
+    h.notice_until_ms = now_ms + NOTICE_MS
+    h.told_lost = false
+}
+
+fn sent_value(s: Sent) -> core.Value {
+    if s.on is .Some(on) { return .Switch(on) }
+    if s.number is .Some(n) { return .Number(n) }
+    if s.text is .Some(t) { return .Text(t.clone()) }
+    .Unknown
+}
+
+fn is_met(hope: core.Value, value: core.Value) -> bool {
+    match (hope, value) {
+        (.Number(a), .Number(b)) => std.f64.abs(a - b) < 1.0
+        // A value of another kind is news, so the hope is over.
+        (.Switch(a), .Switch(b)) => a == b
+        (.Text(a), .Text(b)) => a == b
+        _ => true
+    }
+}
+
+/// Takes in news. `fresh` news is everything there is.
+pub fn Home.take(mut h: Home, news: News, fresh: bool) {
+    if fresh { h.items.clear() }
+    for s in news.items {
+        let name = s.id.clone()
+        if h.items.get_view(s.id) is .Some(k) { name = k.name.clone() }
+        if s.name is .Some(n) { name = n.clone() }
+        let value = sent_value(s)
+        h.hopes.retain { hope => hope.id != s.id || !is_met(hope.value, value) }
+        h.items.insert(s.id.clone(), Item { id: s.id.clone(), name, value })
+    }
+    h.seq = news.seq
+    h.link = .Up
+    if h.told_lost {
+        h.notice = ""
+        h.told_lost = false
+    }
+    if fresh { h.loads += 1 }
+}
+
+pub fn Home.hope(mut h: Home, order: u64, id: str, value: core.Value, now_ms: i64) {
+    h.hopes.retain { old => old.id != id }
+    h.hopes.push(Hope { id: id.clone(), value: value.clone(), until_ms: now_ms + PATIENCE_MS, order })
+}
+
+/// Lets go of what the home did not confirm, and of old notices. Returns when to call it again, or 0.
+pub fn Home.wait(mut h: Home, now_ms: i64) -> i64 {
+    h.hopes.retain { hope => hope.until_ms > now_ms }
+    if h.notice_until_ms != 0 && h.notice_until_ms <= now_ms {
+        h.notice = ""
+        h.notice_until_ms = 0
+    }
+    let next = h.notice_until_ms
+    for hope in h.hopes { if next == 0 || hope.until_ms < next { next = hope.until_ms } }
+    next
+}
+
+// ---- reading it
+
+pub fn Home.value(h: Home, id: str) -> core.Value {
+    for hope in h.hopes { if hope.id == id { return hope.value.clone() } }
+    if h.items.get_view(id) is .Some(i) { return i.value.clone() }
+    .Unknown
+}
+pub fn Home.has(h: Home, id: str) -> bool { h.items.get_view(id).is_some() }
+pub fn Home.flag(h: Home, id: str) -> Option<bool> { if h.value(id) is .Switch(on) { .Some(on) } else { .None } }
+pub fn Home.number(h: Home, id: str) -> Option<f64> { if h.value(id) is .Number(n) { .Some(n) } else { .None } }
+pub fn Home.text(h: Home, id: str) -> Option<str> { if h.value(id) is .Text(t) { .Some(t) } else { .None } }
+pub fn Home.words(h: Home, id: str) -> str { h.text(id) ?? "" }
+
+pub struct Named { pub id: str, pub name: str }
+
+/// Everything with an id like `start` + id + `end`, by name.
+pub fn Home.each(h: Home, start: str, end: str) -> Vec<Named> {
+    let out: Vec<Named> = []
+    for i in 0..h.items.len() {
+        let .Some(item) = h.items.value_view_at(i) else { break }
+        let key: view str = item.id
+        if key.len() <= start.len() + end.len() || !key.starts_with(start) || !key.ends_with(end) { continue }
+        out.push(Named { id: key[start.len()..key.len() - end.len()].clone(), name: item.name.clone() })
+    }
+    out.sort_by({ (a: Named, b: Named) -> Ordering => by_name(a.name, b.name) })
+    out
+}
+
+/// The letter without its accent and case. Enough for the names of rooms in western languages.
+fn plain_letter(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    if c < 0xC0 || c > 0xFF { return c }
+    let low = if c < 0xE0 && c != 0xD7 { c + 32 } else { c }
+    if low <= 0xE5 { return 'a' }
+    if low == 0xE7 { return 'c' }
+    if low >= 0xE8 && low <= 0xEB { return 'e' }
+    if low >= 0xEC && low <= 0xEF { return 'i' }
+    if low == 0xF1 { return 'n' }
+    if low >= 0xF2 && low <= 0xF6 { return 'o' }
+    if low >= 0xF9 && low <= 0xFC { return 'u' }
+    low
+}
+
+fn letters(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() { let n: u32 = c; out.push(n) }
+    out
+}
+fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+/// As people sort: "Lamp 2" is before "Lamp 10", and case and accents only decide between equals.
+pub fn by_name(a: str, b: str) -> Ordering {
+    let x = letters(a)
+    let y = letters(b)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < x.len() && j < y.len() {
+        if is_digit(x[i]) && is_digit(y[j]) {
+            let m: u64 = 0
+            let n: u64 = 0
+            while i < x.len() && is_digit(x[i]) { m = std.num.min(m * 10 + (x[i] - '0').to_u64(), 1_000_000_000_000); i += 1 }
+            while j < y.len() && is_digit(y[j]) { n = std.num.min(n * 10 + (y[j] - '0').to_u64(), 1_000_000_000_000); j += 1 }
+            if m != n { return m.cmp(n) }
+            continue
+        }
+        let p = plain_letter(x[i])
+        let q = plain_letter(y[j])
+        if p != q { return p.cmp(q) }
+        i += 1
+        j += 1
+    }
+    let rest = (x.len() - i).cmp(y.len() - j)
+    if rest != .Equal { rest } else { b.cmp(a) }
+}

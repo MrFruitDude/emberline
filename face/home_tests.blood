@@ -1,0 +1,86 @@
+namespace face
+
+fn made_up() -> Home {
+    let h = Home.new()
+    h.take(News { seq: 1, items: [
+        Sent { id: "hue.a.on", name: .Some("Lamp 10"), on: .Some(true) },
+        Sent { id: "hue.b.on", name: .Some("Lamp 2"), on: .Some(false) },
+        Sent { id: "hue.c.on", name: .Some("Fan") },
+        Sent { id: "room.k.chosen", name: .Some("Kitchen"), on: .Some(true) },
+        Sent { id: "room.k.volume", name: .Some("Kitchen"), number: .Some(20.0) },
+        Sent { id: "music.playing", name: .Some("Music"), on: .Some(true) },
+    ] }, true)
+    h
+}
+fn switched(id: str, on: bool) -> News { News { seq: 2, items: [Sent { id: id.clone(), on: .Some(on) }] } }
+fn lamp(id: str, on: bool) -> Order { Order { order: "lamp", id: id.clone(), on: .Some(on) } }
+
+test "names sort as people sort, and lamps out of reach go last" {
+    assert [l.name.clone() for l in made_up().lamps()] == ["Lamp 2", "Lamp 10", "Fan"]
+    assert by_name("\u{C9}cran", "eau") == .Greater
+    assert by_name("\u{C9}cran", "Eden") == .Less
+}
+
+test "a touch shows at once and stays when the home agrees" {
+    let h = made_up()
+    let posts = h.ask(lamp("b", true), 1000)
+    assert posts.len() == 1
+    assert posts[0].path == "/api/hue/light/b"
+    assert posts[0].body == "{\"on\":true}"
+    assert h.flag("hue.b.on") == .Some(true)
+    h.answered(posts[0].order, 202, "", 1100)
+    h.take(switched("hue.b.on", true), false)
+    assert h.hopes.is_empty()
+    assert h.wait(1200) == 0
+    assert h.flag("hue.b.on") == .Some(true)
+}
+
+test "a refusal takes only its own touch back and says why" {
+    let h = made_up()
+    let first = h.ask(lamp("b", true), 1000)
+    let _ = h.ask(lamp("a", false), 1000)
+    h.answered(first[0].order, 503, "too many commands are waiting\n", 1100)
+    assert h.flag("hue.b.on") == .Some(false)
+    assert h.flag("hue.a.on") == .Some(false)
+    assert h.notice == "That did not work: too many commands are waiting"
+}
+
+test "silence takes a touch back after four seconds" {
+    let h = made_up()
+    let _ = h.ask(lamp("b", true), 1000)
+    assert h.wait(1500) == 5000
+    assert h.wait(5000) == 0
+    assert h.flag("hue.b.on") == .Some(false)
+}
+
+test "a volume that is nearly right is right" {
+    let h = made_up()
+    let _ = h.ask(Order { order: "volume", id: "k", number: .Some(33.0) }, 1000)
+    h.take(News { seq: 2, items: [Sent { id: "room.k.volume", number: .Some(32.6) }] }, false)
+    assert h.hopes.is_empty()
+}
+
+test "a lamp without power is not asked" {
+    let h = made_up()
+    assert h.ask(lamp("c", true), 1000).is_empty()
+    assert h.notice == "Fan is out of reach. Check that it has power."
+    assert h.wait(6000) == 0
+    assert h.notice == ""
+}
+
+test "a lost connection says so until the home is back" {
+    let h = made_up()
+    h.lost(0)
+    let now = Now { ms: 1000, shifts: [] }
+    assert h.screen(now).ember == 0.0
+    assert h.wait(99_000) == 0
+    assert !h.notice.is_empty()
+    h.take(switched("hue.a.on", true), false)
+    assert h.notice == ""
+}
+
+test "all lights go off with one order" {
+    let h = made_up()
+    assert h.ask(Order { order: "lights-off" }, 1000).len() == 1
+    assert h.screen(Now { ms: 1000, shifts: [] }).sentence == "Music in Kitchen"
+}

@@ -1,0 +1,7 @@
+/// `face.door`: the one function through which Swift and JavaScript use `face`.
+Package {
+    name: "face.door"
+    caps: []
+    ffi: Ffi { symbols: ["face_open", "face_close", "face_do", "face_read"] }
+    deps: [Dep { name: "face", caps: [] }]
+}

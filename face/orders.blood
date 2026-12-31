@@ -1,0 +1,95 @@
+/// Everything a person can ask of the home, each with what it should change. That is shown at once, and
+/// taken back when the home refuses or says nothing. `web/src/home/actions.ts` does the same for the page.
+namespace face
+
+@derive(std.Json)
+pub struct Order {
+    /// `lamp`, `room-lights`, `lights-off`, `scene`, `speaker`, `volume`, `all-volumes`, `group`, `music`,
+    /// `seek`, `shuffle`, `repeat` or `heat`.
+    pub order: str
+    pub id: str = ""
+    pub on: Option<bool> = .None
+    pub number: Option<f64> = .None
+    pub word: str = ""
+}
+
+/// A message for the server. The answer goes to `Home.answered` with the same number.
+@derive(std.Json)
+pub struct Post { pub order: u64, pub path: str, pub body: str }
+
+const GONE: str = "The server did not answer. Check that this device is on your Tailscale network."
+
+fn yes(on: bool) -> core.Value { .Switch(on) }
+
+fn Home.post(mut h: Home, path: str, body: str, hopes: Vec<(str, core.Value)>, now_ms: i64) -> Post {
+    h.orders += 1
+    for hope in hopes { h.hope(h.orders, hope.0, hope.1, now_ms) }
+    Post { order: h.orders, path: path.clone(), body: body.clone() }
+}
+
+fn Home.light(mut h: Home, o: Order, group: bool, now_ms: i64) -> Vec<Post> {
+    let part = if group { "group_" } else { "" }
+    let kind = if group { "group" } else { "light" }
+    let on_id = "hue.${o.id}.${part}on"
+    if h.flag(on_id).is_none() {
+        let name = if h.items.get_view(on_id) is .Some(i) { i.name.clone() } else { "That lamp" }
+        h.say("$name is out of reach. Check that it has power.", now_ms)
+        return []
+    }
+    if o.number is .Some(percent) {
+        let p = std.f64.clamp(percent, 1.0, 100.0)
+        return [h.post("/api/hue/$kind/${o.id}", "{\"on\":true,\"percent\":$p}", [(on_id, yes(true)), ("hue.${o.id}.${part}brightness", .Number(p))], now_ms)]
+    }
+    let on = o.on ?? true
+    [h.post("/api/hue/$kind/${o.id}", "{\"on\":$on}", [(on_id, yes(on))], now_ms)]
+}
+
+pub fn Home.ask(mut h: Home, o: Order, now_ms: i64) -> Vec<Post> {
+    let number = o.number ?? 0.0
+    let on = o.on ?? true
+    match o.order {
+        "lamp" => h.light(o, false, now_ms)
+        "room-lights" => h.light(o, true, now_ms)
+        "lights-off" => {
+            let out: Vec<Post> = []
+            for l in h.lamps() { if l.on == .Some(true) { out.append_move(h.light(Order { order: "lamp", id: l.id.clone(), on: .Some(false) }, false, now_ms)) } }
+            out
+        }
+        "scene" => [h.post("/api/hue/scene/${o.id}", "{}", [], now_ms)]
+        "speaker" => [h.post("/api/room/${o.id}", "{\"on\":$on}", [("room.${o.id}.chosen", yes(on))], now_ms)]
+        "volume" => [h.post("/api/room/${o.id}", "{\"volume\":$number}", [("room.${o.id}.volume", .Number(number))], now_ms)]
+        "all-volumes" => [h.post("/api/volume", "{\"percent\":$number}", [], now_ms)]
+        "group" => {
+            let all = h.speakers()
+            let hopes: Vec<(str, core.Value)> = []
+            for g in h.groups(all) { if g.id == o.id { for s in all { hopes.push(("room.${s.id}.chosen", yes(g.rooms.contains(s.id)))) } } }
+            [h.post("/api/group/${o.id}", "{\"choose\":true}", hopes, now_ms)]
+        }
+        "music" => {
+            let hopes: Vec<(str, core.Value)> = []
+            if o.word == "play" || o.word == "pause" { hopes.push(("music.playing", yes(o.word == "play"))) }
+            [h.post("/api/music/control", "{\"op\":${std.json.encode(o.word)}}", hopes, now_ms)]
+        }
+        "seek" => [h.post("/api/music/control", "{\"op\":\"seek\",\"seconds\":$number}", [], now_ms)]
+        "shuffle" => [h.post("/api/music/queue", "{\"op\":\"shuffle\",\"on\":$on}", [("music.shuffle", yes(on))], now_ms)]
+        "repeat" => [h.post("/api/music/queue", "{\"op\":\"repeat\",\"how\":${std.json.encode(o.word)}}", [("music.repeat", .Text(o.word.clone()))], now_ms)]
+        "heat" => [h.post("/api/hilo/target/${o.id}", "{\"celsius\":$number}", [("hilo.${o.id}.target", .Number(number))], now_ms)]
+        _ => []
+    }
+}
+
+/// What came back for an order. `status` is 0 when nothing did.
+pub fn Home.answered(mut h: Home, order: u64, status: u64, said: str, now_ms: i64) {
+    if status >= 200 && status < 300 { return }
+    h.hopes.retain { hope => hope.order != order }
+    let why = said.trim()
+    h.say(if status == 0 { GONE.clone() } else if why.is_empty() { "That did not work: $status" } else { "That did not work: $why" }, now_ms)
+}
+
+/// The connection ended. `status` is what the server answered, or 0 when it did not.
+pub fn Home.lost(mut h: Home, status: u64) {
+    h.link = .Down
+    h.notice = if status == 403 { "This account may not control this home." } else if status != 0 { "The server had a problem." } else { "No connection to your home. Trying again." }
+    h.notice_until_ms = 0
+    h.told_lost = true
+}

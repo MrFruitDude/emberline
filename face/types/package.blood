@@ -1,0 +1,6 @@
+/// `face.types`: writes the Swift and TypeScript types of what `face` says, so that no side has its own.
+Package {
+    name: "face.types"
+    entry: "face.types.main"
+    caps: [.Fs, .Env, .Stdio]
+}

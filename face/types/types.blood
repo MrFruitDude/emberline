@@ -1,0 +1,134 @@
+/// `types FACE_FOLDER SWIFT_FILE TYPESCRIPT_FILE` reads every struct of `face` that travels as JSON.
+/// With `check` in front it only compares, and fails when a file is out of date.
+namespace face.types
+
+const FILES: [str; 8] = ["words", "home", "lights", "music", "heating", "weather", "screen", "orders"]
+
+struct Part { name: str, kind: str, about: Vec<str>, optional: bool }
+struct Shape { name: str, about: Vec<str>, parts: Vec<Part> }
+
+fn between(s: str, start: str, end: str) -> str { s[start.len()..s.len() - end.len()].clone() }
+
+fn part_of(line: str, about: Vec<str>) -> Option<Part> {
+    let s = line.trim()
+    if !s.starts_with("pub ") { return .None }
+    let colon = s.find(": ") catch { _ => return .None }
+    let kind = s[colon + 2..s.len()].clone()
+    let cut = kind.find(" = ") catch { _ => kind.len() }
+    .Some(Part { name: s[4..colon].clone(), kind: kind[0..cut].clone(), about: about.clone(), optional: cut < kind.len() })
+}
+
+/// The structs of one file. They are written the way `face` writes them: the fields on one line, or
+/// one on each.
+fn shapes_in(source: str) -> Vec<Shape> {
+    let out: Vec<Shape> = []
+    let about: Vec<str> = []
+    let travels = false
+    let open = false
+    for line in source.lines() {
+        let s = line.trim()
+        if s.starts_with("///") { about.push(std.text.trim_start(s[3..s.len()].clone())); continue }
+        if s.starts_with("@derive(std.Json") { travels = true; continue }
+        if open {
+            if s == "}" { open = false; about = []; continue }
+            if part_of(s, about) is .Some(p) { let last = out.len() - 1; out[last].parts.push(p) }
+            about = []
+            continue
+        }
+        if travels && s.starts_with("pub struct ") {
+            if s.ends_with(" }") {
+                let brace = s.find(" { ") catch { _ => continue }
+                let parts: Vec<Part> = []
+                for one in s[brace + 3..s.len() - 2].clone().split(", ") { if part_of(one, []) is .Some(p) { parts.push(p) } }
+                out.push(Shape { name: s[11..brace].clone(), about: about.clone(), parts })
+            } else {
+                out.push(Shape { name: between(s, "pub struct ", " {"), about: about.clone(), parts: [] })
+                open = true
+            }
+        }
+        travels = false
+        about = []
+    }
+    out
+}
+
+/// `has_colour` as `hasColour`.
+fn camel(name: str) -> str {
+    let out = ""
+    let up = false
+    for i in 0..name.len() {
+        let c = name[i..i + 1].clone()
+        if c == "_" { up = true; continue }
+        out.push(if up { std.text.ascii_upper_str(c) } else { c })
+        up = false
+    }
+    out
+}
+
+fn swift_kind(k: str) -> str {
+    if k.starts_with("Option<") { return "${swift_kind(between(k, "Option<", ">"))}?" }
+    if k.starts_with("Vec<") { return "[${swift_kind(between(k, "Vec<", ">"))}]" }
+    match k { "str" => "String", "bool" => "Bool", "f64" => "Double", "u64" | "i64" => "Int", _ => k.clone() }
+}
+fn script_kind(k: str) -> str {
+    if k.starts_with("Option<") { return "${script_kind(between(k, "Option<", ">"))} | null" }
+    if k.starts_with("Vec<") { return "${script_kind(between(k, "Vec<", ">"))}[]" }
+    match k { "str" => "string", "bool" => "boolean", "f64" | "u64" | "i64" => "number", _ => k.clone() }
+}
+
+fn told(mut out: str, about: Vec<str>, indent: str) { for a in about { out.push("$indent/// $a\n") } }
+
+fn swift(all: Vec<Shape>) -> str {
+    let out = "// Written by `face.types` from `face`. Change it there.\n\nextension Face {\n"
+    for i in 0..all.len() {
+        let s: view Shape = all[i]
+        if i > 0 { out.push("\n") }
+        told(mut out, s.about, "    ")
+        let has_id = s.parts.find_index({ p => p.name == "id" }).is_some()
+        out.push("    struct ${s.name}: Codable, Hashable, Sendable${if has_id { ", Identifiable" } else { "" }} {\n")
+        for p in s.parts {
+            told(mut out, p.about, "        ")
+            let start = if !p.optional { "" } else if p.kind == "str" { " = \"\"" } else { "" }
+            out.push("        var ${camel(p.name)}: ${swift_kind(p.kind)}$start\n")
+        }
+        if s.parts.find_index({ p => p.name.contains("_") }).is_some() {
+            out.push("\n        enum CodingKeys: String, CodingKey {\n")
+            for p in s.parts {
+                let c = camel(p.name)
+                out.push(if c == p.name { "            case $c\n" } else { "            case $c = \"${p.name}\"\n" })
+            }
+            out.push("        }\n")
+        }
+        out.push("    }\n")
+    }
+    out.push("}\n")
+    out
+}
+
+fn script(all: Vec<Shape>) -> str {
+    let out = "// Written by `face.types` from `face`. Change it there.\n"
+    for s in all {
+        out.push("\n")
+        for a in s.about { out.push("/** $a */\n") }
+        out.push("export interface ${s.name} {\n")
+        for p in s.parts { out.push("  ${p.name}${if p.optional { "?" } else { "" }}: ${script_kind(p.kind)};\n") }
+        out.push("}\n")
+    }
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let check = args.len() > 0 && args[0] == "check"
+        let at: u64 = if check { 1 } else { 0 }
+        if args.len() < at + 3 { std.sys.Stdio.eprintln("types [check] FACE_FOLDER SWIFT_FILE TYPESCRIPT_FILE"); return 2 }
+        let all: Vec<Shape> = []
+        for f in FILES { all.append_move(shapes_in(std.sys.Fs.read_text(std.path.join(args[at], "$f.blood"))?)) }
+        for w in [(args[at + 1].clone(), swift(all)), (args[at + 2].clone(), script(all))] {
+            if !check { std.sys.write_text(w.0, w.1)?; continue }
+            if std.sys.Fs.read_text(w.0)? != w.1 { std.sys.Stdio.eprintln("${w.0} is out of date: run `face.types` again"); return 1 }
+        }
+        0
+    }
+}

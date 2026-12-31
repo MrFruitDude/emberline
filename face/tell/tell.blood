@@ -1,0 +1,14 @@
+/// `tell NOW_MS SHIFTS < HOME` reads the answer of `/api/home` and writes the first screen as JSON.
+namespace face.tell
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 { std.sys.Stdio.eprintln("tell NOW_MS SHIFTS < HOME"); return 2 }
+        let h = face.Home.new()
+        h.take(std.json.decode<face.News>(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?)?, true)
+        let now = face.Now { ms: std.num.parse_i64(args[0])?, shifts: std.json.decode<Vec<face.Shift>>(args[1])? }
+        std.sys.Stdio.write_out("${std.json.encode(h.screen(now))}\n")?
+        0
+    }
+}

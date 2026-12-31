@@ -1,0 +1,83 @@
+/// The first screen, ready to be drawn: every word and number on it.
+namespace face
+
+@derive(std.Json)
+pub struct Music { pub aside: str, pub song: Song, pub speakers: Vec<Speaker>, pub groups: Vec<Group> }
+
+@derive(std.Json)
+pub struct Lights { pub aside: str, pub lamps: Vec<Lamp>, pub rooms: Vec<Lamp>, pub scenes: Vec<Scene> }
+
+/// The most useful thing to do now, as one big button. `order` is what it asks for, or empty when it
+/// opens the card `opens`.
+@derive(std.Json)
+pub struct Main { pub label: str, pub order: str, pub opens: str }
+
+@derive(std.Json)
+pub struct Screen {
+    /// `connecting`, `up` or `down`.
+    pub link: str
+    pub notice: str
+    /// Something is known, so there is more to draw than a sign of waiting.
+    pub known: bool
+    pub sentence: str
+    /// How brightly the ember of the station glows, from 0 to 1.
+    pub ember: f64
+    pub outside: Outside
+    pub main: Option<Main>
+    pub music: Option<Music>
+    pub lights: Option<Lights>
+    pub heating: Option<Heating>
+}
+
+/// Music leads, also while no speaker has said yet that it plays.
+fn sentence(lit: u64, playing: Vec<str>, music: bool) -> str {
+    let parts: Vec<str> = []
+    if playing.len() > 2 { parts.push("music in ${counted(playing.len(), "room")}") }
+    else if !playing.is_empty() { parts.push("music in ${listed(playing)}") }
+    else if music { parts.push("music playing") }
+    if lit > 0 { parts.push("${counted(lit, "light")} on") }
+    if parts.is_empty() { "All quiet at home" } else { upper(listed(parts)) }
+}
+
+/// The ember rests low, wakes with music and grows with its volume. Without a home it is out.
+fn ember(link: Link, all: Vec<Speaker>) -> f64 {
+    if link != .Up { return 0.0 }
+    let loudest = -1.0
+    for s in all { if s.playing { loudest = std.f64.max(loudest, s.volume ?? 40.0) } }
+    if loudest < 0.0 { 0.3 } else { 0.82 + 0.18 * loudest / 100.0 }
+}
+
+fn Home.main(h: Home, lit: u64) -> Option<Main> {
+    for n in h.each("join.", ".waiting") {
+        if h.flag("join.${n.id}.waiting") == .Some(true) { return .Some(Main { label: "Connect ${n.name}", order: "", opens: "join" }) }
+    }
+    let account = h.words("music.account")
+    if account == "waiting" { return .Some(Main { label: "Finish signing in to Spotify", order: "", opens: "sign-in" }) }
+    if account == "none" || account == "failed" { return .Some(Main { label: "Sign in to Spotify", order: "", opens: "sign-in" }) }
+    if lit == 0 { return .None }
+    let what = if lit == 1 { "the light" } else if lit == 2 { "both lights" } else { "all $lit lights" }
+    .Some(Main { label: "Turn off $what", order: "lights-off", opens: "" })
+}
+
+pub fn Home.screen(h: Home, now: Now) -> Screen {
+    let lamps = h.lamps()
+    let rooms = h.light_rooms()
+    let speakers = h.speakers()
+    let song = h.song()
+    let lit = [l.id.clone() for l in lamps if l.on == .Some(true)].len()
+    let words = if h.loads == 0 { "Connecting to your home" } else { sentence(lit, [s.name.clone() for s in speakers if s.playing], song.playing) }
+    let glow = ember(h.link, speakers)
+    let main = h.main(lit)
+    let music: Option<Music> = .None
+    if !speakers.is_empty() || h.text("music.account").is_some() {
+        let chosen = [s.id.clone() for s in speakers if s.chosen].len()
+        let groups = h.groups(speakers)
+        music = .Some(Music { aside: if speakers.is_empty() { "" } else { "$chosen of ${speakers.len()} rooms" }, song, groups, speakers })
+    }
+    let lights: Option<Lights> = .None
+    if !lamps.is_empty() || !rooms.is_empty() { lights = .Some(Lights { aside: "$lit of ${lamps.len()} on", scenes: h.scenes(), lamps, rooms }) }
+    Screen {
+        link: match h.link { .Connecting => "connecting", .Up => "up", .Down => "down" }, notice: h.notice.clone(), known: h.loads > 0,
+        sentence: words, ember: glow, outside: h.outside(now), main, music, lights, heating: h.heating(now),
+    }
+}

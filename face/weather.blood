@@ -1,0 +1,35 @@
+/// The weather outside, in words.
+namespace face
+
+pub fn sky(symbol: str) -> str {
+    let s = symbol.split("_")[0].clone()
+    match s {
+        "clearsky" => return "clear"
+        "fair" => return "mostly clear"
+        "partlycloudy" => return "partly cloudy"
+        "cloudy" => return "cloudy"
+        "fog" => return "foggy"
+        _ => {}
+    }
+    let kind = if s.contains("sleet") { "sleet" } else if s.contains("snow") { "snow" } else if s.contains("rain") { "rain" } else { "" }
+    let force = if s.starts_with("light") { "light " } else if s.starts_with("heavy") { "heavy " } else { "" }
+    let thunder = if s.contains("thunder") { " and thunder" } else { "" }
+    "$force$kind$thunder".trim()
+}
+
+@derive(std.Json)
+pub struct Outside { pub temperature: Option<f64>, pub sky: str, pub sun: str, pub line: str }
+
+pub fn Home.outside(h: Home, now: Now) -> Outside {
+    let up = h.flag("sun.up") == .Some(true)
+    let sun = ""
+    if moment(h.words(if up { "sun.set" } else { "sun.rise" })) is .Some(ms) { sun = if up { "Sunset at ${now.clock(ms)}" } else { "Sunrise at ${now.clock(ms)}" } }
+    let temperature = h.number("weather.temperature")
+    let word = sky(h.words("weather.symbol"))
+    let line = ""
+    if temperature is .Some(t) {
+        line = "${degrees(whole(t).to_f64())} and $word outside."
+        if !sun.is_empty() { line.push(" $sun.") }
+    }
+    Outside { temperature, sky: word, sun, line }
+}
