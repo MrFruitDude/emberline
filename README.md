@@ -59,6 +59,9 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
   stopped. Episodes have been looked up with a real account, and not been heard yet.
 - **Speaker timing by microphone:** rooms take turns with a soft sound, and a recording says how late
   each one is heard. Tested in made-up rooms only, not yet with real speakers.
+- **One volume and one kind of sound everywhere:** the same recording says how loud each speaker is at each
+  volume and how it sounds. After that the same number is equally loud in every room, and gentle filters bring
+  the rooms closer in tone. [How it works](server/sound.md). Tested in made-up houses only, not yet with real speakers.
 - **Displays:** a speaker with a screen can show and control the home through the encrypted connection it
   already has, [once you allow it](#displays). Tried with a made-up home so far.
 - **AI agents:** an assistant such as Claude can see and control all of this, [with short
@@ -87,8 +90,8 @@ Room and scene buttons are in the page but have not been tried on real lights ye
 | `rules` | Decides when a rule is due |
 | `script` | Runs small scripts from agents in a strict part of JavaScript, with hard limits. No I/O |
 | `tvhome` | Shows a clock on displays while a TV launcher runs |
-| `music` | Audio analysis and mixing, the library and queue, ambient sounds, and moving a library here |
-| `acoustic` | Finds when each speaker is heard in a recording. `acoustic/trial` tests it in made-up rooms |
+| `music` | Audio analysis and mixing, a room's own version of the sound (`music/shape`), the library and queue, ambient sounds, and moving a library here |
+| `acoustic` | Finds when each speaker is heard in a recording. `acoustic/tone` finds how loud it is and how it sounds, and `acoustic/trial` tests both in made-up houses |
 | `server`, `page` | The program, its HTTP API and the web page |
 | `web` | The source of the page: React, Tailwind and ObsidianUI components |
 | `web/studio` | The 3D scene behind the pictures, and a made-up home for looking at the page |
