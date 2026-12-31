@@ -15,7 +15,15 @@ export function Queue({ home }: { home: Home }) {
   const radio = m.radio(home).station !== '';
   const now = m.nowPlaying(home);
   if (!data) return <Unread of={queue} pictures />;
-  if (now.source === 'spotify') return <Note>Spotify leads this music. What comes next shows in the Spotify app.</Note>;
+  if (now.source === 'spotify') {
+    return (
+      <>
+        <Note>Spotify leads this music. What comes next shows in the Spotify app.</Note>
+        {/* Clips and blends work there too. */}
+        <Between home={home} />
+      </>
+    );
+  }
   // Clips come by themselves, so they are no songs to count.
   const songs = data.rows.slice(data.now + 1).filter((r) => r.item.kind !== 'clip').length;
   const next = data.rows.slice(data.now + 1);
