@@ -1,0 +1,163 @@
+/// A make-believe AirPlay speaker of the first generation: commands over TCP, sound over UDP.
+namespace server.pretend_air
+
+/// What it adds to every time by itself, as real ones say they do: a quarter of a second.
+priv const EXTRA: i64 = 11_025
+priv const RATE: i64 = 44_100
+priv const FRAMES: i64 = 352
+
+struct Radio { sample: u32, at: i64, known: bool }
+
+priv fn number(b: [u8], at: u64) -> u32 { b[at].to_u32() << 24 | b[at + 1].to_u32() << 16 | b[at + 2].to_u32() << 8 | b[at + 3].to_u32() }
+
+/// When a sample is heard.
+priv fn Radio.when(r: Radio, sample: u32) -> i64 {
+    let far = (sample.to_i64() - r.sample.to_i64()) & 0xffff_ffff
+    if far > 0x7fff_ffff { far -= 0x1_0000_0000 }
+    r.at + (far + EXTRA) * 1_000_000 / RATE
+}
+
+/// The time in a sync packet, in microseconds. Its seconds start at 3.9 thousand million.
+priv fn time_of(b: [u8]) -> i64 {
+    (number(b, 8).to_i64() - 3_900_000_000) * 1_000_000 + (number(b, 12).to_i64() * 1_000_000 >> 32)
+}
+
+priv fn udp() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.localhost(0))?
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// What is on its way: a command, a time or sound.
+priv enum Mail { Words { bytes: Vec<u8> }, Time { bytes: Vec<u8> }, Sound { bytes: Vec<u8> } }
+
+/// Serves one connection after another until the program ends.
+pub fn serve(who: u64, k: server.pretend.Kind, listener: std.os.Fd)
+    needs { server.pretend.Stage, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, link.airplay.Error } {
+    while !std.tasks.scope_cancelled() {
+        let fd = std.sys.Net.accept(listener) catch { _ => return }
+        converse(who, k, fd) catch { _ => {} }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn converse(who: u64, k: server.pretend.Kind, fd: std.os.Fd)
+    needs { server.pretend.Stage, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, link.airplay.Error } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let sound = udp()?
+    defer std.sys.Net.close_quiet(move sound)
+    let control = udp()?
+    defer std.sys.Net.close_quiet(move control)
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    for raw in [fd.borrow().raw_fd(), sound.borrow().raw_fd(), control.borrow().raw_fd()] {
+        std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let dice = server.pretend.Dice.new(who + 77)
+    let mail: Vec<(i64, Mail)> = []
+    let ear = server.pretend.Ear.new(who, k)
+    let radio = Radio { sample: 0, at: 0, known: false }
+    let rx = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.new()
+    let words_last: i64 = 0
+    // Sound that came in, by sample number. When it is due follows from the newest time packet, which
+    // may arrive after it. What was flushed is known by its number.
+    let pieces: Vec<(u32, i64)> = []
+    let flushed: Option<u32> = .None
+    while true {
+        let now = server.steady_us()
+        // Datagrams may overtake each other, commands may not.
+        let i: u64 = 0
+        while i < mail.len() {
+            if mail[i].0 > now { i += 1; continue }
+            let (_, m) = mail.remove(i) ?? (0, Mail.Words([]))
+            match m {
+                .Words(b) => rx.push_bytes(b)
+                .Time(b) => {
+                    if b.len() == 20 && b[1] & 127 == 84 {
+                        radio = Radio { sample: number(b, 4), at: time_of(b), known: true }
+                        if !ear.open { ear.start(now) }
+                    }
+                }
+                .Sound(b) => {
+                    if b.len() <= 12 { continue }
+                    let sample = number(b, 4)
+                    if flushed is .Some(f) && (sample.to_i64() - f.to_i64()) & 0xffff_ffff > 0x7fff_ffff { continue }
+                    pieces.push((sample, now))
+                }
+            }
+        }
+        if radio.known {
+            std.sort.sort_by_key(mut pieces, { x => radio.when(x.0) })
+            while !pieces.is_empty() && radio.when(pieces[0].0) - k.output_us <= now {
+                let (sample, came) = pieces.remove(0) ?? (0, 0)
+                ear.piece(radio.when(sample), FRAMES * 1_000_000 / RATE, came, 0)
+            }
+        }
+        while link.airplay.read_message(rx.view_of())? is .Some(got) {
+            let (m, used) = got
+            rx.consume(used)
+            let id = m.note("cseq") ?? "0"
+            let more = ""
+            let body = ""
+            let end = false
+            match m.first.split(" ")[0] {
+                "SETUP" => { more = "Session: 1\r\nTransport: RTP/AVP/UDP;unicast;mode=record;server_port=${std.sys.Net.local_port(sound)?};control_port=${std.sys.Net.local_port(control)?};timing_port=0\r\n" }
+                "RECORD" => {
+                    more = "Audio-Latency: $EXTRA\r\n"
+                    server.pretend.Stage.say(server.pretend.Moment { who, what: .Joined, at: now, off: 0 })
+                }
+                "GET_PARAMETER" => { body = "volume: -21.000000\r\n" }
+                "SET_PARAMETER" => {
+                    let text = std.bytes.to_str(m.body) ?? ""
+                    if text.starts_with("volume:") {
+                        let v = link.airplay.slider(std.num.parse_f64("${text[7..text.len()].trim()}") ?? 0.0)
+                        server.pretend.Stage.say(server.pretend.Moment { who, what: .Volume(v), at: now, off: 0 })
+                    }
+                }
+                "FLUSH" => {
+                    ear.hush(now)
+                    radio.known = false
+                    pieces.clear()
+                    let place = (m.note("rtp-info") ?? "").split("rtptime=")
+                    if place.len() == 2 { flushed = .Some((std.num.parse_u64(place[1]) ?? 0).to_u32()) }
+                    // What was sent before is worth nothing any more.
+                    mail.retain({ x => x.1 is .Words(_) })
+                }
+                "TEARDOWN" => { ear.end(now); end = true }
+                _ => {}
+            }
+            if !body.is_empty() { more = "${more}Content-Type: text/parameters\r\nContent-Length: ${body.len()}\r\n" }
+            std.sys.Net.send(fd, std.bytes.of_str("RTSP/1.0 200 OK\r\nCSeq: $id\r\n$more\r\n$body"))?
+            if end { return }
+        }
+        if std.tasks.scope_cancelled() { return }
+        loop {
+            buf.clear()
+            let n = std.sys.Net.recv_upto(fd, mut buf, 16_384) catch {
+                std.sys.IoError { kind, .. } if kind is .WouldBlock => break
+                e => fail e
+            }
+            if n == 0 { ear.end(now); return }
+            words_last = std.num.max(words_last, now + k.trip(mut dice))
+            mail.push((words_last, .Words(buf.view_of().to_vec())))
+        }
+        loop {
+            buf.clear()
+            if (try std.sys.Net.recv_from(control, mut buf, 2_048)) is .Err(_) { break }
+            mail.push((now + k.trip(mut dice), .Time(buf.view_of().to_vec())))
+        }
+        loop {
+            buf.clear()
+            if (try std.sys.Net.recv_from(sound, mut buf, 2_048)) is .Err(_) { break }
+            mail.push((now + k.trip(mut dice), .Sound(buf.view_of().to_vec())))
+        }
+        let next = now + 200_000
+        for m in mail { next = std.num.min(next, m.0) }
+        if radio.known && !pieces.is_empty() { next = std.num.min(next, radio.when(pieces[0].0) - k.output_us) }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.max(next - server.steady_us(), 0).to_u64() * 1_000))?
+    }
+}

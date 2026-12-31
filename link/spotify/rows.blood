@@ -1,0 +1,308 @@
+/// The order in which songs play: a list such as an album, what someone put in the queue, and
+/// shuffle and repeat. It works as librespot's `ConnectState` does, whose names for things the
+/// Spotify apps expect.
+namespace link.spotify
+
+/// Where a song in the order comes from.
+@derive(Copy, Eq, Show)
+pub enum From { List, Queue, More }
+
+fn From.word(f: From) -> str { match f { .List => "context", .Queue => "queue", .More => "autoplay" } }
+
+@derive(Eq, Show)
+pub struct Row {
+    pub uri: str
+    /// Tells two places of the same song apart. The apps use it to move songs.
+    pub uid: str
+    pub source: From = From.List
+    /// What Spotify says about it, which we hand back unread.
+    pub notes: Vec<(str, str)> = []
+    /// It cannot be played, and is left out of every order.
+    gone: bool = false
+}
+
+/// The apps cannot deal with more.
+priv const MOST_BEFORE: u64 = 10
+priv const MOST_AFTER: u64 = 80
+/// Longer lists are cut. That is weeks of music.
+const MOST_ROWS: u64 = 20_000
+
+pub struct Rows {
+    pub uri: str
+    pub url: str
+    pub notes: Vec<(str, str)>
+    priv all: Vec<Row>
+    /// Places in `all`, in the order they play.
+    priv order: Vec<u32>
+    /// Where in `order` the last song from the list was.
+    priv at: u64
+    pub now: Option<Row>
+    priv queue: std.VecDeque<Row>
+    pub shuffled: bool
+    pub repeat_all: bool
+    pub repeat_one: bool
+    priv queued: u64
+}
+
+pub fn Rows.new() -> Rows {
+    Rows { uri: "", url: "", notes: [], all: [], order: [], at: 0, now: .None, queue: std.VecDeque.new(), shuffled: false, repeat_all: false, repeat_one: false, queued: 0 }
+}
+
+/// Takes a new list. The queue stays, as someone put songs there by hand.
+pub fn Rows.replace(mut r: Rows, uri: str, move all: Vec<Row>) {
+    r.uri = uri.clone()
+    r.url = "context://$uri"
+    r.notes.clear()
+    r.set_all(all)
+    r.at = 0
+}
+
+priv fn Rows.set_all(mut r: Rows, move all: Vec<Row>) {
+    all.truncate(MOST_ROWS)
+    r.all = all
+    r.order = r.as_it_came()
+}
+
+/// The list's own order, without what cannot be played.
+priv fn Rows.as_it_came(r: Rows) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..r.all.len() { if !r.all[i].gone { out.push(i.to_u32()) } }
+    out
+}
+
+/// Whether every place that is stored exists. Nothing may ever break this.
+fn Rows.is_sound(r: Rows) -> bool {
+    for o in r.order { if o.to_u64() >= r.all.len() { return false } }
+    r.at < std.num.max(r.order.len(), 1)
+}
+
+/// More songs for the end of the list. If it is shuffled, they are mixed with what is to come.
+pub fn Rows.extend(mut r: Rows, move more: Vec<Row>, seed: u64) {
+    for m in move more {
+        if r.all.len() >= MOST_ROWS { break }
+        r.order.push(r.all.len().to_u32())
+        r.all.push(m)
+    }
+    if !r.shuffled { return }
+    let s = seed | 1
+    let from = r.after()
+    for k in from..r.order.len() {
+        s = step(s)
+        let j = k + s % (r.order.len() - k)
+        let a = r.order[k]
+        r.order[k] = r.order[j]
+        r.order[j] = a
+    }
+}
+
+/// The list came again, longer or changed, while a song from it plays.
+pub fn Rows.refresh(mut r: Rows, move all: Vec<Row>, seed: u64) {
+    let uid = if r.now is .Some(n) { n.uid.clone() } else { "" }
+    let uri = if r.now is .Some(n) { n.uri.clone() } else { "" }
+    let was = r.at
+    r.set_all(all)
+    let place = r.find(uid, uri)
+    r.at = std.num.min(place ?? was, std.num.max(r.order.len(), 1) - 1)
+    // What the app knows the song by from now on.
+    if place is .Some(p) && r.now is .Some(n) && n.source == .List { r.now = .Some(r.all[p].clone()) }
+    if r.shuffled { r.mix(seed) }
+}
+
+pub fn Rows.len(r: Rows) -> u64 { r.all.len() }
+
+/// The place of a song in the list as it came, by its uid or else by what it is.
+pub fn Rows.find(r: Rows, uid: str, uri: str) -> Option<u64> {
+    if !uid.is_empty() { for i in 0..r.all.len() { if r.all[i].uid == uid { return .Some(i) } } }
+    if !uri.is_empty() { for i in 0..r.all.len() { if r.all[i].uri == uri { return .Some(i) } } }
+    .None
+}
+
+/// Plays this place of the list as it came.
+pub fn Rows.choose(mut r: Rows, place: u64, seed: u64) requires place < r.len() {
+    r.now = .Some(r.all[place].clone())
+    for i in 0..r.order.len() { if r.order[i].to_u64() == place { r.at = i } }
+    if r.shuffled { r.mix(seed) }
+}
+
+priv fn step(s: u64) -> u64 {
+    let x = s ^ s << 13
+    x = x ^ x >> 7
+    x ^ x << 17
+}
+
+/// Shuffles the list, with the song that plays in front.
+priv fn Rows.mix(mut r: Rows, seed: u64) {
+    if r.order.is_empty() { return }
+    let first = r.order[r.at]
+    r.order = r.as_it_came()
+    let s = seed | 1
+    for k in 0..r.order.len() {
+        let i = r.order.len() - 1 - k
+        s = step(s)
+        let j = s % (i + 1)
+        let a = r.order[i]
+        r.order[i] = r.order[j]
+        r.order[j] = a
+    }
+    for i in 0..r.order.len() {
+        if r.order[i] == first {
+            r.order[i] = r.order[0]
+            r.order[0] = first
+            break
+        }
+    }
+    r.at = 0
+}
+
+pub fn Rows.shuffle(mut r: Rows, on: bool, seed: u64) {
+    r.shuffled = on
+    if on { r.mix(seed); return }
+    if r.order.is_empty() { return }
+    let place = r.order[r.at]
+    r.order = r.as_it_came()
+    r.at = 0
+    for i in 0..r.order.len() { if r.order[i] == place { r.at = i } }
+}
+
+/// Whether `now` is where `at` says. A song from the queue leaves the list where it was.
+priv fn Rows.after(r: Rows) -> u64 { if r.now.is_none() && r.at == 0 { 0 } else { r.at + 1 } }
+
+/// The song that follows when this one ends by itself.
+pub fn Rows.next(r: Rows) -> Option<Row> { if r.repeat_one { r.now.clone() } else { r.skip_to() } }
+
+/// The song that follows a press on "next".
+pub fn Rows.skip_to(r: Rows) -> Option<Row> {
+    if r.queue.front() is .Some(q) { return .Some(q.to_owned()) }
+    if r.order.is_empty() { return .None }
+    let n = r.after()
+    if n < r.order.len() { return .Some(r.all[r.order[n].to_u64()].clone()) }
+    if r.repeat_all { .Some(r.all[r.order[0].to_u64()].clone()) } else { .None }
+}
+
+/// Goes on to the next song. `pressed` is a skip by hand, which ends the repeating of one song.
+pub fn Rows.advance(mut r: Rows, pressed: bool) -> bool {
+    if r.repeat_one && !pressed { return r.now.is_some() }
+    if pressed { r.repeat_one = false }
+    if r.queue.pop_front() is .Some(q) { r.now = .Some(q); return true }
+    if r.order.is_empty() { return false }
+    let n = r.after()
+    if n >= r.order.len() {
+        if !r.repeat_all { return false }
+        n = 0
+    }
+    r.at = n
+    r.now = .Some(r.all[r.order[n].to_u64()].clone())
+    true
+}
+
+/// Goes on by hand until this song plays, if it is ahead.
+pub fn Rows.advance_to(mut r: Rows, uri: str, uid: str) -> bool {
+    for _ in 0..r.queue.len() + r.order.len() {
+        if !r.advance(true) { return false }
+        if r.now is .Some(n) && (if uid.is_empty() { n.uri == uri } else { n.uid == uid }) { return true }
+    }
+    false
+}
+
+/// Goes back to the song before in the list.
+pub fn Rows.back(mut r: Rows) -> bool {
+    if r.order.is_empty() { return false }
+    if r.now is .Some(n) && n.source != .Queue {
+        if r.at == 0 && !r.repeat_all { return false }
+        r.at = if r.at == 0 { r.order.len() - 1 } else { r.at - 1 }
+    }
+    r.now = .Some(r.all[r.order[r.at].to_u64()].clone())
+    true
+}
+
+pub fn Rows.add(mut r: Rows, move row: Row) {
+    if r.queue.len() >= MOST_AFTER { return }
+    row.uid = "q${r.queued}"
+    r.queued += 1
+    row.source = .Queue
+    r.queue.push_back(row)
+}
+
+/// Someone moved songs about in the app, which then sends all that it knows to come.
+pub fn Rows.set_next(mut r: Rows, move rows: Vec<Row>) {
+    let shown = r.coming()
+    let known: u64 = 0
+    for s in shown { if s.source != .Queue && !is_mark(s) { known += 1 } }
+    r.queue = std.VecDeque.new()
+    let after = r.after()
+    let places: Vec<u32> = []
+    for i in 0..std.num.min(after, r.order.len()) { places.push(r.order[i]) }
+    for row in move rows {
+        if is_mark(row) { continue }
+        if row.source == .Queue { r.add(row); continue }
+        if r.find(row.uid, row.uri) is .Some(p) { places.push(p.to_u32()) } else if r.all.len() < MOST_ROWS {
+            places.push(r.all.len().to_u32())
+            r.all.push(row)
+        }
+    }
+    // The app only knew the first ones. The rest follows as before.
+    for i in std.num.min(after + known, r.order.len())..r.order.len() { places.push(r.order[i]) }
+    // Even an app that repeats itself for ever must not fill the memory.
+    places.truncate(2 * MOST_ROWS)
+    r.order = places
+    r.at = std.num.min(r.at, std.num.max(r.order.len(), 1) - 1)
+}
+
+/// Leaves out a song that cannot be played.
+pub fn Rows.drop(mut r: Rows, uri: str) {
+    for x in mut r.all { if x.uri == uri { x.gone = true } }
+    let places: Vec<u32> = []
+    let at = r.at
+    for i in 0..r.order.len() {
+        // The song that plays keeps its place, so that the next one can be told from it.
+        if r.all[r.order[i].to_u64()].gone && i != r.at { if i < r.at { at -= 1 } } else { places.push(r.order[i]) }
+    }
+    r.at = at
+    r.order = places
+}
+
+/// The last songs from the list, the latest last.
+pub fn Rows.past(r: Rows) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let end = if r.now is .Some(n) && n.source == .Queue { r.after() } else { r.at }
+    end = std.num.min(end, r.order.len())
+    for i in end - std.num.min(end, MOST_BEFORE)..end { out.push(r.all[r.order[i].to_u64()].clone()) }
+    out
+}
+
+/// A line between two rounds, which the apps draw.
+priv fn mark(round: u64) -> Row { Row { uri: "spotify:delimiter", uid: "delimiter$round", notes: [("hidden", "true"), ("iteration", "$round")] } }
+priv fn is_mark(r: Row) -> bool { r.uid.starts_with("delimiter") }
+
+/// What comes next, as the apps want to see it.
+pub fn Rows.coming(r: Rows) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for i in 0..r.queue.len() { if r.queue.get(i) is .Some(q) { out.push(q.to_owned()) } }
+    let round: u64 = 0
+    let n = r.after()
+    let marked = false
+    while out.len() < MOST_AFTER && !r.order.is_empty() {
+        if n >= r.order.len() {
+            if !r.repeat_all { break }
+            out.push(mark(round))
+            round += 1
+            n = 0
+            continue
+        }
+        let row = r.all[r.order[n].to_u64()]
+        if row.source == .More && !marked {
+            marked = true
+            // Between the list itself and what goes with it.
+            if !(r.now is .Some(p) && p.source == .More) { out.push(mark(round)); continue }
+        }
+        out.push(row.clone())
+        n += 1
+    }
+    out
+}
+
+/// How many songs are left before nothing comes anymore, counted no further than 80.
+pub fn Rows.left(r: Rows) -> u64 { if r.repeat_all { MOST_AFTER } else { r.queue.len() + r.order.len() - std.num.min(r.after(), r.order.len()) } }
+
+/// The number of the song that plays, in the list as it came.
+pub fn Rows.place(r: Rows) -> Option<u64> { if r.now is .Some(n) && n.source == .List && r.at < r.order.len() { .Some(r.order[r.at].to_u64()) } else { .None } }

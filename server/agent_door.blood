@@ -16,7 +16,7 @@ priv const LONGEST_REQUEST: u64 = 65_536
 
 /// Who is asking.
 @derive(Copy, Eq, Show)
-pub enum Caller {
+pub enum Visitor {
     /// A program on this machine that can read the token file.
     Program
     /// The owner, through Tailscale.
@@ -43,7 +43,7 @@ pub const TOKEN_FILE: str = "agent-token"
 
 /// Decides who may come in. A browser always names the page that asks in `Origin`, so any page but
 /// our own is refused, also one whose name was pointed at this machine.
-pub fn let_in(host: Option<str>, origin: Option<str>, login: Option<str>, bearer: Option<str>, owner: Option<str>, token: str) -> Caller fails { TurnedAway } {
+pub fn let_in(host: Option<str>, origin: Option<str>, login: Option<str>, bearer: Option<str>, owner: Option<str>, token: str) -> Visitor fails { TurnedAway } {
     if !is_allowed(host, login, owner) { fail TurnedAway { status: 403, why: "this account or address may not use this home" } }
     if origin is .Some(o) {
         let own = host ?? ""
@@ -57,11 +57,11 @@ pub fn let_in(host: Option<str>, origin: Option<str>, login: Option<str>, bearer
     .Program
 }
 
-priv fn check_caller(req: http.Request, owner: Option<str>, token: str) -> Caller fails { TurnedAway } {
+priv fn check_visitor(req: http.Request, owner: Option<str>, token: str) -> Visitor fails { TurnedAway } {
     let_in(req.header("host"), req.header("origin"), req.header("tailscale-user-login"), req.bearer(), owner, token)?
 }
 
-priv fn turn_away(t: TurnedAway) -> http.Response {
+priv fn turn_visitor_away(t: TurnedAway) -> http.Response {
     let r = http.Response.text(t.status, "${t.why}\n")
     if t.status == 401 { r.with_header("WWW-Authenticate", "Bearer") } else { r }
 }
@@ -76,7 +76,7 @@ pub layer AgentDoor(owner: Option<str>, token: str): http.Exchange needs { http.
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if meta.route_id != ASK && meta.route_id != LEAVE { return http.Exchange.check_head(meta, req) }
         // Strangers are refused before they can send anything.
-        let _ = check_caller(req, owner, token) catch { t => return .Reply(turn_away(t)) }
+        let _ = check_visitor(req, owner, token) catch { t => return .Reply(turn_visitor_away(t)) }
         .Proceed
     }
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -218,7 +218,7 @@ pub layer AgentDesk(move server: mcp.http.Server, owner: Option<str>, token: str
     let held: Shared<Mutex<mcp.http.Server>> = Shared.new_mutex(move server)
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        let caller = check_caller(req, owner, token) catch { t => return .Reply(turn_away(t)) }
+        let caller = check_visitor(req, owner, token) catch { t => return .Reply(turn_visitor_away(t)) }
         let broken = http.Response.text(500, "the message could not be handled\n")
         let taken = try { Shared.with_mutex(held, { mut s => s.handle_http(req)? }) } catch {
             mcp.http.Error { message, .. } => {

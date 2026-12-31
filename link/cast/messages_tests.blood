@@ -46,10 +46,32 @@ test "opens the page, passes on its token, and starts playing" {
     assert t.stop()[0].body.contains("\"sessionId\":\"s1\"")
 }
 
+test "gets to know a speaker without opening anything, until it is told to" {
+    let bare = "{\"type\":\"RECEIVER_STATUS\",\"requestId\":1,\"status\":{\"applications\":[{\"appId\":\"CLOCK\",\"isIdleScreen\":true,\"sessionId\":\"s0\",\"transportId\":\"p0\"}],\"volume\":{\"level\":0.5}}}"
+    let used = "{\"type\":\"RECEIVER_STATUS\",\"requestId\":0,\"status\":{\"applications\":[{\"appId\":\"OTHER\",\"sessionId\":\"s2\",\"transportId\":\"p2\"}]}}"
+    let t = Talk.new()
+    t.hold()
+    let _ = t.open()
+    // Its clock is nobody's music.
+    assert t.hear(from_speaker(RECEIVER, bare))? == ([], [.Volume(50), .Busy(false)])
+    assert t.hear(from_speaker(RECEIVER, used))? == ([], [.Busy(true)])
+    // It asks again first, because what we know may be old.
+    let ask = t.go_ahead()
+    assert ask.len() == 1 && ask[0].body.contains("GET_STATUS") && t.go_ahead().is_empty()
+    assert t.hear(from_speaker(RECEIVER, bare))?.0[0].body.contains("LAUNCH")
+
+    // Told before the speaker has answered, that answer is enough.
+    let quick = Talk.new()
+    quick.hold()
+    let _ = quick.open()
+    assert quick.go_ahead().is_empty()
+    assert quick.hear(from_speaker(RECEIVER, bare))?.0[0].body.contains("LAUNCH")
+}
+
 test "answers heartbeats and reads timing" {
     let t = Talk.new()
     assert t.hear(from_speaker(HEARTBEAT, "{\"type\":\"PING\"}"))?.0[0].body == "{\"type\":\"PONG\"}"
-    assert t.hear(from_page("{\"type\":\"status\",\"state\":\"playing\",\"syncInfo\":{\"syncErrorMs\":-1.5}}"))?.1 == [.Timing(-1.5)]
+    assert t.hear(from_page("{\"type\":\"status\",\"state\":\"playing\",\"syncInfo\":{\"syncErrorMs\":-1.5}}"))?.1 == [.Plays(true), .Timing(-1.5)]
     assert t.hear(from_page("{\"type\":\"status\",\"state\":\"idle\",\"syncInfo\":{\"syncErrorMs\":null}}"))?.1 == []
     assert (try t.hear(from_speaker(RECEIVER, "{\"type\":\"LAUNCH_ERROR\",\"requestId\":2}"))) is .Err(.Refused)
 }

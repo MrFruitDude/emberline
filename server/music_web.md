@@ -18,6 +18,8 @@ What a command changes arrives through `/api/changes`, like everything else.
 | `music.started_ms` | the wall clock time at which the item would have started. Position = now − this, while playing |
 | `music.position` | seconds, set by a pause |
 | `music.problem` | one line for people, or empty |
+| `music.can_start_spotify` | on while Emberline can start a given Spotify song itself |
+| `music.start_ms`, `music.start_steps` | how long the last Spotify song took to its first sound, and where the time went |
 | `music.shuffle`, `music.repeat`, `music.crossfade` | on or off; `off`, `all` or `one`; seconds |
 | `music.queue`, `music.library` | a number that changes when the queue, or the library or a playlist, has to be loaded again |
 | `music.found` | the number of the search that has just finished |

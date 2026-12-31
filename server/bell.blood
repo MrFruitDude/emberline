@@ -2,19 +2,19 @@
 /// whoever waits next takes hold of a new one. Without anyone waiting, a ring costs nothing.
 namespace server
 
-pub struct Bell { priv flag: Shared<std.sync.WaitFlag>, priv is_held: bool }
+pub struct StateBell { priv flag: Shared<std.sync.WaitFlag>, priv is_held: bool }
 
-pub fn Bell.new() -> Bell { Bell { flag: Shared.new(std.sync.WaitFlag.new()), is_held: false } }
+pub fn StateBell.new() -> StateBell { StateBell { flag: Shared.new(std.sync.WaitFlag.new()), is_held: false } }
 
 /// The flag that the next ring raises.
-pub fn Bell.hold(mut b: Bell) -> Shared<std.sync.WaitFlag> {
+pub fn StateBell.hold(mut b: StateBell) -> Shared<std.sync.WaitFlag> {
     b.is_held = true
     b.flag.share()
 }
 
 pub fn drop_flag(move flag: Shared<std.sync.WaitFlag>) { Shared.release_with(move flag) { move f => std.sync.WaitFlag.close(move f) } }
 
-pub fn ring_bell(bell: Shared<Mutex<Bell>>) {
+pub fn ring_bell(bell: Shared<Mutex<StateBell>>) {
     let old: Option<Shared<std.sync.WaitFlag>> = Shared.with_mutex(bell, { mut b =>
         if b.is_held {
             b.is_held = false
@@ -30,9 +30,9 @@ pub fn ring_bell(bell: Shared<Mutex<Bell>>) {
     }
 }
 
-pub fn drop_bell(move bell: Shared<Mutex<Bell>>) {
+pub fn drop_bell(move bell: Shared<Mutex<StateBell>>) {
     Shared.release_with(move bell) { move m =>
-        let Bell { flag, .. } = std.sync.Mutex.into_inner(move m)
+        let StateBell { flag, .. } = std.sync.Mutex.into_inner(move m)
         drop_flag(move flag)
     }
 }

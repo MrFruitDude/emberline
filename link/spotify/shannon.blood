@@ -1,0 +1,115 @@
+/// The Shannon stream cipher, which also signs what it encrypts. The access points speak nothing
+/// else. Ported from the `shannon` crate by Paul Lietar (MIT, see `LICENSE-librespot`).
+namespace link.spotify
+
+priv const START: u32 = 0x6996c53a
+/// The place in the register where keys and text go in.
+priv const KEY_AT: u64 = 13
+
+pub struct Shannon {
+    priv r: [u32; 16]
+    priv crc: [u32; 16]
+    priv keyed: [u32; 16]
+    priv konst: u32
+    priv word: u32
+    /// Text of a word that is not complete, and how many of its bits are missing.
+    priv part: u32
+    priv missing: u32
+}
+
+priv fn turn(w: u32, by: u32) -> u32 { w << by | w >> (32 - by) }
+
+priv fn mix(w: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let once = w ^ (turn(w, a) | turn(w, b))
+    once ^ (turn(once, c) | turn(once, d))
+}
+
+pub fn Shannon.new(key: [u8]) -> Shannon {
+    let s = Shannon { r: [0; 16], crc: [0; 16], keyed: [0; 16], konst: START, word: 0, part: 0, missing: 0 }
+    s.r[0] = 1
+    s.r[1] = 1
+    for i in 2..16u64 { s.r[i] = s.r[i - 1] + s.r[i - 2] }
+    s.load(key)
+    s.konst = s.r[0]
+    s.keyed = s.r
+    s
+}
+
+priv fn Shannon.step(mut s: Shannon) {
+    let new = mix(s.r[12] ^ s.r[13] ^ s.konst, 5, 7, 19, 22) ^ turn(s.r[0], 1)
+    for i in 1..16u64 { s.r[i - 1] = s.r[i] }
+    s.r[15] = new
+    let t = mix(s.r[2] ^ s.r[15], 7, 22, 5, 19)
+    s.r[0] = s.r[0] ^ t
+    s.word = t ^ s.r[8] ^ s.r[12]
+}
+
+priv fn word_at(bytes: [u8], at: u64) -> u32 {
+    let w: u32 = 0
+    for i in 0..std.num.min(4, bytes.len() - at) { w = w | bytes[at + i].to_u32() << (8 * i).to_u32() }
+    w
+}
+
+priv fn Shannon.load(mut s: Shannon, key: [u8]) {
+    let at: u64 = 0
+    while at < key.len() {
+        s.r[KEY_AT] = s.r[KEY_AT] ^ word_at(key, at)
+        s.step()
+        at += 4
+    }
+    s.r[KEY_AT] = s.r[KEY_AT] ^ key.len().to_u32()
+    s.step()
+    s.crc = s.r
+    for _ in 0..16u64 { s.step() }
+    // This makes loading a key impossible to undo.
+    for i in 0..16u64 { s.r[i] = s.r[i] ^ s.crc[i] }
+}
+
+/// Starts message number `n`.
+pub fn Shannon.begin(mut s: Shannon, n: u32) {
+    s.r = s.keyed
+    s.konst = START
+    s.load([(n >> 24).to_u8(), (n >> 16 & 0xff).to_u8(), (n >> 8 & 0xff).to_u8(), (n & 0xff).to_u8()])
+    s.konst = s.r[0]
+    s.missing = 0
+}
+
+/// Adds a word of text to the signature.
+priv fn Shannon.sign(mut s: Shannon, w: u32) {
+    let t = s.crc[0] ^ s.crc[2] ^ s.crc[15] ^ w
+    for i in 1..16u64 { s.crc[i - 1] = s.crc[i] }
+    s.crc[15] = t
+    s.r[KEY_AT] = s.r[KEY_AT] ^ w
+}
+
+/// Encrypts `bytes`, or decrypts them if `opening`, and returns the result. A message may be given
+/// in pieces.
+pub fn Shannon.pass(mut s: Shannon, bytes: [u8], opening: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        if s.missing == 0 {
+            s.step()
+            s.part = 0
+            s.missing = 32
+        }
+        let at = 32 - s.missing
+        let other = b ^ (s.word >> at & 0xff).to_u8()
+        out.push(other)
+        s.part = s.part | (if opening { other } else { b }).to_u32() << at
+        s.missing -= 8
+        if s.missing == 0 { s.sign(s.part) }
+    }
+    out
+}
+
+/// Ends the message and returns its signature.
+pub fn Shannon.end(mut s: Shannon) -> [u8; 4] {
+    if s.missing != 0 { s.sign(s.part) }
+    s.step()
+    s.r[KEY_AT] = s.r[KEY_AT] ^ START ^ s.missing << 3
+    s.missing = 0
+    for i in 0..16u64 { s.r[i] = s.r[i] ^ s.crc[i] }
+    for _ in 0..17u64 { s.step() }
+    let w = s.word
+    [(w & 0xff).to_u8(), (w >> 8 & 0xff).to_u8(), (w >> 16 & 0xff).to_u8(), (w >> 24).to_u8()]
+}

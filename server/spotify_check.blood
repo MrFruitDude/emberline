@@ -1,0 +1,75 @@
+/// Tries Emberline's own Spotify speaker with a real account, without any sound and beside a
+/// running Emberline: `spotify_check FOLDER [SECONDS]`, where FOLDER holds the login
+/// (`credentials.json`).
+///
+/// It appears in the Spotify app as "Emberline test" for so many seconds (120 unless told
+/// otherwise), plays what the app sends in no room at all, says what happens, and disappears again.
+///
+/// `spotify_check FOLDER --start spotify:track:... spotify:track:...` starts these songs from here,
+/// one after another, and says how long each took to its first sound and where the time went.
+///
+/// It never prints a token, a key, an address of a file or who logs in.
+namespace server.spotify_check
+
+pub const NAME: str = "Emberline test"
+
+priv fn text_of(id: str) -> str needs { server.State } {
+    for i in server.State.snapshot().items {
+        if i.id != id { continue }
+        if i.text is .Some(t) { return t.clone() }
+        if i.number is .Some(n) { return "${n.to_i64()}" }
+        if i.on is .Some(on) { return if on { "yes" } else { "no" } }
+    }
+    ""
+}
+
+/// The most memory this process has had at once, and has now, in KB.
+priv fn memory() -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") catch { _ => return "" }
+    let out = ""
+    for l in text.lines() { if l.starts_with("VmHWM:") || l.starts_with("VmRSS:") { out = "$out ${l.replace("\t", "")}" } }
+    out
+}
+
+/// Says each change, until `until` on the steady clock.
+priv fn watch(began: i64, until: i64, mut last: str) needs { server.State, std.sys.Clock, std.sys.Stdio } {
+    while server.steady_us() < until && !std.tasks.scope_cancelled() {
+        let title = text_of("music.title")
+        let line = "in the app: ${text_of("music.can_start_spotify")}, playing: ${text_of("music.playing")}, song: $title${if title.is_empty() { "" } else { " by ${text_of("music.artists")}" }}, first sound after ${text_of("music.start_ms")} ms (${text_of("music.start_steps")}), problem: ${text_of("music.problem")}"
+        if line != last {
+            std.sys.Stdio.eprintln("${(server.steady_us() - began) / 1000} ms  $line")
+            last = line
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, server.State.Memory, http.SseHub.None, server.Programme.Memory, server.Rooms.Memory([]), server.Groups.Memory([]), server.Library.File(server.no_library()), server.MusicOrders.Queue, server.SpotifyInbox.Queue } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: spotify_check FOLDER [SECONDS] | FOLDER --start spotify:track:ID ...")
+            return 2
+        }
+        let songs: Vec<str> = if args.len() > 2 && args[1] == "--start" { args.view_of()[2..args.len()].to_vec() } else { [] }
+        let seconds = if args.len() == 2 { std.num.parse_u64(args[1]) ?? 120 } else { 120 }
+        let began = server.steady_us()
+        let last = ""
+        scope {
+            let player = fork { server.keep_player(server.own_setup(NAME, args[0])) }
+            defer std.tasks.Task.cancel(move player)
+            defer { let _ = server.SpotifyInbox.give(server.SpotifyEvent { kind: "stop" }) }
+            if songs.is_empty() { watch(began, began + (seconds * 1_000_000).to_i64(), mut last) } else {
+                while text_of("music.can_start_spotify") != "yes" && server.steady_us() < began + 20_000_000 { std.sys.Clock.sleep(std.time.millis(10)) }
+                std.sys.Stdio.eprintln("signed in after ${(server.steady_us() - began) / 1000} ms")
+                std.sys.Clock.sleep(std.time.seconds(2))
+                for s in songs {
+                    let _ = server.SpotifyInbox.give(server.SpotifyEvent { kind: "play", uris: [s.clone()] })
+                    watch(began, server.steady_us() + 5_000_000, mut last)
+                }
+            }
+            std.sys.Stdio.eprintln("memory:${memory()}")
+        }
+        0
+    }
+}

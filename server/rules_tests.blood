@@ -29,7 +29,7 @@ test "rules send what they say, and mistakes are left out with a reason" {
             assert due.len() == 1 && run_rule(due[0], NOON + 60_000)
             let .Some(.Light { rid, want }) = Commands.take() else { assert false; return }
             assert rid == "l1" && want.percent == .Some(40.0)
-            assert HeatOrders.take() == .Some(HeatOrder { device: 7, celsius: 18.5 })
+            assert HeatOrders.take(0) == .Some(HeatOrder { device: 7, celsius: 18.5 })
             assert State.has_text("rule.late-evening.ran", "2027-01-01T12:01:00Z")
 
             assert Rules.due(degrees(16.0), NOON + 70_000, 0).is_empty()

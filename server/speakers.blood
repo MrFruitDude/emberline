@@ -48,12 +48,31 @@ pub shareable service Programme {
     fn resume_for(who: Source, at: i64) -> bool
     /// Stops the sound and gives the programme back.
     fn end_for(who: Source) -> bool
+
+    // How everybody hears of a change at once. See `ears.blood`.
+
+    /// Calls `c` at every change until `leave`. Returns its number.
+    fn listen(move c: Caller) -> u64
+    fn leave(id: u64)
+    /// Also calls it for each new chunk.
+    fn want_sound(id: u64, on: bool)
+    /// Says what this speaker needs to play now. `HeadStart.none()` says that it cannot.
+    fn set_need(id: u64, n: HeadStart)
+    /// From a press to the first sound, for the speakers that can play now. See `lead.blood`.
+    fn lead() -> i64
+    /// Sound with less time in hand than this can no longer reach them all.
+    fn too_late() -> i64
+    /// For a speaker that is ready only now. If programme `run` should have been heard by `now` and
+    /// nobody was there to play it, it starts afresh at `at`, so that nothing is lost. Returns its
+    /// new number, or 0 when it stays as it is.
+    fn rewind(run: u64, now: i64, at: i64) -> u64
 }
 
 /// Ten seconds, which is more than speakers usually hold.
 priv const KEPT: u64 = 500
 
-struct Reel { holder: Source, run: u64, on: bool, start: i64, chunks: Vec<Vec<u8>>, made: u64, first: u64 }
+/// `taken` is whether a speaker has had any of its sound since it last started.
+struct Reel { holder: Source, run: u64, on: bool, start: i64, chunks: Vec<Vec<u8>>, made: u64, first: u64, taken: bool }
 
 priv fn Reel.begin(mut r: Reel, at: i64) -> u64 {
     r.run += 1
@@ -62,12 +81,18 @@ priv fn Reel.begin(mut r: Reel, at: i64) -> u64 {
     r.chunks = []
     r.made = 0
     r.first = 0
+    r.taken = false
     r.run
 }
 
+/// Whether there is sound that no speaker has had, and all of it is still here to begin again with.
+/// Later, it counts as playing to an empty house.
+priv fn Reel.is_unheard(r: Reel) -> bool { !r.taken && r.made > r.first && r.made <= r.first + KEPT }
+
 priv fn Reel.pause(mut r: Reel, now: i64) {
     if !r.on { return }
-    let heard = if now > r.start { ((now - r.start) / CHUNK_US).to_u64() } else { 0 }
+    // What nobody was there to play was not heard either.
+    let heard = if now > r.start && !r.is_unheard() { ((now - r.start) / CHUNK_US).to_u64() } else { 0 }
     r.first = std.num.min(std.num.max(heard, r.first), r.made)
     r.on = false
 }
@@ -76,7 +101,13 @@ priv fn Reel.resume(mut r: Reel, at: i64) -> u64 {
     r.run += 1
     r.on = true
     r.start = at - r.first.to_i64() * CHUNK_US
+    r.taken = false
     r.run
+}
+
+priv fn Reel.rewind(mut r: Reel, run: u64, now: i64, at: i64) -> u64 {
+    if !r.on || r.run != run || !r.is_unheard() || r.start + r.first.to_i64() * CHUNK_US > now { return 0 }
+    r.resume(at)
 }
 
 priv fn Reel.add(mut r: Reel, move sound: Vec<u8>) {
@@ -86,47 +117,72 @@ priv fn Reel.add(mut r: Reel, move sound: Vec<u8>) {
 }
 
 pub layer Programme.Memory: Programme {
-    let reel: Shared<Mutex<Reel>> = Shared.new_mutex(Reel { holder: .Nobody, run: 0, on: false, start: 0, chunks: [], made: 0, first: 0 })
+    let reel: Shared<Mutex<Reel>> = Shared.new_mutex(Reel { holder: .Nobody, run: 0, on: false, start: 0, chunks: [], made: 0, first: 0, taken: false })
+    let ears: Shared<Mutex<Ears>> = new_ears()
+    defer close_ears(move ears)
 
-    fn begin(at: i64) -> u64 { Shared.with_mutex(reel, { mut r => r.begin(at) }) }
-    fn pause(now: i64) { Shared.with_mutex(reel, { mut r => r.pause(now) }) }
-    fn resume(at: i64) -> u64 { Shared.with_mutex(reel, { mut r => r.resume(at) }) }
+    fn begin(at: i64) -> u64 {
+        let run = Shared.with_mutex(reel, { mut r => r.begin(at) })
+        ring(ears, false)
+        run
+    }
+    fn pause(now: i64) {
+        Shared.with_mutex(reel, { mut r => r.pause(now) })
+        ring(ears, false)
+    }
+    fn resume(at: i64) -> u64 {
+        let run = Shared.with_mutex(reel, { mut r => r.resume(at) })
+        ring(ears, false)
+        run
+    }
     fn end_at() -> i64 { Shared.with_mutex(reel, { r => r.start + r.made.to_i64() * CHUNK_US }) }
-    fn end() { Shared.with_mutex(reel, { mut r => r.on = false }) }
+    fn end() {
+        Shared.with_mutex(reel, { mut r => r.on = false })
+        ring(ears, false)
+    }
     fn current() -> u64 { Shared.with_mutex(reel, { r => if r.on { r.run } else { 0 } }) }
     fn add(move sound: Vec<u8>) {
         let fresh = move sound
         Shared.with_mutex(reel, { mut r => r.add(std.mem.take(mut fresh)) })
+        ring(ears, true)
     }
     fn holder() -> Source { Shared.with_mutex(reel, { r => r.holder }) }
     fn hand_to(to: Source) { Shared.with_mutex(reel, { mut r => r.holder = to }) }
     fn begin_for(who: Source, at: i64) -> u64 {
-        Shared.with_mutex(reel, { mut r =>
+        let run = Shared.with_mutex(reel, { mut r =>
             r.holder = who
             r.begin(at)
         })
+        ring(ears, false)
+        run
     }
     fn add_for(who: Source, move sound: Vec<u8>) -> bool {
         let fresh = move sound
-        Shared.with_mutex(reel, { mut r =>
+        let ours = Shared.with_mutex(reel, { mut r =>
             if r.holder == who { r.add(std.mem.take(mut fresh)) }
             r.holder == who
         })
+        if ours { ring(ears, true) }
+        ours
     }
     fn pause_for(who: Source, now: i64) -> bool {
-        Shared.with_mutex(reel, { mut r =>
+        let ours = Shared.with_mutex(reel, { mut r =>
             if r.holder == who { r.pause(now) }
             r.holder == who
         })
+        if ours { ring(ears, false) }
+        ours
     }
     fn resume_for(who: Source, at: i64) -> bool {
-        Shared.with_mutex(reel, { mut r =>
+        let ours = Shared.with_mutex(reel, { mut r =>
             if r.holder == who { let _ = r.resume(at) }
             r.holder == who
         })
+        if ours { ring(ears, false) }
+        ours
     }
     fn end_for(who: Source) -> bool {
-        Shared.with_mutex(reel, { mut r =>
+        let had = Shared.with_mutex(reel, { mut r =>
             let had = r.holder == who
             if had {
                 r.on = false
@@ -134,17 +190,37 @@ pub layer Programme.Memory: Programme {
             }
             had
         })
+        if had { ring(ears, false) }
+        had
     }
     fn chunk(number: u64) -> Option<Chunk> {
-        Shared.with_mutex(reel, { r =>
+        Shared.with_mutex(reel, { mut r =>
             let oldest = if r.made > KEPT { r.made - KEPT } else { 0 }
             let n = std.num.max(std.num.max(number, oldest), r.first)
             if n >= r.made {
                 Option<Chunk>.None
             } else {
+                r.taken = true
                 .Some(Chunk { number: n, at: r.start + n.to_i64() * CHUNK_US, sound: r.chunks[n % KEPT].clone() })
             }
         })
+    }
+    fn listen(move c: Caller) -> u64 { hear_from(ears, move c) }
+    fn leave(id: u64) { Shared.with_mutex(ears, { mut e => e.remove(id) }) }
+    fn want_sound(id: u64, on: bool) { Shared.with_mutex(ears, { mut e => e.want_sound(id, on) }) }
+    fn set_need(id: u64, n: HeadStart) { Shared.with_mutex(ears, { mut e => e.set_need(id, n) }) }
+    fn lead() -> i64 {
+        let needs = Shared.with_mutex(ears, { e => e.needs() })
+        lead_for(needs)
+    }
+    fn too_late() -> i64 {
+        let needs = Shared.with_mutex(ears, { e => e.needs() })
+        too_late_for(needs)
+    }
+    fn rewind(run: u64, now: i64, at: i64) -> u64 {
+        let fresh = Shared.with_mutex(reel, { mut r => r.rewind(run, now, at) })
+        if fresh != 0 { ring(ears, false) }
+        fresh
     }
 }
 
@@ -188,11 +264,20 @@ fn upgrade(head: str) -> Option<str> {
     .Some("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
 }
 
-/// How often to look for new sound while playing. Each piece lasts 20 ms and leaves seconds early.
-priv const PLAYING_WAIT_NS: u64 = 20_000_000
-/// How often to look for new music while quiet.
-priv const IDLE_WAIT_NS: u64 = 250_000_000
+/// With this much sound in hand a speaker is only topped up now and then. With less it gets each
+/// piece as soon as it is made.
+priv const FULL_US: i64 = 2_900_000
+priv const TOP_UP_US: i64 = 500_000
+/// How long a stream stays open without sound. A skip or a short pause then goes on at once, for
+/// the speaker's output is still running.
+priv const OPEN_US: i64 = 5_000_000
+/// How often the way to a speaker is measured, besides at every start. It is asked right after it
+/// spoke up by itself, when both sides are awake anyway.
+priv const MEASURE_US: i64 = 5_000_000
+/// What the system may hold back for one speaker. More would be in the way of a pause.
+priv const UNSENT_BYTES: i32 = 32_768
 priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+priv const BELL: std.sys.Token = std.sys.Token { raw: 2 }
 priv const MAX_FRAME: u64 = 131_072
 /// A speaker that has not introduced itself by then is dropped.
 priv const JOIN_US: i64 = 30_000_000
@@ -201,20 +286,27 @@ priv const SILENT_US: i64 = 40_000_000
 
 /// Runs one speaker's connection until it ends. The caller closes the socket.
 pub fn run_speaker(fd: std.os.Fd, name: str) -> str
-    needs { Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { link.speaker.Ended, std.sys.IoError } {
     run_speaker_with(fd, name, { _ => () })?
 }
 
 /// The same, and calls `on_news` once the speaker can play and whenever its volume changes.
 pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker) -> ()) -> str
-    needs { Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { link.speaker.Ended, std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
     let raw = fd.borrow().raw_fd()
     std.sys.Poll.register(mut poller, raw, TOKEN, std.sys.Interest.of(.Readable))?
+    let _ = try std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NOTSENT_LOWAT, UNSENT_BYTES)
+    // From here on every change ends the wait below.
+    let bell = poller.waker(BELL)?
+    let music_ear = Programme.listen(.Waker(bell.share()))
+    defer Programme.leave(music_ear)
+    let rooms_ear = Rooms.listen(.Waker(move bell))
+    defer Rooms.leave(rooms_ear)
     let me = link.noise.Identity.from_secret(Keyring.identity()) catch { _ => fail link.speaker.Ended.Broken }
     let once = fresh_keys()?
     let group = std.sys.Random.bytes(32) catch { _ => fail link.speaker.Ended.Broken }
@@ -230,11 +322,31 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
     let opened = steady_us()
     let heard = opened
     let events: Vec<std.sys.PollEvent> = []
+    let way = Way.new()
+    // The last ping: its number, when it left, and when the first sound right before it is due.
+    let pings: u64 = 0
+    let measured: i64 = 0
+    let first_due: i64 = 0
+    // It just asked for the time.
+    let asked = false
+    // The end of what was sent of this programme, or 0 before its first piece.
+    let sent_to: i64 = 0
+    let open_until: i64 = 0
+    // What was last said about its needs.
+    let need: i64 = 0
+    let early: i64 = 0
+    let writing = false
+    let wake_at: i64 = opened
     while !std.tasks.scope_cancelled() {
         events.clear()
-        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if run != 0 { PLAYING_WAIT_NS } else { IDLE_WAIT_NS }))?
+        // What does not fit in the socket waits here, until there is room.
+        if (tx.len() > 0) != writing {
+            writing = !writing
+            std.sys.Poll.modify(mut poller, raw, TOKEN, if writing { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) })?
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.max(wake_at - steady_us(), 0).to_u64() * 1_000))?
         let arrived = steady_us()
-        if !events.is_empty() {
+        if events.any({ e => e.token == TOKEN }) {
             let got = std.sys.Net.recv_upto(fd, mut rx, 65_536) catch {
                 std.sys.IoError { kind, .. } if kind is .WouldBlock => 1
                 e => fail e
@@ -274,6 +386,8 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
                 }
                 http.WS_OPCODE_BINARY => {
                     let (out, event) = s.on_binary(frame.payload, arrived, steady_us())?
+                    // The only messages with an answer, once it plays, are questions for the time.
+                    if s.is_ready() && !out.is_empty() { asked = true }
                     queue(mut tx, out)
                     if event == .Some(.Paired) {
                         let .Some(key) = s.new_key else { fail link.speaker.Ended.Broken }
@@ -289,6 +403,14 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
                         std.sys.Stdio.eprintln("Speaker joined: ${s.speaker.name}, free: ${s.speaker.available}, holds ${s.speaker.capacity} bytes")
                     }
                 }
+                http.WS_OPCODE_PONG => {
+                    if frame.payload == std.bytes.of_str("$pings") && measured != 0 {
+                        way.took(arrived - measured)
+                        // It answers in order, so by now it has what was sent before.
+                        if first_due != 0 { Rooms.note(s.speaker.name, .Arrived(first_due - arrived), arrived) }
+                        first_due = 0
+                    }
+                }
                 http.WS_OPCODE_PING => http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_PONG, frame.payload, .None)
                 http.WS_OPCODE_CLOSE => return s.speaker.name.clone()
                 _ => {}
@@ -296,6 +418,7 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
         }
         let now = steady_us()
         if now - heard > SILENT_US || (!s.is_ready() && now - opened > JOIN_US) { return s.speaker.name.clone() }
+        wake_at = if s.is_ready() { heard + SILENT_US } else { opened + JOIN_US }
         if s.is_ready() {
             if s.speaker.volume != told {
                 told = s.speaker.volume
@@ -306,32 +429,78 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
                 ordered = order.number
                 queue(mut tx, s.set_volume(order.percent)?)
             }
-            let wanted = if Rooms.is_in(s.speaker.name) { Programme.current() } else { 0 }
+            let plays = Rooms.is_in(s.speaker.name) && s.speaker.available && s.speaker.formats.contains(PLAY)
+            let wanted = if plays { Programme.current() } else { 0 }
             let shifted = Rooms.shift(s.speaker.name)
-            // A new programme, or a speaker that is busy with something else, ends the old stream.
-            // So does new timing, because what the speaker already holds has the old one.
-            if wanted != run || shifted != shift || !s.speaker.available {
-                queue(mut tx, s.stop()?)
+            if wanted != run || shifted != shift {
+                // Everything on its way is out of date, also when only the timing is new. The
+                // stream itself stays open for a while.
+                queue(mut tx, if plays { s.clear(now)? } else { s.stop()? })
                 run = wanted
                 shift = shifted
                 next = 0
+                sent_to = 0
+                open_until = now + OPEN_US
             }
-            // Checked every time round, because a speaker may only become free later.
-            if run != 0 && s.speaker.playing.is_none() && s.speaker.available && s.speaker.formats.contains(PLAY) {
-                queue(mut tx, s.start(PLAY, steady_us())?)
-                std.sys.Stdio.eprintln("Playing on ${s.speaker.name}")
+            if run == 0 && s.speaker.playing.is_some() {
+                if now >= open_until { queue(mut tx, s.stop()?) } else { wake_at = std.num.min(wake_at, open_until) }
             }
-            // Wait for the socket to take what is queued, so stamps are not stale when sent.
-            while s.speaker.playing.is_some() && tx.len() == 0 && s.has_room(CHUNK_BYTES, steady_us()) {
-                let .Some(c) = Programme.chunk(next) else { break }
-                next = c.number + 1
-                let at = c.at + shift
-                // A speaker that joins late skips what it can no longer play in time.
-                if at - steady_us() < s.speaker.lead() && at - steady_us() < 100_000 { continue }
-                let sound = if Rooms.is_hushed(s.speaker.name, run, c.number) { Vec.filled(CHUNK_BYTES, 0u8) } else { c.sound }
-                queue(mut tx, [s.audio(at, CHUNK_US, sound, steady_us())?])
+            let needs = if plays { need_of(s.speaker, s.speaker.playing.is_some(), way.worst()) } else { 0 }
+            if needs != need || shift != early {
+                need = needs
+                early = shift
+                Programme.set_need(music_ear, HeadStart { us: need, shift })
+            }
+            if run != 0 {
+                if sent_to == 0 {
+                    // Music that began while no speaker was awake begins again with the first one.
+                    let fresh = Programme.rewind(run, now, now + need - shift + SPARE_US)
+                    if fresh != 0 { run = fresh }
+                }
+                // Checked every time round, because a speaker may only become free later.
+                if s.speaker.playing.is_none() {
+                    queue(mut tx, s.start(PLAY, steady_us())?)
+                    std.sys.Stdio.eprintln("Playing on ${s.speaker.name}")
+                }
+                // Asked for before looking, so that no piece slips through in between.
+                let hungry = sent_to < now + FULL_US
+                Programme.want_sound(music_ear, hungry)
                 flush(fd, mut tx)?
+                // Wait for the socket to take what is queued, so stamps are not stale when sent.
+                while tx.len() == 0 && s.has_room(CHUNK_BYTES, steady_us()) {
+                    let .Some(c) = Programme.chunk(next) else { break }
+                    // Another programme began just now. The next time round starts with it.
+                    if Programme.current() != run { break }
+                    next = c.number + 1
+                    let at = c.at + shift
+                    let left = at - steady_us()
+                    // A speaker that joins late skips what it can no longer play in time. Once it
+                    // plays, only what is really too late is left out.
+                    if left < (if at == sent_to { 0 } else { std.num.min(need, 100_000) }) { continue }
+                    let sound = if Rooms.is_hushed(s.speaker.name, run, c.number) { Vec.filled(CHUNK_BYTES, 0u8) } else { c.sound }
+                    queue(mut tx, [s.audio(at, CHUNK_US, sound, steady_us())?])
+                    if sent_to == 0 {
+                        first_due = at
+                        pings += 1
+                        measured = steady_us()
+                        http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_PING, std.bytes.of_str("$pings"), .None)
+                    }
+                    sent_to = at + CHUNK_US
+                    flush(fd, mut tx)?
+                }
+                if !hungry || sent_to >= now + FULL_US { wake_at = std.num.min(wake_at, now + TOP_UP_US) }
+                // Full: look again when some of it has been played.
+                if tx.len() == 0 && !s.has_room(CHUNK_BYTES, steady_us()) { wake_at = std.num.min(wake_at, now + 5 * CHUNK_US) }
+            } else {
+                Programme.want_sound(music_ear, false)
             }
+            if asked && tx.len() == 0 && now - measured > MEASURE_US {
+                first_due = 0
+                pings += 1
+                measured = steady_us()
+                http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_PING, std.bytes.of_str("$pings"), .None)
+            }
+            asked = false
         }
         flush(fd, mut tx)?
     }

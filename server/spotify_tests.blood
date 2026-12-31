@@ -43,6 +43,52 @@ test "44.1 kHz sound becomes clean 48 kHz chunks, however it arrives" {
     assert worst < 8.0
 }
 
+test "both channels come out as one filter after the other would make them" {
+    let s = Smoother.new()
+    let (left, right) = (audio.MonoResampler.new(44_100, 48_000), audio.MonoResampler.new(44_100, 48_000))
+    let g = std.rand.seeded(7)
+    let frames: u64 = 0
+    let compared: u64 = 0
+    while frames < 30_000 {
+        let n = g.below(3_000)
+        let (both, l, r): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
+        for _ in 0..n {
+            let (a, b) = ((g.below(60_001).to_f64() - 30_000.0).to_f32(), (g.below(60_001).to_f64() - 30_000.0).to_f32())
+            l.push(a)
+            r.push(b)
+            both.push(a / 32_768.0f32)
+            both.push(b / 32_768.0f32)
+        }
+        frames += n
+        s.add_floats(both)
+        let (x, y) = (Vec.filled(n * 160 / 147 + 2, 0.0f32), Vec.filled(n * 160 / 147 + 2, 0.0f32))
+        let made = left.process(l, mut x.slice_mut(0, x.len())).written
+        assert right.process(r, mut y.slice_mut(0, y.len())).written == made
+        let out = s.ready.view_of().to_vec()
+        s.ready.clear()
+        assert out.len() == made * 4
+        for i in 0..made {
+            for (at, want) in [(i * 4, x[i]), (i * 4 + 2, y[i])] {
+                assert std.f64.abs(sample(out, at).to_f64() - std.num.clamp(want.to_f64(), -32_768.0, 32_767.0)) < 0.6
+                compared += 1
+            }
+        }
+    }
+    assert compared > 60_000
+}
+
+test "sound that is no number stays a short click" {
+    let s = Smoother.new()
+    let bad = Vec.filled(2_000, 0.25f32)
+    bad[500] = std.f32.NAN
+    bad[501] = std.f32.INFINITY
+    s.add_floats(bad)
+    let out = s.ready.view_of()
+    let quiet: u64 = 0
+    for i in 60..out.len() / 4 { if std.f32.abs(sample(out, i * 4) - 8_192.0f32) > 4.0f32 { quiet += 1 } }
+    assert quiet > 0 && quiet < 75
+}
+
 test "a skip silences the old song at once, and the next song in a row does not" {
     provide { std.sys.Host, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]) } {
         let p = Player { mode: .Quiet, smooth: Smoother.new(), natural: false }

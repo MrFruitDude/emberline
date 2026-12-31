@@ -236,7 +236,7 @@ priv fn set_room(place: str, args: std.json.Value, dir: str) -> Done needs { Sta
     Done.accepted()
 }
 
-priv fn set_group(place: str, args: std.json.Value, dir: str) -> Done needs { State, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
+priv fn set_group(place: str, args: std.json.Value, dir: str) -> Done needs { State, Rooms, Groups, SpotifyInbox, http.SseHub, std.sys.Fs, std.sys.Clock } {
     let want = std.json.decode<GroupWant>(args.encode()) catch { _ => return Done.refused(400, "rooms must be a list of names") }
     // An address stands for the group that has it, which keeps its name.
     let name = place.clone()
@@ -254,7 +254,7 @@ priv struct ShownHour { time: str, temperature: f64, rain: Option<f64>, wind: Op
 
 /// Carries out the actions of this file. `dir` is where choices are stored.
 pub fn perform_home(name: str, target: str, args: std.json.Value, dir: str) -> Done
-    needs { State, Forecast, Commands, HeatOrders, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    needs { State, Forecast, Commands, HeatOrders, Rooms, Groups, SpotifyInbox, http.SseHub, std.sys.Fs, std.sys.Clock } {
     match name {
         "lights.set" | "lightGroups.set" => {
             let want = want_of(args) catch { WrongArgs { why } => return Done.refused(400, why) }
@@ -292,7 +292,7 @@ pub fn perform_home(name: str, target: str, args: std.json.Value, dir: str) -> D
 }
 
 /// The home's things and actions, in front of those of `Actions` below it.
-pub layer Actions.Home(dir: str): Actions needs { Actions, State, Forecast, Commands, HeatOrders, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
+pub layer Actions.Home(dir: str): Actions needs { Actions, State, Forecast, Commands, HeatOrders, Rooms, Groups, SpotifyInbox, http.SseHub, std.sys.Fs, std.sys.Clock } {
     fn things() -> Vec<Thing> {
         let all = home_things()
         all.append_move(Actions.things())

@@ -33,7 +33,7 @@ test "a script controls everything a person can" {
     let dir = std.r#test.TempDir.with_prefix("agent")?
     let path = dir.path()
     defer std.r#test.TempDir.close_quiet(move dir)
-    provide { State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home(path) } {
+    provide { State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home(path) } {
         furnish()
         assert ask("return home.light('desk')", .Act) == r#"{"name":"Desk lamp","on":true,"percent":90,"kelvin":2730}"#
         assert ask("home.light('desk').set({on: true, percent: 20, kelvin: 2700})", .Act) == "Done: Desk lamp: on, percent 20, kelvin 2700"
@@ -48,7 +48,7 @@ test "a script controls everything a person can" {
         assert ask("home.automation('wake up').setEnabled(false)", .Act) == "Done: Wake up: not enabled"
         assert Commands.take() == .Some(.Automation { rid: "a1", enabled: false })
         assert ask("const t = home.thermostat('office'); t.setTarget(t.target - 1)", .Act) == "Done: office: celsius 19"
-        assert HeatOrders.take() == .Some(HeatOrder { device: 7, celsius: 19.0 })
+        assert HeatOrders.take(0) == .Some(HeatOrder { device: 7, celsius: 19.0 })
         assert ask("home.rooms.filter(r => r.chosen).forEach(r => r.setVolume(20)); return home.room('kitchen').volume", .Act) == "20\nDone: Kitchen: volume 20; Office: volume 20"
         assert Rooms.order("Kitchen", false).percent == 20
         assert ask("home.music.setVolume(50); home.room('office').leaveOut()", .Act) == "Done: music: percent 50; Office: not chosen"
@@ -68,11 +68,13 @@ test "a script controls everything a person can" {
 }
 
 test "a trial changes nothing, but shows what would be" {
-    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
         furnish()
         let said = ask("home.lights.forEach(l => l.turnOn()); home.thermostat('office').setTarget(25); home.room('kitchen').setVolume(5); await home.waitFor(() => false, 40); await home.sleep(40); return [home.lights.filter(l => l.on).length, home.thermostat('office').target, home.room('kitchen').volume]", .Trial)
         assert said == "[3,25,5]\nNothing was changed. run_script would do: Desk lamp: on; Shelf lamp: on; Fan: on; office: celsius 25; Kitchen: volume 5"
-        assert Commands.take().is_none() && HeatOrders.take().is_none()
+        // What comes out first was put in last, so nothing went before it.
+        assert Commands.give(.Scene("mark")) && Commands.take() == .Some(.Scene("mark"))
+        assert HeatOrders.take(0).is_none()
         assert Rooms.order("Kitchen", false).number == 0
         // The limits hold in a trial too.
         assert ask("home.thermostat('office').setTarget(45)", .Trial).contains("celsius must be from 5 to 30, not 45")
@@ -80,7 +82,7 @@ test "a trial changes nothing, but shows what would be" {
 }
 
 test "secrets are not in anything an agent can read" {
-    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
         furnish()
         assert State.snapshot().items.any { i => (i.text ?? "").contains("SECRET") }
         for code in ["return home", "return home.music", "return Object.entries(home.music)", "return JSON.stringify(home)", "return [home.music.sign_in]", "return home.music['sign_in']"] {
@@ -93,7 +95,7 @@ test "secrets are not in anything an agent can read" {
 }
 
 test "mistakes with the home are explained" {
-    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
         furnish()
         assert ask("home.light('lamp')", .Act).starts_with("Line 1: several lights have \"lamp\" in their name: \"Desk lamp\", \"Shelf lamp\"")
         assert ask("home.light('sofa')", .Act).starts_with("Line 1: there is no light called \"sofa\". There is: \"Desk lamp\", \"Shelf lamp\", \"Fan\"")
@@ -129,7 +131,7 @@ layer Actions.Loud: Actions needs { Actions } {
 }
 
 test "another lane joins with a layer, and what disturbs people needs leave" {
-    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent"), Actions.Loud } {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent"), Actions.Loud } {
         furnish()
         assert ask("return home.tuning.measure()", .Act).contains("Ask the person first")
         assert ask("return home.tuning.measure()", .Disrupt) == "7\nDone: tuning: measure"
@@ -197,7 +199,7 @@ test "each action is carried out, and each argument belongs to something" {
     let path = dir.path()
     defer std.r#test.TempDir.close_quiet(move dir)
     let library = open_library(path)?
-    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing("/nonexistent") } {
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing("/nonexistent") } {
         let empty = std.json.object().finish()
         let seen: Vec<str> = []
         for a in Actions.all() {
@@ -252,7 +254,7 @@ test "music, the shopping list, rules and the past are in reach of a script" {
     let written = std.json.decode<Vec<rules.Rule>>(r#"[{"name":"Night","at":"23:30","then":[{"thermostat":7,"celsius":17}]}]"#)?
     let plans = new_rules(written, [], .None, path, unix_ms())
     let past = std.path.join(path, "history")
-    provide { State.Memory, History.Files(past), Shopping.File(ShoppingList { version: 0, items: [] }, path), Rules.Book(move plans), Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home(path), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing(path) } {
+    provide { State.Memory, History.Files(past), Shopping.File(ShoppingList { version: 0, items: [] }, path), Rules.Book(move plans), Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home(path), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing(path) } {
         furnish()
         for r in Rules.list(unix_ms(), 0) { publish([rule_switch(r)], 1) }
         // The shopping list.
@@ -264,7 +266,7 @@ test "music, the shopping list, rules and the past are in reach of a script" {
         // Rules.
         assert ask("const r = home.rule('night'); return [r.enabled, r.details().at, r.details().then[0].celsius]", .Act) == r#"[true,"23:30",17]"#
         assert ask("home.rule('night').run(); home.rule('night').setEnabled(false); return home.rule('night').enabled", .Act) == "false\nDone: Night: run; Night: not enabled"
-        assert HeatOrders.take() == .Some(HeatOrder { device: 7, celsius: 17.0 })
+        assert HeatOrders.take(0) == .Some(HeatOrder { device: 7, celsius: 17.0 })
         // The past of a value, by the name of its field.
         publish([core.Report { id: "hilo.7.temperature", name: .None, value: .Number(20.5) }], unix_ms())
         assert ask("const h = home.thermostat('office').history('temperature', 1); return h[h.length - 1].value", .Act) == "20.5"

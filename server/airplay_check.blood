@@ -170,7 +170,7 @@ priv fn chime(who: str, only: Option<link.airplay.Way>) -> u8
         let began: u64 = 0
         let feed = server.AirFeed.new("Den")
         let quiet = false
-        let result = try link.airplay.run(addr, link.airplay.Plan { way, codec, precise, known: known.clone(), volume: .None }, { news =>
+        let result = try link.airplay.run(addr, link.airplay.Plan { way, codec, precise, known: known.clone(), volume: .None }, { _ => () }, { news =>
             match news {
                 .Step(what) => say("  it $what")
                 .Volume(percent) => {
@@ -191,14 +191,14 @@ priv fn chime(who: str, only: Option<link.airplay.Way>) -> u8
                 quiet = true
                 link.airplay.Order.Volume(QUIET)
             } else if began == 0 {
-                link.airplay.Order.Nothing
+                link.airplay.Order.Later(100_000_000)
             } else if now - began > 12_000_000_000 && server.Programme.current() != 0 {
                 server.Programme.end()
                 link.airplay.Order.Volume(server.Rooms.loudest() ?? QUIET)
             } else if now - began > 13_000_000_000 {
                 link.airplay.Order.Stop
             } else {
-                link.airplay.Order.Nothing
+                link.airplay.Order.Later(100_000_000)
             }
         }, { until => feed.take(server.Programme.current(), 0, until) })
         match result {
@@ -217,8 +217,8 @@ priv fn send_numbers(addr: std.sys.SocketAddr, plan: link.airplay.Plan, start: i
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, link.airplay.PreciseClock } {
     let total = PROOF_SECONDS * 50
     let next: u64 = 0
-    let result = try link.airplay.run(addr, plan, { news => say("  $news") }, { _ =>
-        if server.steady_us() > start + (PROOF_SECONDS.to_i64() + 2) * 1_000_000 { link.airplay.Order.Stop } else { link.airplay.Order.Nothing }
+    let result = try link.airplay.run(addr, plan, { _ => () }, { news => say("  $news") }, { _ =>
+        if server.steady_us() > start + (PROOF_SECONDS.to_i64() + 2) * 1_000_000 { link.airplay.Order.Stop } else { link.airplay.Order.Later(100_000_000) }
     }, { until =>
         let at = start + next.to_i64() * server.CHUNK_US
         // The silence at the end lets the receiver notice if the last number was lost.

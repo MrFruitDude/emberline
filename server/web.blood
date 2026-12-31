@@ -52,9 +52,15 @@ pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page
             // Only our own librespot knows the key, which is new each time Emberline starts.
             let given = std.bytes.of_str(req.param(0) ?? "")
             if spotify.is_empty() || !std.crypto.ct_eq(given, std.bytes.of_str(spotify)) { return .Reply(http.Response.empty(404)) }
-            if (try req.json<SpotifyEvent>()) is .Ok(e) { let _ = SpotifyInbox.give(e) }
+            if (try req.json<SpotifyEvent>()) is .Ok(e) {
+                // Someone picked the group in the app. Music is near.
+                if e.kind == "session_connected" { Rooms.expect(steady_us()) }
+                let _ = SpotifyInbox.give(e)
+            }
             return .Reply(http.Response.empty(200))
         }
+        // Whoever opens the page, or comes back to it, may want music.
+        if meta.route_id == 10 || meta.route_id == 2 { Rooms.expect(steady_us()) }
         if meta.route_id >= HOME_ROUTES { return .Reply(home_answer(meta.route_id, mut req)) }
         if is_tuning(meta.route_id) { return .Reply(answer_tuning(meta.route_id, mut req, rooms_dir)) }
         if meta.route_id == 13 { return .Reply(picture(page, req.param(0) ?? "")) }

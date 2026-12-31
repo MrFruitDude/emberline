@@ -1,0 +1,57 @@
+namespace server
+
+priv const PLAIN: Nature = Nature { streams: false, screen: Option<bool>.Some(false), silent: false }
+priv const NOW: i64 = 10_000_000_000
+priv fn quiet() -> Moment { Moment { chosen: true, music: false, open: false, busy: .Some(false), played: 0, expected: 0 } }
+
+test "a room that is switched off is left alone, whatever happens" {
+    for n in [PLAIN, Nature { streams: true, screen: .None, silent: true }] {
+        for open in [true, false] { for music in [true, false] {
+            let m = Moment { chosen: false, music, open, busy: .None, played: NOW, expected: NOW }
+            assert outlook(n, m, NOW).stage == .Left
+        } }
+    }
+}
+
+test "music opens a speaker, and afterwards it is let go" {
+    let m = quiet()
+    assert outlook(PLAIN, m, NOW).stage == .Left
+    m.music = true
+    assert outlook(PLAIN, m, NOW) == Outlook { stage: .Open, until: NEVER }
+    m.music = false
+    m.open = true
+    m.played = NOW
+    assert outlook(PLAIN, m, NOW + 60_000_000) == Outlook { stage: .Open, until: NOW + KEEP_LONG_US }
+    assert outlook(PLAIN, m, NOW + KEEP_LONG_US).stage == .Left
+    // Screens, unknown speakers and older ones go sooner.
+    for n in [Nature { streams: false, screen: .Some(true), silent: true }, Nature { streams: false, screen: .None, silent: false }, Nature { streams: true, screen: .Some(false), silent: false }] {
+        assert outlook(n, m, NOW + KEEP_SHORT_US - 1).stage == .Open && outlook(n, m, NOW + KEEP_SHORT_US).stage == .Left
+    }
+}
+
+test "the hope for music opens nothing that might make a sound" {
+    let m = quiet()
+    m.expected = NOW
+    assert outlook(PLAIN, m, NOW + 1) == Outlook { stage: .Near, until: NOW + EXPECT_US }
+    assert outlook(PLAIN, m, NOW + EXPECT_US).stage == .Left
+    let silent = Nature { streams: false, screen: .Some(false), silent: true }
+    assert outlook(silent, m, NOW + 1).stage == .Open
+    // Not while somebody plays there, and not before we know.
+    for busy in [Option<bool>.None, .Some(true)] {
+        m.busy = busy
+        assert outlook(silent, m, NOW + 1).stage == .Near
+    }
+    // Opened in vain, it is let go when the hope is.
+    m.open = true
+    assert outlook(silent, m, NOW + 1).stage == .Open && outlook(silent, m, NOW + EXPECT_US).stage == .Left
+}
+
+priv fn announced(ca: str) -> link.mdns.Service {
+    link.mdns.Service { kind: "_googlecast._tcp", name: "x", addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 7]), 8009), facts: [("ca", ca.clone())] }
+}
+
+test "a speaker says itself whether it has a screen" {
+    assert has_screen([announced("199172")], "192.0.2.7") == .Some(false)
+    assert has_screen([announced("231941")], "192.0.2.7") == .Some(true)
+    assert has_screen([announced("231941")], "192.0.2.8").is_none() && has_screen([announced("?")], "192.0.2.7").is_none()
+}

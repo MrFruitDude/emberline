@@ -92,6 +92,8 @@ priv fn Desk.measure(mut d: Desk, began: i64, now: i64) {
     d.sum += off
 }
 
+pub fn nothing() -> Result { Result { seconds: 0.0, mean: 0.0, typical: 0.0, most: 0.0, first: 0.0, stops: 0, least_left: 0.0 } }
+
 pub fn Desk.result(d: Desk) -> Result {
     let sizes = d.offs.map { o => std.num.max(o, -o) }
     std.sort.sort_by_key(mut sizes, { o => o })
@@ -118,14 +120,28 @@ pub fn serve(port: u16, seconds: u64, slower: f64, on_look: (Result) -> ()) -> R
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.NotFound, std.json.Bad, link.cast.Error } {
     let dir = std.r#test.TempDir.with_prefix("emberline-speaker")?
     defer std.r#test.TempDir.close_quiet(move dir)
-    let key = dir.join("key.pem")?
-    let cert = dir.join("cert.pem")?
+    make_certificate(dir.path())?
+    serve_watched(dir.path(), port, seconds, slower, on_look, { _, _ => () })?
+}
+
+pub fn make_certificate(dir: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let make = std.sys.command("openssl")
-    make.args = ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=speaker", "-keyout", key.clone(), "-out", cert.clone()]
+    make.args = ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=speaker", "-keyout", "$dir/key.pem", "-out", "$dir/cert.pem"]
     let _ = std.sys.Process.run(make)?
+}
+
+/// The other end of a secure connection at `port`, for one caller after another.
+pub fn open_tls(dir: str, port: u16) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let tls = std.sys.command("openssl")
-    tls.args = ["s_server", "-accept", "127.0.0.1:$port", "-key", key.clone(), "-cert", cert.clone(), "-tls1_2", "-quiet"]
-    let child = std.sys.spawn_io(tls, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    tls.args = ["s_server", "-accept", "127.0.0.1:$port", "-key", "$dir/key.pem", "-cert", "$dir/cert.pem", "-tls1_2", "-quiet"]
+    std.sys.spawn_io(tls, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+/// The same with a certificate from `dir`, and shows `on_turn` the speaker and whether it is muted,
+/// every few milliseconds.
+pub fn serve_watched(dir: str, port: u16, seconds: u64, slower: f64, on_look: (Result) -> (), on_turn: (server.fake_speaker.Fake, bool) -> ()) -> Result
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad, link.cast.Error } {
+    let child = open_tls(dir, port)?
     defer std.sys.IoChild.abort(move child)
 
     let began = server.steady_us()
@@ -162,6 +178,7 @@ pub fn serve(port: u16, seconds: u64, slower: f64, on_look: (Result) -> ()) -> R
         }
         let now = server.steady_us()
         d.speaker.pass(now.to_f64())
+        on_turn(d.speaker, d.muted)
         if d.speaker.playing != was_playing {
             was_playing = d.speaker.playing
             d.tell_media(0, 0.0)

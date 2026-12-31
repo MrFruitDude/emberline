@@ -1,7 +1,7 @@
 namespace server
 
 test "All speakers takes in every known room, and other groups only their own" {
-    provide { std.sys.Host } {
+    provide { SpotifyInbox.Queue, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("groups")?
         let place = dir.path()
         defer std.r#test.TempDir.close_quiet(move dir)

@@ -1,0 +1,1399 @@
+/// Everything between the Spotify apps and the sound, without a single socket: it says what to
+/// send, and is told what has arrived. So it can be tested, and timed, against a make-believe
+/// Spotify.
+///
+/// It is signed in all the time and asks for the next song early, so that a press finds everything
+/// ready. All waiting is for an answer, and each answer sets off the next step at once.
+namespace link.spotify
+
+/// What has to be sent or opened.
+pub enum Out {
+    /// A web request. The answer of one that `flows` is wanted piece by piece.
+    Ask { id: u64, ask: link.web.Ask, flows: bool }
+    /// The answer to this one is not wanted anymore.
+    Drop { id: u64 }
+    /// Keep a connection to this server ready.
+    Warm { host: str }
+    /// Open the line to an access point, after closing the one before.
+    Meet { place: str }
+    Tell { kind: u8, body: Vec<u8> }
+    /// Open a speaker's line to the apps, after closing the one before.
+    Dial { speaker: u64, host: str, path: str }
+    Say { speaker: u64, text: str }
+}
+
+/// What the rooms and the page have to know.
+@derive(Eq, Show)
+pub enum News {
+    SignedIn
+    /// The login was refused for good.
+    SignedOut { problem: Problem }
+    /// One of our speakers was chosen. `here` means that it was done on our own page.
+    Taken { speaker: u64, here: bool }
+    /// Another device plays now.
+    Left
+    /// All sound given out so far is out of date.
+    Cut
+    Pause
+    Resume
+    Volume { level: u64 }
+    /// The song of our own queue is complete, and `follow` or `play_here` says what comes next.
+    SongOver { uri: str }
+    /// Someone pressed "next" or "back" in the app while our own queue plays.
+    Pressed { back: bool }
+    /// Nothing more comes.
+    Finished
+    Trouble { problem: Problem, title: str }
+}
+
+/// What `pull` found.
+@derive(Eq, Show)
+pub enum Pulled {
+    Sound
+    /// The sound just added is the first of this song, from this place on.
+    Begins { begun: Begun }
+    Wait
+}
+
+/// A song whose sound has begun to come. Give it back to `heard` once it is heard.
+@derive(Eq, Show)
+pub struct Begun { pub serial: u64, pub song: Song, pub uri: str, pub ms: u64 }
+
+/// When each step to a song's first sound was done, for measuring.
+@derive(Copy, Eq, Show)
+pub struct Times { pub asked: u64 = 0, pub song: u64 = 0, pub key: u64 = 0, pub place: u64 = 0, pub first_byte: u64 = 0, pub ready: u64 = 0 }
+
+priv const SECOND: u64 = 1_000_000_000
+/// How long an answer may take.
+priv const PATIENCE: u64 = 10 * SECOND
+/// Changes are gathered for a moment before the apps are told.
+priv const GATHER: u64 = 200_000_000
+/// How long a song waits for a lost network.
+priv const MOST_DRY: u64 = 600 * SECOND
+/// How many songs are kept ready to begin again: 48 KB each.
+priv const MOST_PARKED: u64 = 8
+/// Songs that failed in a row before we give up.
+priv const MOST_FAILED: u64 = 5
+/// How many songs may be looked up ahead of time in ten minutes.
+priv const MOST_WISHES: u64 = 20
+/// How far the list is read ahead.
+priv const LIST_AHEAD: u64 = 40
+
+/// The line to the access point.
+@derive(Copy, Eq)
+priv enum Point { Down, Meeting, LoggingIn, Up }
+
+@derive(Copy, Eq)
+priv enum Link { Down, Dialing, Up }
+
+/// One of our speakers, and its line to the apps.
+priv struct Seat {
+    speaker: Speaker
+    link: Link = Link.Down
+    connection: str = ""
+    /// The state has to be sent by then, and why.
+    due: Option<u64> = .None
+    reason: Reason = Reason.Changed
+    sending: bool = false
+}
+
+/// A song on its way to being heard.
+priv struct Slot {
+    uri: str
+    uid: str
+    serial: u64
+    /// Where to begin.
+    ms: u64
+    /// It follows the song before it by itself.
+    follows: bool
+    track: Option<Track> = .None
+    /// The request for its bytes that is under way, and which jump it belongs to.
+    part: Option<u64> = .None
+    part_jump: u64 = 0
+    begun: bool = false
+    over: bool = false
+    has_bytes: bool = false
+    /// Since when it has had nothing to give.
+    dry_since: u64 = 0
+    times: Times
+}
+
+/// What a request was for.
+priv enum Why {
+    Places
+    Client
+    Access
+    Song { uri: str }
+    File { file: str }
+    Part { serial: u64, jump: u64 }
+    List { uri: str, first: bool }
+    More
+    State { seat: u64, reason: Reason }
+    Nothing
+}
+
+priv struct Asked { why: Why, at: u64 }
+
+/// Something that failed, and when it may be tried again.
+/// `lost` means that nobody answered, so it is worth another try as soon as anyone does.
+@derive(Copy)
+priv struct Later { until: u64, tries: u64, lost: bool = false }
+
+pub struct Engine {
+    priv login: Login
+    pub out: std.VecDeque<Out>
+    pub news: std.VecDeque<News>
+    /// The public key an access point must hold.
+    priv next_id: u64
+    priv asked: Map<u64, Asked>
+    /// What is being asked for right now, and what has to wait after a failure.
+    priv underway: Set<str>
+    priv later: Map<str, Later>
+    priv places: Option<Places>
+    priv turn: u64
+    priv point: Point
+    priv point_since: u64
+    /// When to answer the last ping, and when the access point was last heard.
+    priv pong_at: Option<u64>
+    priv point_heard: u64
+    priv who: Option<Welcome>
+    priv account: Option<Account>
+    priv client: Option<Token>
+    priv access: Option<Token>
+    priv client_until: u64
+    priv access_until: u64
+    priv pass: Option<Pass>
+    priv signed_in: bool
+    pub dead: bool
+    priv seats: Vec<Seat>
+    priv active: Option<u64>
+    pub shown: Shown
+    pub rows: Rows
+    /// Waits until its list is known.
+    priv pending: Option<Wanted>
+    priv rest: std.VecDeque<str>
+    priv more_asked: str
+    /// A list to ask for, once the song has been.
+    priv list_wanted: str
+    /// The server that songs came from last.
+    priv store: str
+    /// Until then, `near` has nothing more to do.
+    priv near_until: u64
+    /// Songs that played lately, without what they need while they play. They can begin again at once.
+    priv parked: std.VecDeque<Track>
+    priv slot: Option<Slot>
+    priv ahead: Option<Slot>
+    /// What our own queue wants to follow.
+    priv hint: str
+    priv serial: u64
+    /// Songs that `pull` began and nobody has heard yet.
+    priv unheard: std.VecDeque<Begun>
+    priv songs: Map<str, Song>
+    priv keys: Map<str, [u8; 16]>
+    priv files: Map<str, (Vec<std.url.Url>, u64)>
+    /// Numbers of questions for keys, and the files they are for.
+    priv key_number: u64
+    priv key_asked: Map<u64, (str, u64)>
+    priv wishes: std.VecDeque<str>
+    priv wishes_left: u64
+    priv wishes_until: u64
+    priv failed: u64
+    priv is_lost: bool
+    priv seed: u64
+    priv now: u64
+    priv wall_ms: i64
+    pub times: Times
+}
+
+/// `seed` must be random. It names this session, and shuffles songs.
+pub fn Engine.new(move login: Login, speakers: Vec<Speaker>, volume: u64, seed: u64) -> Engine requires !speakers.is_empty() {
+    let seats: Vec<Seat> = []
+    for s in speakers { seats.push(Seat { speaker: s.clone() }) }
+    let e = Engine {
+        login, out: std.VecDeque.new(), news: std.VecDeque.new(), next_id: 1, asked: Map.new(), underway: Set.new(), later: Map.new(), places: .None, turn: 0
+        point: .Down, point_since: 0, pong_at: .None, point_heard: 0, who: .None, account: .None, client: .None, access: .None, client_until: 0, access_until: 0
+        pass: .None, signed_in: false, dead: false, seats, active: .None, shown: Shown { volume }, rows: Rows.new(), pending: .None, rest: std.VecDeque.new()
+        more_asked: "", list_wanted: "", store: "", near_until: 0, parked: std.VecDeque.new(), slot: .None, ahead: .None, hint: "", serial: 0, unheard: std.VecDeque.new(), songs: Map.new(), keys: Map.new(), files: Map.new()
+        key_number: 0, key_asked: Map.new(), wishes: std.VecDeque.new(), wishes_left: MOST_WISHES, wishes_until: 0, failed: 0, is_lost: false, seed: seed | 1, now: 0, wall_ms: 0
+        times: Times {}
+    }
+    e.shown.session = e.random_name()
+    e
+}
+
+priv fn Engine.random(mut e: Engine) -> u64 {
+    e.seed = step(e.seed)
+    e.seed
+}
+
+/// 32 letters and digits, as Spotify names sessions.
+priv fn Engine.random_name(mut e: Engine) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(e.random())
+    b.push_u64_be(e.random())
+    std.enc.hex_str(b)
+}
+
+// Asking, and trying again.
+
+fn Engine.ask(mut e: Engine, move ask: link.web.Ask, move why: Why, flows: bool) -> u64 {
+    let id = e.next_id
+    e.next_id += 1
+    e.asked.insert(id, Asked { why, at: e.now })
+    e.out.push_back(.Ask { id, ask, flows })
+    id
+}
+
+/// Whether `what` may be asked for now: it is not under way, and did not fail just before.
+priv fn Engine.may(e: Engine, what: str) -> bool {
+    if e.underway.contains(what) { return false }
+    if e.later.get_view(what) is .Some(l) { l.until <= e.now } else { true }
+}
+
+priv fn Engine.went_well(mut e: Engine, what: str) {
+    let _ = e.underway.remove(what)
+    let _ = e.later.remove(what)
+}
+
+/// Waits half a second after the first failure, then twice as long each time, up to ten minutes.
+priv fn Engine.went_wrong(mut e: Engine, what: str) -> u64 {
+    let _ = e.underway.remove(what)
+    let tries = if e.later.get_view(what) is .Some(l) { l.tries } else { 0 }
+    // So that many homes do not come back at the same moment.
+    let spread = e.random() % 250_000_000
+    let wait = std.num.min(SECOND / 2 << std.num.min(tries, 11).to_u32(), 600 * SECOND) + spread
+    e.later.insert(what.clone(), Later { until: e.now + wait, tries: tries + 1 })
+    tries + 1
+}
+
+/// Without a network, trying every 20 seconds is a burden to nobody but us.
+priv fn Engine.nobody_answered(mut e: Engine, what: str, reached: bool) {
+    if e.later.get_view(what) is .Some(l) {
+        let (until, tries) = (l.until, l.tries)
+        e.later.insert(what.clone(), Later { until: if reached { until } else { std.num.min(until, e.now + 20 * SECOND) }, tries, lost: true })
+    }
+    e.is_lost = true
+}
+
+/// The network is back. What failed without it may be tried again within a second.
+priv fn Engine.somebody_answered(mut e: Engine) {
+    if !e.is_lost { return }
+    e.is_lost = false
+    let again: Vec<str> = []
+    e.later.for_each({ k, l => if l.lost { again.push(k.clone()) } })
+    for k in again { e.later.insert(k.clone(), Later { until: e.now + e.random() % SECOND, tries: 1 }) }
+}
+
+/// The service asked us to stay away for so long.
+priv fn Engine.hold_off(mut e: Engine, what: str, seconds: u64) {
+    if e.later.get_view(what) is .Some(l) {
+        let tries = l.tries
+        e.later.insert(what.clone(), Later { until: e.now + std.num.clamp(seconds, 1, 3_600) * SECOND, tries })
+    }
+}
+
+// What others do to it.
+
+/// Lets time pass. Call it before anything else that is told or asked, so that it counts from then.
+pub fn Engine.tick(mut e: Engine, now: u64) {
+    if e.now != 0 && now > e.now { e.wall_ms += (now / 1_000_000).to_i64() - (e.now / 1_000_000).to_i64() }
+    e.now = std.num.max(now, e.now)
+}
+
+/// Lets time pass, and does whatever has become possible or due. Call it after each event.
+pub fn Engine.turn(mut e: Engine, now: u64, wall_ms: i64) {
+    e.now = now
+    e.wall_ms = wall_ms
+    if e.dead { return }
+    e.sign_in()
+    e.link_up()
+    e.read_lists()
+    e.move_slots()
+    if !e.list_wanted.is_empty() && e.pass.is_some() {
+        let uri = std.mem.take(mut e.list_wanted)
+        e.ask_list(uri, true)
+    }
+    e.look_ahead()
+    e.tell_apps()
+}
+
+/// When `turn` has to be called again, if nothing happens before.
+pub fn Engine.wake_at(e: Engine) -> u64 {
+    let at = e.now + 3_600 * SECOND
+    if e.dead { return at }
+    if e.pong_at is .Some(p) { at = std.num.min(at, p) }
+    if e.point != .Down { at = std.num.min(at, if e.point == .Up { e.point_heard + 140 * SECOND } else { e.point_since + PATIENCE }) }
+    if e.client.is_some() { at = std.num.min(at, std.num.max(e.client_until, e.now + SECOND / 10)) }
+    if e.access.is_some() { at = std.num.min(at, std.num.max(e.access_until, e.now + SECOND / 10)) }
+    e.later.for_each({ _k, l => if l.until > e.now { at = std.num.min(at, l.until) } })
+    e.key_asked.for_each({ _k, k => at = std.num.min(at, k.1 + PATIENCE) })
+    for s in e.seats { if !s.sending && s.due is .Some(d) { at = std.num.min(at, std.num.max(d, e.now + 1_000_000)) } }
+    at
+}
+
+priv fn Engine.sign_in(mut e: Engine) {
+    let device = e.seats[0].speaker.id.clone()
+    if (e.client.is_none() || e.now >= e.client_until) && e.may("client") {
+        let _ = e.underway.insert("client")
+        let _ = e.ask(ask_client_token(device), .Client, false)
+        // Needed next, by the time that all else is here.
+        if e.access.is_none() { e.out.push_back(.Warm(LOGIN_HOST)) }
+    }
+    if e.places.is_none() {
+        if e.may("places") {
+            let _ = e.underway.insert("places")
+            let _ = e.ask(ask_places(), .Places, false)
+        }
+        return
+    }
+    let late = match e.point {
+        .Down => false
+        .Up => e.now > e.point_heard + 140 * SECOND
+        _ => e.now > e.point_since + PATIENCE
+    }
+    if late { e.point_lost(.Unreachable) }
+    if e.point == .Down && e.may("point") && e.places is .Some(p) {
+        let place = p.accesspoint[e.turn % p.accesspoint.len()].clone()
+        e.turn += 1
+        e.point = .Meeting
+        e.point_since = e.now
+        e.out.push_back(.Meet(place))
+    }
+    if e.pong_at is .Some(at) && at <= e.now {
+        e.pong_at = .None
+        e.out.push_back(.Tell { kind: PONG, body: [0, 0, 0, 0] })
+    }
+    if (e.access.is_none() || e.now >= e.access_until) && e.may("access") && e.who is .Some(w) && e.client is .Some(c) {
+        let ask = ask_access_token(w, device, c.text, ([], []))
+        let _ = e.underway.insert("access")
+        let _ = e.ask(ask, .Access, false)
+    }
+}
+
+/// Both tokens and the country are known, or one of them is new.
+priv fn Engine.renew_pass(mut e: Engine) {
+    if e.access is .Some(a) && e.client is .Some(c) && e.account is .Some(who) && e.places is .Some(p) {
+        e.pass = .Some(Pass { access: a.text.clone(), client: c.text.clone(), country: who.country.clone(), service: p.service() })
+        if !e.signed_in {
+            e.signed_in = true
+            e.news.push_back(.SignedIn)
+        }
+    }
+}
+
+/// The access point has proven who it is.
+pub fn Engine.point_met(mut e: Engine) {
+    e.point = .LoggingIn
+    e.point_heard = e.now
+    e.out.push_back(.Tell { kind: LOGIN, body: e.login.message(e.seats[0].speaker.id) })
+}
+
+pub fn Engine.point_lost(mut e: Engine, why: Problem) {
+    if e.point == .Down { return }
+    e.point = .Down
+    e.pong_at = .None
+    let _ = e.went_wrong("point")
+    if why == .Unreachable { e.nobody_answered("point", false) }
+    // Questions for keys went with it.
+    e.key_asked.for_each({ _k, k => { let _ = e.underway.remove("key:${k.0}") } })
+    e.key_asked.clear()
+}
+
+pub fn Engine.point_said(mut e: Engine, p: Packet) {
+    e.point_heard = e.now
+    let end = try { e.on_packet(p)? }
+    if end.is_err() { e.point_lost(.Garbled) }
+}
+
+priv fn Engine.on_packet(mut e: Engine, p: Packet) fails { Problem } {
+    match p.kind {
+        WELCOME => {
+            e.who = .Some(Welcome.read(p.body)?)
+            e.point = .Up
+            e.went_well("point")
+        }
+        REFUSED => {
+            let code = Message.read(p.body)?.number(10) ?? 0
+            e.point_lost(.LoginRefused(code))
+            // 2 sends us to another access point. All else would only be refused again.
+            if code != 2 { e.give_up(.LoginRefused(code)) }
+        }
+        // As librespot does, the answer comes a minute later.
+        PING => { e.pong_at = .Some(e.now + 60 * SECOND) }
+        COUNTRY => {
+            let country = std.text.from_utf8(p.body) catch { _ => fail .Garbled }
+            for b in p.body { if b < 'A' || b > 'Z' { fail .Garbled } }
+            let was = e.account.clone() ?? Account { country: "", premium: true, goes_on: false }
+            was.country = country
+            e.account = .Some(was)
+            e.renew_pass()
+        }
+        PRODUCT => {
+            let text = std.text.from_utf8(p.body) catch { _ => fail .Garbled }
+            if text.contains("<type>") && !text.contains("<type>premium</type>") { e.give_up(.LoginRefused(11)) }
+            let was = e.account.clone() ?? Account { country: "", premium: true, goes_on: false }
+            was.goes_on = text.contains("<autoplay>1</autoplay>")
+            e.account = .Some(was)
+        }
+        KEY | NO_KEY => {
+            let b = p.body.view_of()
+            if b.len() < 6 { fail .Garbled }
+            let number = std.bytes.load_u32_be(b, 0).to_u64()
+            let .Some(a) = e.key_asked.remove(number) else { return }
+            e.went_well("key:${a.0}")
+            if p.kind == NO_KEY { e.refused(a.0, .KeyRefused { a: b[4], b: b[5] }); return }
+            if b.len() != 20 { fail .Garbled }
+            let key: [u8; 16] = [0; 16]
+            for i in 0..16u64 { key[i] = b[4 + i] }
+            if e.keys.len() > 200 { e.keys.clear() }
+            e.keys.insert(a.0.clone(), key)
+        }
+        _ => {}
+    }
+}
+
+/// Ends it all. Only a new login helps.
+priv fn Engine.give_up(mut e: Engine, why: Problem) {
+    e.stop_song()
+    e.dead = true
+    e.news.push_back(.SignedOut(why))
+}
+
+/// Spotify keeps the key of a file. There is no way around that, and we do not look for one.
+priv fn Engine.refused(mut e: Engine, file: str, why: Problem) {
+    if e.slot_file(true) == file { e.song_failed(why) } else if e.slot_file(false) == file { e.ahead = .None; e.hint = "" }
+}
+
+priv fn Engine.slot_file(e: Engine, current: bool) -> str {
+    let s = if current { e.slot } else { e.ahead }
+    if s is .Some(x) && e.songs.get_view(x.uri) is .Some(song) { std.enc.hex_str(song.file) } else { "" }
+}
+
+/// Part of an answer, or all of it. A request that flows gives its bytes as they come, and `done`
+/// with the last of them.
+pub fn Engine.answered(mut e: Engine, id: u64, status: u16, headers: str, move body: Vec<u8>, done: bool, trouble: Option<Problem>) {
+    let why: Option<Why> = if done || trouble.is_some() { if e.asked.remove(id) is .Some(a) { .Some(a.why) } else { .None } } else { if e.asked.get_view(id) is .Some(a) { .Some(a.why.clone()) } else { .None } }
+    let .Some(w) = why else { return }
+    if w is .Part { serial, jump } { e.on_part(id, serial, jump, status, headers, body, done, trouble); return }
+    let end: Option<Problem> = if trouble.is_some() { trouble } else if status < 200 || status > 299 { .Some(.Status(status)) } else { (try { e.on_answer(w, body)? }).err() }
+    let .Some(p) = end else { e.somebody_answered(); return }
+    let what = match w {
+        .Places => "places"
+        .Client => "client"
+        .Access => "access"
+        .Song(uri) => "song:$uri"
+        .File(file) => "file:$file"
+        .List { uri, .. } => "list:$uri"
+        .More => "more"
+        .State { seat, .. } => "state:$seat"
+        _ => return
+    }
+    let tries = e.went_wrong(what)
+    if p == .Unreachable || (p is .Status(s) && s >= 500) { e.nobody_answered(what, p != .Unreachable) } else { e.somebody_answered() }
+    if p == .Status(429) { e.hold_off(what, std.num.parse_u64(header(headers, "retry-after")) ?? 30) }
+    // The token ran out early, or was withdrawn.
+    if p == .Status(401) && w is .Song(_) | .File(_) | .List { .. } | .State { .. } | .More { e.access_until = e.now }
+    let final = p is .NoFile | .NotStored(_) | .Garbled || (p is .Status(s) && s >= 400 && s < 500 && s != 401 && s != 408 && s != 429)
+    match w {
+        .Access => if p is .TokenRefused(_) { e.give_up(p) }
+        .Song(uri) => {
+            if e.slot is .Some(s) && s.uri == uri && final { e.song_failed(p) } else if final && e.ahead is .Some(a) && a.uri == uri {
+                // Better to find out now than when it is due.
+                e.ahead = .None
+                if e.shown.ours { e.hint = "" } else { e.rows.drop(uri) }
+            }
+        }
+        .File(file) => if e.slot_file(true) == file && final { e.song_failed(p) }
+        .List { uri, first } => if first && (final || tries > 3) { e.list_failed(uri, p) } else if !first && !final { e.rest.push_front(uri) }
+        .State { seat, reason } => {
+            e.seats[seat].sending = false
+            if reason == .NewDevice && final { e.dealer_lost(seat) } else {
+                e.seats[seat].reason = reason
+                e.seats[seat].due = .Some(if e.later.get_view(what) is .Some(l) { l.until } else { e.now + SECOND })
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Engine.on_answer(mut e: Engine, w: Why, body: Vec<u8>) fails { Problem } {
+    match w {
+        .Places => {
+            e.places = .Some(read_places(body)?)
+            e.went_well("places")
+            if e.places is .Some(p) { e.out.push_back(.Warm(p.service())) }
+        }
+        .Client => match read_client_token(body)? {
+            .Again(ask) => { let _ = e.ask(ask, .Client, false) }
+            .Yes(t) => {
+                e.went_well("client")
+                e.client_until = e.now + renew_in(t.seconds)
+                e.client = .Some(t)
+                e.renew_pass()
+            }
+        }
+        .Access => {
+            let .Some(who) = e.who.clone() else { return }
+            let client = if e.client is .Some(c) { c.text.clone() } else { "" }
+            match read_access_token(body, who, e.seats[0].speaker.id, client)? {
+                .Again(ask) => { let _ = e.ask(ask, .Access, false) }
+                .Yes(t) => {
+                    e.went_well("access")
+                    e.access_until = e.now + renew_in(t.seconds)
+                    e.access = .Some(t)
+                    e.renew_pass()
+                }
+            }
+        }
+        .Song(uri) => {
+            let song = read_song(body, uri)?
+            e.went_well("song:$uri")
+            if e.songs.len() > 500 { e.songs.clear() }
+            e.songs.insert(uri.clone(), song)
+        }
+        .File(file) => {
+            let from = read_file(body)?
+            e.went_well("file:$file")
+            if e.files.len() > 100 { e.files.clear() }
+            // Spotify's addresses are good for hours. An hour is safe.
+            e.files.insert(file.clone(), (from, e.now + 3_600 * SECOND))
+        }
+        .List { uri, first } => {
+            let l = read_list(body)?
+            e.went_well("list:$uri")
+            e.got_list(uri, l, first)
+        }
+        .More => {
+            let l = read_list(body)?
+            e.went_well("more")
+            for r in mut l.rows { r.source = .More }
+            if e.more_asked == e.rows.uri { e.rows.extend(l.rows, e.random()) }
+            e.changed()
+        }
+        .State { seat, reason } => {
+            e.went_well("state:$seat")
+            e.seats[seat].sending = false
+            // The state itself is what librespot sends after a new volume, too.
+            if reason == .Volume { e.changed() }
+        }
+        _ => {}
+    }
+}
+
+/// Well before the end, and at a moment when nobody presses anything.
+priv fn renew_in(seconds: u64) -> u64 { std.num.clamp(seconds, 120, 86_400) * SECOND / 100 * 85 }
+
+// The lines to the apps.
+
+priv fn Engine.link_up(mut e: Engine) {
+    let .Some(p) = e.places.clone() else { return }
+    if e.pass.is_none() || e.now >= e.access_until { return }
+    for i in 0..e.seats.len() {
+        if e.seats[i].link != .Down || !e.may("dealer:$i") { continue }
+        e.seats[i].link = .Dialing
+        let _ = e.underway.insert("dealer:$i")
+        let token = if e.access is .Some(a) { a.text.clone() } else { "" }
+        e.out.push_back(.Dial { speaker: i, host: p.dealer(), path: "/?access_token=$token" })
+    }
+}
+
+pub fn Engine.dealer_lost(mut e: Engine, seat: u64) requires seat < e.speakers() {
+    if e.seats[seat].link == .Down { return }
+    e.seats[seat].link = .Down
+    e.seats[seat].connection = ""
+    e.seats[seat].sending = false
+    let _ = e.went_wrong("dealer:$seat")
+    e.nobody_answered("dealer:$seat", true)
+}
+
+pub fn Engine.speakers(e: Engine) -> u64 { e.seats.len() }
+
+/// Whether this speaker is in the app's list.
+pub fn Engine.is_listed(e: Engine, seat: u64) -> bool requires seat < e.speakers() { !e.seats[seat].connection.is_empty() && !e.seats[seat].sending && e.seats[seat].reason != .NewDevice }
+
+/// A text from the dealer.
+pub fn Engine.dealer_said(mut e: Engine, seat: u64, text: str) requires seat < e.speakers() {
+    // One that makes no sense is no reason to hang up.
+    let v = std.json.Value.parse(text) catch { _ => return }
+    match word(v, "type") {
+        "message" => { let _ = try e.on_message(seat, v) }
+        "request" => {
+            let key = word(v, "key")
+            let good = false
+            if word(v, "message_ident").starts_with("hm://connect-state/v1/player/command") {
+                let given: Option<Given> = (try read_given(v, e.wall_ms)).ok()
+                if move given is .Some(g) {
+                    let Given { command, number, by } = move g
+                    e.shown.number = number
+                    e.shown.by = by
+                    good = e.obey(seat, move command)
+                }
+            }
+            e.out.push_back(.Say { speaker: seat, text: "{\"type\":\"reply\",\"key\":${std.json.encode(key)},\"payload\":{\"success\":$good}}" })
+        }
+        _ => {}
+    }
+}
+
+priv fn Engine.on_message(mut e: Engine, seat: u64, v: std.json.Value) fails { Problem } {
+    let uri = word(v, "uri")
+    if uri.starts_with("hm://pusher/v1/connections/") {
+        let id = if v.get_view("headers") is .Some(h) { word(h, "Spotify-Connection-Id") } else { "" }
+        if !is_plain(id) { fail .Garbled }
+        e.seats[seat].link = .Up
+        e.seats[seat].connection = id
+        e.went_well("dealer:$seat")
+        e.seats[seat].reason = .NewDevice
+        e.seats[seat].due = .Some(e.now)
+        return
+    }
+    if uri.starts_with("hm://connect-state/v1/connect/volume") {
+        let level = Message.read(read_payload(v)?)?.number(1) ?? 0
+        e.set_level(std.num.min(level, 65_535))
+        if e.active == .Some(seat) { e.news.push_back(.Volume(e.shown.volume)) }
+        return
+    }
+    if uri.starts_with("hm://connect-state/v1/cluster") {
+        let m = Message.read(read_payload(v)?)?
+        if !m.has(1) { return }
+        let c = read_cluster(m.part(1)?)?
+        if e.active != .Some(seat) { return }
+        if c.active == e.seats[seat].speaker.id { e.changed(); return }
+        // Another device plays. If it is one of ours, that one has been told so itself.
+        for s in e.seats { if s.speaker.id == c.active { return } }
+        // Before our first word arrives there, Spotify may still speak of the last one.
+        if e.wall_ms - e.shown.since_ms < 3_000 { return }
+        e.leave()
+        return
+    }
+    if uri.starts_with("hm://playlist/v2/playlist/") {
+        let changed = std.text.from_utf8(Message.read(read_payload(v)?)?.bytes(1)) catch { _ => fail .Garbled }
+        if changed == e.rows.uri && !changed.is_empty() { e.ask_list(changed, true) }
+    }
+}
+
+pub fn Engine.set_level(mut e: Engine, level: u64) {
+    if e.shown.volume == level { return }
+    e.shown.volume = level
+    for s in mut e.seats {
+        if s.reason == .NewDevice && s.due.is_some() { continue }
+        s.reason = .Volume
+        s.due = .Some(e.now + SECOND / 2)
+    }
+}
+
+/// The apps have to hear about something soon.
+priv fn Engine.changed(mut e: Engine) {
+    let .Some(a) = e.active else { return }
+    if e.seats[a].due.is_some() { return }
+    e.seats[a].reason = .Changed
+    e.seats[a].due = .Some(e.now + GATHER)
+}
+
+priv fn Engine.tell_apps(mut e: Engine) {
+    let .Some(p) = e.pass.clone() else { return }
+    for i in 0..e.seats.len() {
+        let .Some(due) = e.seats[i].due else { continue }
+        if due > e.now || e.seats[i].sending || e.seats[i].connection.is_empty() { continue }
+        let s = e.seats[i].clone()
+        e.seats[i].due = .None
+        e.seats[i].sending = true
+        e.seats[i].reason = .Changed
+        let here = e.active == .Some(i)
+        // A speaker that does not play has nothing to tell but its name and volume.
+        let quiet = Shown { volume: e.shown.volume, session: e.shown.session.clone() }
+        let state = if here { write_state(s.speaker, e.shown, e.rows, s.reason, e.wall_ms) } else { write_state(s.speaker, quiet, Rows.new(), s.reason, e.wall_ms) }
+        let _ = e.ask(p.put_state(s.speaker.id, s.connection, state, e.random() % 4_294_967_296), .State { seat: i, reason: s.reason }, false)
+    }
+}
+
+/// One of our speakers is the one that plays from now on.
+priv fn Engine.take(mut e: Engine, seat: u64, here: bool) {
+    if e.active == .Some(seat) { return }
+    e.active = .Some(seat)
+    e.shown.active = true
+    e.shown.since_ms = e.wall_ms
+    e.news.push_back(.Taken { speaker: seat, here })
+    e.changed()
+}
+
+/// Another device plays, or ours is let go. Tells Spotify, and forgets what played.
+priv fn Engine.leave(mut e: Engine) {
+    let .Some(a) = e.active else { return }
+    e.stop_song()
+    e.active = .None
+    e.seats[a].due = .None
+    if e.pass is .Some(p) && !e.seats[a].connection.is_empty() {
+        let ask = p.put_inactive(e.seats[a].speaker.id, e.seats[a].connection, e.random() % 4_294_967_296)
+        let _ = e.ask(ask, .Nothing, false)
+    }
+    let volume = e.shown.volume
+    e.shown = Shown { volume, session: e.shown.session.clone() }
+    e.rows = Rows.new()
+    e.news.push_back(.Left)
+}
+
+/// Takes all speakers out of the app's list, before the program ends.
+pub fn Engine.goodbye(mut e: Engine) {
+    if e.active.is_some() { e.leave() }
+    let .Some(p) = e.pass.clone() else { return }
+    for i in 0..e.seats.len() {
+        if e.seats[i].connection.is_empty() { continue }
+        let _ = e.ask(p.delete_device(e.seats[i].speaker.id, e.random() % 4_294_967_296), .Nothing, false)
+    }
+    e.dead = true
+}
+
+/// Whether answers are still to come.
+pub fn Engine.is_waiting(e: Engine) -> bool { e.asked.len() > 0 }
+
+// What people want.
+
+/// Does what an app asked for. Returns whether it could be done.
+priv fn Engine.obey(mut e: Engine, seat: u64, move c: Command) -> bool {
+    if e.active != .Some(seat) && !(c is .Play(_)) { return false }
+    match move c {
+        .Play(w) => {
+            e.shown.ours = false
+            e.take(seat, false)
+            e.start_list(w)
+        }
+        .Pause => e.news.push_back(.Pause)
+        .Resume => {
+            if e.slot.is_none() && e.rows.now.is_some() { e.begin(0, false) } else { e.news.push_back(.Resume) }
+        }
+        .Seek(ms) => e.seek(ms)
+        .Next { uri, uid } => {
+            if e.shown.ours { e.news.push_back(.Pressed(false)); return true }
+            return e.next(uri, uid)
+        }
+        .Back => {
+            if e.shown.ours { e.news.push_back(.Pressed(true)); return true }
+            e.back()
+        }
+        .Shuffle(on) => {
+            if e.shown.ours { return false }
+            e.rows.shuffle(on, e.random())
+            e.order_changed()
+        }
+        .Repeat { all, one, shuffle } => {
+            if e.shown.ours { return false }
+            if all is .Some(on) { e.rows.repeat_all = on }
+            if one is .Some(on) { e.rows.repeat_one = on }
+            if shuffle is .Some(on) && on != e.rows.shuffled { e.rows.shuffle(on, e.random()) }
+            e.order_changed()
+        }
+        .Add(row) => {
+            if e.shown.ours { return false }
+            e.rows.add(row)
+            e.order_changed()
+        }
+        .SetNext(rows) => {
+            if e.shown.ours { return false }
+            e.rows.set_next(rows)
+            e.order_changed()
+        }
+        .Refresh { uri, rows } => {
+            if e.shown.ours || uri != e.rows.uri { return true }
+            if rows.is_empty() { e.ask_list(uri, true) } else { e.rows.refresh(rows, e.random()) }
+            e.order_changed()
+        }
+        .Unknown => return false
+    }
+    true
+}
+
+priv fn Engine.order_changed(mut e: Engine) { e.changed() }
+
+/// Plays a list, or takes over what another device played.
+priv fn Engine.start_list(mut e: Engine, move w: Wanted) {
+    e.failed = 0
+    e.pending = .None
+    e.more_asked = ""
+    e.shown.origin = w.origin.clone()
+    e.shown.paused = w.paused
+    e.shown.playing = false
+    let known = !w.uri.is_empty() && w.uri == e.rows.uri && e.rows.len() > 1 && !w.uri.starts_with("spotify:search")
+    if !known {
+        e.rest.clear()
+        e.rows.replace(if w.uri.is_empty() { "spotify:web-api" } else { w.uri }, w.rows.clone())
+    }
+    e.rows.shuffled = w.shuffled
+    e.rows.repeat_all = w.repeat_all
+    e.rows.repeat_one = w.repeat_one
+    if !w.shuffled { e.rows.shuffle(false, 0) }
+    for q in w.queue { e.rows.add(q.clone()) }
+    e.list_wanted = if !known { w.uri.clone() } else { "" }
+    let place = if w.from_queue { Option<u64>.None } else { e.rows.find(w.uid, w.song) }
+    if place.is_none() && known {
+        place = if w.place is .Some(p) && p < e.rows.len() { w.place } else if w.shuffled { .Some(e.random() % e.rows.len()) } else { .Some(0) }
+    }
+    if place is .Some(p) { e.rows.choose(p, e.random()); e.begin(w.ms, false) } else if !w.song.is_empty() {
+        // The song is known before its list is. That is all it takes to begin.
+        e.rows.now = .Some(Row { uri: w.song.clone(), uid: if w.from_queue { "" } else { w.uid.clone() }, source: if w.from_queue { .Queue } else { .List } })
+        e.begin(w.ms, false)
+    } else if e.rows.len() > 0 && w.uri.is_empty() {
+        e.rows.choose(if w.place is .Some(p) && p < e.rows.len() { p } else { 0 }, e.random())
+        e.begin(w.ms, false)
+    } else {
+        e.stop_song()
+        e.shown.loading = true
+        e.pending = .Some(w)
+    }
+    e.changed()
+}
+
+/// Plays a song of our own queue now. `rows` are the songs that follow, for the apps to show.
+pub fn Engine.play_here(mut e: Engine, uri: str, ms: u64, rows: Vec<str>) {
+    e.failed = 0
+    e.pending = .None
+    e.rest.clear()
+    let seat = e.active ?? 0
+    e.take(seat, true)
+    e.show_ours(uri, rows)
+    e.shown.paused = false
+    e.begin(ms, false)
+}
+
+/// The song that follows the end of the last one, after `SongOver`.
+pub fn Engine.follow(mut e: Engine, uri: str, rows: Vec<str>) {
+    let _ = rows
+    e.hint = uri.clone()
+    e.begin_next(uri, "")
+}
+
+/// What our own queue will want next, unless someone changes it.
+pub fn Engine.expect(mut e: Engine, uri: str) { e.hint = uri.clone() }
+
+priv fn Engine.show_ours(mut e: Engine, uri: str, rows: Vec<str>) {
+    e.shown.ours = true
+    e.shown.origin = []
+    let list: Vec<Row> = [Row { uri: uri.clone(), uid: "" }]
+    for r in rows { list.push(Row { uri: r.clone(), uid: "" }) }
+    for i in 0..list.len() { list[i].uid = "here$i" }
+    e.rows = Rows.new()
+    e.rows.replace("spotify:web-api", list)
+    e.rows.choose(0, 0)
+}
+
+/// Songs that someone may want to hear soon, such as the first ones found.
+pub fn Engine.wish(mut e: Engine, uris: Vec<str>) {
+    e.wishes.clear()
+    for u in uris { if e.wishes.len() < 3 { e.wishes.push_back(u.clone()) } }
+}
+
+pub fn Engine.is_active(e: Engine) -> bool { e.active.is_some() }
+pub fn Engine.is_ours(e: Engine) -> bool { e.shown.ours }
+
+/// Goes to the next song, or on to this one.
+pub fn Engine.next(mut e: Engine, uri: str, uid: str) -> bool {
+    let found = if uri.is_empty() { e.rows.advance(true) } else { e.rows.advance_to(uri, uid) }
+    if !found { e.finish(); return false }
+    e.begin(0, false)
+    true
+}
+
+pub fn Engine.back(mut e: Engine) {
+    // Early in a song, back means the one before. Later it means from the start.
+    if e.place_ms() >= 3_000 || !e.rows.back() { e.seek(0); return }
+    e.begin(0, false)
+}
+
+/// Where in the song we are now.
+pub fn Engine.place_ms(e: Engine) -> u64 {
+    if !e.shown.playing { return e.shown.ms }
+    e.shown.ms + std.num.max(e.wall_ms - e.shown.at_ms, 0).to_u64()
+}
+
+pub fn Engine.seek(mut e: Engine, ms: u64) {
+    if e.rows.now.is_none() { return }
+    if e.shown.song is .Some(s) && s.length_ms > 0 && ms >= s.length_ms { return }
+    e.begin(ms, false)
+}
+
+/// The list came to its end.
+priv fn Engine.finish(mut e: Engine) {
+    e.stop_song()
+    e.shown.paused = true
+    e.news.push_back(.Finished)
+    e.changed()
+}
+
+pub fn Engine.stop(mut e: Engine) {
+    if e.slot.is_none() && e.shown.paused { return }
+    e.stop_song()
+    e.shown.paused = true
+    e.changed()
+}
+
+priv fn Engine.stop_song(mut e: Engine) {
+    e.drop_part(true)
+    e.drop_part(false)
+    e.slot = .None
+    e.ahead = .None
+    e.hint = ""
+    e.pending = .None
+    e.unheard.clear()
+    e.shown.playing = false
+    e.shown.loading = false
+    e.news.push_back(.Cut)
+}
+
+// Lists.
+
+priv fn Engine.ask_list(mut e: Engine, uri: str, first: bool) {
+    let .Some(p) = e.pass else { return }
+    if !is_list_uri(uri) || uri == "spotify:web-api" || !e.may("list:$uri") { return }
+    let ask = p.ask_list(uri)
+    let _ = e.underway.insert("list:$uri")
+    let _ = e.ask(ask, .List { uri: uri.clone(), first }, false)
+}
+
+priv fn Engine.got_list(mut e: Engine, uri: str, l: List, first: bool) {
+    if first {
+        // Someone chose another list meanwhile.
+        if uri != e.rows.uri { return }
+        if l.rows.is_empty() && l.rest.is_empty() { e.list_failed(uri, .NoFile); return }
+        e.rest.clear()
+        for r in l.rest { e.rest.push_back(r.clone()) }
+        e.rows.refresh(l.rows.clone(), e.random())
+        e.rows.notes = l.notes.clone()
+    } else { e.rows.extend(l.rows.clone(), e.random()) }
+    if std.mem.take(mut e.pending) is .Some(w) {
+        if e.rows.len() == 0 { e.pending = .Some(w); return }
+        let place = e.rows.find(w.uid, w.song) ?? (if w.place is .Some(p) { p } else if w.shuffled { e.random() % e.rows.len() } else { 0 })
+        e.rows.choose(std.num.min(place, e.rows.len() - 1), e.random())
+        e.begin(w.ms, false)
+    }
+    e.changed()
+}
+
+priv fn Engine.list_failed(mut e: Engine, uri: str, why: Problem) {
+    if uri != e.rows.uri { return }
+    if e.pending.is_some() {
+        e.pending = .None
+        e.shown.loading = false
+        e.news.push_back(.Trouble { problem: why, title: "" })
+        e.finish()
+    }
+}
+
+/// Reads on in a long list, and asks for songs that go with it when it runs out.
+priv fn Engine.read_lists(mut e: Engine) {
+    if e.active.is_none() || e.shown.ours || e.pass.is_none() { return }
+    // One at a time.
+    for u in e.underway.items_view() { if u.starts_with("list:") { return } }
+    let thirsty = e.rows.left() < LIST_AHEAD || e.pending.is_some() || (e.rows.shuffled && e.rows.len() < 500)
+    if thirsty && e.rest.front() is .Some(u) && e.may("list:$u") {
+        if e.rest.pop_front() is .Some(uri) { e.ask_list(uri, false) }
+        return
+    }
+    // The first try at the whole list may have failed.
+    if e.pending is .Some(w) && !w.uri.is_empty() && e.rest.is_empty() { e.ask_list(w.uri.clone(), true) }
+    let goes_on = if e.account is .Some(a) { a.goes_on } else { false }
+    if !goes_on || e.rows.left() >= 2 || !e.rest.is_empty() || e.slot.is_none() || e.more_asked == e.rows.uri || !e.may("more") || e.underway.contains("list:${e.rows.uri}") { return }
+    let uri = e.rows.uri.clone()
+    if !is_list_uri(uri) { return }
+    // Without a list of its own, the song is what others should go with.
+    if uri == "spotify:web-api" { uri = if e.rows.now is .Some(n) { n.uri.clone() } else { return } }
+    let recent = e.rows.past().map { r => r.uri.clone() }
+    if e.rows.now is .Some(n) { recent.push(n.uri.clone()) }
+    e.more_asked = e.rows.uri.clone()
+    let _ = e.underway.insert("more")
+    if e.pass is .Some(p) {
+        let ask = p.ask_more(uri, recent)
+        let _ = e.ask(ask, .More, false)
+    }
+}
+
+// Songs.
+
+/// Keeps the beginning of a song that has played.
+priv fn Engine.park(mut e: Engine, move s: Slot) {
+    if s.part is .Some(id) {
+        let _ = e.asked.remove(id)
+        e.out.push_back(.Drop(id))
+    }
+    let Slot { track, .. } = move s
+    let .Some(t) = track else { return }
+    if !t.rest() { return }
+    if e.parked.len() >= MOST_PARKED { let _ = e.parked.pop_front() }
+    e.parked.push_back(t)
+}
+
+priv fn Engine.parked_track(mut e: Engine, file: Vec<u8>) -> Option<Track> {
+    let found: Option<Track> = .None
+    let kept: std.VecDeque<Track> = std.VecDeque.new()
+    while e.parked.pop_front() is .Some(t) { if found.is_none() && t.song.file == file { found = .Some(t) } else { kept.push_back(t) } }
+    e.parked = kept
+    found
+}
+
+priv fn Engine.new_slot(mut e: Engine, uri: str, uid: str, ms: u64, follows: bool) -> Slot {
+    e.serial += 1
+    Slot { uri: uri.clone(), uid: uid.clone(), serial: e.serial, ms, follows, times: Times { asked: e.now } }
+}
+
+priv fn Engine.drop_part(mut e: Engine, current: bool) {
+    let s = if current { std.mem.take(mut e.slot) } else { std.mem.take(mut e.ahead) }
+    if s is .Some(x) {
+        let y = x
+        if y.part is .Some(id) {
+            let _ = e.asked.remove(id)
+            e.out.push_back(.Drop(id))
+            y.part = .None
+            if std.mem.take(mut y.track) is .Some(t) { t.cut_off(); y.track = .Some(t) }
+        }
+        if current { e.slot = .Some(y) } else { e.ahead = .Some(y) }
+    }
+}
+
+/// Plays `rows.now` from this place, at once. What was given out before is out of date.
+priv fn Engine.begin(mut e: Engine, ms: u64, follows: bool) {
+    let .Some(row) = e.rows.now.clone() else { return }
+    e.unheard.clear()
+    e.news.push_back(.Cut)
+    let s = std.mem.take(mut e.slot)
+    let a = std.mem.take(mut e.ahead)
+    let fresh = e.new_slot(row.uri, row.uid, ms, follows)
+    // The song may be here already, whole or just its beginning.
+    let olds: Vec<Option<Slot>> = [s, a]
+    for old in move olds {
+        let .Some(x) = old else { continue }
+        if x.uri == row.uri && fresh.track.is_none() && x.track.is_some() {
+            fresh.track = x.track
+            fresh.part = x.part
+            fresh.part_jump = x.part_jump
+        } else { e.park(x) }
+    }
+    if std.mem.take(mut fresh.track) is .Some(t) {
+        t.go(ms)
+        fresh.track = .Some(t)
+    }
+    // A request that goes on belongs to the new slot now.
+    if fresh.part is .Some(id) { e.asked.insert(id, Asked { why: .Part { serial: fresh.serial, jump: fresh.part_jump }, at: e.now }) }
+    e.slot = .Some(fresh)
+    e.shown.song = if e.songs.get_view(row.uri) is .Some(x) { .Some(x.to_owned()) } else { .None }
+    e.shown.ms = ms
+    e.shown.at_ms = e.wall_ms
+    e.shown.loading = true
+    e.shown.playback = e.random_name()
+    // Its questions go out before any other, and what is here already can be heard at once.
+    e.move_slots()
+    e.warm_up()
+    e.changed()
+}
+
+/// Someone may want music soon. Opens the lines that a song needs, and asks for nothing.
+pub fn Engine.near(mut e: Engine) {
+    if e.now < e.near_until { return }
+    e.near_until = e.now + 60 * SECOND
+    e.warm_up()
+}
+
+/// Opens the lines that a song needs while its first question is still under way.
+priv fn Engine.warm_up(mut e: Engine) {
+    if e.pass is .Some(p) { e.out.push_back(.Warm(p.service.clone())) }
+    if !e.store.is_empty() { e.out.push_back(.Warm(e.store.clone())) }
+}
+
+/// Goes on with this song once the last sound of the one before has been given out.
+priv fn Engine.begin_next(mut e: Engine, uri: str, uid: str) {
+    let fresh = e.new_slot(uri, uid, 0, true)
+    if std.mem.take(mut e.slot) is .Some(old) { e.park(old) }
+    if std.mem.take(mut e.ahead) is .Some(x) {
+        if x.uri == uri {
+            let y = x
+            y.follows = true
+            y.times.asked = e.now
+            e.slot = .Some(y)
+            return
+        }
+        e.park(x)
+    }
+    e.slot = .Some(fresh)
+}
+
+/// The current song cannot be played.
+priv fn Engine.song_failed(mut e: Engine, why: Problem) {
+    let .Some(s) = e.slot else { return }
+    let uri = s.uri.clone()
+    let title = if e.songs.get_view(uri) is .Some(x) { x.title.clone() } else { "" }
+    e.failed += 1
+    e.news.push_back(.Trouble { problem: why, title })
+    if e.shown.ours { e.stop_song(); e.shown.paused = true; e.changed(); return }
+    // A refused key would be refused for the next song, too.
+    if why is .KeyRefused { .. } || e.failed >= MOST_FAILED { e.finish(); return }
+    if s.follows {
+        // Until it is heard, its place in the order has not changed.
+        e.rows.drop(uri)
+        if e.rows.next() is .Some(n) { e.begin_next(n.uri, n.uid) } else { e.slot = .None }
+        return
+    }
+    if !e.rows.advance(true) { e.finish(); return }
+    e.begin(0, false)
+}
+
+/// Asks for all that a song still needs, as much at the same time as possible. Returns true once
+/// nothing is missing for its first sound but bytes.
+priv fn Engine.supply(mut e: Engine, mut s: Slot, eager: bool) {
+    if s.has_bytes && s.times.first_byte == 0 { s.times.first_byte = e.now }
+    let .Some(p) = e.pass.clone() else { return }
+    if s.track.is_none() {
+        let song: Option<Song> = if e.songs.get_view(s.uri) is .Some(x) { .Some(x.to_owned()) } else { .None }
+        let .Some(known) = song else {
+            let what = "song:${s.uri}"
+            if e.may(what) {
+                let _ = e.underway.insert(what)
+                let _ = e.ask(p.ask_song(s.uri, e.random() % 4_294_967_296), .Song(s.uri.clone()), false)
+            }
+            return
+        }
+        let t = e.parked_track(known.file) ?? Track.new(known)
+        t.go(s.ms)
+        s.track = .Some(t)
+        s.times.song = e.now
+    }
+    let .Some(t) = std.mem.take(mut s.track) else { return }
+    let file = std.enc.hex_str(t.song.file)
+    if !t.is_open() {
+        if e.keys.get_view(file) is .Some(k) {
+            t.open(k)
+            s.times.key = e.now
+        } else if e.point == .Up && e.may("key:$file") {
+            let number = e.key_number
+            e.key_number += 1
+            let w = std.bytes.Bytes.new()
+            w.push_bytes(t.song.file)
+            w.push_bytes(t.song.id)
+            w.push_u32_be(number.to_u32())
+            w.push_u16_be(0)
+            let _ = e.underway.insert("key:$file")
+            e.key_asked.insert(number, (file.clone(), e.now))
+            e.out.push_back(.Tell { kind: ASK_KEY, body: std.bytes.Bytes.into_vec(move w) })
+        }
+    }
+    if s.part.is_some() && s.part_jump != t.jumps {
+        // What is on its way belongs to another place in the song.
+        if s.part is .Some(id) {
+            let _ = e.asked.remove(id)
+            e.out.push_back(.Drop(id))
+        }
+        s.part = .None
+    }
+    if s.part.is_none() && t.wants(eager) is .Some(range) && e.may("part:$file") {
+        let from: Option<std.url.Url> = .None
+        if e.files.get_view(file) is .Some(f) && f.1 > e.now && !f.0.is_empty() { from = .Some(f.0[0].clone()) }
+        if from is .Some(u) {
+            e.store = u.host.clone()
+            if s.times.place == 0 { s.times.place = e.now }
+            s.part = .Some(e.ask(ask_part(u, range.0, range.1), .Part { serial: s.serial, jump: t.jumps }, true))
+            s.part_jump = t.jumps
+            t.asked(range.1)
+        } else if e.may("file:$file") {
+            let _ = e.underway.insert("file:$file")
+            let _ = e.ask(p.ask_file(t.song.file, e.random() % 4_294_967_296), .File(file), false)
+        }
+    }
+    s.track = .Some(t)
+}
+
+/// Bytes of a song arrived, or did not.
+priv fn Engine.on_part(mut e: Engine, id: u64, serial: u64, jump: u64, status: u16, headers: str, move body: Vec<u8>, done: bool, trouble: Option<Problem>) {
+    let bytes = body
+    for current in [true, false] {
+        let taken = if current { std.mem.take(mut e.slot) } else { std.mem.take(mut e.ahead) }
+        let .Some(s) = taken else { continue }
+        if s.serial == serial && s.part == .Some(id) && std.mem.take(mut s.track) is .Some(t) {
+            let file = std.enc.hex_str(t.song.file)
+            let good = trouble.is_none() && status == 206
+            if good && jump == t.jumps {
+                if t.size.is_none() { t.size = whole_size(headers) }
+                if !bytes.is_empty() { s.has_bytes = true }
+                t.take(std.mem.take(mut bytes))
+            }
+            if done || !good {
+                s.part = .None
+                t.cut_off()
+                if good { e.went_well("part:$file"); e.somebody_answered() } else {
+                    let _ = e.went_wrong("part:$file")
+                    if trouble.is_some() || status >= 500 { e.nobody_answered("part:$file", trouble.is_none()) }
+                    // The next address holds the same file. Once all have failed, Spotify is asked again.
+                    if e.files.remove(file) is .Some(f) {
+                        let rest = f.0.view_of()[1..f.0.len()].to_vec()
+                        if !rest.is_empty() {
+                            e.files.insert(file.clone(), (rest, f.1))
+                            // At once, but it still counts as a failure.
+                            if e.later.get_view("part:$file") is .Some(l) { let (until, tries, lost) = (l.until, l.tries, l.lost); e.later.insert("part:$file", Later { until: if tries < 3 { e.now } else { until }, tries, lost }) }
+                        }
+                    }
+                    if status == 429 { e.hold_off("part:$file", std.num.parse_u64(header(headers, "retry-after")) ?? 10) }
+                }
+            }
+            s.track = .Some(t)
+        }
+        if current { e.slot = .Some(s) } else { e.ahead = .Some(s) }
+    }
+}
+
+priv fn Engine.move_slots(mut e: Engine) {
+    // An access point that leaves a question for a key open is as good as gone.
+    let stuck = false
+    e.key_asked.for_each({ _k, k => if e.now > k.1 + PATIENCE { stuck = true } })
+    if stuck { e.point_lost(.Unreachable) }
+    if std.mem.take(mut e.slot) is .Some(s) {
+        if (try song_id(s.uri)).is_err() { e.slot = .Some(s); e.song_failed(.NoFile); return }
+        e.supply(mut s, true)
+        // A network that is gone for so long is not coming back for this song.
+        let since = if s.track.is_none() { s.times.asked } else { s.dry_since }
+        if since != 0 && !s.over && e.now > since + MOST_DRY { e.slot = .Some(s); e.finish(); e.news.push_back(.Trouble { problem: .Unreachable, title: "" }); return }
+        e.slot = .Some(s)
+    }
+}
+
+/// Gets the next song ready, and looks up a few that may be wanted.
+priv fn Engine.look_ahead(mut e: Engine) {
+    if e.pass.is_none() { return }
+    // Not before the current song flows: it needs the line more.
+    let flows = if e.slot is .Some(s) { s.begun } else { e.shown.paused || e.active.is_none() }
+    if !flows { return }
+    let (uri, uid) = if e.shown.ours { (e.hint.clone(), "") } else if !e.unheard.is_empty() && e.unheard.len() > 1 { ("", "") } else if e.rows.next() is .Some(n) { (n.uri.clone(), n.uid.clone()) } else { ("", "") }
+    // The slot itself may be the next song already, while the last one is still heard.
+    let is_slot = if e.slot is .Some(s) { s.follows && !e.unheard.is_empty() && s.uri == uri } else { true }
+    if !uri.is_empty() && !is_slot && (try song_id(uri)).is_ok() {
+        let same = if e.ahead is .Some(a) { a.uri == uri } else { false }
+        if !same {
+            e.drop_part(false)
+            e.ahead = .Some(e.new_slot(uri, uid, 0, true))
+        }
+        if std.mem.take(mut e.ahead) is .Some(a) {
+            e.supply(mut a, false)
+            e.ahead = .Some(a)
+        }
+    }
+    if e.now >= e.wishes_until {
+        e.wishes_until = e.now + 600 * SECOND
+        e.wishes_left = MOST_WISHES
+    }
+    // One at a time, and only when all else is done.
+    if e.wishes_left == 0 || e.asked.len() > 0 { return }
+    let more: Vec<str> = []
+    for i in 0..e.wishes.len() { if e.wishes.get(i) is .Some(w) { more.push(w.to_owned()) } }
+    if e.slot.is_some() { for r in e.rows.coming() { if more.len() < 6 && r.source == .List { more.push(r.uri.clone()) } } }
+    for i in 0..std.num.min(more.len(), 3) {
+        let u = more[i]
+        // Where the likeliest one lies is asked, too. Then only its key and bytes are missing.
+        if i == 0 && e.songs.get_view(u) is .Some(known) {
+            let file = std.enc.hex_str(known.file)
+            let has = if e.files.get_view(file) is .Some(f) { f.1 > e.now } else { false }
+            if !has && e.may("file:$file") && e.pass.clone() is .Some(p) {
+                let ask = p.ask_file(known.file, e.random() % 4_294_967_296)
+                e.wishes_left -= 1
+                let _ = e.underway.insert("file:$file")
+                let _ = e.ask(ask, .File(file), false)
+                return
+            }
+        }
+        if (try song_id(u)).is_err() || e.songs.contains(u) || !e.may("song:$u") { continue }
+        e.wishes_left -= 1
+        let _ = e.underway.insert("song:$u")
+        if e.pass.clone() is .Some(p) { let _ = e.ask(p.ask_song(u, e.random() % 4_294_967_296), .Song(u.clone()), false) }
+        return
+    }
+}
+
+/// Decodes a little more and adds it to `pcm`: 32-bit floats for two channels in turn, 44,100
+/// frames a second. Call `turn` afterwards, as more bytes may be wanted by then.
+pub fn Engine.pull(mut e: Engine, mut pcm: Vec<f32>) -> Pulled {
+    let .Some(s) = std.mem.take(mut e.slot) else { return .Wait }
+    if s.over { e.slot = .Some(s); return .Wait }
+    let .Some(t) = std.mem.take(mut s.track) else { e.slot = .Some(s); return .Wait }
+    let place = t.place_ms()
+    let made = try t.sound(mut pcm)
+    let song = t.song.clone()
+    s.track = .Some(t)
+    match made {
+        .Err(p) => {
+            e.slot = .Some(s)
+            e.song_failed(p)
+            .Wait
+        }
+        .Ok(.Hungry) => { if s.dry_since == 0 { s.dry_since = std.num.max(e.now, 1) }; e.slot = .Some(s); .Wait }
+        .Ok(.Sound(_)) => {
+            s.dry_since = 0
+            if s.begun { e.slot = .Some(s); return .Sound }
+            s.begun = true
+            s.times.ready = std.num.max(e.now, 1)
+            e.times = s.times
+            e.failed = 0
+            let b = Begun { serial: s.serial, song, uri: s.uri.clone(), ms: place }
+            e.unheard.push_back(b.clone())
+            e.slot = .Some(s)
+            .Begins(b)
+        }
+        .Ok(.Over) => {
+            s.over = true
+            let uri = s.uri.clone()
+            // Until the end of this song is heard, nobody can say what the order will be after the next.
+            e.slot = .Some(s)
+            if e.shown.ours { e.news.push_back(.SongOver(uri)); return .Wait }
+            e.go_on()
+            .Wait
+        }
+    }
+}
+
+/// The song is complete. The next one follows without a gap.
+priv fn Engine.go_on(mut e: Engine) {
+    if e.unheard.len() > 1 || (e.slot is .Some(s) && !s.over) { return }
+    if e.unheard.len() == 1 && e.slot is .Some(s) && s.follows { return }
+    if e.rows.next() is .Some(n) { e.begin_next(n.uri, n.uid) }
+}
+
+/// Whether all sound was given out and none will come.
+pub fn Engine.is_spent(e: Engine) -> bool { if e.slot is .Some(s) { s.over && e.unheard.is_empty() } else { true } }
+
+/// The first sound of this song is heard now.
+pub fn Engine.heard(mut e: Engine, b: Begun) {
+    while e.unheard.front() is .Some(f) && f.serial <= b.serial { let _ = e.unheard.pop_front() }
+    let .Some(s) = e.slot.clone() else { return }
+    if s.serial == b.serial && s.follows {
+        if e.shown.ours {
+            // The rows after it move up.
+            if !e.rows.advance_to(b.uri, "") { e.rows.now = .Some(Row { uri: b.uri.clone(), uid: "here" }) }
+        } else {
+            let there = e.rows.advance(false) && (if e.rows.now is .Some(n) { n.uri == b.uri } else { false })
+            if !there { e.rows.now = .Some(Row { uri: b.uri.clone(), uid: s.uid.clone() }) }
+        }
+        e.shown.playback = e.random_name()
+        let y = s
+        y.follows = false
+        e.slot = .Some(y)
+        e.go_on()
+    }
+    e.shown.song = .Some(b.song.clone())
+    e.shown.loading = false
+    e.shown.playing = true
+    e.shown.paused = false
+    e.shown.ms = b.ms
+    e.shown.at_ms = e.wall_ms
+    e.changed()
+}
+
+/// The end of the last song has been heard, and nothing follows.
+pub fn Engine.ran_out(mut e: Engine) { if e.is_spent() && !e.shown.ours { e.finish() } }
+
+/// The rooms play, or are paused, at this place in the song.
+pub fn Engine.told(mut e: Engine, playing: bool, ms: u64) {
+    e.shown.playing = playing
+    e.shown.paused = !playing
+    e.shown.ms = ms
+    e.shown.at_ms = e.wall_ms
+    e.changed()
+}
+
+/// The login to keep, once Spotify has accepted the one given.
+pub fn Engine.login_to_keep(e: Engine) -> Option<str> { if e.who is .Some(w) { .Some(w.to_keep()) } else { .None } }
+
+/// Whether the last sound of the current song has been given out.
+pub fn Engine.is_complete(e: Engine) -> bool { if e.slot is .Some(s) { s.over } else { false } }

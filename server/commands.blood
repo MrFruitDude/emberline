@@ -5,8 +5,7 @@ namespace server
 pub shareable service Commands {
     /// Returns false when too many commands are already waiting.
     fn give(move c: link.hue.Command) -> bool
-    /// Waits for the next command, or returns `None` after a second so the caller can check
-    /// whether the program is stopping.
+    /// Waits for the next command, or returns `None` now and then and when the program is stopping.
     fn take() -> Option<link.hue.Command>
 }
 
@@ -18,7 +17,7 @@ pub layer Commands.Queue: Commands {
     defer drop_queue(move waiting)
 
     fn give(move c: link.hue.Command) -> bool { waiting.try_send(move c).is_ok() }
-    fn take() -> Option<link.hue.Command> { waiting.recv_timeout(1_000_000_000).ok() }
+    fn take() -> Option<link.hue.Command> { waiting.recv_timeout(LONG_NS).ok() }
 }
 
 /// Sends waiting commands to the bridge, in order, until the program stops.

@@ -67,7 +67,7 @@ priv fn modern(method: str, more: str, name: str) -> http.TestReq {
 }
 
 test "the present protocol: discover, list, call, and its errors" {
-    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
         let desk = new_agent_server(Actions.things(), Actions.all())?
         provide { AgentDesk(move desk, .None, PASS), AtOnce } {
             publish([core.Report { id: "hue.l1.on", name: .Some("Desk"), value: .Switch(true) }], 1)
@@ -94,7 +94,9 @@ test "the present protocol: discover, list, call, and its errors" {
             assert web.call(modern("nope/nope", "", "")).status == 404
             // Headers that say something else than the message are refused.
             let lie = web.call(modern("tools/call", call, "read_home"))
-            assert lie.status == 400 && lie.body_text()?.contains("-32020") && Commands.take().is_none()
+            assert lie.status == 400 && lie.body_text()?.contains("-32020")
+            // What comes out first was put in last, so nothing went before it.
+            assert Commands.give(.Scene("mark")) && Commands.take() == .Some(.Scene("mark"))
             let old = to_desk().header("MCP-Protocol-Version", "1999-01-01").header("Mcp-Method", "tools/list").body_text(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"1999-01-01","io.modelcontextprotocol/clientCapabilities":{}}}}"#)
             let refused = web.call(old)
             assert refused.status == 400 && refused.body_text()?.contains("-32022")
@@ -103,7 +105,7 @@ test "the present protocol: discover, list, call, and its errors" {
 }
 
 test "the protocol before it: a session from hello to goodbye" {
-    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
         let desk = new_agent_server(Actions.things(), Actions.all())?
         provide { AgentDesk(move desk, .None, PASS), AtOnce } {
             let web = http.TestServer.new()?

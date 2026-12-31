@@ -1,0 +1,251 @@
+namespace server
+
+/// Emberline's own Spotify speaker with a make-believe Spotify at the other end, in pretended time.
+priv struct Theatre { stage: Turntable, engine: link.spotify.Engine, net: link.spotify.pretend.Net, deck: Deck, heard: Vec<u8>, next: u64, run: u64, wake: i64, deaf: bool = false }
+
+priv fn theatre(seconds: u64) -> Theatre fails { link.spotify.Problem } {
+    let sample = std.enc.base64_decode_vec(std.bytes.of_str(link.spotify.pretend.SAMPLE), .Standard) ?? []
+    let there = link.spotify.pretend.Pretend.new(link.spotify.pretend.stretch(sample, seconds)?, 1)
+    let songs: Vec<str> = []
+    for i in 1..8u64 { songs.push(link.spotify.pretend.uri(i)) }
+    there.lists.insert("spotify:playlist:one", (songs, []))
+    let speakers = [speaker_of("All speakers"), speaker_of("Upstairs")]
+    let e = link.spotify.Engine.new(link.spotify.Login.read(link.spotify.pretend.LOGIN)?, speakers.to_vec(), 20_000, 9)
+    Theatre { stage: Turntable.new([.None, .Some(["Bedroom"])]), engine: e, net: link.spotify.pretend.Net.new(there, link.spotify.pretend.Delays {}), deck: Deck.new(0), heard: [], next: 0, run: 0, wake: 0 }
+}
+
+/// Lets `ms` pass, as `run_player` and `keep_music` would, and keeps what the speakers get.
+priv fn Theatre.play(mut t: Theatre, ms: u64)
+    needs { State, http.SseHub, Programme, Rooms, Library, Tap, MusicOrders, SpotifyInbox, Errands, std.sys.Clock, std.sys.Clock.TestControl } fails { link.spotify.Problem } {
+    let end = t.net.now + ms * 1_000_000
+    while t.net.now < end {
+        let late = t.net.now - std.num.min(std.sys.Clock.now(), t.net.now)
+        std.sys.Clock.Test.advance(std.time.nanos(late))
+        while MusicOrders.take(0) is .Some(o) { t.deck.obey(o) }
+        while SpotifyInbox.take(0) is .Some(v) { t.stage.obey(mut t.engine, v) }
+        t.engine.turn(t.net.now, (t.net.now / 1_000_000).to_i64())
+        for _ in 0..4u64 {
+            while t.engine.news.pop_front() is .Some(n) { t.stage.on_news(mut t.engine, n) }
+            t.wake = t.stage.play(mut t.engine)
+            if t.engine.news.is_empty() { break }
+        }
+        t.gather()
+        // Orders that came of it are looked at soon.
+        let soon = std.num.min(std.num.max(t.wake, 0).to_u64() * 1000 + 1_000, t.net.now + 20_000_000)
+        let _ = t.net.step(mut t.engine, std.num.min(soon, end))?
+    }
+}
+
+priv fn Theatre.gather(mut t: Theatre) needs { Programme } {
+    // No speaker is there to take it.
+    if t.deaf { return }
+    let run = Programme.current()
+    if run == 0 { return }
+    if run != t.run {
+        t.run = run
+        t.next = 0
+        t.heard.clear()
+    }
+    while Programme.chunk(t.next) is .Some(c) {
+        t.next = c.number + 1
+        t.heard.push_bytes(c.sound)
+    }
+}
+
+priv fn from_app(place: u64) -> str {
+    "{\"endpoint\":\"play\",\"context\":{\"uri\":\"spotify:playlist:one\"},\"options\":{\"skip_to\":{\"track_uri\":\"${link.spotify.pretend.uri(place)}\"}}}"
+}
+
+priv fn name_of(place: u64) -> str { "Song ${link.spotify.pretend.uri(place)[31..36]}" }
+
+test "a list from the app plays in every room, and two songs join without a break or a wrong sample" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        let t = theatre(8)?
+        let _ = Rooms.heard_volume("Bedroom", 40)
+        t.play(1_000)?
+        t.net.app(0, t.net.there.command(from_app(2)))
+        t.play(500)?
+        // At once, and not when the speakers have it.
+        assert State.has_text("music.title", name_of(2)) && State.has_text("music.artists", "Nobody, Someone Else") && State.has_switch("music.playing", true)
+        assert State.has_text("music.source", "spotify") && Rooms.is_in("Kitchen") && Rooms.is_in("Bedroom") && Rooms.music()
+        t.play(5_000)?
+        assert Programme.holder() == .Spotify && t.engine.shown.ms <= 100
+        let place = t.stage.place_ms()
+        assert place > 4_000 && place < 5_000
+        // The next song is decoded by now, but not heard.
+        t.play(2_500)?
+        assert State.has_text("music.title", name_of(2))
+        t.play(2_000)?
+        assert State.has_text("music.title", name_of(3)) && t.engine.rows.place() == .Some(2)
+        assert t.stage.place_ms() < 2_500
+        // The same samples as from both songs in one piece.
+        let one = link.spotify.pretend.decoded(t.net.there.ogg)?
+        let whole = Smoother.new()
+        whole.add_floats(one)
+        whole.add_floats(one)
+        let want: Vec<u8> = []
+        while whole.take() is .Some(c) { want.append_move(move c) }
+        assert t.run == 1 && t.heard.len() > 48_000 * 4 * 9
+        assert t.heard.view_of()[0..std.num.min(want.len(), t.heard.len())] == want.view_of()[0..std.num.min(want.len(), t.heard.len())]
+    }
+}
+
+test "a pause is exact, and playing goes on with the very next sound" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        let t = theatre(60)?
+        t.play(1_000)?
+        t.net.app(0, t.net.there.command(from_app(1)))
+        t.play(10_000)?
+        t.net.app(0, t.net.there.command("{\"endpoint\":\"pause\"}"))
+        t.play(100)?
+        let at = t.stage.place_ms()
+        assert Programme.current() == 0 && !Rooms.music() && State.has_switch("music.playing", false) && at > 8_000
+        t.play(5_000)?
+        assert t.stage.place_ms() == at && t.engine.shown.paused && t.engine.shown.ms == at
+        // This time from the page.
+        t.deck.obey(.Play)
+        t.play(100)?
+        assert Programme.current() != 0 && State.has_switch("music.playing", true)
+        t.play(3_000)?
+        let now = t.stage.place_ms()
+        assert now > at + 1_500 && now < at + 3_100 && t.engine.shown.playing
+        t.deck.obey(.Pause)
+        t.play(100)?
+        assert t.engine.shown.paused && Programme.current() == 0
+        // Going to a place while paused stays silent, and starts there later.
+        t.net.app(0, t.net.there.command("{\"endpoint\":\"seek_to\",\"value\":30000}"))
+        t.play(1_000)?
+        assert Programme.current() == 0
+        t.net.app(0, t.net.there.command("{\"endpoint\":\"resume\"}"))
+        t.play(3_000)?
+        assert t.stage.place_ms() > 30_000 && t.stage.place_ms() < 33_000
+    }
+}
+
+test "a song started on the page after a stop or a pause shows as playing" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        let t = theatre(6)?
+        SpotifyInbox.set_takes_songs(true)
+        let (a, b) = (link.spotify.pretend.uri(20), link.spotify.pretend.uri(21))
+        shelve(a, .Track)
+        shelve(b, .Track)
+        shelve("file:c.mp3", .Recording)
+        let _ = Library.edit(.Replace { uris: [a.clone(), b.clone(), "file:c.mp3"], first: 0 })
+        t.play(1_000)?
+        for how in [true, false] {
+            t.deck.obey(.Start)
+            t.play(2_000)?
+            assert State.has_switch("music.playing", true) && Rooms.music() && Programme.current() != 0
+            if how { t.deck.obey(.Stop) } else { t.deck.obey(.Pause) }
+            t.play(1_000)?
+            assert State.has_switch("music.playing", false) && Programme.current() == 0
+        }
+        t.deck.obey(.Start)
+        t.play(2_000)?
+        assert State.has_switch("music.playing", true) && Programme.current() != 0
+    }
+}
+
+test "songs of our own queue start in the chosen rooms, follow each other, and hand over to a recording" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        let t = theatre(6)?
+        SpotifyInbox.set_takes_songs(true)
+        let (a, b) = (link.spotify.pretend.uri(20), link.spotify.pretend.uri(21))
+        shelve(a, .Track)
+        shelve(b, .Track)
+        shelve("file:c.mp3", .Recording)
+        let _ = Library.edit(.Replace { uris: [a.clone(), b.clone(), "file:c.mp3"], first: 0 })
+        t.play(1_000)?
+        t.deck.obey(.Start)
+        t.play(1_000)?
+        assert !Rooms.is_in("Kitchen") && State.has_text("music.title", name_of(20)) && Programme.holder() == .Spotify
+        let run = Programme.current()
+        t.play(7_500)?
+        assert State.has_text("music.title", name_of(21)) && Library.queue().now == 1 && Programme.current() == run
+        // What the app's button does, our queue does.
+        t.net.app(0, t.net.there.command("{\"endpoint\":\"skip_prev\"}"))
+        t.play(1_000)?
+        assert State.has_text("music.title", name_of(20)) && Library.queue().now == 0
+        let again = Programme.current()
+        let _ = Library.edit(.Remove(Library.queue().rows[1].id))
+        t.play(4_500)?
+        // The recording begins right behind the song.
+        assert Programme.holder() == .Queue && Programme.current() == again && t.deck.doing == .Playing
+        assert t.engine.shown.paused || !t.engine.shown.playing
+    }
+}
+
+test "a speaker of its own plays in its rooms only, and another device ends it" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        let t = theatre(60)?
+        for r in ["Kitchen", "Bedroom"] { let _ = Rooms.heard_volume(r, 40) }
+        t.play(1_000)?
+        t.net.app(1, t.net.there.command(from_app(1)))
+        t.play(5_000)?
+        assert Rooms.is_in("Bedroom") && !Rooms.is_in("Kitchen") && Programme.holder() == .Spotify
+        let volume = link.spotify.Writer.new()
+        volume.number(1, 65_535)
+        t.net.app(1, link.spotify.pretend.message("hm://connect-state/v1/connect/volume", link.spotify.Writer.done(move volume)))
+        t.play(100)?
+        assert Rooms.volume("Bedroom") == .Some(100)
+        t.net.app(1, link.spotify.pretend.active_is("phone"))
+        t.play(100)?
+        assert Programme.holder() == .Nobody && !Rooms.music() && State.has_switch("music.playing", false)
+    }
+}
+
+test "a refused key is told on the page, and it stays quiet" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        let t = theatre(6)?
+        SpotifyInbox.set_takes_songs(true)
+        t.net.there.refuse = [link.spotify.pretend.uri(5)]
+        t.play(1_000)?
+        t.net.app(0, t.net.there.command(from_app(5)))
+        t.play(3_000)?
+        assert State.has_text("music.problem", "${name_of(5)}: Spotify does not give Emberline the key for this song (audio key error 0 1)")
+        assert Programme.current() == 0 && t.net.there.keys_asked == 1 && State.has_switch("music.playing", false)
+        shelve(link.spotify.pretend.uri(5), .Track)
+        let _ = Library.edit(.Replace { uris: [link.spotify.pretend.uri(5)], first: 0 })
+        t.deck.obey(.Start)
+        t.play(3_000)?
+        assert t.deck.doing == .Nothing && Programme.current() == 0 && !Rooms.music()
+    }
+}
+
+test "what is picked while paused opens no speaker, and choosing a song then does" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        let t = theatre(60)?
+        t.play(1_000)?
+        t.net.app(0, t.net.there.command(from_app(1).replace("\"options\":{", "\"options\":{\"initially_paused\":true,")))
+        t.play(2_000)?
+        // They are only connected, so that they are quick later.
+        assert t.engine.shown.active && Rooms.is_in("Kitchen") && Rooms.expected() != 0 && !Rooms.music() && Programme.current() == 0
+        t.net.app(0, t.net.there.command(from_app(2)))
+        t.play(1_000)?
+        assert Rooms.music() && State.has_switch("music.playing", true) && Programme.current() != 0
+        t.net.app(0, t.net.there.command("{\"endpoint\":\"pause\"}"))
+        t.play(500)?
+        assert !Rooms.music()
+        t.net.app(0, t.net.there.command(from_app(3)))
+        t.play(1_000)?
+        assert Rooms.music() && State.has_text("music.title", name_of(3))
+    }
+}
+
+test "when the first speaker is ready late, the page and the app hear since when it really plays" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        let t = theatre(60)?
+        t.play(1_000)?
+        t.deaf = true
+        t.net.app(0, t.net.there.command(from_app(1)))
+        t.play(3_000)?
+        assert t.stage.place_ms() > 1_500
+        let now = steady_us()
+        assert Programme.rewind(Programme.current(), now, now + 300_000) != 0
+        t.play(1_300)?
+        let place = t.stage.place_ms()
+        assert place > 800 && place < 1_100
+        assert t.engine.shown.playing && t.engine.shown.ms < 100
+        assert t.stage.told_run == Programme.current()
+    }
+}

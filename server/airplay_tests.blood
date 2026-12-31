@@ -78,3 +78,23 @@ test "after a pause the sound goes on where it stopped" {
         assert CdRate.chunk(run, 0).is_none()
     }
 }
+
+test "a moment's delay right after a start tears no hole" {
+    provide { std.sys.Clock.Test, Programme.Memory, CdRate.Memory, Rooms.Memory([]) } {
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let f = AirFeed.new("Hall")
+        let now = steady_us()
+        let run = Programme.begin(now + AIR_NEED_US)
+        for n in 0..60u64 { Programme.add(tone_chunk(n)) }
+        assert f.take(run, 0, now + 2_000_000) == .Cut
+        let .Piece { at: first, .. } = f.take(run, 0, now + 2_000_000) else { fail std.NotFound {} }
+        assert first == now + AIR_NEED_US
+        std.sys.Clock.Test.advance(std.time.millis(150))
+        let .Piece { at: second, .. } = f.take(run, 0, now + 2_000_000) else { fail std.NotFound {} }
+        assert second == first + CHUNK_US
+        // What can no longer be heard at all is still left out.
+        std.sys.Clock.Test.advance(std.time.millis(300))
+        let .Piece { at: third, .. } = f.take(run, 0, now + 2_000_000) else { fail std.NotFound {} }
+        assert third >= steady_us() + LATE_US
+    }
+}
