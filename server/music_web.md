@@ -35,7 +35,8 @@ An item is `{uri, kind, title, artists, album, seconds, art, favourite}`, with `
   match first, or newest first without a text. It answers at once, so it can be asked per letter.
 - `GET /api/music/browse?place=recordings|ambient&path=` answers `{items, folders}`. A folder is the
   `path` of the next question.
-- `GET /api/music/playlists` answers `{playlists: [{id, name, favourite, items, spotify}]}`.
+- `GET /api/music/playlists` answers `{playlists: [{id, name, favourite, items, spotify, from}]}`. `spotify` means that it
+  cannot be changed here. `from` says where it lives: `spotify`, `apple`, or empty for one made here.
 - `GET /api/music/playlist/{id}` answers `{id, name, favourite, spotify, items}`. When a Spotify playlist
   is empty, its songs are being fetched: load it again when `music.library` changes.
 - `GET /api/music/queue` answers `{rows: [{id, item}], now, shuffled, repeat}`, in the order in which it

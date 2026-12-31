@@ -58,10 +58,12 @@ test "a speaker that joins late skips what it cannot play in time" {
         let f = AirFeed.new("Den")
         let now = steady_us()
         let run = Programme.begin(now - 100_000)
-        for n in 0..50u64 { Programme.add(tone_chunk(n)) }
-        assert f.take(run, 0, now + 2_000_000) == .Cut
-        let .Piece { at, .. } = f.take(run, 0, now + 2_000_000) else { fail std.NotFound {} }
-        assert at >= now + LATE_US && at < now + LATE_US + 200_000
+        for n in 0..200u64 { Programme.add(tone_chunk(n)) }
+        assert f.take(run, 0, now + 4_000_000) == .Cut
+        // A busy machine may have taken long until here, so what counts is the time around the call.
+        let before = steady_us()
+        let .Piece { at, .. } = f.take(run, 0, now + 4_000_000) else { fail std.NotFound {} }
+        assert at >= before + LATE_US && at < steady_us() + LATE_US + CHUNK_US
     }
 }
 

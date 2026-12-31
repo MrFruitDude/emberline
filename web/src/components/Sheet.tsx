@@ -200,7 +200,7 @@ export function SheetFrame({
         {about && (
           <p
             aria-live="polite"
-            className="mx-auto mb-6 flex max-w-[34ch] items-center justify-center gap-2 text-center text-[13px] leading-[18px] text-balance text-muted-foreground"
+            className={cn('mx-auto mb-6 flex max-w-[34ch] items-center justify-center gap-2 text-center text-[13px] leading-[18px] text-balance text-muted-foreground', !stage && 'mt-2')}
           >
             {tone && <Dot tone={tone} />}
             <span>{about}</span>

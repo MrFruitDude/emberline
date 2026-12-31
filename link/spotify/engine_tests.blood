@@ -177,6 +177,45 @@ test "when music seems near, lines are opened and nothing is asked, once a minut
     assert hosts == 2
 }
 
+test "songs that the page shows are looked up with one question, and start sooner" {
+    let (e, n) = home(1, 20)?
+    n.there.missing = [pretend.uri(205)]
+    let shown = songs(200, 60)
+    shown.push("spotify:episode:x")
+    let before = n.there.log.len()
+    e.wish(shown, false)
+    let _ = n.until(mut e, n.now + 2 * SECOND, { _x, _n => false })?
+    // Fifty at a time. One that Spotify does not have is not asked for again.
+    assert n.there.log.view_of()[before..n.there.log.len()].to_vec().filter { l => l.contains("extended-metadata") }.len() == 2
+    e.wish(shown, false)
+    let _ = n.until(mut e, n.now + 2 * SECOND, { _x, _n => false })?
+    assert n.there.log.len() == before + 2
+    let from = n.now
+    e.tick(n.now)
+    e.play_here(pretend.uri(230), 0, [])
+    let (pcm, begun): (Vec<f32>, Vec<Begun>) = ([], [])
+    listen(mut e, mut n, 1, mut pcm, mut begun)?
+    assert begun[0].song.title == "Song ${pretend.uri(230)[31..36]}" && e.times.ready - from < 135 * MS
+    // Someone may want it all the same, and then hears why not.
+    let _ = news_of(mut e)
+    e.play_here(pretend.uri(205), 0, [])
+    let _ = n.until(mut e, n.now + SECOND, { _x, _n => false })?
+    assert news_of(mut e).any({ x => x is .Trouble { problem: .NoFile, .. } })
+}
+
+test "what is known of songs is forgotten after a day, but not of the one that plays" {
+    let (e, n) = home(1, 20)?
+    e.wish(songs(200, 50), false)
+    let _ = n.until(mut e, n.now + SECOND, { _x, _n => false })?
+    e.play_here(pretend.uri(210), 0, [])
+    let (pcm, begun): (Vec<f32>, Vec<Begun>) = ([], [])
+    listen(mut e, mut n, RATE, mut pcm, mut begun)?
+    assert e.songs.len() == 50 && e.known.len() == 50
+    e.tick(n.now + 90_000 * SECOND)
+    e.learn(pretend.uri(300), begun[0].song)
+    assert e.songs.len() == 2 && e.songs.contains(pretend.uri(210)) && e.songs.contains(pretend.uri(300)) && e.known.len() == 2
+}
+
 test "going to a place lands on the exact frame, with one or two questions" {
     let (e, n) = home(1, 120)?
     e.play_here(pretend.uri(1), 0, [])

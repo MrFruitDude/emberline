@@ -22,7 +22,7 @@ const Weather = lazy(() => import('./Weather'));
 
 export type Open =
   | { kind: 'light' | 'group' | 'speaker' | 'thermostat' | 'join' | 'power'; id: string }
-  | { kind: 'music' | 'sign-in' | 'library-sign-in' | 'shopping' | 'log' | 'rules' };
+  | { kind: 'music' | 'sign-in' | 'library-sign-in' | 'shopping' | 'log' | 'rules' | 'tune' };
 
 export function App() {
   const home = useHome();
@@ -55,7 +55,7 @@ export function App() {
     <div className="mx-auto max-w-[1180px] font-sans lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(0,500px)] lg:gap-16 lg:px-10">
       <header className="flex flex-col items-center overflow-x-clip px-6 pt-[max(3rem,calc(env(safe-area-inset-top)+1.5rem))] text-center lg:sticky lg:top-0 lg:h-dvh lg:justify-center lg:px-0 lg:py-10">
         <h1 aria-live="polite" className="max-w-[15ch] text-[clamp(2.125rem,9.2vw,3.25rem)] leading-[1.04] font-medium tracking-[-0.04em] text-balance lg:text-[52px]">
-          {known ? m.sentence(lit, speakers.filter((s) => s.playing)) : 'Connecting to your home'}
+          {known ? m.sentence(lit, speakers.filter((s) => s.playing), song.playing) : 'Connecting to your home'}
         </h1>
         <Station ember={m.ember(home.link, speakers)} className="-mt-4 -mb-6 w-[min(112vw,30rem)] shrink-0 lg:-mt-6 lg:-mb-8 lg:w-[min(100%,34rem,62vh)]" />
         <Outside home={home} />
@@ -260,6 +260,9 @@ function Music({ now, speakers, groups, song, onOpen }: { now: m.Now; speakers: 
                 onOpen={() => onOpen({ kind: 'speaker', id: s.id })}
               />
             ))}
+            {speakers.length > 1 && (
+              <Row id="tune" plain tone="none" name="Match the speakers" state="Put the rooms in time with your phone" onOpen={() => onOpen({ kind: 'tune' })} />
+            )}
           </ul>
         )}
       </div>

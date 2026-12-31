@@ -5,8 +5,10 @@ import { picture } from '@/components/Thing';
 import { cn } from '@/lib/utils';
 
 const FRAMES = 48;
-/** The positions from which the hearth, or its light on the table, can be seen. */
-const lit = (i: number) => i <= 15 || i >= 38;
+/** Written in by the build: `day-01`, `day-glow-01` and so on. Where the ember cannot be seen, there
+ * is no picture of its light. */
+declare const __TURNS__: string;
+const TURNS = new Set(__TURNS__.split(' '));
 const SIDES = ['Front', 'Left side', 'Back', 'Right side'];
 const wrap = (n: number) => ((n % FRAMES) + FRAMES) % FRAMES;
 
@@ -63,8 +65,8 @@ class Turntable {
       const jobs = [];
       for (const i of new Set([d, wrap(-d)])) {
         const n = String(i).padStart(2, '0');
-        jobs.push(this.get(`turn-${theme}-${n}`, this.frames, i));
-        if (lit(i)) jobs.push(this.get(`turn-${theme}-glow-${n}`, this.glows, i));
+        if (TURNS.has(`${theme}-${n}`)) jobs.push(this.get(`turn-${theme}-${n}`, this.frames, i));
+        if (TURNS.has(`${theme}-glow-${n}`)) jobs.push(this.get(`turn-${theme}-glow-${n}`, this.glows, i));
       }
       await Promise.all(jobs);
     }

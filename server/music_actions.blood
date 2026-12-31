@@ -91,7 +91,7 @@ pub fn music_actions() -> Vec<Action> {
         }
         Action { name: "music.playlists", about: "All playlists. Those from Spotify cannot be changed here", effect: .Read, gives: "{id: number, name: string, favourite: boolean, items: number, spotify: boolean}[]" }
         Action {
-            name: "music.playlist", about: "One playlist with its items. A Spotify playlist may be empty at first: its songs are then being fetched", effect: .Read
+            name: "music.playlist", about: "One playlist with its items. A Spotify playlist may show no items: they are being fetched, or Spotify hides them. It can be played all the same", effect: .Read
             args: [Arg { name: "id", kind: .Whole, most: 9007199254740991.0, required: true, about: "from playlists()" }]
             gives: "{id: number, name: string, items: $ITEM[]}"
         }

@@ -284,6 +284,11 @@ test "music, the shopping list, rules and the past are in reach of a script" {
         assert ask("home.music.addPlaylist('Night', ['ambient:rain']); return home.music.playlists().map(p => p.name)", .Act).starts_with(r#"["Night"]"#)
         assert ask("home.music.removePlaylist(home.music.playlists()[0].id)", .Act).contains("Ask the person first")
         assert ask("home.music.removePlaylist(home.music.playlists()[0].id); return home.music.playlists().length", .Disrupt).starts_with("0\n")
+        // A Spotify playlist whose songs are hidden is played by its address.
+        let _ = Library.change([music.library.Record { op: "list", id: .Some(9), title: "Made by Spotify", uri: "spotify:playlist:37i9dQZF1DX0000000test" }])
+        while MusicOrders.take(0).is_some() {}
+        assert ask("home.music.play({playlist: 9})", .Act).starts_with("Done: music: ")
+        assert MusicOrders.take(0) is .Some(.SpotifyAll(u)) && u == "spotify:playlist:37i9dQZF1DX0000000test"
         // Test sounds need leave each time. A trial never starts them.
         let measure = "home.timing.measure({rooms: ['Kitchen', 'office'], reference: 'Kitchen'})"
         assert ask(measure, .Act).contains("Ask the person first") && ask(measure, .Trial).contains("Nothing was changed")

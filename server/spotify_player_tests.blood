@@ -122,6 +122,102 @@ test "a pause is exact, and playing goes on with the very next sound" {
     }
 }
 
+test "a stop before the first sound holds, and the app can still play on" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        let t = theatre(60)?
+        SpotifyInbox.set_takes_songs(true)
+        let a = link.spotify.pretend.uri(20)
+        shelve(a, .Track)
+        let _ = Library.edit(.Replace { uris: [a.clone()], first: 0 })
+        t.play(1_000)?
+        // From the moment of the press until well after the song has begun.
+        for after in [0u64, 1, 20, 40, 60, 80, 100, 150, 1_300] {
+            t.deck.obey(.Start)
+            if after > 0 { t.play(after)? }
+            t.deck.obey(.Stop)
+            t.play(4_000)?
+            assert Programme.current() == 0 && !Rooms.music() && State.has_switch("music.playing", false)
+            assert !t.engine.shown.playing || t.engine.shown.paused
+        }
+        // The song is still there in the app, and its button works.
+        t.net.app(0, t.net.there.command("{\"endpoint\":\"resume\"}"))
+        t.play(3_000)?
+        assert Programme.current() != 0 && State.has_switch("music.playing", true)
+    }
+}
+
+test "a recording that is started before a song's first sound is not cut off by it" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        let t = theatre(60)?
+        SpotifyInbox.set_takes_songs(true)
+        let a = link.spotify.pretend.uri(20)
+        shelve(a, .Track)
+        shelve("file:c.mp3", .Recording)
+        for after in [0u64, 20, 60, 100, 1_300] {
+            let _ = Library.edit(.Replace { uris: [a.clone()], first: 0 })
+            t.deck.obey(.Start)
+            if after > 0 { t.play(after)? }
+            let _ = Library.edit(.Replace { uris: ["file:c.mp3"], first: 0 })
+            t.deck.obey(.Start)
+            // As when its first sound arrives.
+            let _ = Programme.begin_for(.Queue, steady_us() + 400_000)
+            t.play(3_000)?
+            assert Programme.holder() == .Queue
+            t.deck.obey(.Stop)
+            t.play(500)?
+        }
+    }
+}
+
+test "a whole list is played by its address in the chosen rooms" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        let t = theatre(6)?
+        SpotifyInbox.set_takes_songs(true)
+        t.play(1_000)?
+        t.deck.obey(.SpotifyAll("spotify:playlist:one"))
+        t.play(1_500)?
+        assert State.has_text("music.title", name_of(1)) && State.has_switch("music.playing", true) && Programme.holder() == .Spotify
+        assert Rooms.music() && !Rooms.is_in("Kitchen")
+        // It goes on by itself, and the page's button skips in it.
+        t.play(7_000)?
+        assert State.has_text("music.title", name_of(2))
+        t.deck.obey(.Next)
+        t.play(1_500)?
+        assert State.has_text("music.title", name_of(3))
+        // A list that Spotify does not give out ends quietly, with a reason.
+        t.deck.obey(.SpotifyAll("spotify:playlist:none"))
+        t.play(3_000)?
+        assert Programme.current() == 0 && !Rooms.music() && State.has_switch("music.playing", false) && !State.has_text("music.problem", "")
+    }
+}
+
+test "a stop or a recording before the first sound of a whole list holds" {
+    // A new player each time, which knows neither the list nor its songs.
+    for after in [0u64, 1, 20, 40, 60, 80, 100, 150, 200, 300, 1_300] {
+        for stop in [true, false] {
+            provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+                let t = theatre(6)?
+                SpotifyInbox.set_takes_songs(true)
+                shelve("file:c.mp3", .Recording)
+                let _ = Library.edit(.Replace { uris: ["file:c.mp3"], first: 0 })
+                t.play(1_000)?
+                t.deck.obey(.SpotifyAll("spotify:playlist:one"))
+                if after > 0 { t.play(after)? }
+                if stop {
+                    t.deck.obey(.Stop)
+                    t.play(4_000)?
+                    assert Programme.current() == 0 && !Rooms.music() && State.has_switch("music.playing", false)
+                } else {
+                    t.deck.obey(.Start)
+                    let _ = Programme.begin_for(.Queue, steady_us() + 400_000)
+                    t.play(3_000)?
+                    assert Programme.holder() == .Queue
+                }
+            }
+        }
+    }
+}
+
 test "a song started on the page after a stop or a pause shows as playing" {
     provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
         let t = theatre(6)?

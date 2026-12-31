@@ -9,7 +9,7 @@ export const wait = ms => new Promise(r => setTimeout(r, ms));
 
 export async function browser() {
   const dir = await mkdtemp(join(tmpdir(), "look-"));
-  const child = spawn("chromium", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${dir}`, "--no-first-run", "--hide-scrollbars", "--force-color-profile=srgb", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+  const child = spawn("chromium", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${dir}`, "--no-first-run", "--hide-scrollbars", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "--force-color-profile=srgb", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
   const url = await new Promise(done => { let s = ""; child.stderr.on("data", d => { const m = /ws:\/\/\S+/.exec(s += d); if (m) done(m[0]); }); });
   const ws = new WebSocket(url);
   await new Promise(r => ws.addEventListener("open", r));

@@ -14,6 +14,7 @@ import * as m from './model';
 import { LogSheet, RulesSheet, ShoppingSheet } from './house';
 import { MusicSheet } from './music/MusicSheet';
 import { Past } from './Past';
+import { TuneSheet } from './TuneSheet';
 import { GroupChips } from './GroupChips';
 import type { Open } from './App';
 
@@ -51,6 +52,8 @@ function Content({ open, home, onOpen }: { open: Open; home: Home; onOpen: (o: O
     }
     case 'music':
       return <MusicSheet home={home} rooms={<Rooms home={home} />} onSignIn={() => onOpen({ kind: 'library-sign-in' })} />;
+    case 'tune':
+      return <TuneSheet home={home} />;
     case 'shopping':
       return <ShoppingSheet home={home} />;
     case 'log':
@@ -164,7 +167,9 @@ function SpeakerSheet({ speaker: s, song }: { speaker: m.Speaker; song: ReturnTy
         </>
       }
     >
-      {s.volume !== null && (
+      {s.volume === null ? (
+        s.chosen && <p className="pb-2 text-center text-[13px] text-muted-foreground">Volume shows once it plays</p>
+      ) : (
         <Measure label="Volume" value={s.volume}>
           <SegmentSlider label="Volume" value={s.volume} onChange={(v) => void act.setVolume(s.id, v)} />
         </Measure>

@@ -72,6 +72,25 @@ test "music is found, played and arranged through the page" {
         assert page.call(get("/api/music/found/$id")).body_text()?.contains("Jazz")
         assert page.call(post("/api/music/play", r#"{"uris":["radio:x"]}"#)).status == 202
         assert (Library.find("radio:x") ?? file_item("", "")).address == "https://radio.example/j"
+        // A playlist whose songs Spotify does not show is played by its address, and only now.
+        let hidden = "spotify:playlist:37i9dQZF1DX0000000test"
+        let _ = Library.change([
+            music.library.Record { op: "list", id: .Some(9), title: "Made by Spotify", uri: hidden.clone() }
+            music.library.Record { op: "list", id: .Some(10), title: "Elsewhere", uri: "apple:playlist:p.1" }
+        ])
+        while MusicOrders.take(0).is_some() {}
+        assert page.call(post("/api/music/play", r#"{"playlist":9}"#)).status == 202
+        assert MusicOrders.take(0) is .Some(.SpotifyAll(u)) && u == hidden
+        for bad in [r#"{"playlist":9,"when":"next"}"#, r#"{"playlist":9,"when":"last"}"#, r#"{"playlist":10}"#] {
+            assert page.call(post("/api/music/play", bad)).status == 409 && MusicOrders.take(0).is_none()
+        }
+        // Our own Spotify player hears which of its songs the page shows, once it wants to know.
+        let song = "spotify:track:4iV5W9uYEdYUVa79Axb7Rh"
+        let _ = Library.change([music.library.Record.of(music.library.Item { uri: song.clone(), title: "A", kept: true })])
+        assert page.call(get("/api/music/library")).status == 200 && SpotifyInbox.take(0).is_none()
+        SpotifyInbox.set_takes_songs(true)
+        assert page.call(get("/api/music/library")).status == 200
+        assert SpotifyInbox.take(0) == .Some(SpotifyEvent { kind: "seen", uris: [song] })
     }
     // All of it is still there after a restart.
     let again = open_library(root)?

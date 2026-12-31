@@ -74,8 +74,14 @@ priv const MOST_DRY: u64 = 600 * SECOND
 priv const MOST_PARKED: u64 = 8
 /// Songs that failed in a row before we give up.
 priv const MOST_FAILED: u64 = 5
-/// How many songs may be looked up ahead of time in ten minutes.
-priv const MOST_WISHES: u64 = 20
+/// How many questions about songs that may be wanted are asked in ten minutes, and how many songs
+/// are in one of them. Only the latest wishes wait.
+priv const MOST_WISHES: u64 = 40
+priv const MOST_AT_ONCE: u64 = 50
+priv const MOST_WISHED: u64 = 100
+/// How many songs are known at a time, and for how long: about 400 bytes each.
+priv const MOST_KNOWN: u64 = 1_000
+priv const KNOWN_FOR: u64 = 86_400 * SECOND
 /// How far the list is read ahead.
 priv const LIST_AHEAD: u64 = 40
 
@@ -124,6 +130,8 @@ priv enum Why {
     Client
     Access
     Song { uri: str }
+    /// Songs that may be wanted.
+    Songs { uris: Vec<str> }
     File { file: str }
     Part { serial: u64, jump: u64 }
     List { uri: str, first: bool }
@@ -188,13 +196,19 @@ pub struct Engine {
     priv serial: u64
     /// Songs that `pull` began and nobody has heard yet.
     priv unheard: std.VecDeque<Begun>
-    priv songs: Map<str, Song>
+    songs: Map<str, Song>
+    /// The same songs and when each came, the oldest first.
+    known: std.VecDeque<(str, u64)>
+    /// Spotify said nothing useful about these when asked for many.
+    priv unknown: Set<str>
     priv keys: Map<str, [u8; 16]>
     priv files: Map<str, (Vec<std.url.Url>, u64)>
     /// Numbers of questions for keys, and the files they are for.
     priv key_number: u64
     priv key_asked: Map<u64, (str, u64)>
+    /// Songs that someone sees, and the one of them that is most likely wanted.
     priv wishes: std.VecDeque<str>
+    priv likely: str
     priv wishes_left: u64
     priv wishes_until: u64
     priv failed: u64
@@ -213,8 +227,8 @@ pub fn Engine.new(move login: Login, speakers: Vec<Speaker>, volume: u64, seed: 
         login, out: std.VecDeque.new(), news: std.VecDeque.new(), next_id: 1, asked: Map.new(), underway: Set.new(), later: Map.new(), places: .None, turn: 0
         point: .Down, point_since: 0, pong_at: .None, point_heard: 0, who: .None, account: .None, client: .None, access: .None, client_until: 0, access_until: 0
         pass: .None, signed_in: false, dead: false, seats, active: .None, shown: Shown { volume }, rows: Rows.new(), pending: .None, rest: std.VecDeque.new()
-        more_asked: "", list_wanted: "", store: "", near_until: 0, parked: std.VecDeque.new(), slot: .None, ahead: .None, hint: "", serial: 0, unheard: std.VecDeque.new(), songs: Map.new(), keys: Map.new(), files: Map.new()
-        key_number: 0, key_asked: Map.new(), wishes: std.VecDeque.new(), wishes_left: MOST_WISHES, wishes_until: 0, failed: 0, is_lost: false, seed: seed | 1, now: 0, wall_ms: 0
+        more_asked: "", list_wanted: "", store: "", near_until: 0, parked: std.VecDeque.new(), slot: .None, ahead: .None, hint: "", serial: 0, unheard: std.VecDeque.new(), songs: Map.new(), known: std.VecDeque.new(), unknown: Set.new(), keys: Map.new(), files: Map.new()
+        key_number: 0, key_asked: Map.new(), wishes: std.VecDeque.new(), likely: "", wishes_left: MOST_WISHES, wishes_until: 0, failed: 0, is_lost: false, seed: seed | 1, now: 0, wall_ms: 0
         times: Times {}
     }
     e.shown.session = e.random_name()
@@ -482,6 +496,7 @@ pub fn Engine.answered(mut e: Engine, id: u64, status: u16, headers: str, move b
         .Client => "client"
         .Access => "access"
         .Song(uri) => "song:$uri"
+        .Songs(_) => "songs"
         .File(file) => "file:$file"
         .List { uri, .. } => "list:$uri"
         .More => "more"
@@ -492,7 +507,7 @@ pub fn Engine.answered(mut e: Engine, id: u64, status: u16, headers: str, move b
     if p == .Unreachable || (p is .Status(s) && s >= 500) { e.nobody_answered(what, p != .Unreachable) } else { e.somebody_answered() }
     if p == .Status(429) { e.hold_off(what, std.num.parse_u64(header(headers, "retry-after")) ?? 30) }
     // The token ran out early, or was withdrawn.
-    if p == .Status(401) && w is .Song(_) | .File(_) | .List { .. } | .State { .. } | .More { e.access_until = e.now }
+    if p == .Status(401) && w is .Song(_) | .Songs(_) | .File(_) | .List { .. } | .State { .. } | .More { e.access_until = e.now }
     let final = p is .NoFile | .NotStored(_) | .Garbled || (p is .Status(s) && s >= 400 && s < 500 && s != 401 && s != 408 && s != 429)
     match w {
         .Access => if p is .TokenRefused(_) { e.give_up(p) }
@@ -503,7 +518,12 @@ pub fn Engine.answered(mut e: Engine, id: u64, status: u16, headers: str, move b
                 if e.shown.ours { e.hint = "" } else { e.rows.drop(uri) }
             }
         }
-        .File(file) => if e.slot_file(true) == file && final { e.song_failed(p) }
+        .File(file) => if e.slot_file(true) == file && final {
+            let uri = if e.slot is .Some(s) { s.uri.clone() } else { "" }
+            e.song_failed(p)
+            // The song may have another file by now.
+            let _ = e.songs.remove(uri)
+        }
         .List { uri, first } => if first && (final || tries > 3) { e.list_failed(uri, p) } else if !first && !final { e.rest.push_front(uri) }
         .State { seat, reason } => {
             e.seats[seat].sending = false
@@ -548,8 +568,13 @@ priv fn Engine.on_answer(mut e: Engine, w: Why, body: Vec<u8>) fails { Problem }
         .Song(uri) => {
             let song = read_song(body, uri)?
             e.went_well("song:$uri")
-            if e.songs.len() > 500 { e.songs.clear() }
-            e.songs.insert(uri.clone(), song)
+            e.learn(uri, song)
+        }
+        .Songs(uris) => {
+            for s in read_songs(body)? { if uris.contains(s.0) { e.learn(s.0, s.1) } }
+            e.went_well("songs")
+            if e.unknown.len() > MOST_KNOWN { e.unknown.clear() }
+            for u in uris { if !e.songs.contains(u) { let _ = e.unknown.insert(u.clone()) } }
         }
         .File(file) => {
             let from = read_file(body)?
@@ -577,6 +602,19 @@ priv fn Engine.on_answer(mut e: Engine, w: Why, body: Vec<u8>) fails { Problem }
             if reason == .Volume { e.changed() }
         }
         _ => {}
+    }
+}
+
+/// Remembers what a song is, and forgets the oldest ones.
+fn Engine.learn(mut e: Engine, uri: str, song: Song) {
+    if !e.songs.contains(uri) { e.known.push_back((uri.clone(), e.now)) }
+    e.songs.insert(uri.clone(), song.clone())
+    while e.known.front() is .Some(k) {
+        if e.known.len() <= MOST_KNOWN && k.1 + KNOWN_FOR > e.now { return }
+        let .Some(old) = e.known.pop_front() else { return }
+        // What plays or comes next is still needed.
+        let needed = (if e.slot is .Some(s) { s.uri == old.0 } else { false }) || (if e.ahead is .Some(a) { a.uri == old.0 } else { false })
+        if needed { e.known.push_back((old.0, e.now)) } else { let _ = e.songs.remove(old.0) }
     }
 }
 
@@ -760,7 +798,12 @@ priv fn Engine.obey(mut e: Engine, seat: u64, move c: Command) -> bool {
         }
         .Pause => e.news.push_back(.Pause)
         .Resume => {
-            if e.slot.is_none() && e.rows.now.is_some() { e.begin(0, false) } else { e.news.push_back(.Resume) }
+            // The rooms hear of it first, so that they take the programme before the sound comes.
+            e.news.push_back(.Resume)
+            if e.slot.is_none() && e.rows.now.is_some() {
+                e.shown.paused = false
+                e.begin(0, false)
+            }
         }
         .Seek(ms) => e.seek(ms)
         .Next { uri, uid } => {
@@ -855,6 +898,15 @@ pub fn Engine.play_here(mut e: Engine, uri: str, ms: u64, rows: Vec<str>) {
     e.begin(ms, false)
 }
 
+/// Plays a whole list by its address, as an app would. Spotify says what is in it, and it goes its
+/// own way from there.
+pub fn Engine.play_list(mut e: Engine, uri: str) {
+    e.shown.ours = false
+    let seat = e.active ?? 0
+    e.take(seat, true)
+    e.start_list(Wanted { uri: uri.clone() })
+}
+
 /// The song that follows the end of the last one, after `SongOver`.
 pub fn Engine.follow(mut e: Engine, uri: str, rows: Vec<str>) {
     let _ = rows
@@ -876,10 +928,13 @@ priv fn Engine.show_ours(mut e: Engine, uri: str, rows: Vec<str>) {
     e.rows.choose(0, 0)
 }
 
-/// Songs that someone may want to hear soon, such as the first ones found.
-pub fn Engine.wish(mut e: Engine, uris: Vec<str>) {
-    e.wishes.clear()
-    for u in uris { if e.wishes.len() < 3 { e.wishes.push_back(u.clone()) } }
+/// Songs that someone can see and may want to hear soon. With `likely`, the first of them is a good
+/// guess, and more is found out about it.
+pub fn Engine.wish(mut e: Engine, uris: Vec<str>, likely: bool) {
+    if likely && !uris.is_empty() { e.likely = uris[0].clone() }
+    let before = std.mem.replace(mut e.wishes, std.VecDeque.new())
+    for u in uris { if e.wishes.len() < MOST_WISHED { e.wishes.push_back(u.clone()) } }
+    while e.wishes.len() < MOST_WISHED && before.pop_front() is .Some(u) { e.wishes.push_back(u) }
 }
 
 pub fn Engine.is_active(e: Engine) -> bool { e.active.is_some() }
@@ -1145,7 +1200,7 @@ priv fn Engine.supply(mut e: Engine, mut s: Slot, eager: bool) {
             let what = "song:${s.uri}"
             if e.may(what) {
                 let _ = e.underway.insert(what)
-                let _ = e.ask(p.ask_song(s.uri, e.random() % 4_294_967_296), .Song(s.uri.clone()), false)
+                let _ = e.ask(p.ask_songs([s.uri.clone()], e.random() % 4_294_967_296), .Song(s.uri.clone()), false)
             }
             return
         }
@@ -1277,30 +1332,36 @@ priv fn Engine.look_ahead(mut e: Engine) {
     }
     // One at a time, and only when all else is done.
     if e.wishes_left == 0 || e.asked.len() > 0 { return }
-    let more: Vec<str> = []
-    for i in 0..e.wishes.len() { if e.wishes.get(i) is .Some(w) { more.push(w.to_owned()) } }
-    if e.slot.is_some() { for r in e.rows.coming() { if more.len() < 6 && r.source == .List { more.push(r.uri.clone()) } } }
-    for i in 0..std.num.min(more.len(), 3) {
-        let u = more[i]
-        // Where the likeliest one lies is asked, too. Then only its key and bytes are missing.
-        if i == 0 && e.songs.get_view(u) is .Some(known) {
-            let file = std.enc.hex_str(known.file)
-            let has = if e.files.get_view(file) is .Some(f) { f.1 > e.now } else { false }
-            if !has && e.may("file:$file") && e.pass.clone() is .Some(p) {
-                let ask = p.ask_file(known.file, e.random() % 4_294_967_296)
-                e.wishes_left -= 1
-                let _ = e.underway.insert("file:$file")
-                let _ = e.ask(ask, .File(file), false)
-                return
-            }
+    // Where the likeliest one lies is asked, too. Then only its key and bytes are missing.
+    if e.songs.get_view(e.likely) is .Some(known) {
+        let (id, file) = (known.file.clone(), std.enc.hex_str(known.file))
+        e.likely = ""
+        let has = if e.files.get_view(file) is .Some(f) { f.1 > e.now } else { false }
+        if !has && e.may("file:$file") && e.pass.clone() is .Some(p) {
+            e.wishes_left -= 1
+            let _ = e.underway.insert("file:$file")
+            let _ = e.ask(p.ask_file(id, e.random() % 4_294_967_296), .File(file), false)
+            return
         }
-        if (try song_id(u)).is_err() || e.songs.contains(u) || !e.may("song:$u") { continue }
-        e.wishes_left -= 1
-        let _ = e.underway.insert("song:$u")
-        if e.pass.clone() is .Some(p) { let _ = e.ask(p.ask_song(u, e.random() % 4_294_967_296), .Song(u.clone()), false) }
-        return
     }
+    if !e.may("songs") { return }
+    let more: Vec<str> = []
+    while more.len() < MOST_AT_ONCE && e.wishes.pop_front() is .Some(u) { if e.is_new(u) && !more.contains(u) { more.push(u) } }
+    if more.is_empty() && e.slot.is_some() && !e.shown.ours {
+        // Someone may skip a few songs. Many are asked for at once, so this is rarely needed.
+        let coming = e.rows.coming()
+        let soon = coming.view_of()[0..std.num.min(coming.len(), 3)]
+        if soon.any({ r => e.is_new(r.uri) }) { for r in coming { if e.is_new(r.uri) && !more.contains(r.uri) { more.push(r.uri.clone()) } } }
+    }
+    if more.is_empty() { return }
+    let .Some(p) = e.pass.clone() else { return }
+    e.wishes_left -= 1
+    let _ = e.underway.insert("songs")
+    let _ = e.ask(p.ask_songs(more, e.random() % 4_294_967_296), .Songs(more), false)
 }
+
+/// Whether this is a song that we know nothing about, and did not ask for in vain.
+priv fn Engine.is_new(e: Engine, uri: str) -> bool { !e.songs.contains(uri) && !e.unknown.contains(uri) && (try song_id(uri)).is_ok() }
 
 /// Decodes a little more and adds it to `pcm`: 32-bit floats for two channels in turn, 44,100
 /// frames a second. Call `turn` afterwards, as more bytes may be wanted by then.
