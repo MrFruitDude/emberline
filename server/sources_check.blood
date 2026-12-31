@@ -1,0 +1,29 @@
+/// Asks the real directories, without a running Emberline and without any sound:
+/// `sources_check stations WORDS`, `sources_check lyrics ARTIST TITLE SECONDS`, or
+/// `sources_check artist NAME`.
+namespace server.sources_check
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, link.tls.Native } {
+        let a = std.os.args()
+        let from = server.Directories {}
+        let began = std.sys.Clock.now()
+        let text = ""
+        if a.len() == 2 && a[0] == "stations" {
+            let found = server.find_stations(a[1], .Internet) catch { _ => { std.sys.Stdio.eprintln("no answer"); return 1 } }
+            for i in found { text.push("${i.title}  [${i.artists}]\n") }
+            text.push("${found.len()} stations")
+        } else if a.len() == 4 && a[0] == "lyrics" {
+            let song = music.match.Known { title: a[2].clone(), artists: a[1].clone(), seconds: (std.num.parse_u64(a[3]) ?? 0).to_u32() }
+            let found = server.find_lyrics(song, from) catch { _ => { std.sys.Stdio.eprintln("no answer"); return 1 } }
+            text = if found is .Some(l) { "${l.lines.len()} lines, with times: ${l.timed}, instrumental: ${l.instrumental}" } else { "nobody has them" }
+        } else if a.len() == 2 && a[0] == "artist" {
+            text = server.find_artist(a[1], from) catch { _ => { std.sys.Stdio.eprintln("no answer"); return 1 } } ?? "nobody knows them"
+        } else {
+            std.sys.Stdio.eprintln("usage: sources_check stations WORDS | lyrics ARTIST TITLE SECONDS | artist NAME")
+            return 2
+        }
+        std.sys.Stdio.eprintln("$text\nafter ${(std.sys.Clock.now() - began) / 1_000_000} ms")
+        0
+    }
+}

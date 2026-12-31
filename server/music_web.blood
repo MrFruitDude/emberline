@@ -39,12 +39,17 @@ pub struct Shown {
     pub seconds: u32
     pub art: str
     pub favourite: bool
+    /// Why it cannot be played, or empty.
+    pub note: str
+    /// Where somebody stopped in an episode, in seconds, and whether they heard all of it.
+    pub resume: u32
+    pub done: bool
 }
 
 pub fn shown(i: music.library.Item) -> Shown {
     Shown {
-        uri: i.uri.clone(), kind: i.kind.word(), title: i.title.clone(), artists: i.artists.clone(), album: i.album.clone(),
-        seconds: i.seconds, art: i.art.clone(), favourite: i.favourite,
+        uri: i.uri.clone(), kind: i.word(), title: i.title.clone(), artists: i.artists.clone(), album: i.album.clone(),
+        seconds: i.seconds, art: i.art.clone(), favourite: i.favourite, note: i.note(), resume: i.resume, done: i.done,
     }
 }
 
@@ -55,7 +60,7 @@ priv struct SearchAnswer { items: Vec<Shown>, look: Option<u64> }
 @derive(std.Json)
 priv struct QueueRow { id: u64, item: Shown, radio: bool }
 @derive(std.Json)
-priv struct QueueAnswer { rows: Vec<QueueRow>, now: u64, shuffled: bool, repeat: str }
+priv struct QueueAnswer { rows: Vec<QueueRow>, now: u64, shuffled: bool, repeat: str, endless: str }
 @derive(std.Json)
 priv struct ListRow { id: u64, name: str, favourite: bool, items: u64, spotify: bool, from: str }
 @derive(std.Json)
@@ -72,6 +77,9 @@ priv struct HistoryAnswer { plays: Vec<PlayedRow> }
 priv struct PlayWant {
     uris: Option<Vec<str>>
     playlist: Option<u64>
+    /// A list that makes itself, and the number that brings back the one that was shown.
+    list: Option<str>
+    seed: Option<u64>
     /// A stream's address that someone typed.
     address: Option<str>
     /// `now`, `next` or `last`.
@@ -163,7 +171,7 @@ priv fn music_answer(route: u32, mut req: http.Request, setup: MusicSetup) -> ht
             let text = query(req, "text")
             if text.len() > MOST_WORDS { return refuse(400, "that is too long to search for") }
             let only = if kind.is_empty() { Option<music.library.Kind>.None } else { Option.Some(music.library.Kind.from_word(kind)) }
-            let items = Library.search(text, only, query(req, "favourites") == "1", MOST_SHOWN)
+            let items = if kind == "podcast" { find_podcasts(text) } else { Library.search(text, only, query(req, "favourites") == "1", MOST_SHOWN) }
             seen(items)
             http.Response.json(200, ItemsAnswer { items: items.map { i => shown(i) }, folders: [], problem: "" })
         }
@@ -181,7 +189,7 @@ priv fn music_answer(route: u32, mut req: http.Request, setup: MusicSetup) -> ht
             let q = Library.queue()
             let from = std.num.min(q.now, q.rows.len())
             seen(q.rows.view_of()[from..std.num.min(from + 100, q.rows.len())].to_vec().map { r => r.item.clone() })
-            http.Response.json(200, QueueAnswer { rows: q.rows.map { r => QueueRow { id: r.id, item: shown(r.item), radio: r.radio } }, now: q.now, shuffled: q.shuffled, repeat: q.repeat.clone() })
+            http.Response.json(200, QueueAnswer { rows: q.rows.map { r => QueueRow { id: r.id, item: shown(r.item), radio: r.radio } }, now: q.now, shuffled: q.shuffled, repeat: q.repeat.clone(), endless: Library.endless() })
         }
         205 => {
             let plays = Library.history(200)
@@ -236,7 +244,7 @@ pub fn change_music(route: u32, args: std.json.Value, setup: MusicSetup) -> http
 priv fn seen(items: Vec<music.library.Item>) needs { SpotifyInbox } {
     if !SpotifyInbox.takes_songs() { return }
     let uris: Vec<str> = []
-    for i in items { if uris.len() < 100 && is_spotify_uri(i.uri, "track") { uris.push(i.uri.clone()) } }
+    for i in items { if uris.len() < 100 && is_spotify_uri(i.sound(), "track") { uris.push(i.sound()) } }
     if !uris.is_empty() { let _ = SpotifyInbox.give(SpotifyEvent { kind: "seen", uris }) }
 }
 
@@ -245,7 +253,7 @@ priv fn list_home(uri: str) -> str { if uri.starts_with("spotify:") { "spotify" 
 
 priv fn busy() -> http.Response { refuse(503, "too many commands are waiting") }
 
-priv fn stored(records: Vec<music.library.Record>) -> http.Response needs { State, http.SseHub, Library, std.sys.Clock } {
+pub fn stored(records: Vec<music.library.Record>) -> http.Response needs { State, http.SseHub, Library, std.sys.Clock } {
     let done = Library.change(records)
     tell_changed("library")
     if done { http.Response.empty(202) } else { refuse(500, "it works now, but could not be stored") }
@@ -356,6 +364,17 @@ priv fn play_want(want: PlayWant, setup: MusicSetup) -> http.Response needs { St
             return if MusicOrders.give(.SpotifyAll(l.0.uri.clone())) { http.Response.empty(202) } else { busy() }
         }
         if uris.is_empty() { return refuse(409, "this playlist is empty, or its songs are not here yet") }
+    } else if want.list is .Some(id) {
+        let .Some(l) = music.library.auto_list(id) else { return refuse(404, "no such list") }
+        let seed = want.seed ?? fresh_seed()
+        if l.endless {
+            if (want.when ?? "now") != "now" { return refuse(409, "a list without an end can only be played now") }
+            if !Library.edit(.Endless { list: id.clone(), seed }) { return refuse(409, "there is nothing in this list yet") }
+            tell_changed("queue")
+            return if MusicOrders.give(.Start) { http.Response.empty(202) } else { busy() }
+        }
+        uris = Library.auto(id, seed).map { i => i.uri.clone() }
+        if uris.is_empty() { return refuse(409, "there is nothing in this list yet") }
     } else if want.address is .Some(typed) {
         let at = link.stream.parse_address(typed) catch { _ => return refuse(400, "that is not the address of a stream") }
         let uri = "stream:${at.text}"
@@ -364,6 +383,7 @@ priv fn play_want(want: PlayWant, setup: MusicSetup) -> http.Response needs { St
     }
     if uris.is_empty() { return refuse(400, "say what to play") }
     if !records.is_empty() { let _ = Library.change(records) }
+    if why_silent(uris) is .Some(why) { return refuse(409, why) }
     match want.when ?? "now" {
         "now" => {
             if !Library.edit(.Replace { uris, first: want.first ?? 0 }) { return refuse(404, "there is nothing to play") }
@@ -377,10 +397,22 @@ priv fn play_want(want: PlayWant, setup: MusicSetup) -> http.Response needs { St
     http.Response.empty(202)
 }
 
+/// Why none of these can be played, if that is so.
+priv fn why_silent(uris: Vec<str>) -> Option<str> needs { Library } {
+    let why = ""
+    for u in uris {
+        let .Some(i) = Library.find(u) else { continue }
+        if i.can_play() { return .None }
+        if why.is_empty() { why = if i.is_podcast() { "open the podcast and choose an episode" } else { i.note() } }
+    }
+    if why.is_empty() { .None } else { .Some(if uris.len() == 1 { why } else { "none of these can be played: $why" }) }
+}
+
 priv fn change_queue(want: QueueWant) -> http.Response needs { State, http.SseHub, Library, Radio, SpotifyInbox, MusicOrders, std.sys.Clock } {
     let id = want.id ?? 0
     let was = Library.current()
     let playing = State.has_switch("music.playing", true)
+    if want.op == "go" { for r in Library.queue().rows { if r.id == id && !r.item.can_play() { return refuse(409, r.item.note()) } } }
     let done = match want.op {
         "go" => Library.edit(.GoTo(id))
         "remove" => Library.edit(.Remove(id))

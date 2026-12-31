@@ -190,7 +190,7 @@ test "every web address that changes something is an action" {
     let path = dir.path()
     defer std.r#test.TempDir.close_quiet(move dir)
     let library = open_library(path)?
-    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing("/nonexistent"), Backups.Memory, Actions.House("/nonexistent", "/nonexistent"), Web("secret-name", "spotify-key", "", access, page_files), MusicPages(access, MusicSetup {}), HousePages(access, "/nonexistent", "/nonexistent") } {
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing("/nonexistent"), Backups.Memory, Actions.House("/nonexistent", "/nonexistent"), Facts.File(""), Actions.Sources, Web("secret-name", "spotify-key", "", access, page_files), MusicPages(access, MusicSetup {}), HousePages(access, "/nonexistent", "/nonexistent"), SourcePages(access) } {
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
@@ -227,7 +227,7 @@ test "each action is carried out, and each argument belongs to something" {
     let path = dir.path()
     defer std.r#test.TempDir.close_quiet(move dir)
     let library = open_library(path)?
-    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing("/nonexistent"), Backups.Memory, Actions.House("/nonexistent", "/nonexistent") } {
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing("/nonexistent"), Backups.Memory, Actions.House("/nonexistent", "/nonexistent"), Facts.File(""), Actions.Sources } {
         let empty = std.json.object().finish()
         let seen: Vec<str> = []
         for a in Actions.all() {
@@ -282,7 +282,7 @@ test "music, the shopping list, rules and the past are in reach of a script" {
     let written = std.json.decode<Vec<rules.Rule>>(r#"[{"name":"Night","at":"23:30","then":[{"thermostat":7,"celsius":17}]}]"#)?
     let plans = new_rules(written, [], .None, path, unix_ms())
     let past = std.path.join(path, "history")
-    provide { State.Memory, History.Files(past), Shopping.File(ShoppingList { version: 0, items: [] }, path), Rules.Book(move plans), Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home(path), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing(path), Backups.Memory, Actions.House(path, path) } {
+    provide { State.Memory, History.Files(past), Shopping.File(ShoppingList { version: 0, items: [] }, path), Rules.Book(move plans), Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home(path), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing(path), Backups.Memory, Actions.House(path, path), Facts.File(""), Actions.Sources } {
         furnish()
         for r in Rules.list(unix_ms(), 0) { publish([rule_switch(r)], 1) }
         // The shopping list.

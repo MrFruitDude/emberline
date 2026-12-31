@@ -1,9 +1,9 @@
 namespace server
 
-priv fn post(path: str, body: str) -> http.TestReq {
+fn post(path: str, body: str) -> http.TestReq {
     http.TestReq.post(path).host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json").body_text(body)
 }
-priv fn get(path: str) -> http.TestReq { http.TestReq.get(path).host("localhost") }
+fn get(path: str) -> http.TestReq { http.TestReq.get(path).host("localhost") }
 
 test "music is found, played and arranged through the page" {
     let access = Access { owner: .None }

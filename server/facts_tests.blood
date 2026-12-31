@@ -1,0 +1,107 @@
+namespace server
+
+priv const SHEET: str = "[ar:One]\n[00:12.50] First <00:13.00>line\n[00:20.00][01:05.25]Again & again\n[00:15.00]\nno time\n[later] nothing\n"
+
+test "times are read from lyrics, and nonsense is left out" {
+    let l = read_lrc(SHEET)
+    assert l.map { x => x.at } == [12.5, 15.0, 20.0, 65.25]
+    assert l.map { x => x.text.clone() } == ["First line", "", "Again & again", "Again & again"]
+    assert read_lrc("[offset:+500]\n[00:10.00]a")[0].at == 9.5
+    assert read_lrc("[99:99.00]a\n[xx:01]b\n[1:2:3]c\nplain").is_empty() && read_lrc("").is_empty()
+}
+
+test "fuzz: no lyrics can stop the program" (seed: u64, mut t: std.Tape) {
+    let pieces = ["[", "]", "00:01.5", "<", ">", "\n", "words", ":", "offset:", "-9e99", "é", " "]
+    let text = ""
+    for _ in 0..t.pick(30) { text = "$text${pieces[t.pick(pieces.len())]}" }
+    let last: f64 = 0.0
+    for l in read_lrc(text) { assert l.at >= last; last = l.at }
+}
+
+test "facts are kept in one small file, and only the newest counts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("facts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("facts.cache")?
+        provide { Facts.File(dir.path()) } {
+            let q = Question.Artist("The Band")
+            assert Facts.look(.Artist("The Band")).state == "looking" && Facts.take(0) is .Some(.Artist(_))
+            // It is asked only once, however often the page looks.
+            assert Facts.look(.Artist("the  band")).state == "looking" && Facts.take(0).is_none()
+            Facts.keep(q.key(), "ready", r#"{"n":1}"#)
+            Facts.keep(q.key(), "ready", r#"{"n":2}"#)
+            assert Facts.look(.Artist("The Band")) == Fact { state: "ready", data: r#"{"n":2}"# }
+            Facts.look(.Artist("Other"))
+            Facts.keep(Question.Artist("Other").key(), "failed", "")
+            assert Facts.look(.Artist("Other")).state == "failed"
+        }
+        // A power cut left half a line.
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, "${text}1700000000 ready artist third\t{\"n\"")?
+        provide { Facts.File(dir.path()) } {
+            assert Facts.look(.Artist("The Band")).state == "ready" && Facts.peek("artist third").1
+            Facts.keep("artist third", "none", "")
+            assert Facts.peek("artist third").0.state == "none"
+            // Too old: shown while a new answer is on its way.
+            std.sys.write_text(path, "1000 ready artist third\told\n")?
+            assert Facts.peek("artist third") == (Fact { state: "looking", data: "old" }, true)
+        }
+        let long = std.text.repeat("x", 1_000_000)
+        for n in 0..5u64 { add_fact(dir.path(), "1700000000 ready k$n\t$long\n")? }
+        let file = std.sys.Fs.read(path)?
+        assert file.len() <= MOST_FACTS && find_fact(file, "k4").is_some() && find_fact(file, "k0").is_none()
+    }
+}
+
+priv const MB: str = "11111111-1111-1111-1111-111111111111"
+priv const RECORD: str = "22222222-2222-2222-2222-222222222222"
+
+test "an artist is put together from open directories, which learn only the name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let from = Directories { lyrics: base.clone(), names: base.clone(), links: base.clone(), texts: base, covers: "https://covers.example", reach: .Anywhere, pause_ns: 1_000_000 }
+        let answers: Vec<str> = [
+            // The first try comes at a bad moment.
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n"
+            reply("200 OK", r#"{"artists":[{"id":"00000000-0000-0000-0000-000000000000","name":"The Bandits","score":100},{"id":"MB","name":"Band","score":95}]}"#.replace("MB", MB))
+            reply("200 OK", r#"{"release-groups":[{"id":"RECORD","title":"Old","primary-type":"Album","first-release-date":"1999-05-01"},{"id":"RECORD","title":"New","primary-type":"Single","first-release-date":"2020"},{"id":"RECORD","title":"Best of","primary-type":"Album","secondary-types":["Compilation"]}]}"#.replace("RECORD", RECORD))
+            reply("200 OK", r#"{"relations":[{"type":"wikidata","url":{"resource":"https://www.wikidata.org/wiki/Q42"}},{"type":"other"}]}"#)
+            reply("200 OK", r#"{"entities":{"Q42":{"sitelinks":{"enwiki":{"title":"Band (group)"}}}}}"#)
+            reply("200 OK", r#"{"type":"standard","extract":"They play.","thumbnail":{"source":"https://upload.example/p.jpg?utm=1"},"content_urls":{"desktop":{"page":"https://en.example/wiki/Band"}}}"#)
+        ]
+        scope {
+            let server = fork { stand_in(listener, answers) }
+            let found = try find_artist("The \"Band\"", from)
+            let asked = std.tasks.Task.join_ok(move server)
+            let .Ok(.Some(text)) = found else { assert false; return }
+            let a = std.json.decode<ArtistFacts>(text)?
+            assert a.about == "They play." && a.picture == "https://upload.example/p.jpg" && a.about_link == "https://en.example/wiki/Band"
+            assert a.albums.map { r => "${r.year} ${r.title} ${r.kind}" } == ["2020 New single", "1999 Old album"]
+            assert a.albums[0].art == "https://covers.example/release-group/$RECORD/front-250"
+            assert asked.len() == 6 && asked[1].contains("query=artist%3A%22The%20%20Band%20%22&fmt=json ") && asked[5].contains("/page/summary/Band_%28group%29 ")
+            for q in asked { assert q.contains("User-Agent: radio/1.0\r\n") }
+        }
+    }
+}
+
+test "lyrics are taken only from the same version of a song" {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let from = Directories { lyrics: base.clone(), names: base.clone(), links: base.clone(), texts: base.clone(), covers: base, reach: .Anywhere, pause_ns: 1_000_000 }
+        let answers: Vec<str> = [
+            reply("404 Not Found", "{}")
+            reply("200 OK", r#"[{"trackName":"Dreams (Live)","artistName":"Band","duration":200,"syncedLyrics":"[00:01.00]live"},{"trackName":"Dreams","artistName":"Band","duration":201,"plainLyrics":"one\n\ntwo"},{"trackName":"Dreams","artistName":"Band","duration":200.4,"syncedLyrics":"[00:01.00]right"}]"#)
+        ]
+        scope {
+            let server = fork { stand_in(listener, answers) }
+            let found = try find_lyrics(music.match.Known { title: "Dreams (2011 Remaster)", artists: "The Band, Guest", album: "Record", seconds: 200 }, from)
+            let asked = std.tasks.Task.join_ok(move server)
+            assert found is .Ok(.Some(l)) && l.timed && l.lines.len() == 1 && l.lines[0].text == "right"
+            assert asked[0].contains("/api/get?duration=200&artist_name=The+Band&") && asked[1].contains("track_name=dreams&artist_name=The+Band ")
+        }
+    }
+}
