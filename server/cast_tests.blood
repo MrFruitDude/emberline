@@ -9,7 +9,7 @@ fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
 
 /// Plays the test sound to one speaker for a while, then switches its room off.
 fn play_to(s: CastSpeaker, listener: std.os.Fd, seconds: i64)
-    needs { State, http.SseHub, Programme, Relays, Rooms, Keyring, link.noise.Curve, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let port = std.sys.Net.local_port(listener)?
     scope {
         let serving = fork { serve_speakers(listener) }
@@ -30,7 +30,7 @@ fn play_to(s: CastSpeaker, listener: std.os.Fd, seconds: i64)
 
 // This one runs in real time, over real sockets and TLS 1.2. Nobody said that the speaker is old.
 test "an older speaker is woken, plays in time with the others and is let go" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.tls.Native, link.noise.Curve, State.Memory, Programme.Memory, Relays.Memory, Rooms.Memory([]), http.SseHub.Memory(http.SseHubConfig {}) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.tls.Native, link.noise.Curve, State.Memory, Programme.Memory, Relays.Memory, Rooms.Memory([]), Groups.Memory([]), http.SseHub.Memory(http.SseHubConfig {}) } {
         let dir = std.r#test.TempDir.with_prefix("emberline-cast")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.path()

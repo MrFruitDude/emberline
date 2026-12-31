@@ -1,0 +1,39 @@
+namespace server
+
+test "All speakers takes in every known room, and other groups only their own" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("groups")?
+        let place = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { State.Memory, http.SseHub.None, Rooms.Memory(["Bedroom"]), Groups.Memory([]) } {
+            Rooms.mark_cast("Kitchen")
+            let _ = Rooms.heard_volume("Hall", 20)
+            assert Rooms.known() == ["Bedroom", "Kitchen", "Hall"]
+            assert change_group("Downstairs", GroupWant { rooms: .Some(["Kitchen", "Hall"]) }, place).status == 202
+            assert change_group("downstairs", GroupWant { rooms: .None, choose: true }, place).status == 202
+            assert Rooms.left_out() == ["Bedroom"]
+            assert change_group("all-speakers", GroupWant { rooms: .None, choose: true }, place).status == 202
+            assert Rooms.left_out().is_empty()
+            assert State.has_text("group.all-speakers.rooms", "Bedroom, Kitchen, Hall")
+            // Unknown speakers, unknown groups and changing the fixed group are refused.
+            assert change_group("Up", GroupWant { rooms: .Some(["Attic"]) }, place).status == 404
+            assert change_group("Up", GroupWant { rooms: .None, choose: true }, place).status == 404
+            assert change_group("All speakers", GroupWant { rooms: .Some(["Hall"]) }, place).status == 400
+            assert change_group("Downstairs", GroupWant { rooms: .Some([]) }, place).status == 202
+            assert Groups.all().is_empty()
+        }
+    }
+}
+
+test "picking the speaker in Spotify brings every room in, and a room can still leave" {
+    provide { std.sys.Host, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Bedroom"]) } {
+        Rooms.mark_cast("Kitchen")
+        let p = Player { mode: .Quiet, smooth: Smoother.new(), natural: false }
+        let _ = on_event(mut p, SpotifyEvent { kind: "session_connected" })
+        assert Rooms.is_in("Bedroom") && Rooms.is_in("Kitchen")
+        Rooms.choose("Bedroom", false)
+        let _ = on_event(mut p, SpotifyEvent { kind: "playing" })
+        let _ = on_event(mut p, SpotifyEvent { kind: "track_changed", title: "Next" })
+        assert !Rooms.is_in("Bedroom")
+    }
+}

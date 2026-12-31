@@ -22,6 +22,8 @@ pub shareable service Rooms {
     fn music() -> bool
     fn is_in(name: str) -> bool
     fn choose(name: str, on: bool)
+    /// Every room that Emberline has met since it started, or that is in its settings.
+    fn known() -> Vec<str>
     /// The rooms that were switched off, for storing.
     fn left_out() -> Vec<str>
     fn mark_cast(name: str)
@@ -82,6 +84,7 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
             p.rooms[i].left_out = !on
         })
     }
+    fn known() -> Vec<str> { Shared.with_mutex(plan, { p => p.rooms.map { r => r.name.clone() } }) }
     fn left_out() -> Vec<str> {
         Shared.with_mutex(plan, { p =>
             let out: Vec<str> = []

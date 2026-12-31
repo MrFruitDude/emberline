@@ -105,9 +105,9 @@ function drawMusic() {
   const rooms = ids("room.", ".chosen").map(k => k.split(".")[1]).sort(), account = val("music.account");
   $("music").hidden = !rooms.length && !account;
   const title = val("music.title"), who = val("music.artists");
-  $("playing").textContent = account === "none" ? "Sign in once, and Emberline appears as a speaker in your Spotify app."
+  $("playing").textContent = account === "none" ? "Sign in once, and All speakers appears in your Spotify app."
     : account === "waiting" ? "" : account === "failed" ? "Spotify did not accept that sign-in. Start again."
-    : title && val("music.playing") !== null ? `${val("music.playing") ? "Playing" : "Paused:"} ${title}${who ? ` by ${who}` : ""}.` : "Nothing is playing. Choose Emberline as the speaker in your Spotify app.";
+    : title && val("music.playing") !== null ? `${val("music.playing") ? "Playing" : "Paused:"} ${title}${who ? ` by ${who}` : ""}.` : "Nothing is playing. Choose All speakers in your Spotify app.";
   $("sign-in").hidden = !["none", "waiting", "failed"].includes(account);
   $("sign-in-start").hidden = account === "waiting";
   $("sign-in-end").hidden = account !== "waiting";

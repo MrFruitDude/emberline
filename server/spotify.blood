@@ -1,4 +1,4 @@
-/// Makes Emberline a speaker in the Spotify app, and plays what it sends in every chosen room.
+/// Makes "All speakers" a speaker in the Spotify app, and plays what it sends in every room.
 ///
 /// The free program librespot signs in, fetches and decodes the music. It runs as a child, hands
 /// us plain sound through a pipe, and calls Emberline back when something changes.
@@ -8,7 +8,7 @@ namespace server
 priv struct SavedSpotify {
     /// Where librespot is.
     program: str
-    name: str = "Emberline"
+    name: str = "All speakers"
 }
 
 pub struct SpotifySetup {
@@ -139,6 +139,9 @@ struct Player { mode: Mode, smooth: Smoother, natural: bool }
 /// Reacts to one event. Returns whether the sound still in the pipe is out of date.
 priv fn on_event(mut p: Player, e: SpotifyEvent) -> bool needs { State, http.SseHub, Programme, Rooms, std.sys.Clock } {
     match e.kind {
+        // Someone picked the group in the app, so everyone plays. Rooms can still be switched off
+        // on the page, until the next time.
+        "session_connected" => gather(.None)
         "playing" => {
             Rooms.set_music(true)
             if p.mode == .Paused {
@@ -210,7 +213,7 @@ priv fn play(mut p: Player) needs { Programme, std.sys.Clock } {
 
 priv fn librespot(s: SpotifySetup, home: str, to_sign_in: bool) -> std.sys.RawCommand {
     let words: Vec<str> = [
-        s.program.clone(), "--name", s.name.clone(), "--device-type", "speaker", "--bitrate", "320",
+        s.program.clone(), "--name", s.name.clone(), "--device-type", "speaker", "--group", "--bitrate", "320",
         "--backend", "pipe", "--format", "S16", "--system-cache", s.store.clone(), "--disable-audio-cache",
         "--disable-discovery", "--quiet", "--onevent", "${s.me} spotify-event",
         // The rooms set their own volume, which answers at once. So librespot must not change the
@@ -348,7 +351,7 @@ priv fn run_spotify(cmd: std.sys.RawCommand)
     }
 }
 
-/// Keeps Emberline in the list of speakers in the Spotify app.
+/// Keeps the group in the list of speakers in the Spotify app.
 pub fn keep_spotify(setup: Option<SpotifySetup>, home: str)
     needs { State, http.SseHub, Programme, Rooms, SpotifyInbox, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let .Some(s) = setup else { return }

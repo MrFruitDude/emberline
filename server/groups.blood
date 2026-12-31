@@ -1,0 +1,98 @@
+/// Named sets of rooms. One always exists, "All speakers", and takes in every speaker that
+/// Emberline knows, also ones added later. It is the speaker that people pick in Spotify.
+namespace server
+
+pub const EVERYONE: str = "All speakers"
+
+@derive(std.Json, Eq, Show)
+pub struct Group { pub name: str, pub rooms: Vec<str> }
+
+@derive(std.Json)
+priv struct SavedGroups { groups: Vec<Group> }
+
+pub shareable service Groups {
+    /// The groups people made, without "All speakers".
+    fn all() -> Vec<Group>
+    /// Adds a group or changes one with the same address. No rooms removes it.
+    fn put(g: Group)
+}
+
+priv fn hold_groups(list: Vec<Group>) -> Shared<Mutex<Vec<Group>>> { Shared.new_mutex(list.clone()) }
+
+pub layer Groups.Memory(list: Vec<Group>): Groups {
+    let held: Shared<Mutex<Vec<Group>>> = hold_groups(list)
+
+    fn all() -> Vec<Group> { Shared.with_mutex(held, { h => h.clone() }) }
+    fn put(g: Group) {
+        Shared.with_mutex(held, { mut h =>
+            h.retain { x => slug(x.name) != slug(g.name) }
+            if !g.rooms.is_empty() { h.push(g.clone()) }
+        })
+    }
+}
+
+pub fn load_groups() -> Vec<Group> needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let .Some(text) = load_private("groups.json")? else { return [] }
+    let saved = std.json.decode<SavedGroups>(text) catch { _ => fail BadConfig { why: "groups.json is damaged" } }
+    saved.groups
+}
+
+/// Tells the page which rooms each group has. Repeats cost nothing.
+pub fn tell_groups() needs { State, Rooms, Groups, http.SseHub, std.sys.Clock } {
+    let now: Vec<core.Report> = [group_report(EVERYONE, Rooms.known())]
+    for g in Groups.all() { now.push(group_report(g.name, g.rooms)) }
+    publish(now, unix_ms())
+}
+
+priv fn group_report(name: str, rooms: Vec<str>) -> core.Report {
+    core.Report { id: "group.${slug(name)}.rooms", name: .Some(name.clone()), value: .Text(std.text.join(rooms, ", ")) }
+}
+
+/// Lets exactly these rooms play along, or every room when `rooms` is `None`.
+pub fn gather(rooms: Option<Vec<str>>) needs { State, Rooms, http.SseHub, std.sys.Clock } {
+    let now: Vec<core.Report> = []
+    for name in Rooms.known() {
+        let on = if rooms is .Some(list) { list.contains(name) } else { true }
+        Rooms.choose(name, on)
+        now.push(room_switch(name, "chosen", on))
+    }
+    publish(now, unix_ms())
+}
+
+@derive(std.Json)
+pub struct GroupWant {
+    /// The rooms of a new or changed group. An empty list removes the group.
+    pub rooms: Option<Vec<str>>
+    /// Lets exactly this group play along from now on.
+    pub choose: bool = false
+}
+
+/// Makes, changes, removes or chooses the group with this name or address.
+pub fn change_group(name: str, want: GroupWant, dir: str) -> http.Response
+    needs { State, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    let place = slug(name)
+    if place.is_empty() || name.len() > 64 { return http.Response.text(400, "a group needs a name of at most 64 letters\n") }
+    let is_everyone = place == slug(EVERYONE)
+    if want.rooms is .Some(rooms) {
+        if is_everyone { return http.Response.text(400, "\"$EVERYONE\" always has every speaker\n") }
+        let known = Rooms.known()
+        for r in rooms { if !known.contains(r) { return http.Response.text(404, "there is no speaker called \"$r\"\n") } }
+        if Groups.all().len() >= 32 { return http.Response.text(400, "32 groups is the most\n") }
+        Groups.put(Group { name: name.clone(), rooms: rooms.clone() })
+        if (try save_private_in(dir, "groups.json", std.json.encode(SavedGroups { groups: Groups.all() }))).is_err() {
+            return http.Response.text(500, "the group works now, but could not be stored\n")
+        }
+        if rooms.is_empty() { publish([core.Report { id: "group.$place.rooms", name: .None, value: .Unknown }], unix_ms()) }
+        tell_groups()
+    }
+    if want.choose {
+        let chosen: Option<Vec<str>> = .None
+        if !is_everyone {
+            for g in Groups.all() { if slug(g.name) == place { chosen = .Some(g.rooms.clone()) } }
+            if chosen.is_none() { return http.Response.text(404, "no such group\n") }
+        }
+        gather(chosen)
+        if !save_rooms(dir) { return http.Response.text(500, "the choice works now, but could not be stored\n") }
+    }
+    http.Response.empty(202)
+}
