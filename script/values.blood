@@ -1,0 +1,501 @@
+/// Reading, changing, comparing and showing values.
+///
+/// Two rules are stricter than JavaScript, because guessing would hide mistakes: an unknown field of
+/// a list, a text or the home is an error, and `null` is neither smaller nor larger than a number.
+namespace script
+
+fn Run.name_of(r: Run, name: u32) -> str { r.names[name.to_u64()].clone() }
+
+/// The message for a field that is not there.
+fn Run.missing(r: Run, v: Value, name: str) -> str needs { Outside } {
+    match v {
+        .Text(_) => "a text has no \"$name\".${hint(name, words_of(TEXT_WORDS))}"
+        .Num(_) => "a number has no \"$name\".${hint(name, words_of(NUMBER_WORDS))}"
+        .Thing(at) => {
+            let of = r.things[at.to_u64()].clone()
+            let names = Outside.fields(of)
+            let all = names.clone()
+            for a in Outside.actions(of) {
+                names.push(a.clone())
+                all.push("$a()")
+            }
+            let close = if nearest(name, names) is .Some(n) { " Did you mean \"$n\"?" } else { " There is: ${std.text.join(all, ", ")}." }
+            "\"$name\" is not part of ${if of.kind == 0 { "home" } else { "this" }}.$close"
+        }
+        .Cell(at) => match r.shape(at) {
+            .List => "a list has no \"$name\".${hint(name, words_of(LIST_WORDS))} To pick one item, use find(...)"
+            .Date(_) => "a date has no \"$name\".${hint(name, words_of(DATE_WORDS))}"
+            .Map | .Set => "a Map or Set has no \"$name\".${hint(name, words_of(TABLE_WORDS))}"
+            .Record => {
+                let names: Vec<str> = []
+                for k in r.cells[at.to_u64()].names { names.push(r.name_of(k)) }
+                "this object has no \"$name\".${hint(name, names)}"
+            }
+            .Closure { .. } => "a function has no \"$name\""
+        }
+        .Native(n) => "${r.name_of(n)} has no \"$name\""
+        _ => "${r.kind(v)} has no \"$name\""
+    }
+}
+
+fn field(mut r: Run, v: Value, name: u32) -> Value needs { Outside } fails { Halt } {
+    match v {
+        .Cell(at) => {
+            let c = r.cells[at.to_u64()]
+            match c.shape {
+                .Record => {
+                    for i in 0..c.names.len() { if c.names[i] == name { return c.items[i] } }
+                    return .Undefined
+                }
+                .List => { if r.names[name.to_u64()] == "length" { return .Num(c.items.len().to_f64()) } }
+                .Map | .Set => { if r.names[name.to_u64()] == "size" { return .Num(c.keys.len().to_f64()) } }
+                _ => {}
+            }
+        }
+        .Text(at) => { if r.names[name.to_u64()] == "length" { return .Num(units(r.texts[at.to_u64()]).to_f64()) } }
+        .Thing(at) => {
+            let of = r.things[at.to_u64()].clone()
+            let word = r.name_of(name)
+            match Outside.read(of, word) {
+                .Value(p) => return from_plain(mut r, p)?
+                .Action => fail r.trouble("\"$word\" is an action. Call it: $word(...)")
+                .Missing => {}
+            }
+            if of.kind == 0 && (word == "waitFor" || word == "sleep") { fail r.trouble("\"$word\" is an action. Call it: $word(...)") }
+        }
+        .Native(n) => {
+            let whole = "${r.name_of(n)}.${r.name_of(name)}"
+            if constant(whole) is .Some(x) { return .Num(x) }
+            if is_built_in(whole) { return .Native(r.symbol(whole)?) }
+        }
+        _ => {}
+    }
+    let word = r.name_of(name)
+    let known = match v {
+        .Cell(at) => match r.shape(at) {
+            .List => has(LIST_WORDS, word)
+            .Map | .Set => has(TABLE_WORDS, word)
+            .Date(_) => has(DATE_WORDS, word)
+            _ => false
+        }
+        .Text(_) => has(TEXT_WORDS, word)
+        .Num(_) => has(NUMBER_WORDS, word)
+        _ => false
+    }
+    if known { fail r.trouble("\"$word\" is a function. Call it: $word(...)") }
+    fail r.trouble(r.missing(v, word))
+}
+
+/// A whole number that can be a place in a list.
+fn place(n: f64) -> Option<u64> { if n >= 0.0 && n < 1.0e9 && n == std.f64.trunc(n) { .Some(n.to_u64()) } else { .None } }
+
+fn item(mut r: Run, v: Value, k: Value) -> Value needs { Outside } fails { Halt } {
+    if k is .Num(n) {
+        if v is .Cell(at) {
+            if r.is_list(at) {
+                let items = r.cells[at.to_u64()].items.view_of()
+                let .Some(i) = place(n) else { return .Undefined }
+                return if i < items.len() { items[i] } else { .Undefined }
+            }
+        }
+        if v is .Text(at) {
+            let .Some(i) = place(n) else { return .Undefined }
+            let s = cut(r.texts[at.to_u64()], i, i + 1)
+            return if s.is_empty() { .Undefined } else { r.text(s)? }
+        }
+    }
+    let word = to_text(mut r, k)?
+    field(mut r, v, r.symbol(word)?)?
+}
+
+fn set_field(mut r: Run, v: Value, name: u32, x: Value) needs { Outside } fails { Halt } {
+    if v is .Cell(at) {
+        if r.shape(at) is .Record {
+            let c = at.to_u64()
+            r.work(r.cells[c].names.len() / 8)?
+            r.take(20)?
+            if r.cells[c].names.find_index({ k => k == name }) is .Some(i) { r.cells[c].items[i] = x } else {
+                r.cells[c].names.push(name)
+                r.cells[c].items.push(x)
+            }
+            return
+        }
+    }
+    if v is .Thing(at) {
+        let of = r.things[at.to_u64()].clone()
+        let calls = Outside.actions(of).map { a => "$a(...)" }
+        let how = if calls.is_empty() { "It can only be read" } else { "Call an action to change something: ${std.text.join(calls, ", ")}" }
+        fail r.trouble("\"${r.name_of(name)}\" cannot be set with =. $how")
+    }
+    fail r.trouble("\"${r.name_of(name)}\" of ${r.kind(v)} cannot be set")
+}
+
+fn set_item(mut r: Run, v: Value, k: Value, x: Value) needs { Outside } fails { Halt } {
+    if v is .Cell(at) {
+        if r.is_list(at) {
+            let c = at.to_u64()
+            let count = r.cells[c].items.len()
+            let i = if k is .Num(n) { place(n) ?? std.u64.MAX } else { std.u64.MAX }
+            if i > count { fail r.trouble("the list has $count items, so this place cannot be set. Use push(...) to add") }
+            r.take(16)?
+            if i == count { r.cells[c].items.push(x) } else { r.cells[c].items[i] = x }
+            return
+        }
+    }
+    let word = to_text(mut r, k)?
+    set_field(mut r, v, r.symbol(word)?, x)?
+}
+
+/// The names of the fields of a value, for `Object.keys` and `{...x}`.
+fn keys_of(mut r: Run, v: Value) -> Vec<u32> needs { Outside } fails { Halt } {
+    let words: Vec<str> = []
+    match v {
+        .Cell(at) => match r.shape(at) {
+            .Record => return r.cells[at.to_u64()].names.clone()
+            .List => { for i in 0..r.cells[at.to_u64()].items.len() { words.push("$i") } }
+            _ => {}
+        }
+        .Thing(at) => { words = Outside.fields(r.things[at.to_u64()]) }
+        _ => {}
+    }
+    r.work(words.len())?
+    let out: Vec<u32> = []
+    for w in words { out.push(r.symbol(w)?) }
+    out
+}
+
+/// The items to go through one by one.
+fn items_of(mut r: Run, v: Value) -> Vec<Value> needs { Outside } fails { Halt } {
+    match v {
+        .Cell(at) => {
+            match r.shape(at) {
+                .List | .Set => {
+                    let c = r.cells[at.to_u64()]
+                    let out = if c.shape is .Set { c.keys.clone() } else { c.items.clone() }
+                    r.work(out.len() / 16)?
+                    return out
+                }
+                .Map => {}
+                _ => fail r.trouble("${r.kind(v)} is not a list. Use Object.keys, Object.values or Object.entries to go through its fields")
+            }
+            let keys = r.cells[at.to_u64()].keys.clone()
+            let values = r.cells[at.to_u64()].items.clone()
+            r.work(keys.len())?
+            let out: Vec<Value> = []
+            for i in 0..keys.len() { out.push(r.list([keys[i], values[i]])?) }
+            out
+        }
+        .Text(at) => {
+            let s = r.texts[at.to_u64()].clone()
+            r.work(s.len())?
+            let out: Vec<Value> = []
+            let i: u64 = 0
+            while i < s.len() {
+                let n = std.num.max(1, std.text.decode_char(s, i).len)
+                out.push(r.text(s[i..i + n].clone())?)
+                i += n
+            }
+            out
+        }
+        _ => fail r.trouble("${r.kind(v)} is not a list")
+    }
+}
+
+fn to_number(r: Run, v: Value) -> f64 fails { Halt } {
+    match v {
+        .Num(n) => n
+        .Yes(b) => if b { 1.0 } else { 0.0 }
+        .Cell(at) if r.shape(at) is .Date(_) => if r.shape(at) is .Date(ms) { ms } else { 0.0 }
+        .Text(_) => fail r.trouble("a text cannot be used as a number. Write Number(...) around it")
+        _ => fail r.trouble("${r.kind(v)} cannot be used as a number")
+    }
+}
+
+fn calculate(mut r: Run, op: Op, a: Value, b: Value) -> Value needs { Outside } fails { Halt } {
+    match op {
+        .Same => return .Yes(r.same(a, b))
+        .Differs => return .Yes(!r.same(a, b))
+        .LooselySame | .LooselyDiffers => {
+            // Only asking for null and undefined at once is common. Mixing other kinds is a mistake.
+            let mixed = !is_nothing(a) && !is_nothing(b) && r.kind(a) != r.kind(b)
+            if mixed { fail r.trouble("cannot compare ${r.kind(a)} and ${r.kind(b)} with ==. Convert one, and write ===") }
+            let like = (is_nothing(a) && is_nothing(b)) || r.same(a, b)
+            return .Yes(like == (op == .LooselySame))
+        }
+        .In => {
+            let word = to_text(mut r, a)?
+            let name = r.symbol(word)?
+            return .Yes(keys_of(mut r, b)?.contains(name))
+        }
+        .IsA => {
+            let what = if b is .Native(n) { r.name_of(n) } else { "" }
+            if a is .Cell(at) {
+                return .Yes(match r.shape(at) {
+                    .List => what == "Array" || what == "Object"
+                    .Date(_) => what == "Date" || what == "Object"
+                    .Map => what == "Map"
+                    .Set => what == "Set"
+                    .Record => what == "Object" || (what == "Error" && r.cells[at.to_u64()].names.any({ n => r.names[n.to_u64()] == "message" }))
+                    .Closure { .. } => what == "Function"
+                })
+            }
+            return .Yes(false)
+        }
+        .Less | .LessOrSame | .More | .MoreOrSame => return .Yes(compare(r, op, a, b)?)
+        .Add => {
+            if a is .Text(_) || b is .Text(_) || !(is_simple(a) && is_simple(b)) {
+                if !(a is .Text(_)) && !(b is .Text(_)) { fail r.trouble("cannot add ${r.kind(a)} and ${r.kind(b)}") }
+                let x = to_text(mut r, a)?
+                let y = to_text(mut r, b)?
+                r.work((x.len() + y.len()) / 64)?
+                r.take(x.len() + y.len())?
+                return r.text(x.concat(y))?
+            }
+        }
+        _ => {}
+    }
+    let sign = match op { .Add => "add", .Sub => "subtract", .Mul => "multiply", .Div | .Rem => "divide", _ => "calculate with" }
+    if is_nothing(a) || is_nothing(b) { fail r.trouble("cannot $sign ${r.kind(a)} and ${r.kind(b)}. Is a value unknown, or a device out of reach?") }
+    let x = to_number(r, a)?
+    let y = to_number(r, b)?
+    .Num(match op {
+        .Add => x + y
+        .Sub => x - y
+        .Mul => x * y
+        .Div => x / y
+        .Rem => if y == 0.0 { std.f64.NAN } else { x % y }
+        _ => std.f64.pow(x, y)
+    })
+}
+
+fn is_simple(v: Value) -> bool { v is .Num(_) | .Yes(_) | .Undefined | .Null }
+
+fn compare(r: Run, op: Op, a: Value, b: Value) -> bool fails { Halt } {
+    if is_nothing(a) || is_nothing(b) { return false }
+    let order: Ordering = match (a, b) {
+        (.Text(x), .Text(y)) => std.text.cmp(r.texts[x.to_u64()], r.texts[y.to_u64()])
+        _ => {
+            let x = to_number(r, a)?
+            let y = to_number(r, b)?
+            if std.f64.is_nan(x) || std.f64.is_nan(y) { return false }
+            if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal }
+        }
+    }
+    match op {
+        .Less => order is .Less
+        .LessOrSame => !(order is .Greater)
+        .More => order is .Greater
+        _ => !(order is .Less)
+    }
+}
+
+/// A value as text, as `String(v)` gives it. Objects show their fields.
+fn to_text(mut r: Run, v: Value) -> str needs { Outside } fails { Halt } {
+    match v {
+        .Undefined => "undefined"
+        .Null => "null"
+        .Yes(b) => if b { "true" } else { "false" }
+        .Num(n) => number_text(n)
+        .Text(at) => r.texts[at.to_u64()].clone()
+        .Native(n) => r.name_of(n)
+        .Thing(_) | .Cell(_) => {
+            if v is .Cell(at) {
+                if r.is_list(at) {
+                    let all = r.items(at)
+                    let parts: Vec<str> = []
+                    r.down()?
+                    for x in all {
+                        r.work(1)?
+                        let s = if is_nothing(x) { "" } else { to_text(mut r, x)? }
+                        r.take(s.len())?
+                        parts.push(move s)
+                    }
+                    r.deep -= 1
+                    return std.text.join(parts, ",")
+                }
+            }
+            let (s, _) = to_json(mut r, v, 4_096)?
+            // A date's JSON is a text in quotes.
+            if s.len() >= 2 && s.starts_with("\"") { s[1..s.len() - 1].clone() } else { s }
+        }
+    }
+}
+
+fn from_plain(mut r: Run, p: Plain) -> Value needs { Outside } fails { Halt } {
+    r.work(1)?
+    match p {
+        .Undefined => .Undefined
+        .Null => .Null
+        .Yes(b) => .Yes(b)
+        .Num(n) => .Num(n)
+        .Text(s) => r.text(s.clone())?
+        .Thing(of) => r.thing(of)?
+        .List { items } => {
+            r.down()?
+            let out: Vec<Value> = []
+            for x in items { out.push(from_plain(mut r, x)?) }
+            r.deep -= 1
+            r.list(move out)?
+        }
+        .Record { keys, values } => {
+            r.down()?
+            let names: Vec<u32> = []
+            let out: Vec<Value> = []
+            for i in 0..keys.len() {
+                names.push(r.symbol(keys[i])?)
+                out.push(from_plain(mut r, values[i])?)
+            }
+            r.deep -= 1
+            r.record(move names, move out)?
+        }
+    }
+}
+
+fn to_plain(mut r: Run, v: Value) -> Plain needs { Outside } fails { Halt } {
+    match v {
+        .Undefined => .Undefined
+        .Null => .Null
+        .Yes(b) => .Yes(b)
+        .Num(n) => .Num(n)
+        .Text(at) => .Text(r.texts[at.to_u64()].clone())
+        .Thing(at) => .Thing(r.things[at.to_u64()].clone())
+        .Native(_) => fail r.trouble("a function cannot be given to an action")
+        .Cell(at) => {
+            r.down()?
+            let out: Plain = .Undefined
+            let keys: Vec<u32> = []
+            let values: Vec<Value> = []
+            let is_list = false
+            match r.shape(at) {
+                .List => { is_list = true }
+                .Record => { keys = r.cells[at.to_u64()].names.clone() }
+                _ => fail r.trouble("${r.kind(v)} cannot be given to an action")
+            }
+            values = r.cells[at.to_u64()].items.clone()
+            let all: Vec<Plain> = []
+            for x in values {
+                r.work(1)?
+                all.push(to_plain(mut r, x)?)
+            }
+            if is_list { out = .List { items: all } } else { out = .Record { keys: keys.map { k => r.name_of(k) }, values: all } }
+            r.deep -= 1
+            out
+        }
+    }
+}
+
+struct Paper { out: std.bytes.Bytes, limit: u64, full: bool }
+
+/// Adds text unless the page is full. Then everything after it is left out too.
+fn Paper.put(mut p: Paper, s: str) {
+    if p.full || p.out.len() + s.len() > p.limit {
+        p.full = true
+        return
+    }
+    p.out.push_str(s)
+}
+
+/// A value as JSON, and whether it had to be cut at `limit` bytes.
+fn to_json(mut r: Run, v: Value, limit: u64) -> (str, bool) needs { Outside } fails { Halt } {
+    let p = Paper { out: std.bytes.Bytes.new(), limit, full: false }
+    let deep = r.deep
+    write_json(mut r, v, mut p)?
+    r.deep = deep
+    r.take(p.out.len())?
+    (std.text.from_utf8_lossy(p.out.view_of()), p.full)
+}
+
+/// Whether JSON leaves this out.
+fn is_unsaid(r: Run, v: Value) -> bool {
+    match v {
+        .Undefined | .Native(_) => true
+        .Cell(at) => r.shape(at) is .Closure { .. }
+        _ => false
+    }
+}
+
+fn write_json(mut r: Run, v: Value, mut p: Paper) needs { Outside } fails { Halt } {
+    if p.full { return }
+    r.down()?
+    r.work(1)?
+    match v {
+        .Undefined | .Null | .Native(_) => p.put("null")
+        .Yes(b) => p.put(if b { "true" } else { "false" })
+        .Num(n) => p.put(if std.f64.is_finite(n) { number_text(n) } else { "null" })
+        .Text(at) => {
+            let s = r.texts[at.to_u64()].clone()
+            r.work(s.len() / 64)?
+            p.put(std.json.encode(s))
+        }
+        .Thing(_) => write_fields(mut r, v, keys_of(mut r, v)?, mut p)?
+        .Cell(at) => {
+            let items: Vec<Value> = []
+            let keys: Vec<u32> = []
+            let is_list = false
+            match r.shape(at) {
+                .List | .Set => {
+                    items = items_of(mut r, v)?
+                    is_list = true
+                }
+                .Map => {}
+                .Record => { keys = r.cells[at.to_u64()].names.clone() }
+                .Date(ms) => {
+                    p.put("\"${iso(ms)}\"")
+                    r.deep -= 1
+                    return
+                }
+                .Closure { .. } => {
+                    p.put("null")
+                    r.deep -= 1
+                    return
+                }
+            }
+            if is_list {
+                p.put("[")
+                for i in 0..items.len() {
+                    if i > 0 { p.put(",") }
+                    write_json(mut r, items[i], mut p)?
+                    if p.full { return }
+                }
+                p.put("]")
+            } else if r.shape(at) is .Map | .Set {
+                write_map(mut r, at, mut p)?
+            } else {
+                write_fields(mut r, v, keys, mut p)?
+            }
+        }
+    }
+    r.deep -= 1
+}
+
+fn write_fields(mut r: Run, v: Value, keys: Vec<u32>, mut p: Paper) needs { Outside } fails { Halt } {
+    p.put("{")
+    let first = true
+    for k in keys {
+        let x = field(mut r, v, k)?
+        if is_unsaid(r, x) { continue }
+        if !first { p.put(",") }
+        first = false
+        p.put(std.json.encode(r.name_of(k)))
+        p.put(":")
+        write_json(mut r, x, mut p)?
+        if p.full { return }
+    }
+    p.put("}")
+}
+
+/// A `Map` is shown as an object, which is what its writer usually means.
+fn write_map(mut r: Run, at: u32, mut p: Paper) needs { Outside } fails { Halt } {
+    let keys = r.cells[at.to_u64()].keys.clone()
+    let values = r.cells[at.to_u64()].items.clone()
+    p.put("{")
+    for i in 0..keys.len() {
+        if i > 0 { p.put(",") }
+        let name = to_text(mut r, keys[i])?
+        p.put(std.json.encode(name))
+        p.put(":")
+        write_json(mut r, values[i], mut p)?
+        if p.full { return }
+    }
+    p.put("}")
+}

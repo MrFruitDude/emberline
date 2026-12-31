@@ -1,0 +1,592 @@
+/// What lists, texts, numbers, maps and the home can do when called.
+namespace script
+
+const LIST_WORDS: [str; 36] = [
+    "length", "map", "filter", "find", "findIndex", "findLast", "some", "every", "reduce", "forEach", "sort", "toSorted", "reverse", "toReversed",
+    "push", "pop", "shift", "unshift", "slice", "splice", "concat", "join", "includes", "indexOf", "flat", "flatMap", "at", "fill",
+    "keys", "values", "entries", "with", "lastIndexOf", "findLastIndex", "reduceRight", "toString",
+]
+const TEXT_WORDS: [str; 25] = [
+    "length", "includes", "startsWith", "endsWith", "indexOf", "lastIndexOf", "slice", "substring", "toLowerCase", "toUpperCase", "trim", "trimStart",
+    "trimEnd", "split", "replace", "replaceAll", "padStart", "padEnd", "repeat", "charAt", "at", "concat", "localeCompare", "toString", "normalize",
+]
+const NUMBER_WORDS: [str; 3] = ["toFixed", "toString", "toLocaleString"]
+const TABLE_WORDS: [str; 11] = ["size", "get", "set", "has", "add", "delete", "clear", "forEach", "keys", "values", "entries"]
+
+fn has(list: [str], word: str) -> bool {
+    for w in list { if w == word { return true } }
+    false
+}
+
+fn words_of(list: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in list { out.push(w.clone()) }
+    out
+}
+
+fn arg(args: Vec<Value>, i: u64) -> Value { if i < args.len() { args[i] } else { .Undefined } }
+
+fn call_method(t: Tree, mut r: Run, v: Value, name: u32, args: Vec<Value>, maybe: bool) -> Value needs { Outside } fails { Halt } {
+    let word = r.name_of(name)
+    r.work(1)?
+    match v {
+        .Thing(at) => return call_thing(t, mut r, r.things[at.to_u64()].clone(), word, args)?
+        .Native(n) => {
+            let whole = "${r.name_of(n)}.$word"
+            if !is_built_in(whole) { fail r.trouble(missing_native(r.name_of(n), word)) }
+            return native(t, mut r, whole, args)?
+        }
+        .Text(at) => {
+            let s = r.texts[at.to_u64()].clone()
+            r.work(1 + s.len() / 32)?
+            if has(TEXT_WORDS, word) && word != "length" { return text_method(t, mut r, v, s, word, args)? }
+        }
+        .Num(n) => { if has(NUMBER_WORDS, word) { return number_method(mut r, n, word, args)? } }
+        .Yes(b) => { if word == "toString" { return r.text(if b { "true" } else { "false" })? } }
+        .Cell(at) => {
+            match r.shape(at) {
+                .List => { if has(LIST_WORDS, word) && word != "length" { return list_method(t, mut r, at, word, args)? } }
+                .Map | .Set => { if has(TABLE_WORDS, word) && word != "size" { return table_method(t, mut r, at, word, args)? } }
+                .Date(ms) => { if has(DATE_WORDS, word) { return date_method(mut r, at, ms, word, args)? } }
+                .Record => {
+                    let f = field(mut r, v, name)?
+                    if !(f is .Undefined) { return call(t, mut r, f, args)? }
+                    if maybe {
+                        r.broke = true
+                        return .Undefined
+                    }
+                    if word == "hasOwnProperty" {
+                        let key = to_text(mut r, arg(args, 0))?
+                        return .Yes(keys_of(mut r, v)?.contains(r.symbol(key)?))
+                    }
+                    if word == "toString" { return r.text(to_text(mut r, v)?)? }
+                }
+                .Closure { .. } => {}
+            }
+        }
+        _ => {}
+    }
+    if maybe {
+        r.broke = true
+        return .Undefined
+    }
+    if word == "then" || word == "catch" || word == "finally" { fail r.trouble("there are no promises to chain. Write: const x = await ...") }
+    if (word == "length" || word == "size") && !(v is .Num(_)) { fail r.trouble("\"$word\" is not a function. Write it without ()") }
+    fail r.trouble(r.missing(v, word))
+}
+
+/// How long one script may wait in all.
+const LONGEST_WAIT_S: f64 = 45.0
+
+fn seconds_of(mut r: Run, v: Value, usual: f64) -> f64 needs { Outside } fails { Halt } {
+    let given = v
+    if v is .Cell(_) { given = field(mut r, v, r.symbol("seconds")?)? }
+    if given is .Undefined { return usual }
+    let n = to_number(r, given)?
+    if !(n >= 0.0) { fail r.trouble("the time to wait is a number of seconds, from 0 to 45") }
+    if n > LONGEST_WAIT_S { fail r.trouble("a script can wait at most 45 seconds, not ${number_text(n)}. Give seconds, not milliseconds") }
+    n
+}
+
+/// Waits a little, and stops the script when its time is up or the server is closing.
+fn Run.pause(mut r: Run, ms: u64) needs { Outside } fails { Halt } {
+    let began = Outside.spent_ms()
+    if began >= r.limits.total_ms { fail r.over("the script waited too long and was stopped") }
+    if !Outside.wait(std.num.min(ms, r.limits.total_ms - began)) { fail r.over("Emberline is stopping") }
+    r.waited_ms += Outside.spent_ms().saturating_sub(began)
+}
+
+fn call_thing(t: Tree, mut r: Run, of: Ref, word: str, args: Vec<Value>) -> Value needs { Outside } fails { Halt } {
+    if of.kind == 0 && word == "sleep" {
+        let s = seconds_of(mut r, arg(args, 0), 1.0)?
+        if Outside.is_trial() { return .Undefined }
+        let end = Outside.spent_ms() + (s * 1000.0).to_u64()
+        while Outside.spent_ms() < end { r.pause(end - Outside.spent_ms())? }
+        return .Undefined
+    }
+    if of.kind == 0 && word == "waitFor" {
+        let f = arg(args, 0)
+        if !is_function(r, f) { fail r.trouble("waitFor needs a function: home.waitFor(() => condition, seconds)") }
+        let s = seconds_of(mut r, arg(args, 1), 10.0)?
+        let end = Outside.spent_ms() + (s * 1000.0).to_u64()
+        while true {
+            let v = call(t, mut r, f, [])?
+            if r.is_true(v) || Outside.is_trial() { return .Yes(true) }
+            let now = Outside.spent_ms()
+            if now >= end { return .Yes(false) }
+            r.pause(end - now)?
+        }
+    }
+    match Outside.read(of, word) {
+        .Action => {
+            let given: Vec<Plain> = []
+            for a in args { given.push(to_plain(mut r, a)?) }
+            match Outside.act(of, word, given) {
+                .Ok(p) => return from_plain(mut r, p)?
+                .Err(why) => fail r.trouble(why)
+            }
+        }
+        .Value(_) => fail r.trouble("\"$word\" is a value, not a function. Write it without ()")
+        .Missing => {
+            let v = r.thing(of)?
+            fail r.trouble(r.missing(v, word))
+        }
+    }
+}
+
+fn is_function(r: Run, v: Value) -> bool {
+    match v {
+        .Native(_) => true
+        .Cell(at) => r.shape(at) is .Closure { .. }
+        _ => false
+    }
+}
+
+fn Run.items(r: Run, at: u32) -> Vec<Value> { r.cells[at.to_u64()].items.clone() }
+
+/// Replaces a list's items.
+fn Run.set_items(mut r: Run, at: u32, move items: Vec<Value>) {
+    let fresh = move items
+    std.mem.swap(mut r.cells[at.to_u64()].items, mut fresh)
+}
+
+/// Turns the places in `slice(from, to)`, which may count from the end, into real ones.
+fn range(r: Run, args: Vec<Value>, len: u64) -> (u64, u64) fails { Halt } {
+    let n = len.to_f64()
+    let from = if arg(args, 0) is .Undefined { 0.0 } else { std.f64.trunc(to_number(r, args[0])?) }
+    let to = if arg(args, 1) is .Undefined { n } else { std.f64.trunc(to_number(r, args[1])?) }
+    if from < 0.0 { from = n + from }
+    if to < 0.0 { to = n + to }
+    // NaN fails every comparison, so it becomes 0 here.
+    let a = if from > 0.0 { std.f64.min(from, n).to_u64() } else { 0 }
+    let b = if to > 0.0 { std.f64.min(to, n).to_u64() } else { 0 }
+    (a, std.num.max(a, b))
+}
+
+fn need_function(r: Run, v: Value, word: str) fails { Halt } { if !is_function(r, v) { fail r.trouble("$word needs a function, as in: $word(x => ...)") } }
+
+fn list_method(t: Tree, mut r: Run, at: u32, word: str, args: Vec<Value>) -> Value needs { Outside } fails { Halt } {
+    let me: Value = .Cell(at)
+    let first = arg(args, 0)
+    let items = r.items(at)
+    let n = items.len()
+    r.work(1 + n / 16)?
+    match word {
+        "map" | "filter" | "find" | "findIndex" | "findLast" | "findLastIndex" | "some" | "every" | "forEach" | "flatMap" => {
+            need_function(r, first, word)?
+            let from_end = word == "findLast" || word == "findLastIndex"
+            let out: Vec<Value> = []
+            for step in 0..n {
+                let i = if from_end { n - 1 - step } else { step }
+                let v = call(t, mut r, first, [items[i], .Num(i.to_f64()), me])?
+                let yes = r.is_true(v)
+                match word {
+                    "map" => out.push(v)
+                    "filter" => { if yes { out.push(items[i]) } }
+                    "find" | "findLast" => { if yes { return items[i] } }
+                    "findIndex" | "findLastIndex" => { if yes { return .Num(i.to_f64()) } }
+                    "some" => { if yes { return .Yes(true) } }
+                    "every" => { if !yes { return .Yes(false) } }
+                    "flatMap" => {
+                        let inner = if v is .Cell(c) { if r.is_list(c) { r.items(c) } else { [v].to_vec() } } else { [v].to_vec() }
+                        r.take(16 * inner.len())?
+                        for x in inner { out.push(x) }
+                    }
+                    _ => {}
+                }
+            }
+            match word {
+                "map" | "filter" | "flatMap" => r.list(move out)?
+                "findIndex" | "findLastIndex" => .Num(-1.0)
+                "some" => .Yes(false)
+                "every" => .Yes(true)
+                _ => .Undefined
+            }
+        }
+        "reduce" | "reduceRight" => {
+            need_function(r, first, word)?
+            let from_end = word == "reduceRight"
+            let start: u64 = 0
+            let sum = arg(args, 1)
+            if args.len() < 2 {
+                if n == 0 { fail r.trouble("reduce on an empty list needs a start value: reduce((sum, x) => ..., 0)") }
+                sum = items[if from_end { n - 1 } else { 0 }]
+                start = 1
+            }
+            for step in start..n {
+                let i = if from_end { n - 1 - step } else { step }
+                sum = call(t, mut r, first, [sum, items[i], .Num(i.to_f64()), me])?
+            }
+            sum
+        }
+        "sort" | "toSorted" => {
+            let sorted = sort(t, mut r, items, first)?
+            if word == "toSorted" { return r.list(move sorted)? }
+            r.set_items(at, move sorted)
+            me
+        }
+        "reverse" | "toReversed" => {
+            let out: Vec<Value> = []
+            for i in 0..n { out.push(items[n - 1 - i]) }
+            if word == "toReversed" { return r.list(move out)? }
+            r.set_items(at, move out)
+            me
+        }
+        "push" | "unshift" => {
+            r.take(16 * args.len())?
+            let out = items.clone()
+            if word == "push" {
+                for a in args { r.cells[at.to_u64()].items.push(a) }
+            } else {
+                let all = args.clone()
+                for x in out { all.push(x) }
+                r.set_items(at, move all)
+            }
+            .Num((n + args.len()).to_f64())
+        }
+        "pop" | "shift" => {
+            if n == 0 { return .Undefined }
+            let i = if word == "pop" { n - 1 } else { 0 }
+            let _ = r.cells[at.to_u64()].items.remove(i) ?? .Undefined
+            items[i]
+        }
+        "slice" => {
+            let (a, b) = range(r, args, n)?
+            r.list(items.view_of()[a..b].to_vec())?
+        }
+        "splice" => {
+            let (a, _) = range(r, [first], n)?
+            let count = if args.len() < 2 { n - a } else { std.num.min(place(to_number(r, args[1])?) ?? 0, n - a) }
+            let out: Vec<Value> = items.view_of()[0..a].to_vec()
+            for i in 2..std.num.max(2, args.len()) { out.push(args[i]) }
+            for x in items.view_of()[a + count..n] { out.push(x) }
+            r.take(16 * args.len())?
+            r.set_items(at, move out)
+            r.list(items.view_of()[a..a + count].to_vec())?
+        }
+        "concat" => {
+            let out = items.clone()
+            for a in args {
+                let is_list = if a is .Cell(c) { r.is_list(c) } else { false }
+                if is_list { for x in items_of(mut r, a)? { out.push(x) } } else { out.push(a) }
+            }
+            r.list(move out)?
+        }
+        "join" | "toString" => {
+            let between = if first is .Undefined { "," } else { to_text(mut r, first)? }
+            let out = std.bytes.Bytes.new()
+            for i in 0..n {
+                if i > 0 { out.push_str(between) }
+                if !is_nothing(items[i]) {
+                    let s = to_text(mut r, items[i])?
+                    out.push_str(s)
+                }
+                r.work(1)?
+                if out.len() > r.limits.memory { r.take(out.len())? }
+            }
+            r.text(std.text.from_utf8_lossy(out.view_of()))?
+        }
+        "includes" => {
+            for x in items { if r.same(x, first) { return .Yes(true) } }
+            .Yes(false)
+        }
+        "indexOf" | "lastIndexOf" => {
+            let found: f64 = -1.0
+            for i in 0..n {
+                if r.same(items[i], first) {
+                    found = i.to_f64()
+                    if word == "indexOf" { break }
+                }
+            }
+            .Num(found)
+        }
+        "flat" => {
+            let levels = if first is .Undefined { 1 } else { std.num.min(place(to_number(r, first)?) ?? 20, 20) }
+            let now = items.clone()
+            for _ in 0..levels {
+                let next: Vec<Value> = []
+                let again = false
+                for x in now {
+                    let is_list = if x is .Cell(c) { r.is_list(c) } else { false }
+                    if is_list {
+                        again = true
+                        let inner = items_of(mut r, x)?
+                        r.take(16 * inner.len())?
+                        for y in inner { next.push(y) }
+                    } else {
+                        next.push(x)
+                    }
+                }
+                r.work(next.len() / 16)?
+                now = move next
+                if !again { break }
+            }
+            r.list(move now)?
+        }
+        "at" => {
+            let i = to_number(r, first)?
+            item(mut r, me, .Num(if i < 0.0 { n.to_f64() + i } else { i }))?
+        }
+        "with" => {
+            let i = place(to_number(r, first)?) ?? n
+            if i >= n { fail r.trouble("the list has no place ${number_text(to_number(r, first)?)}") }
+            let out = items.clone()
+            out[i] = arg(args, 1)
+            r.list(move out)?
+        }
+        "fill" => {
+            let (a, b) = range(r, [arg(args, 1), arg(args, 2)], n)?
+            let out = items.clone()
+            for i in a..b { out[i] = first }
+            r.set_items(at, move out)
+            me
+        }
+        "keys" | "entries" | "values" => {
+            let out: Vec<Value> = []
+            for i in 0..n {
+                let k: Value = .Num(i.to_f64())
+                out.push(match word { "keys" => k, "values" => items[i], _ => r.list([k, items[i]])? })
+            }
+            r.list(move out)?
+        }
+        _ => fail r.trouble(r.missing(me, word))
+    }
+}
+
+/// Puts items in order without changing equal ones. The script's own comparison may be wrong or
+/// inconsistent, which only makes the order odd.
+fn sort(t: Tree, mut r: Run, items: Vec<Value>, by: Value) -> Vec<Value> needs { Outside } fails { Halt } {
+    if !(by is .Undefined) { need_function(r, by, "sort")? }
+    let now = items.clone()
+    let keys: Vec<str> = []
+    if by is .Undefined {
+        // Without a comparison, JavaScript sorts everything as text. For numbers that is never meant.
+        let numbers = now.any { v => v is .Num(_) }
+        if numbers && !now.all({ v => v is .Num(_) }) { fail r.trouble("this list mixes kinds of values. Give sort a comparison: sort((a, b) => ...)") }
+        if numbers && now.len() > 1 { fail r.trouble("sort needs a comparison for numbers: sort((a, b) => a - b)") }
+        for v in now { keys.push(to_text(mut r, v)?) }
+    }
+    let n = now.len()
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    let width: u64 = 1
+    while width < n {
+        let next: Vec<u64> = Vec.with_capacity(n)
+        let start: u64 = 0
+        while start < n {
+            let mid = std.num.min(start + width, n)
+            let end = std.num.min(start + 2 * width, n)
+            let a = start
+            let b = mid
+            while a < mid || b < end {
+                let left = b >= end || (a < mid && !comes_after(t, mut r, now, keys, by, order[a], order[b])?)
+                next.push(if left { order[a] } else { order[b] })
+                if left { a += 1 } else { b += 1 }
+            }
+            start = end
+        }
+        order = move next
+        width *= 2
+    }
+    order.map { i => now[i] }
+}
+
+fn comes_after(t: Tree, mut r: Run, items: Vec<Value>, keys: Vec<str>, by: Value, a: u64, b: u64) -> bool needs { Outside } fails { Halt } {
+    r.work(1)?
+    if by is .Undefined { return std.text.cmp(keys[a], keys[b]) is .Greater }
+    let v = call(t, mut r, by, [items[a], items[b]])?
+    if v is .Yes(_) { fail r.trouble("the comparison of sort must give a number: sort((a, b) => a.x - b.x), or for texts: a.name.localeCompare(b.name)") }
+    if is_nothing(v) { return false }
+    to_number(r, v)? > 0.0
+}
+
+/// The length of a text as JavaScript counts it, in UTF-16 units.
+fn units(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    for c in b {
+        if c < 0x80 || c >= 0xC0 { n += 1 }
+        if c >= 0xF0 { n += 1 }
+    }
+    n
+}
+
+/// The part between two places counted in UTF-16 units. A character is never cut in two.
+fn cut(s: str, from: u64, to: u64) -> str { s[byte_at(s, from)..std.num.max(byte_at(s, from), byte_at(s, to))].clone() }
+
+fn byte_at(s: str, unit: u64) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 0x80 && c < 0xC0 { continue }
+        if n >= unit { return i }
+        n += if c >= 0xF0 { 2 } else { 1 }
+    }
+    b.len()
+}
+
+fn text_arg(mut r: Run, args: Vec<Value>, i: u64, word: str) -> str needs { Outside } fails { Halt } {
+    let v = arg(args, i)
+    if !(v is .Text(_) | .Num(_)) { fail r.trouble("$word needs a text, not ${r.kind(v)}") }
+    to_text(mut r, v)?
+}
+
+fn text_method(t: Tree, mut r: Run, me: Value, s: str, word: str, args: Vec<Value>) -> Value needs { Outside } fails { Halt } {
+    match word {
+        "toString" | "normalize" => me
+        "toLowerCase" => r.text(std.text.lower(s))?
+        "toUpperCase" => r.text(std.text.upper(s))?
+        "trim" => r.text(s.trim())?
+        "trimStart" => r.text(std.text.trim_start(s))?
+        "trimEnd" => r.text(std.text.trim_end(s))?
+        "includes" => .Yes(s.contains(text_arg(mut r, args, 0, word)?))
+        "startsWith" => .Yes(s.starts_with(text_arg(mut r, args, 0, word)?))
+        "endsWith" => .Yes(s.ends_with(text_arg(mut r, args, 0, word)?))
+        "indexOf" | "lastIndexOf" => {
+            let what = text_arg(mut r, args, 0, word)?
+            let at = (if word == "indexOf" { try s.find(what) } else { try std.text.rfind(s, what) }).ok()
+            .Num(if at is .Some(i) { units(s[0..i]).to_f64() } else { -1.0 })
+        }
+        "slice" => {
+            let (a, b) = range(r, args, units(s))?
+            r.text(cut(s, a, b))?
+        }
+        "substring" => {
+            // Here a negative place means the start, and the two may be swapped.
+            let n = units(s).to_f64()
+            let a = std.f64.max(0.0, std.f64.min(n, if arg(args, 0) is .Undefined { 0.0 } else { to_number(r, args[0])? }))
+            let b = std.f64.max(0.0, std.f64.min(n, if arg(args, 1) is .Undefined { n } else { to_number(r, args[1])? }))
+            r.text(cut(s, std.f64.min(a, b).to_u64(), std.f64.max(a, b).to_u64()))?
+        }
+        "charAt" | "at" => {
+            let i = if arg(args, 0) is .Undefined { 0.0 } else { to_number(r, args[0])? }
+            if i < 0.0 && word == "at" { i = i + units(s).to_f64() }
+            let .Some(p) = place(i) else { return if word == "at" { .Undefined } else { r.text("")? } }
+            let c = cut(s, p, p + 1)
+            if c.is_empty() && word == "at" { .Undefined } else { r.text(c)? }
+        }
+        "split" => {
+            if arg(args, 0) is .Undefined { return r.list([me])? }
+            let by = text_arg(mut r, args, 0, word)?
+            if by.is_empty() { return r.list(items_of(mut r, me)?)? }
+            let out: Vec<Value> = []
+            for part in s.split(by) {
+                r.work(1)?
+                out.push(r.text(part.clone())?)
+            }
+            r.list(move out)?
+        }
+        "replace" | "replaceAll" => {
+            let what = text_arg(mut r, args, 0, word)?
+            let with = arg(args, 1)
+            let by = if is_function(r, with) {
+                let v = call(t, mut r, with, [arg(args, 0)])?
+                to_text(mut r, v)?
+            } else {
+                text_arg(mut r, args, 1, word)?
+            }
+            if what.is_empty() { fail r.trouble("$word needs a text to look for") }
+            if word == "replace" {
+                let i = s.find(what) catch { _ => return me }
+                return r.text("${s[0..i]}$by${s[i + what.len()..s.len()]}")?
+            }
+            let count = std.text.count(s, what)
+            // Checked before it is made, because the result may be enormous.
+            if count * by.len() > r.limits.memory { r.take(count * by.len())? }
+            r.text(s.replace(what, by))?
+        }
+        "padStart" | "padEnd" => {
+            let want = place(to_number(r, arg(args, 0))?) ?? 0
+            let with = if arg(args, 1) is .Undefined { " " } else { text_arg(mut r, args, 1, word)? }
+            let have = units(s)
+            if want <= have || with.is_empty() { return me }
+            r.take(want - have)?
+            let fill = cut(std.text.repeat(with, (want - have) / std.num.max(1, units(with)) + 1), 0, want - have)
+            r.text(if word == "padStart" { "$fill$s" } else { "$s$fill" })?
+        }
+        "repeat" => {
+            let .Some(n) = place(to_number(r, arg(args, 0))?) else { fail r.trouble("repeat needs a whole number from 0") }
+            r.take(n * s.len())?
+            r.text(std.text.repeat(s, n))?
+        }
+        "concat" => {
+            let out = s.clone()
+            for a in args {
+                let more = to_text(mut r, a)?
+                r.take(more.len())?
+                out.push(more)
+            }
+            r.text(out)?
+        }
+        "localeCompare" => {
+            // Capital letters do not matter for the order, unless they are all that differs.
+            let other = text_arg(mut r, args, 0, word)?
+            let order = std.text.cmp(std.text.lower(s), std.text.lower(other))
+            if order is .Equal { order = std.text.cmp(other, s) }
+            .Num(match order { .Less => -1.0, .Equal => 0.0, .Greater => 1.0 })
+        }
+        _ => fail r.trouble(r.missing(me, word))
+    }
+}
+
+fn number_method(mut r: Run, n: f64, word: str, args: Vec<Value>) -> Value needs { Outside } fails { Halt } {
+    if word == "toFixed" {
+        let digits = if arg(args, 0) is .Undefined { 0 } else { place(to_number(r, args[0])?) ?? 99 }
+        if digits > 18 { fail r.trouble("toFixed takes from 0 to 18 digits") }
+        if !std.f64.is_finite(n) || std.f64.abs(n) >= 1.0e18 { return r.text(number_text(n))? }
+        return r.text(std.text.fmt_f64_fixed(n, digits))?
+    }
+    if word == "toString" && !(arg(args, 0) is .Undefined) { fail r.trouble("toString() only writes decimal numbers here") }
+    r.text(number_text(n))?
+}
+
+fn table_method(t: Tree, mut r: Run, at: u32, word: str, args: Vec<Value>) -> Value needs { Outside } fails { Halt } {
+    let me: Value = .Cell(at)
+    let first = arg(args, 0)
+    let c = at.to_u64()
+    let keys = r.cells[c].keys.clone()
+    let values = r.cells[c].items.clone()
+    let is_map = r.shape(at) is .Map
+    r.work(1 + keys.len() / 8)?
+    let found: Option<u64> = .None
+    for i in 0..keys.len() {
+        if r.same(keys[i], first) {
+            found = .Some(i)
+            break
+        }
+    }
+    match word {
+        "has" => .Yes(found.is_some())
+        "get" if is_map => if found is .Some(i) { values[i] } else { .Undefined }
+        "set" | "add" if is_map == (word == "set") => {
+            r.take(32)?
+            let v = arg(args, 1)
+            if found is .Some(i) { r.cells[c].items[i] = v } else {
+                r.cells[c].keys.push(first)
+                r.cells[c].items.push(v)
+            }
+            me
+        }
+        "delete" => {
+            let .Some(i) = found else { return .Yes(false) }
+            let _ = r.cells[c].keys.remove(i) ?? .Undefined
+            let _ = r.cells[c].items.remove(i) ?? .Undefined
+            .Yes(true)
+        }
+        "clear" => {
+            r.cells[c].keys.clear()
+            r.cells[c].items.clear()
+            .Undefined
+        }
+        "keys" => r.list(keys.clone())?
+        "values" => r.list(if is_map { values.clone() } else { keys.clone() })?
+        "entries" => r.list(items_of(mut r, me)?)?
+        "forEach" => {
+            need_function(r, first, word)?
+            for i in 0..keys.len() { let _ = call(t, mut r, first, [if is_map { values[i] } else { keys[i] }, keys[i], me])? }
+            .Undefined
+        }
+        _ => fail r.trouble(if is_map { "a Map has no \"$word\". Use set(key, value)" } else { "a Set has no \"$word\". Use add(value) and has(value)" })
+    }
+}

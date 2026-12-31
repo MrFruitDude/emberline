@@ -1,0 +1,400 @@
+/// What is built in: `Math`, `JSON`, `Object`, dates and conversions. Nothing here reaches outside,
+/// except for asking what time it is.
+namespace script
+
+/// Everything a script finds without declaring it, apart from `home`.
+const BUILT_IN: [str; 19] = [
+    "Math", "JSON", "Object", "Array", "Number", "String", "Boolean", "Date", "Promise", "console", "parseInt", "parseFloat", "isNaN", "isFinite",
+    "Error", "TypeError", "RangeError", "Map", "Set",
+]
+const BUILT_IN_PARTS: [str; 46] = [
+    "Math.round", "Math.floor", "Math.ceil", "Math.trunc", "Math.abs", "Math.sign", "Math.sqrt", "Math.min", "Math.max", "Math.pow", "Math.hypot",
+    "Math.random", "Math.log", "Math.log2", "Math.log10", "Math.exp", "Math.sin", "Math.cos", "JSON.stringify", "JSON.parse", "Object.keys", "Object.values",
+    "Object.entries", "Object.fromEntries", "Object.assign", "Object.freeze", "Object.groupBy", "Array.isArray", "Array.from", "Array.of", "Number.isFinite",
+    "Number.isInteger", "Number.isNaN", "Number.parseFloat", "Number.parseInt", "Date.now", "Date.parse", "Promise.all", "Promise.allSettled",
+    "Promise.resolve", "Promise.reject", "console.log", "console.info", "console.warn", "console.error", "console.debug",
+]
+const DATE_WORDS: [str; 20] = [
+    "getTime", "valueOf", "toISOString", "toJSON", "getFullYear", "getMonth", "getDate", "getDay", "getHours", "getMinutes", "getSeconds",
+    "getMilliseconds", "getUTCHours", "getUTCMinutes", "getTimezoneOffset", "toString", "toLocaleString", "toLocaleDateString", "toLocaleTimeString", "setHours",
+]
+
+fn is_built_in(name: str) -> bool { has(BUILT_IN, name) || has(BUILT_IN_PARTS, name) }
+
+fn constant(name: str) -> Option<f64> {
+    match name {
+        "Math.PI" => .Some(std.f64.PI)
+        "Math.E" => .Some(std.f64.E)
+        "Number.MAX_SAFE_INTEGER" => .Some(9007199254740991.0)
+        "Number.MIN_SAFE_INTEGER" => .Some(-9007199254740991.0)
+        "Number.MAX_VALUE" => .Some(std.f64.MAX)
+        "Number.EPSILON" => .Some(std.f64.EPSILON)
+        "Number.POSITIVE_INFINITY" => .Some(std.f64.INFINITY)
+        "Number.NEGATIVE_INFINITY" => .Some(std.f64.NEG_INFINITY)
+        "Number.NaN" => .Some(std.f64.NAN)
+        _ => .None
+    }
+}
+
+fn missing_native(of: str, word: str) -> str {
+    let names: Vec<str> = []
+    for n in BUILT_IN_PARTS { if n.starts_with("$of.") { names.push(n[of.len() + 1..n.len()].clone()) } }
+    "$of has no \"$word\".${hint(word, names)}"
+}
+
+fn native(t: Tree, mut r: Run, name: str, args: Vec<Value>) -> Value needs { Outside } fails { Halt } {
+    let first = arg(args, 0)
+    r.work(1)?
+    if name.starts_with("Math.") { return math(mut r, name, args)? }
+    if name.starts_with("Object.") || name.starts_with("Array.") { return shape(t, mut r, name, args)? }
+    if name.starts_with("console.") {
+        let parts: Vec<str> = []
+        for a in args { parts.push(to_text(mut r, a)?) }
+        let line = std.text.join(parts, " ")
+        r.printed_len += line.len() + 1
+        // What does not fit is left out, and the last line says so.
+        if r.printed_len <= r.limits.printed { r.printed.push(line) } else if r.printed.is_empty() || r.printed[r.printed.len() - 1] != "..." { r.printed.push("...") }
+        return .Undefined
+    }
+    match name {
+        "Number" | "parseFloat" | "parseInt" | "Number.parseFloat" | "Number.parseInt" => {
+            if first is .Text(at) {
+                let whole = name == "Number"
+                let n = read_number(r.texts[at.to_u64()], whole)
+                return .Num(if name.ends_with("parseInt") { std.f64.trunc(n) } else { n })
+            }
+            if first is .Undefined { return .Num(if args.is_empty() { 0.0 } else { std.f64.NAN }) }
+            if first is .Null { return .Num(if name == "Number" { 0.0 } else { std.f64.NAN }) }
+            let n = to_number(r, first)?
+            .Num(if name.ends_with("parseInt") { std.f64.trunc(n) } else { n })
+        }
+        "String" => r.text(if args.is_empty() { "" } else { to_text(mut r, first)? })?
+        "Boolean" => .Yes(r.is_true(first))
+        "isNaN" | "Number.isNaN" => .Yes(if first is .Num(n) { std.f64.is_nan(n) } else { name == "isNaN" && !(first is .Yes(_) | .Null) })
+        "isFinite" | "Number.isFinite" => .Yes(if first is .Num(n) { std.f64.is_finite(n) } else { false })
+        "Number.isInteger" => .Yes(if first is .Num(n) { std.f64.is_finite(n) && n == std.f64.trunc(n) } else { false })
+        "JSON.stringify" => {
+            if is_unsaid(r, first) { return .Undefined }
+            let (s, cut) = to_json(mut r, first, r.limits.memory / 4)?
+            if cut { fail r.over("the script used too much memory and was stopped") }
+            r.text(s)?
+        }
+        "JSON.parse" => {
+            let s = text_arg(mut r, args, 0, name)?
+            r.work(s.len() / 8)?
+            r.take(4 * s.len())?
+            let v = std.json.Value.parse(s) catch { _ => fail r.trouble("that is not valid JSON") }
+            from_plain(mut r, plain_of(v))?
+        }
+        "Date.now" => .Num(Outside.now_ms().to_f64())
+        "Date.parse" => .Num(read_date(text_arg(mut r, args, 0, name)?))
+        "Date" => {
+            let now = make(mut r, "Date", [])?
+            r.text(to_text(mut r, now)?)?
+        }
+        "Error" | "TypeError" | "RangeError" => make(mut r, name, args)?
+        // Every value is ready at once, so waiting for all of them changes nothing.
+        "Promise.all" => r.list(items_of(mut r, first)?)?
+        "Promise.allSettled" => {
+            let out: Vec<Value> = []
+            for v in items_of(mut r, first)? {
+                let keys = [r.symbol("status")?, r.symbol("value")?]
+                let status = r.text("fulfilled")?
+                out.push(r.record(keys.to_vec(), [status, v])?)
+            }
+            r.list(move out)?
+        }
+        "Promise.resolve" => first
+        "Promise.reject" => fail thrown(mut r, first)?
+        "Map" | "Set" => fail r.trouble("write: new $name()")
+        _ => fail r.trouble("\"$name\" is not a function")
+    }
+}
+
+/// Reads a number from a text. With `whole`, nothing else may be in it.
+fn read_number(s: str, whole: bool) -> f64 {
+    let text = s.trim()
+    if text.is_empty() { return if whole { 0.0 } else { std.f64.NAN } }
+    let end: u64 = 0
+    let dot = false
+    let digits = false
+    while end < text.len() {
+        let c = text.byte(end)
+        if c >= '0' && c <= '9' { digits = true } else if c == '.' && !dot { dot = true } else if !((c == '-' || c == '+') && end == 0) { break }
+        end += 1
+    }
+    if !digits { return std.f64.NAN }
+    if whole && end < text.len() { return std.num.parse_f64(text) ?? std.f64.NAN }
+    let part = text[0..end].clone()
+    if part.starts_with("+") { part = part[1..part.len()].clone() }
+    if part.ends_with(".") { part = "${part}0" }
+    if part.starts_with(".") { part = "0$part" }
+    std.num.parse_f64(part.replace("-.", "-0.")) ?? std.f64.NAN
+}
+
+fn math(mut r: Run, name: str, args: Vec<Value>) -> Value needs { Outside } fails { Halt } {
+    if name == "Math.random" {
+        // Different every time, and nothing that could guess a key.
+        let seed = Outside.now_ms().to_u64() ^ (r.steps << 20)
+        let x = (seed ^ (seed >> 12)).wrapping_mul(0x9E3779B97F4A7C15)
+        return .Num(((x ^ (x >> 29)) >> 11).to_f64() / 9007199254740992.0)
+    }
+    let n: Vec<f64> = []
+    for a in args { n.push(to_number(r, a)?) }
+    if name == "Math.min" || name == "Math.max" {
+        let best: f64 = if name == "Math.min" { std.f64.INFINITY } else { std.f64.NEG_INFINITY }
+        for x in n {
+            if std.f64.is_nan(x) { return .Num(x) }
+            if (name == "Math.min") == (x < best) && x != best { best = x }
+        }
+        return .Num(best)
+    }
+    if name == "Math.hypot" {
+        let sum: f64 = 0.0
+        for x in n { sum += x * x }
+        return .Num(std.f64.sqrt(sum))
+    }
+    if n.is_empty() { return .Num(std.f64.NAN) }
+    let x = n[0]
+    .Num(match name {
+        // JavaScript rounds halves up, also below zero.
+        "Math.round" => std.f64.floor(x + 0.5)
+        "Math.floor" => std.f64.floor(x)
+        "Math.ceil" => std.f64.ceil(x)
+        "Math.trunc" => std.f64.trunc(x)
+        "Math.abs" => std.f64.abs(x)
+        "Math.sign" => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }
+        "Math.sqrt" => if x < 0.0 { std.f64.NAN } else { std.f64.sqrt(x) }
+        "Math.log" => std.f64.ln(x)
+        "Math.log2" => std.f64.log2(x)
+        "Math.log10" => std.f64.log10(x)
+        "Math.exp" => std.f64.exp(x)
+        "Math.sin" => std.f64.sin(x)
+        "Math.cos" => std.f64.cos(x)
+        _ => std.f64.pow(x, if n.len() > 1 { n[1] } else { std.f64.NAN })
+    })
+}
+
+/// The functions of `Object` and `Array`.
+fn shape(t: Tree, mut r: Run, name: str, args: Vec<Value>) -> Value needs { Outside } fails { Halt } {
+    let first = arg(args, 0)
+    match name {
+        "Array.isArray" => return .Yes(if first is .Cell(at) { r.is_list(at) } else { false })
+        "Array.of" => return r.list(args.clone())?
+        "Object.freeze" => return first
+        "Array.from" => {
+            let is_record = if first is .Cell(at) { r.shape(at) is .Record } else { false }
+            let items: Vec<Value> = []
+            if is_record {
+                let count = place(to_number(r, field(mut r, first, r.symbol("length")?)?)?) ?? 0
+                r.take(16 * count)?
+                items = Vec.filled(count, Value.Undefined)
+            } else {
+                items = items_of(mut r, first)?
+            }
+            let f = arg(args, 1)
+            if !(f is .Undefined) { for i in 0..items.len() { items[i] = call(t, mut r, f, [items[i], .Num(i.to_f64())])? } }
+            return r.list(move items)?
+        }
+        "Object.fromEntries" => {
+            let keys: Vec<u32> = []
+            let values: Vec<Value> = []
+            for pair in items_of(mut r, first)? {
+                let p = items_of(mut r, pair)?
+                r.work(1 + keys.len() / 8)?
+                let k = to_text(mut r, arg(p, 0))?
+                put(mut keys, mut values, r.symbol(k)?, arg(p, 1))
+            }
+            return r.record(move keys, move values)?
+        }
+        "Object.groupBy" => {
+            let f = arg(args, 1)
+            need_function(r, f, "Object.groupBy")?
+            let keys: Vec<u32> = []
+            let groups: Vec<Vec<Value>> = []
+            let items = items_of(mut r, first)?
+            for i in 0..items.len() {
+                let v = call(t, mut r, f, [items[i], .Num(i.to_f64())])?
+                let word = to_text(mut r, v)?
+                let k = r.symbol(word)?
+                r.work(1 + keys.len() / 8)?
+                if keys.find_index({ x => x == k }) is .Some(g) { groups[g].push(items[i]) } else {
+                    keys.push(k)
+                    groups.push([items[i]])
+                }
+            }
+            let values: Vec<Value> = []
+            for g in groups { values.push(r.list(g.clone())?) }
+            return r.record(move keys, move values)?
+        }
+        _ => {}
+    }
+    if is_nothing(first) { fail r.trouble("$name needs an object, not ${r.kind(first)}") }
+    if name == "Object.assign" {
+        for i in 1..std.num.max(1, args.len()) {
+            if is_nothing(args[i]) { continue }
+            for k in keys_of(mut r, args[i])? {
+                let x = field(mut r, args[i], k)?
+                set_field(mut r, first, k, x)?
+            }
+        }
+        return first
+    }
+    let out: Vec<Value> = []
+    let is_list = if first is .Cell(at) { r.is_list(at) } else { false }
+    if is_list && name == "Object.values" { return r.list(items_of(mut r, first)?)? }
+    for k in keys_of(mut r, first)? {
+        let word = r.text(r.name_of(k))?
+        if name == "Object.keys" {
+            out.push(word)
+            continue
+        }
+        let v = if is_list { item(mut r, first, .Num(read_number(r.name_of(k), true)))? } else { field(mut r, first, k)? }
+        out.push(if name == "Object.values" { v } else { r.list([word, v])? })
+    }
+    r.list(move out)?
+}
+
+fn plain_of(v: std.json.Value) -> Plain {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Yes(b)
+        .Number(_) => .Num(v.as_f64() ?? std.f64.NAN)
+        .Str(s) => .Text(s.clone())
+        .List => {
+            let out: Vec<Plain> = []
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(plain_of(x)) } }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let names: Vec<str> = []
+            let out: Vec<Plain> = []
+            for i in 0..v.len() {
+                names.push(std.buf.get(keys, i).clone())
+                out.push(plain_of(std.buf.get(values, i)))
+            }
+            .Record { keys: names, values: out }
+        }
+    }
+}
+
+/// `new Name(...)`
+fn make(mut r: Run, name: str, args: Vec<Value>) -> Value needs { Outside } fails { Halt } {
+    let first = arg(args, 0)
+    match name {
+        "Error" | "TypeError" | "RangeError" => {
+            let why = if first is .Undefined { "" } else { to_text(mut r, first)? }
+            let v = r.error(why)?
+            if name != "Error" {
+                let said = r.text(name.clone())?
+                set_field(mut r, v, r.symbol("name")?, said)?
+            }
+            v
+        }
+        "Date" => {
+            r.take(32)?
+            let ms: f64 = Outside.now_ms().to_f64()
+            if args.len() == 1 {
+                ms = if first is .Text(at) { read_date(r.texts[at.to_u64()]) } else { to_number(r, first)? }
+            } else if args.len() > 1 {
+                let n: Vec<f64> = []
+                for a in args { n.push(to_number(r, a)?) }
+                while n.len() < 6 { n.push(if n.len() == 2 { 1.0 } else { 0.0 }) }
+                ms = from_local(n[0], n[1], n[2], (n[3] * 60.0 + n[4]) * 60.0 + n[5])
+            }
+            // Beyond these years the calendar functions do not go.
+            if !(std.f64.abs(ms) < 2.5e14) { ms = std.f64.NAN }
+            r.cell(.Date(ms), [], [])
+        }
+        "Map" | "Set" => {
+            let v = r.cell(if name == "Map" { Shape.Map } else { Shape.Set }, [], [])
+            r.take(80)?
+            let .Cell(at) = v else { return v }
+            if is_nothing(first) { return v }
+            for x in items_of(mut r, first)? {
+                r.take(32)?
+                let pair: Vec<Value> = if name == "Map" { items_of(mut r, x)? } else { [x] }
+                let k = arg(pair, 0)
+                let c = at.to_u64()
+                r.work(1 + r.cells[c].keys.len() / 8)?
+                if r.cells[c].keys.find_index({ y => r.same(y, k) }) is .Some(i) { r.cells[c].items[i] = arg(pair, 1) } else {
+                    r.cells[c].keys.push(k)
+                    r.cells[c].items.push(arg(pair, 1))
+                }
+            }
+            v
+        }
+        "Array" => {
+            if args.len() == 1 && first is .Num(n) {
+                let .Some(count) = place(n) else { fail r.trouble("a list needs a whole number of places") }
+                r.take(16 * count)?
+                return r.list(Vec.filled(count, Value.Undefined))?
+            }
+            r.list(args.clone())?
+        }
+        "Promise" => fail r.trouble("\"new Promise\" is not available, and not needed: every call gives its answer at once. To wait, write: await home.sleep(seconds)")
+        "RegExp" => fail r.trouble("regular expressions are not available. Use includes, startsWith, endsWith, split or indexOf")
+        _ => fail r.trouble("\"new $name\" is not available")
+    }
+}
+
+priv const DAY_MS: f64 = 86400000.0
+
+/// A moment from a text such as `2026-01-31` or `2026-01-31T08:00:00Z`, or NaN.
+fn read_date(s: str) -> f64 {
+    let text = s.trim()
+    if text.len() == 10 { return if (try std.time.parse_date(text)) is .Ok(d) { std.time.days_from_civil(d).to_f64() * DAY_MS } else { std.f64.NAN } }
+    let t = std.time.parse_rfc3339(text) catch { _ => return std.f64.NAN }
+    (t.ns / 1_000_000).to_f64()
+}
+
+fn civil(ms: f64) -> std.time.DateTime { std.time.utc(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }) }
+
+fn iso(ms: f64) -> str {
+    if std.f64.is_nan(ms) { return "" }
+    let d = civil(std.f64.floor(ms / 1000.0) * 1000.0)
+    "${std.time.format_date(d.date)}T${std.time.format_time(d.time)}Z"
+}
+
+/// The moment of a local date and a number of seconds after its midnight.
+fn from_local(year: f64, month: f64, day: f64, seconds: f64) -> f64 needs { Outside } {
+    if !(year >= 1970.0 && year < 9000.0 && month >= 0.0 && month < 12.0 && std.f64.abs(day) < 100000.0 && std.f64.abs(seconds) < 1.0e10) { return std.f64.NAN }
+    let start = std.time.date(year.to_i32(), std.time.Month.check((month.to_i64() + 1).to_u8()) ?? 1, 1) catch { _ => return std.f64.NAN }
+    let ms = (std.time.days_from_civil(start).to_f64() + day - 1.0) * DAY_MS + seconds * 1000.0
+    ms - Outside.offset_ms(ms.to_i64()).to_f64()
+}
+
+fn two(n: u8) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn date_method(mut r: Run, at: u32, ms: f64, word: str, args: Vec<Value>) -> Value needs { Outside } fails { Halt } {
+    if word == "getTime" || word == "valueOf" { return .Num(ms) }
+    if std.f64.is_nan(ms) { fail r.trouble("this is not a valid date") }
+    let offset = Outside.offset_ms(ms.to_i64())
+    if word == "getTimezoneOffset" { return .Num(-offset.to_f64() / 60000.0) }
+    if word == "toISOString" || word == "toJSON" { return r.text(iso(ms))? }
+    let is_utc = word.starts_with("getUTC")
+    let d = civil(if is_utc { ms } else { ms + offset.to_f64() })
+    if word == "setHours" {
+        let h = to_number(r, arg(args, 0))?
+        let m = if args.len() > 1 { to_number(r, args[1])? } else { d.time.minute.to_f64() }
+        let s = if args.len() > 2 { to_number(r, args[2])? } else { d.time.second.to_f64() }
+        let fresh = from_local(d.date.year.to_f64(), d.date.month.to_f64() - 1.0, d.date.day.to_f64(), (h * 60.0 + m) * 60.0 + s)
+        r.cells[at.to_u64()].shape = .Date(fresh)
+        return .Num(fresh)
+    }
+    let day = std.time.format_date(d.date)
+    let clock = "${two(d.time.hour)}:${two(d.time.minute)}"
+    match word {
+        "getFullYear" => .Num(d.date.year.to_f64())
+        "getMonth" => .Num(d.date.month.to_f64() - 1.0)
+        "getDate" => .Num(d.date.day.to_f64())
+        "getDay" => .Num(((std.time.days_from_civil(d.date) % 7 + 11) % 7).to_f64())
+        "getHours" | "getUTCHours" => .Num(d.time.hour.to_f64())
+        "getMinutes" | "getUTCMinutes" => .Num(d.time.minute.to_f64())
+        "getSeconds" => .Num(d.time.second.to_f64())
+        "getMilliseconds" => .Num(std.f64.rem_euclid(ms, 1000.0))
+        "toLocaleTimeString" => r.text(clock)?
+        "toLocaleDateString" => r.text(day)?
+        _ => r.text("$day $clock")?
+    }
+}

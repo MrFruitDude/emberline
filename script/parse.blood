@@ -1,0 +1,764 @@
+/// Reads a script into a `Tree`. What this language leaves out is named in the error, with what to
+/// write instead, because the reader of the error is usually a model that will try again.
+namespace script
+
+/// How deep a script may nest. People stay far below this.
+priv const DEEPEST: u64 = 60
+pub const LONGEST_SOURCE: u64 = 16_384
+
+struct Parser { t: Tokens, at: u64, tree: Tree, deep: u64 }
+
+priv fn Token.told(t: Token) -> str {
+    match t {
+        .Word(s) => "\"$s\""
+        .Sign(s) => "\"$s\""
+        .Number(n) => "the number ${number_text(n)}"
+        .Text(_) => "a text"
+        .Piece { .. } => "a `text`"
+        .End => "the end of the script"
+    }
+}
+
+priv fn Parser.line(p: Parser) -> u32 { p.t.lines[p.at] }
+priv fn Parser.wrong(p: Parser, why: str) -> Fault { Fault { line: p.line(), why: why.clone() } }
+priv fn Parser.is(p: Parser, sign: str) -> bool { if p.t.list[p.at] is .Sign(s) { s == sign } else { false } }
+priv fn Parser.is_word(p: Parser, word: str) -> bool { if p.t.list[p.at] is .Word(s) { s == word } else { false } }
+priv fn Parser.sign_at(p: Parser, at: u64, sign: str) -> bool {
+    if at >= p.t.list.len() { return false }
+    if p.t.list[at] is .Sign(s) { s == sign } else { false }
+}
+
+/// Goes to the next token. The last one, `End`, is never passed.
+priv fn Parser.step(mut p: Parser) { if p.at + 1 < p.t.list.len() { p.at += 1 } }
+
+priv fn Parser.eat(mut p: Parser, sign: str) -> bool {
+    if !p.is(sign) { return false }
+    p.step()
+    true
+}
+
+priv fn Parser.eat_word(mut p: Parser, word: str) -> bool {
+    if !p.is_word(word) { return false }
+    p.step()
+    true
+}
+
+priv fn Parser.need(mut p: Parser, sign: str) fails { Fault } {
+    if !p.eat(sign) { fail p.wrong("expected \"$sign\" but found ${p.t.list[p.at].told()}") }
+}
+
+/// Words that cannot name a variable.
+priv fn is_reserved(w: str) -> bool {
+    match w {
+        "let" | "const" | "var" | "function" | "return" | "if" | "else" | "for" | "while" | "do" | "break" | "continue" | "switch" | "case" | "default"
+        | "throw" | "try" | "catch" | "finally" | "new" | "typeof" | "delete" | "in" | "instanceof" | "true" | "false" | "null" | "class" | "import"
+        | "export" | "this" | "super" | "void" | "yield" | "with" | "enum" => true
+        _ => false
+    }
+}
+
+/// What to write instead of something this language does not have.
+priv fn left_out(w: str) -> Option<str> {
+    match w {
+        "var" => .Some("write let or const instead of var")
+        "class" => .Some("there are no classes. Use functions and plain objects")
+        "this" | "super" => .Some("there is no \"$w\". Name the object instead")
+        "import" | "export" | "require" => .Some("a script cannot load anything. Everything it can use is in \"home\"")
+        "void" | "yield" | "with" | "enum" | "debugger" => .Some("\"$w\" is not available")
+        _ => .None
+    }
+}
+
+priv fn Parser.name(mut p: Parser) -> u32 fails { Fault } {
+    let .Word(w) = p.t.list[p.at].clone() else { fail p.wrong("expected a name but found ${p.t.list[p.at].told()}") }
+    if left_out(w) is .Some(why) { fail p.wrong(why) }
+    if is_reserved(w) { fail p.wrong("\"$w\" cannot be used as a name") }
+    p.step()
+    p.tree.symbol(w)
+}
+
+priv fn Parser.enter(mut p: Parser) fails { Fault } {
+    p.deep += 1
+    if p.deep > DEEPEST { fail p.wrong("this is nested too deeply. Split it into functions or variables") }
+}
+
+/// Reads the place that takes a value: a name, `{a, b: c}` or `[a, b]`.
+priv fn Parser.pattern(mut p: Parser) -> Pattern fails { Fault } {
+    if p.is("{") || p.is("[") {
+        p.enter()?
+        let fields = p.is("{")
+        p.step()
+        let parts = p.parts(if fields { "}" } else { "]" }, fields)?
+        p.deep -= 1
+        let at = p.tree.patterns.len().to_u32()
+        p.tree.patterns.push(move parts)
+        return if fields { Pattern.Fields { at } } else { Pattern.Items { at } }
+    }
+    let name = p.name()?
+    if p.is(":") { fail p.wrong("write plain JavaScript, without types") }
+    .Name(name)
+}
+
+/// Reads the parts of a pattern or the parameters of a function, up to and with `close`.
+priv fn Parser.parts(mut p: Parser, close: str, fields: bool) -> Vec<Part> fails { Fault } {
+    let out: Vec<Part> = []
+    while !p.eat(close) {
+        if !fields && p.is(",") {
+            p.step()
+            out.push(Part { key: 0, to: .Skip, fallback: .None, rest: false })
+            continue
+        }
+        let rest = p.eat("...")
+        let key: u32 = 0
+        let to: Pattern = .Skip
+        if fields && !rest {
+            match p.t.list[p.at].clone() {
+                .Text(s) => {
+                    p.step()
+                    key = p.tree.symbol(s)
+                    p.need(":")?
+                    to = p.pattern()?
+                }
+                .Word(w) if p.sign_at(p.at + 1, ":") => {
+                    p.step()
+                    p.step()
+                    key = p.tree.symbol(w)
+                    to = p.pattern()?
+                }
+                _ => {
+                    key = p.name()?
+                    to = .Name(key)
+                }
+            }
+        } else {
+            to = p.pattern()?
+        }
+        let fallback: Option<u32> = .None
+        if p.eat("=") { fallback = .Some(p.expression()?) }
+        out.push(Part { key, to, fallback, rest })
+        if rest && !p.is(close) { fail p.wrong("nothing may follow \"...\"") }
+        if !p.is(close) { p.need(",")? }
+    }
+    out
+}
+
+/// Whether the `(` here opens the parameters of an arrow function.
+priv fn Parser.opens_arrow(p: Parser) -> bool {
+    let open: u64 = 0
+    for i in p.at..p.t.list.len() {
+        if p.t.list[i] is .Sign(s) {
+            if s == "(" || s == "[" || s == "{" { open += 1 }
+            if s == ")" || s == "]" || s == "}" {
+                if open == 0 { return false }
+                open -= 1
+                if open == 0 { return p.sign_at(i + 1, "=>") }
+            }
+        }
+    }
+    false
+}
+
+priv fn Parser.keep_function(mut p: Parser, name: u32, move takes: Vec<Part>, body: u32, gives_body: bool) -> u32 {
+    let at = p.tree.functions.len().to_u32()
+    p.tree.functions.push(Function { name, takes, body, gives_body })
+    at
+}
+
+/// The rest of an arrow function, from its `=>`.
+priv fn Parser.arrow(mut p: Parser, move takes: Vec<Part>, line: u32) -> u32 fails { Fault } {
+    p.need("=>")?
+    let gives = !p.is("{")
+    let body = if gives { p.expression()? } else { p.block()? }
+    let name = p.tree.symbol("")
+    let f = p.keep_function(name, move takes, body, gives)
+    p.tree.add(.Function(f), line)
+}
+
+/// `(a, b) { ... }`, after `function` and its name.
+priv fn Parser.function_rest(mut p: Parser, name: u32) -> u32 fails { Fault } {
+    p.need("(")?
+    let takes = p.parts(")", false)?
+    let body = p.block()?
+    p.keep_function(name, move takes, body, false)
+}
+
+priv fn Parser.list_until(mut p: Parser, close: str) -> Vec<u32> fails { Fault } {
+    let out: Vec<u32> = []
+    while !p.eat(close) {
+        let line = p.line()
+        if p.eat("...") {
+            let of = p.expression()?
+            out.push(p.tree.add(.Spread(of), line))
+        } else if p.is(",") {
+            fail p.wrong("a value is missing here")
+        } else {
+            out.push(p.expression()?)
+        }
+        if !p.is(close) { p.need(",")? }
+    }
+    out
+}
+
+priv fn Parser.object(mut p: Parser, line: u32) -> u32 fails { Fault } {
+    p.need("{")?
+    let entries: Vec<Entry> = []
+    while !p.eat("}") {
+        let at = p.line()
+        if p.eat("...") {
+            entries.push(.All(p.expression()?))
+        } else if p.eat("[") {
+            let key = p.expression()?
+            p.need("]")?
+            p.need(":")?
+            entries.push(.Computed { key, value: p.expression()? })
+        } else {
+            if p.is_word("async") && !p.sign_at(p.at + 1, ":") && !p.sign_at(p.at + 1, ",") && !p.sign_at(p.at + 1, "}") && !p.sign_at(p.at + 1, "(") { p.step() }
+            let token = p.t.list[p.at].clone()
+            let text = match token {
+                .Word(w) => w.clone()
+                .Text(s) => s.clone()
+                .Number(n) => number_text(n)
+                other => fail p.wrong("expected a field's name but found ${other.told()}")
+            }
+            p.step()
+            let name = p.tree.symbol(text)
+            if p.eat(":") {
+                entries.push(.Named { name, value: p.expression()? })
+            } else if p.is("(") {
+                let f = p.function_rest(name)?
+                entries.push(.Named { name, value: p.tree.add(.Function(f), at) })
+            } else {
+                let .Word(w) = token else { fail p.wrong("expected \":\" after the field's name") }
+                if is_reserved(w) { fail p.wrong("\"$w\" cannot be used as a name") }
+                if !p.is(",") && !p.is("}") { fail p.wrong("expected \":\" or \",\" after \"$w\" but found ${p.t.list[p.at].told()}") }
+                entries.push(.Named { name, value: p.tree.add(.Name(name), at) })
+            }
+        }
+        if !p.is("}") { p.need(",")? }
+    }
+    p.tree.add(.Object { entries }, line)
+}
+
+priv fn Parser.template(mut p: Parser, line: u32) -> u32 fails { Fault } {
+    let pieces: Vec<str> = []
+    let holes: Vec<u32> = []
+    while true {
+        let .Piece { s, more, .. } = p.t.list[p.at].clone() else { fail p.wrong("expected \"}\" to end the \"$${\" but found ${p.t.list[p.at].told()}") }
+        p.step()
+        pieces.push(move s)
+        if !more { break }
+        holes.push(p.expression()?)
+    }
+    p.tree.add(.Template { pieces, holes }, line)
+}
+
+priv fn Parser.word(mut p: Parser, w: str, line: u32) -> u32 fails { Fault } {
+    match w {
+        "true" | "false" => {
+            p.step()
+            return p.tree.add(.Yes(w == "true"), line)
+        }
+        "null" => {
+            p.step()
+            return p.tree.add(.Null, line)
+        }
+        "undefined" => {
+            p.step()
+            return p.tree.add(.Undefined, line)
+        }
+        "function" => {
+            p.step()
+            let name = if p.is("(") { p.tree.symbol("") } else { p.name()? }
+            let f = p.function_rest(name)?
+            return p.tree.add(.Function(f), line)
+        }
+        "new" => {
+            p.step()
+            let name = p.name()?
+            let args: Vec<u32> = []
+            if p.eat("(") { args = p.list_until(")")? }
+            return p.tree.add(.Make { name, args }, line)
+        }
+        "async" if p.t.list[p.at + 1] is .Word(_) || p.sign_at(p.at + 1, "(") => {
+            // Everything waits by itself here, so an async function is an ordinary one.
+            p.step()
+            return p.primary()?
+        }
+        _ => {}
+    }
+    let name = p.name()?
+    if p.is("=>") { return p.arrow([Part { key: 0, to: .Name(name), fallback: .None, rest: false }], line)? }
+    p.tree.add(.Name(name), line)
+}
+
+priv fn Parser.primary(mut p: Parser) -> u32 fails { Fault } {
+    let line = p.line()
+    match p.t.list[p.at].clone() {
+        .Number(n) => {
+            p.step()
+            p.tree.add(.Number(n), line)
+        }
+        .Text(s) => {
+            p.step()
+            p.tree.add(.Text(s), line)
+        }
+        .Piece { .. } => p.template(line)?
+        .Word(w) => p.word(w, line)?
+        .Sign(s) => {
+            if s == "(" {
+                if p.opens_arrow() {
+                    p.step()
+                    let takes = p.parts(")", false)?
+                    return p.arrow(move takes, line)?
+                }
+                p.step()
+                let inner = p.expression()?
+                if p.is(",") { fail p.wrong("only one value fits between these parentheses") }
+                p.need(")")?
+                return inner
+            }
+            if s == "[" {
+                p.step()
+                let items = p.list_until("]")?
+                return p.tree.add(.List { items }, line)
+            }
+            if s == "{" { return p.object(line)? }
+            if s == "/" || s == "/=" { fail p.wrong("regular expressions are not available. Use includes, startsWith, endsWith, split or indexOf") }
+            fail p.wrong("expected a value but found \"$s\"")
+        }
+        .End => fail p.wrong("the script ends in the middle of something. Is a bracket not closed?")
+    }
+}
+
+/// A value with everything attached to it: `.field`, `[item]` and `(call)`.
+priv fn Parser.attached(mut p: Parser) -> u32 fails { Fault } {
+    // `x => {...}` ends there, but `(x => {...})(1)` calls it.
+    let open = p.is("(") && !p.opens_arrow()
+    let out = p.primary()?
+    let maybe_somewhere = false
+    while true {
+        let line = p.line()
+        if p.is("(") && (open || !(p.tree.nodes[out.to_u64()] is .Function(_))) {
+            p.step()
+            let args = p.list_until(")")?
+            out = p.tree.add(.Call { f: out, args, maybe: false }, line)
+        } else if p.eat("[") {
+            let at = p.expression()?
+            p.need("]")?
+            out = p.tree.add(.Item { of: out, at, maybe: false }, line)
+        } else if p.is(".") || p.is("?.") {
+            let maybe = p.is("?.")
+            maybe_somewhere = maybe_somewhere || maybe
+            p.step()
+            if maybe && p.eat("(") {
+                let args = p.list_until(")")?
+                out = p.tree.add(.Call { f: out, args, maybe }, line)
+            } else if maybe && p.eat("[") {
+                let at = p.expression()?
+                p.need("]")?
+                out = p.tree.add(.Item { of: out, at, maybe }, line)
+            } else {
+                let .Word(w) = p.t.list[p.at].clone() else { fail p.wrong("expected a field's name after the dot but found ${p.t.list[p.at].told()}") }
+                p.step()
+                let name = p.tree.symbol(w)
+                out = p.tree.add(.Field { of: out, name, maybe }, line)
+            }
+        } else {
+            break
+        }
+    }
+    if p.t.list[p.at] is .Piece { starts: true, .. } { fail p.wrong("something is missing before this `text`") }
+    if maybe_somewhere { p.tree.add(.Chain(out), p.line()) } else { out }
+}
+
+priv fn Parser.can_change(p: Parser, to: u32) fails { Fault } {
+    match p.tree.nodes[to.to_u64()] {
+        .Name(_) | .Field { .. } | .Item { .. } => {}
+        .Object { .. } | .List { .. } => fail p.wrong("take values apart where they are declared, as in: const {a, b} = value")
+        _ => fail p.wrong("only a variable or a field can be changed")
+    }
+}
+
+priv fn Parser.unary(mut p: Parser) -> u32 fails { Fault } {
+    let line = p.line()
+    // Every call here gives its answer at once, so there is nothing left to wait for.
+    if p.is_word("await") {
+        p.step()
+        p.enter()?
+        let of = p.unary()?
+        p.deep -= 1
+        return of
+    }
+    let how: Option<Turn> = .None
+    if p.is("!") { how = .Some(.Not) }
+    if p.is("-") { how = .Some(.Minus) }
+    if p.is("+") { how = .Some(.Plus) }
+    if p.is_word("typeof") { how = .Some(.TypeOf) }
+    if p.is_word("delete") { how = .Some(.Remove) }
+    if how is .Some(h) {
+        p.step()
+        p.enter()?
+        let of = p.unary()?
+        p.deep -= 1
+        if p.is("**") { fail p.wrong("put parentheses around the first number of \"**\"") }
+        return p.tree.add(.Turned { how: h, of }, line)
+    }
+    if p.is("++") || p.is("--") {
+        let by: f64 = if p.is("++") { 1.0 } else { -1.0 }
+        p.step()
+        let to = p.attached()?
+        p.can_change(to)?
+        return p.tree.add(.Step { to, by, before: true }, line)
+    }
+    let of = p.attached()?
+    if (p.is("++") || p.is("--")) && !p.t.fresh[p.at] {
+        let by: f64 = if p.is("++") { 1.0 } else { -1.0 }
+        p.can_change(of)?
+        p.step()
+        return p.tree.add(.Step { to: of, by, before: false }, line)
+    }
+    of
+}
+
+/// How strongly a sign between two values binds, from 3 (weak) to 13.
+priv fn strength(sign: str) -> u64 {
+    match sign {
+        "??" => 3
+        "||" => 4
+        "&&" => 5
+        "===" | "!==" | "==" | "!=" => 8
+        "<" | ">" | "<=" | ">=" | "in" | "instanceof" => 9
+        "+" | "-" => 11
+        "*" | "/" | "%" => 12
+        "**" => 13
+        _ => 0
+    }
+}
+
+priv fn math_of(sign: str) -> Op {
+    match sign {
+        "===" => .Same
+        "!==" => .Differs
+        "==" => .LooselySame
+        "!=" => .LooselyDiffers
+        "<" => .Less
+        ">" => .More
+        "<=" => .LessOrSame
+        ">=" => .MoreOrSame
+        "in" => .In
+        "instanceof" => .IsA
+        "-" => .Sub
+        "*" => .Mul
+        "/" => .Div
+        "%" => .Rem
+        "**" => .Pow
+        _ => .Add
+    }
+}
+
+/// The sign or word here, if it can stand between two values.
+priv fn Parser.connects(p: Parser) -> str {
+    if p.is_word("in") || p.is_word("instanceof") { return if p.is_word("in") { "in" } else { "instanceof" } }
+    if p.t.list[p.at] is .Sign(s) { s.clone() } else { "" }
+}
+
+/// Values joined by signs that bind at least as strongly as `weakest`.
+priv fn Parser.between(mut p: Parser, weakest: u64) -> u32 fails { Fault } {
+    let left = p.unary()?
+    while true {
+        let line = p.line()
+        let sign = p.connects()
+        if sign == "&" || sign == "|" || sign == "^" || sign == "~" || sign == "<<" || sign == ">>" || sign == ">>>" {
+            fail p.wrong("\"$sign\" is not available. For conditions, write && or ||")
+        }
+        let s = strength(sign)
+        if s == 0 || s < weakest { break }
+        p.step()
+        p.enter()?
+        // `**` groups from the right.
+        let right = p.between(if sign == "**" { s } else { s + 1 })?
+        p.deep -= 1
+        left = match sign {
+            "??" => p.tree.add(.Joined { how: .Else, a: left, b: right }, line)
+            "||" => p.tree.add(.Joined { how: .Or, a: left, b: right }, line)
+            "&&" => p.tree.add(.Joined { how: .And, a: left, b: right }, line)
+            _ => p.tree.add(.Math { op: math_of(sign), a: left, b: right }, line)
+        }
+    }
+    left
+}
+
+priv fn Parser.expression(mut p: Parser) -> u32 fails { Fault } {
+    p.enter()?
+    let line = p.line()
+    let left = p.between(1)?
+    if p.eat("?") {
+        let yes = p.expression()?
+        p.need(":")?
+        let no = p.expression()?
+        left = p.tree.add(.Choice { when: left, yes, no }, line)
+    } else if p.t.list[p.at].clone() is .Sign(s) {
+        let op: Option<Op> = match s {
+            "+=" => .Some(.Add)
+            "-=" => .Some(.Sub)
+            "*=" => .Some(.Mul)
+            "/=" => .Some(.Div)
+            "%=" => .Some(.Rem)
+            "**=" => .Some(.Pow)
+            _ => .None
+        }
+        let how: Option<Join> = match s {
+            "??=" => .Some(.Else)
+            "||=" => .Some(.Or)
+            "&&=" => .Some(.And)
+            _ => .None
+        }
+        if s == "=" || op.is_some() || how.is_some() {
+            p.can_change(left)?
+            p.step()
+            let value = p.expression()?
+            left = match how {
+                .Some(h) => p.tree.add(.AssignIf { to: left, how: h, value }, line)
+                .None => p.tree.add(.Assign { to: left, op, value }, line)
+            }
+        }
+    }
+    p.deep -= 1
+    left
+}
+
+/// Statements end at `;`, at a closing brace, or with the line.
+priv fn Parser.end(mut p: Parser) fails { Fault } {
+    if p.eat(";") || p.is("}") || p.t.fresh[p.at] { return }
+    if p.is(",") { fail p.wrong("write one thing per statement, without a comma") }
+    fail p.wrong("expected the end of the line but found ${p.t.list[p.at].told()}")
+}
+
+priv fn Parser.block(mut p: Parser) -> u32 fails { Fault } {
+    let line = p.line()
+    p.need("{")?
+    p.enter()?
+    let list: Vec<u32> = []
+    while !p.eat("}") {
+        if p.t.list[p.at] is .End { fail Fault { line, why: "the \"{\" here is never closed" } }
+        p.statement(mut list)?
+    }
+    p.deep -= 1
+    p.close_block(move list, line)
+}
+
+priv fn Parser.close_block(mut p: Parser, move list: Vec<u32>, line: u32) -> u32 {
+    let own = false
+    for i in list { if p.tree.nodes[i.to_u64()] is .Let { .. } | .Declare(_) { own = true } }
+    p.tree.add(.Block { list, own }, line)
+}
+
+/// The body of `if`, `for` and their kind, which may be a single statement.
+priv fn Parser.body(mut p: Parser) -> u32 fails { Fault } {
+    if p.is("{") { return p.block()? }
+    let line = p.line()
+    let list: Vec<u32> = []
+    p.enter()?
+    p.statement(mut list)?
+    p.deep -= 1
+    p.close_block(move list, line)
+}
+
+priv fn Parser.declaration(mut p: Parser, mut out: Vec<u32>) fails { Fault } {
+    let hold: Hold = if p.is_word("const") { .Fixed } else { .Changes }
+    p.step()
+    while true {
+        let line = p.line()
+        let to = p.pattern()?
+        let value: Option<u32> = .None
+        if p.eat("=") { value = .Some(p.expression()?) } else if hold == .Fixed || !(to is .Name(_)) { fail p.wrong("this needs a value: write = after it") }
+        out.push(p.tree.add(.Let { hold, to, value }, line))
+        if !p.eat(",") { break }
+    }
+}
+
+priv fn Parser.for_loop(mut p: Parser, line: u32) -> u32 fails { Fault } {
+    let _ = p.eat_word("await")
+    p.need("(")?
+    let first: Vec<u32> = []
+    if p.is_word("let") || p.is_word("const") {
+        let hold: Hold = if p.is_word("const") { .Fixed } else { .Changes }
+        let back = p.at
+        p.step()
+        let to = p.pattern()?
+        if p.is_word("of") || p.is_word("in") {
+            let keys = p.is_word("in")
+            p.step()
+            let over = p.expression()?
+            p.need(")")?
+            let body = p.body()?
+            return p.tree.add(.ForOf { hold, to, over, body, keys }, line)
+        }
+        p.at = back
+        p.declaration(mut first)?
+    } else if !p.is(";") {
+        if p.is_word("var") { fail p.wrong("write let or const instead of var") }
+        let of = p.expression()?
+        if p.is_word("of") || p.is_word("in") { fail p.wrong("write for (const item of list)") }
+        first.push(p.tree.add(.Do(of), line))
+    }
+    p.need(";")?
+    let when: Option<u32> = .None
+    if !p.is(";") { when = .Some(p.expression()?) }
+    p.need(";")?
+    let step: Option<u32> = .None
+    if !p.is(")") { step = .Some(p.expression()?) }
+    p.need(")")?
+    let body = p.body()?
+    let start: Option<u32> = .None
+    // Several variables are one block, whose names the loop itself holds.
+    if !first.is_empty() { start = .Some(p.tree.add(.Block { list: first, own: false }, line)) }
+    p.tree.add(.For { first: start, when, step, body }, line)
+}
+
+priv fn Parser.switch_rest(mut p: Parser, line: u32) -> u32 fails { Fault } {
+    p.need("(")?
+    let of = p.expression()?
+    p.need(")")?
+    p.need("{")?
+    let cases: Vec<Case> = []
+    let body: Vec<u32> = []
+    while !p.eat("}") {
+        if p.eat_word("default") {
+            p.need(":")?
+            cases.push(Case { when: .None, from: body.len().to_u32() })
+        } else if p.eat_word("case") {
+            let when = p.expression()?
+            p.need(":")?
+            cases.push(Case { when: .Some(when), from: body.len().to_u32() })
+        } else {
+            if cases.is_empty() || p.t.list[p.at] is .End { fail p.wrong("expected \"case\" but found ${p.t.list[p.at].told()}") }
+            p.statement(mut body)?
+        }
+    }
+    p.tree.add(.Switch { of, cases, body }, line)
+}
+
+priv fn Parser.try_rest(mut p: Parser, line: u32) -> u32 fails { Fault } {
+    let body = p.block()?
+    let caught: Pattern = .Skip
+    let rescue: Option<u32> = .None
+    let last: Option<u32> = .None
+    if p.eat_word("catch") {
+        if p.eat("(") {
+            caught = p.pattern()?
+            p.need(")")?
+        }
+        rescue = .Some(p.block()?)
+    }
+    if p.eat_word("finally") { last = .Some(p.block()?) }
+    if rescue.is_none() && last.is_none() { fail p.wrong("a try needs a catch") }
+    p.tree.add(.Try { body, caught, rescue, last }, line)
+}
+
+/// Reads one statement into `out`. `let a = 1, b = 2` becomes two.
+priv fn Parser.statement(mut p: Parser, mut out: Vec<u32>) fails { Fault } {
+    let line = p.line()
+    if p.eat(";") { return }
+    if p.is("{") {
+        out.push(p.block()?)
+        return
+    }
+    let word = if p.t.list[p.at].clone() is .Word(w) { w } else { "" }
+    if word == "async" && p.t.list[p.at + 1] == .Word("function") {
+        p.step()
+        word = "function"
+    }
+    // A label or a name of a field, not a statement.
+    if left_out(word) is .Some(why) { fail p.wrong(why) }
+    match word {
+        "let" | "const" => {
+            p.declaration(mut out)?
+            p.end()?
+        }
+        "function" => {
+            p.step()
+            if p.is("(") { fail p.wrong("this function needs a name") }
+            let name = p.name()?
+            let f = p.function_rest(name)?
+            out.push(p.tree.add(.Declare(f), line))
+        }
+        "if" => {
+            p.step()
+            p.need("(")?
+            let when = p.expression()?
+            p.need(")")?
+            let yes = p.body()?
+            let no: Option<u32> = .None
+            if p.eat_word("else") { no = .Some(p.body()?) }
+            out.push(p.tree.add(.If { when, yes, no }, line))
+        }
+        "for" => {
+            p.step()
+            out.push(p.for_loop(line)?)
+        }
+        "while" => {
+            p.step()
+            p.need("(")?
+            let when = p.expression()?
+            p.need(")")?
+            let body = p.body()?
+            out.push(p.tree.add(.While { when, body, after: false }, line))
+        }
+        "do" => {
+            p.step()
+            let body = p.body()?
+            if !p.eat_word("while") { fail p.wrong("expected \"while\" after \"do {...}\"") }
+            p.need("(")?
+            let when = p.expression()?
+            p.need(")")?
+            let _ = p.eat(";")
+            out.push(p.tree.add(.While { when, body, after: true }, line))
+        }
+        "switch" => {
+            p.step()
+            out.push(p.switch_rest(line)?)
+        }
+        "return" => {
+            p.step()
+            let value: Option<u32> = .None
+            if !p.is(";") && !p.is("}") && !p.t.fresh[p.at] { value = .Some(p.expression()?) }
+            p.end()?
+            out.push(p.tree.add(.Return { value }, line))
+        }
+        "break" | "continue" => {
+            p.step()
+            if !p.t.fresh[p.at] && p.t.list[p.at] is .Word(_) { fail p.wrong("loops cannot be named. Put the loop in a function and return from it") }
+            p.end()?
+            out.push(p.tree.add(if word == "break" { Node.Break } else { Node.Continue }, line))
+        }
+        "throw" => {
+            p.step()
+            let value = p.expression()?
+            p.end()?
+            out.push(p.tree.add(.Throw(value), line))
+        }
+        "try" => {
+            p.step()
+            out.push(p.try_rest(line)?)
+        }
+        _ => {
+            let of = p.expression()?
+            p.end()?
+            out.push(p.tree.add(.Do(of), line))
+        }
+    }
+}
+
+pub fn read(source: str) -> Tree fails { Fault } {
+    if source.len() > LONGEST_SOURCE { fail Fault { line: 1, why: "the script is too long: ${source.len()} bytes, and at most $LONGEST_SOURCE fit" } }
+    let p = Parser { t: read_tokens(source)?, at: 0, tree: Tree.new(), deep: 0 }
+    let list: Vec<u32> = []
+    while !(p.t.list[p.at] is .End) {
+        if p.is("}") { fail p.wrong("this \"}\" closes nothing") }
+        p.statement(mut list)?
+    }
+    p.tree.root = p.tree.add(.Block { list, own: false }, 1)
+    let Parser { tree, .. } = move p
+    tree
+}

@@ -1,0 +1,117 @@
+/// Random scripts. Whatever they say, reading and running them must end within the limits, and
+/// never bring the program down. Run longer with `blood test script -k fuzz --fuzz 60s`.
+namespace script
+
+/// Pieces that a script is made of, including broken ones.
+priv const PIECES: [str; 89] = [
+    "a", "b", "x", "home", "Math", "JSON", "Object", "Array", "Date", "Map", "Set", "undefined", "null", "true", "NaN",
+    "0", "1", "-1", "2.5", "1e308", "9007199254740993", "''", "'ab'", "'é😀'", "`t$${", "`", "}", "{", "(", ")", "[", "]", ",", ";", "\n", ":", "?", "?.", ".",
+    "=>", "=", "+", "-", "*", "/", "%", "**", "===", "==", "<", ">=", "&&", "||", "??", "!", "...", "++", "--", "+=", "??=",
+    " let ", " const ", " function ", " return ", " if ", " else ", " for ", " of ", " in ", " while ", " do ", " break ", " continue ", " try ", " catch ", " finally ", " throw ",
+    " new ", " typeof ", " delete ", " switch ", " case ", " default:", " async ", " await ", "\\", "\"", "//", "/*",
+]
+
+test "fuzz: pieces in any order" (seed: u64, mut random: std.Tape) {
+    let source = ""
+    for _ in 0..random.pick(60) { source.push(PIECES[random.pick(89)]) }
+    provide { Outside.Empty } {
+        let e = run(source, Limits { steps: 5_000, memory: 100_000 })
+        assert e.steps <= 5_000 + 200_000
+    }
+}
+
+test "fuzz: any bytes" (seed: u64, mut random: std.Tape) {
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..random.pick(40) { bytes.push_byte(random.pick(256).to_u8()) }
+    let source = std.text.from_utf8_lossy(bytes.view_of())
+    provide { Outside.Empty } { let _ = run(source, Limits { steps: 5_000, memory: 100_000 }) }
+}
+
+priv const NAMES: [str; 6] = ["a", "b", "c", "f", "o", "s"]
+priv const VALUES: [str; 20] = [
+    "0", "1", "-1", "0.5", "1e300", "NaN", "Infinity", "null", "undefined", "true", "''", "'ab'", "'é😀x'", "[]", "[1, 2, 3]", "['b', 'a']", "{}", "{a: 1, b: [2]}",
+    "new Date(1e12)", "new Map([[1, 2]])",
+]
+priv const SIGNS_BETWEEN: [str; 19] = ["+", "-", "*", "/", "%", "**", "===", "!==", "==", "<", ">", "<=", ">=", "&&", "||", "??", " in ", " instanceof ", "!="]
+priv const CALLS: [str; 76] = [
+    "map", "filter", "find", "findLast", "some", "every", "reduce", "reduceRight", "forEach", "sort", "toSorted", "reverse", "push", "pop", "shift", "unshift",
+    "slice", "splice", "concat", "join", "includes", "indexOf", "lastIndexOf", "flat", "flatMap", "at", "with", "fill", "keys", "values", "entries", "toString", "length",
+    "startsWith", "endsWith", "substring", "toLowerCase", "toUpperCase", "trim", "split", "replace", "replaceAll", "padStart", "padEnd", "repeat", "charAt", "localeCompare",
+    "toFixed", "get", "set", "has", "add", "delete", "clear", "size", "getTime", "toISOString", "getDay", "getHours", "getMonth", "setHours", "getMilliseconds",
+    "toLocaleString", "hasOwnProperty", "waitFor", "sleep", "a", "b", "message", "then", "getDate", "getFullYear", "getTimezoneOffset", "normalize", "trimEnd", "nothing",
+]
+priv const BUILT: [str; 30] = [
+    "Math.round", "Math.max", "Math.min", "Math.pow", "Math.sqrt", "Math.random", "Math.hypot", "Math.sign", "Math.log", "JSON.stringify", "JSON.parse", "Object.keys", "Object.values",
+    "Object.entries", "Object.fromEntries", "Object.assign", "Object.groupBy", "Array.from", "Array.isArray", "Number", "String", "Boolean", "parseInt", "parseFloat",
+    "Date.parse", "Promise.all", "console.log", "new Date", "new Set", "new Error",
+]
+
+/// A random expression that is mostly correct, so that it reaches far into the interpreter.
+priv fn expression(mut random: std.Tape, deep: u64) -> str {
+    if deep == 0 { return if random.pick(3) == 0 { NAMES[random.pick(6)].clone() } else { VALUES[random.pick(20)].clone() } }
+    let d = deep - 1
+    let a = expression(mut random, d)
+    match random.pick(15) {
+        0 | 1 => {
+            let b = expression(mut random, d)
+            "($a ${SIGNS_BETWEEN[random.pick(19)]} $b)"
+        }
+        2 | 3 | 4 => {
+            let b = expression(mut random, d)
+            let c = expression(mut random, d)
+            "($a).${CALLS[random.pick(76)]}($b, $c)"
+        }
+        5 | 6 => "($a).${CALLS[random.pick(76)]}((x, y) => ${expression(mut random, d)})"
+        7 => {
+            let b = expression(mut random, d)
+            "${BUILT[random.pick(30)]}($a, $b)"
+        }
+        8 => {
+            let b = expression(mut random, d)
+            "($a)?.[$b]"
+        }
+        9 => {
+            let b = expression(mut random, d)
+            "($a ? $b : c)"
+        }
+        10 => "[...$a, $a]"
+        11 => "{...$a, k: $a, [$a]: 1}"
+        12 => "`<$${$a}>`"
+        13 => "(${["!", "-", "+", "typeof "][random.pick(4)]}$a)"
+        _ => "(${NAMES[random.pick(6)]} ${["=", "+=", "??=", "-="][random.pick(4)]} $a)"
+    }
+}
+
+priv fn statement(mut random: std.Tape, deep: u64) -> str {
+    let e = expression(mut random, 1 + random.pick(3))
+    if deep == 0 { return "($e);" }
+    let inner = statement(mut random, deep - 1)
+    match random.pick(9) {
+        0 => "if ($e) { $inner } else { o = $e }"
+        1 => "for (const x of $e) { $inner }"
+        2 => "for (let i = 0; i < 5; i++) { $inner }"
+        3 => "try { $inner } catch (e) { a = e.message } finally { b = 1 }"
+        4 => "while (s = !s) { $inner }"
+        5 => "{ const {a, ...b} = $e; $inner }"
+        6 => "switch ($e) { case 1: $inner break; default: $inner }"
+        7 => "f = (p, [q] = [1], ...r) => { $inner return p }; f($e);"
+        _ => "o.k = $e; $inner"
+    }
+}
+
+test "fuzz: scripts that are nearly right" (seed: u64, mut random: std.Tape) {
+    let source = "let a = 1, b = [3, 1, 2], c = 'text', f = x => x, o = {a: 1}, s = false;\n"
+    for _ in 0..1 + random.pick(4) { source.push("${statement(mut random, random.pick(3))}\n") }
+    source.push("return [a, b, c, o, s]")
+    provide { Outside.Empty } {
+        let e = run(source, Limits { steps: 20_000, memory: 300_000, result: 2_000, printed: 200 })
+        assert (e.result ?? "").len() <= 2_000
+        // What is not cut off is proper JSON.
+        if e.result is .Some(json) { if !e.is_cut { let _ = std.json.Value.parse(json)? } }
+        // The generator writes what the parser knows.
+        if e.fault is .Some(f) {
+            if f.why.starts_with("expected") { dbg("$source  gave  ${f.why}") }
+            assert !f.why.starts_with("expected")
+        }
+    }
+}

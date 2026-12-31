@@ -1,0 +1,313 @@
+namespace script
+
+/// Runs a plain calculation and returns its result, or `line: error`.
+priv fn answer(source: str) -> str needs { Outside } {
+    let e = run(source, Limits {})
+    if e.fault is .Some(f) { return "${f.line}: ${f.why}" }
+    e.result ?? "undefined"
+}
+
+/// Each pair is a script and the JSON of its result. The results are those of a real JavaScript.
+priv fn same_as_javascript() -> Vec<(str, str)> {
+    [
+        // Numbers and texts.
+        ("1 + 2 * 3 - 4 / 2", "5")
+        ("(1 + 2) * 3", "9")
+        ("2 ** 3 ** 2", "512")
+        ("7 % 3 + -7 % 3", "0")
+        ("0.1 + 0.2", "0.30000000000000004")
+        ("[.5, 5., 1e3, 1_000, 1.5e-7]", "[0.5,5,1000,1000,1.5e-7]")
+        ("1 / 0", "null")
+        ("'a' + 1 + 2", "\"a12\"")
+        ("1 + 2 + 'a'", "\"3a\"")
+        (r#"'it\'s' + "\u0041\u{1F600}\n""#, r#""it'sA😀\n""#)
+        ("`a$${1 + 1}b$${`c$${3}`}d$${{a: 1}.a}`", "\"a2bc3d1\"")
+        ("'héllo😀'.length", "7")
+        ("'héllo😀'.slice(1, 5)", "\"éllo\"")
+        ("['abc'[1], 'abc'.at(-1), 'abc'.charAt(9), 'abc'[9] === undefined]", r#"["b","c","",true]"#)
+        ("'Desk Lamp'.toLowerCase().split(' ').map(w => w.length)", "[4,4]")
+        ("'a-b-c'.replace('-', '+') + 'a-b-c'.replaceAll('-', '')", "\"a+b-cabc\"")
+        ("['  x '.trim(), '7'.padStart(3, '0'), 'ab'.repeat(3), 'abc'.substring(2, 0)]", r#"["x","007","ababab","ab"]"#)
+        ("['b', 'a', 'C'].sort((a, b) => a.localeCompare(b))", r#"["a","b","C"]"#)
+        ("[(19.456).toFixed(1), (20).toString(), Number('12.5'), Number('x') === NaN, isNaN(Number('x'))]", r#"["19.5","20",12.5,false,true]"#)
+        ("[parseInt('42px'), parseFloat('3.5 kW'), Number(''), +true]", "[42,3.5,0,1]")
+        // Truth and choice.
+        ("[0 || 'a', 0 ?? 'a', null ?? 'b', '' && 'c', !0, !!'x']", r#"["a",0,"b","",true,true]"#)
+        ("[null == undefined, null == 0, 1 === 1, 'a' !== 'b', 'a' < 'b', 2 >= 2]", "[true,false,true,true,true,true]")
+        ("[typeof 1, typeof 'a', typeof undefined, typeof null, typeof [], typeof (() => 1), typeof nope]", r#"["number","string","undefined","object","object","function","undefined"]"#)
+        ("const x = 5; x > 3 ? x > 4 ? 'big' : 'mid' : 'small'", "\"big\"")
+        // Variables, loops and functions.
+        ("let n = 0; for (let i = 0; i < 5; i++) { if (i === 1) continue; if (i === 4) break; n += i } n", "5")
+        ("let n = 0; for (const x of [1, 2, 3]) n += x\nreturn n", "6")
+        ("let out = []; for (const k in {a: 1, b: 2}) out.push(k); out", r#"["a","b"]"#)
+        ("let i = 0; while (true) { if (++i > 9) break } i", "10")
+        ("let i = 0; do { i++ } while (i < 3); i", "3")
+        ("const f = []; for (let i = 0; i < 3; i++) f.push(() => i); f.map(g => g())", "[0,1,2]")
+        ("return twice(4); function twice(x) { return x * 2 }", "8")
+        ("const add = (a, b = 10, ...rest) => a + b + rest.length; [add(1), add(1, 2), add(1, 2, 3, 4)]", "[11,3,5]")
+        ("const fib = n => n < 2 ? n : fib(n - 1) + fib(n - 2); fib(12)", "144")
+        ("const {a, b: {c = 7}, ...rest} = {a: 1, b: {}, d: 4, e: 5}; [a, c, rest]", r#"[1,7,{"d":4,"e":5}]"#)
+        ("const [x, , y = 9, ...z] = [1, 2, undefined, 4, 5]; [x, y, z]", "[1,9,[4,5]]")
+        ("[{n: 'a', v: 1}].map(({n, v}) => `$${n}=$${v}`)", "[\"a=1\"]")
+        ("(() => { let x = 1; { let x = 2 } return x })()", "1")
+        ("let s = 'b', r = []; switch (s) { case 'a': r.push(1); case 'b': r.push(2); case 'c': r.push(3); break; default: r.push(4) } r", "[2,3]")
+        ("let a = null; a ??= 5; a ||= 6; a &&= 7; a -= 2; a *= 3; a", "15")
+        ("let a = 1\nlet b = 2\n;[a, b]", "[1,2]")
+        // Lists.
+        ("[3, 1, 2].sort((a, b) => a - b)", "[1,2,3]")
+        ("[1, 2, 3, 4].filter(x => x % 2 === 0).map(x => x * x).reduce((a, b) => a + b, 0)", "20")
+        ("[[1, 2], [3, [4]]].flat()", "[1,2,3,[4]]")
+        ("[1, 2].flatMap(x => [x, x * 10])", "[1,10,2,20]")
+        ("[[1, 2, 3].includes(2), [1, 2].indexOf(5), [1, 2, 3].some(x => x > 2), [1, 2].every(x => x > 1)]", "[true,-1,true,false]")
+        ("const a = [1, 2, 3, 4]; [a.splice(1, 2), a, a.concat([9], 8), a.join('/')]", r#"[[2,3],[1,4],[1,4,9,8],"1/4"]"#)
+        ("const a = [2, 3]; a.unshift(1); a.push(4); [a.shift(), a.pop(), a.reverse(), a.length]", "[1,4,[3,2],2]")
+        ("[1, 2, 3].slice(-2)", "[2,3]")
+        ("[...[1, 2], ...'ab', ...new Set([3, 3])]", r#"[1,2,"a","b",3]"#)
+        ("Array.from({length: 3}, (_, i) => i * 2)", "[0,2,4]")
+        ("[1, 2, 3].find(x => x > 5)?.toFixed(1) ?? 'none'", "\"none\"")
+        ("for (const [i, x] of ['a', 'b'].entries()) if (i === 1) return x", "\"b\"")
+        ("Math.max(...[4, 9, 2]) + Math.min(4, 2) + Math.round(2.5) + Math.round(-2.5)", "12")
+        // Objects.
+        ("const o = {a: 1, 'b c': 2, ['d' + 1]: 3, f() { return 4 }}; o.e = o.f(); o['b c']++; delete o.a; o", r#"{"b c":3,"d1":3,"e":4}"#)
+        ("const o = {b: 1, a: {c: [1, 2]}}; [Object.keys(o), Object.values(o), Object.entries(o)[0]]", r#"[["b","a"],[1,{"c":[1,2]}],["b",1]]"#)
+        ("Object.fromEntries([['a', 1], ['b', 2]].map(([k, v]) => [k, v * 2]))", r#"{"a":2,"b":4}"#)
+        ("const a = {x: 1}; const b = {...a, y: 2, x: 3}; [a, b, 'y' in b]", r#"[{"x":1},{"x":3,"y":2},true]"#)
+        ("const o = {}; for (const w of ['a', 'b', 'a']) o[w] = (o[w] ?? 0) + 1; o", r#"{"a":2,"b":1}"#)
+        ("const o = {a: null}; [o.a?.b.c.d, o.x?.(), o.y?.[0].z]", "[null,null,null]")
+        ("JSON.parse('{\"a\": [1, null, true, \"x\"]}').a", r#"[1,null,true,"x"]"#)
+        ("JSON.stringify({a: undefined, b: [undefined], c: 'q\"'})", r#""{\"b\":[null],\"c\":\"q\\\"\"}""#)
+        ("const m = new Map([['a', 1]]); m.set('b', 2).set('a', 5); [m.size, m.get('a'), m.has('z'), [...m.keys()]]", r#"[2,5,false,["a","b"]]"#)
+        // Errors.
+        ("try { throw new Error('no') } catch (e) { return e.message } finally { 1 }", "\"no\"")
+        ("try { throw {code: 3} } catch ({code}) { code }\nreturn 1", "1")
+        ("const f = () => { try { return 1 } finally { return 2 } }; f()", "2")
+        ("try { null.x } catch { return 'caught' }", "\"caught\"")
+        // Waiting is accepted everywhere, and every value is ready.
+        ("const f = async x => x + 1; await f(1) + (await Promise.all([f(2), 5])).length", "4")
+        ("(async () => { const r = await (async () => 5)(); return r })()", "5")
+        // Dates.
+        ("new Date('2026-12-30T21:05:00Z').getTime() - new Date('2026-12-30T21:00:00Z').getTime()", "300000")
+        ("[new Date('2026-12-30T21:05:00Z').getUTCHours(), new Date(0).toISOString().slice(0, 10)]", r#"[21,"1970-01-01"]"#)
+        ("// a comment\n/* and\nanother */ 5", "5")
+    ]
+}
+
+test "ordinary JavaScript gives the results of JavaScript" {
+    provide { Outside.Empty } {
+        for c in same_as_javascript() {
+            let got = answer(c.0)
+            if got != c.1 { dbg("${c.0}  gave  $got  instead of  ${c.1}") }
+            assert got == c.1
+        }
+    }
+}
+
+test "a script can be one function, and its last line is its result" {
+    provide { Outside.Empty } {
+        assert answer("async () => { return 5 }") == "5"
+        assert answer("const x = 2\nx * 3") == "6"
+        assert answer("const x = 2") == "undefined"
+        assert answer("") == "undefined"
+    }
+}
+
+/// Each pair is a mistake and the error it must get, line first.
+priv fn mistakes() -> Vec<(str, str)> {
+    [
+        ("const a = 1\nconst b = lenght", "2: \"lenght\" is not defined.")
+        ("const lamps = []\nlamp.push(1)", "2: \"lamp\" is not defined. Did you mean \"lamps\"?")
+        ("[1].lenght", "1: a list has no \"lenght\". Did you mean \"length\"? To pick one item, use find(...)")
+        ("[1].forEeach(x => x)", "1: a list has no \"forEeach\". Did you mean \"forEach\"? To pick one item, use find(...)")
+        ("'a'.startWith('b')", "1: a text has no \"startWith\". Did you mean \"startsWith\"?")
+        ("Math.rond(1)", "1: Math has no \"rond\". Did you mean \"round\"?")
+        ("const x = [1].find(n => n > 1)\n\nx.name", "3: \"x\" is undefined, so it has no \"name\". Check it first, or write ?. instead of the dot")
+        ("[1].find(n => n > 1).name", "1: find(...) gave undefined, so it has no \"name\". Check it first, or write ?. instead of the dot")
+        ("const a = 1; a = 2", "1: \"a\" is a const and cannot change. Declare it with let")
+        ("b = 2", "1: \"b\" is not declared. Write: let b = ...")
+        ("var a = 1", "1: write let or const instead of var")
+        ("class A {}", "1: there are no classes. Use functions and plain objects")
+        ("if (/ab/.test('ab')) 1", "1: regular expressions are not available. Use includes, startsWith, endsWith, split or indexOf")
+        ("const x: number = 1", "1: write plain JavaScript, without types")
+        ("import x from 'y'", "1: a script cannot load anything. Everything it can use is in \"home\"")
+        ("fetch('http://x')", "1: a script cannot reach the network. Everything it can use is in \"home\"")
+        ("process.exit()", "1: \"process\" is not available. Everything a script can use is in \"home\"")
+        ("setTimeout(() => 1, 5)", "1: \"setTimeout\" is not available. To wait, write: await home.sleep(seconds)")
+        ("null + 1", "1: cannot add null and a number. Is a value unknown, or a device out of reach?")
+        ("'5' * 2", "1: a text cannot be used as a number. Write Number(...) around it")
+        ("'5' == 5", "1: cannot compare a text and a number with ==. Convert one, and write ===")
+        ("[10, 9].sort()", "1: sort needs a comparison for numbers: sort((a, b) => a - b)")
+        ("[1].map(5)", "1: map needs a function, as in: map(x => ...)")
+        ("const f = () => {\n  if (true) {\n}\n1", "1: the \"{\" here is never closed")
+        ("foo(1", "1: expected \",\" but found the end of the script")
+        ("let a = 1 let b = 2", "1: expected the end of the line but found \"let\"")
+        ("throw new Error('too warm')", "1: too warm")
+        ("let a = 5; a()", "1: this is a number, not a function")
+        ("'abc", "1: a text is not closed. Use `backticks` for text over several lines")
+        ("1 & 2", "1: \"&\" is not available. For conditions, write && or ||")
+        ("Promise.resolve(1).then(x => x)", "1: there are no promises to chain. Write: const x = await ...")
+        ("for (x of [1]) x", "1: write for (const item of list)")
+        ("this.x", "1: there is no \"this\". Name the object instead")
+    ]
+}
+
+test "a mistake is explained with its line and what to write" {
+    provide { Outside.Empty } {
+        for c in mistakes() {
+            let got = answer(c.0)
+            if got != c.1 { dbg("${c.0}  gave  $got  instead of  ${c.1}") }
+            assert got == c.1
+        }
+    }
+}
+
+test "an unknown value is neither small nor large" {
+    provide { Outside.Empty } {
+        assert answer("[null < 18, null > 18, undefined <= 1, null >= 0]") == "[false,false,false,false]"
+    }
+}
+
+/// Whether a script stops at a limit, also when it tries to catch that.
+priv fn is_stopped(source: str, by: str) -> bool needs { Outside } {
+    let e = run("try { $source } catch { return 1 } finally { 2 }", Limits { memory: 2_000_000, steps: 300_000 })
+    if e.fault is .Some(f) { f.why.contains(by) } else { false }
+}
+
+test "nothing a script does can go on or grow without end" {
+    provide { Outside.Empty } {
+        assert is_stopped("while (true) {}", "too much work")
+        assert is_stopped("for (;;) {}", "too much work")
+        assert is_stopped("const f = () => f(); f()", "too deep")
+        assert is_stopped("const a = []; a.push(a); JSON.stringify(a)", "too deep")
+        assert is_stopped("const a = []; a.push(a); String(a)", "too deep")
+        assert is_stopped("let s = 'ab'; while (true) s += s", "too much memory")
+        assert is_stopped("'ab'.repeat(999999999)", "too much memory")
+        assert is_stopped("'ab'.padEnd(999999999)", "too much memory")
+        assert is_stopped("'a'.repeat(100000).replaceAll('a', 'b'.repeat(100000))", "too much memory")
+        assert is_stopped("Array.from({length: 999999999})", "too much memory")
+        assert is_stopped("new Array(999999999)", "too much memory")
+        assert is_stopped("let a = [1]; while (true) a = a.concat(a)", "too much memory")
+        assert is_stopped("let a = [1]; while (true) a = [a, a].flat()", "too much memory")
+        assert is_stopped("const a = [1]; for (const x of a) a.push(x); while (true) a.push(...a)", "too much memory")
+        assert is_stopped("const o = {}; let i = 0; while (true) o['k' + i++] = i", "too much")
+        assert is_stopped("const f = []; while (true) f.push(() => f)", "too much")
+        assert is_stopped("const m = new Map(); let i = 0; while (true) m.set(i++, i)", "too much")
+        assert is_stopped("[3, 2, 1].sort(() => { while (true) {} })", "too much work")
+        assert is_stopped("const a = Array.from({length: 9000}, (_, i) => i); while (true) a.sort(() => 1)", "too much")
+        assert is_stopped("const a = ['x'.repeat(9000)]; while (true) a.push(a.join('y'))", "too much")
+    }
+}
+
+test "a script that nests or runs on too long is not even started" {
+    provide { Outside.Empty } {
+        let deep = "(".repeat(5000)
+        assert answer(deep).contains("nested too deeply")
+        assert answer("[".repeat(5000)).contains("nested too deeply")
+        assert answer("!".repeat(5000)).contains("nested too deeply")
+        assert answer("{".repeat(5000)).contains("nested too deeply")
+        assert answer("a => ".repeat(3000)).contains("nested too deeply")
+        assert answer("1 ** ".repeat(3000)).contains("nested too deeply")
+        assert answer("`$${".repeat(5000)).contains("closed")
+        assert answer("x".repeat(20_000)).contains("too long")
+        // Long chains are not nested when read, and stop when run.
+        assert answer("1".concat(" + 1".repeat(4000))).contains("too deep")
+        assert answer("1".concat(" + 1".repeat(150))) == "151"
+    }
+}
+
+test "a long result is cut, and a printed line is kept" {
+    provide { Outside.Empty } {
+        let e = run("console.log('hello', {a: 1}); return Array.from({length: 9000}, (_, i) => i)", Limits { result: 100 })
+        assert e.is_cut && (e.result ?? "").len() <= 100 && (e.result ?? "").starts_with("[0,1,2,")
+        assert e.printed == ["hello {\"a\":1}"]
+        let many = run("for (let i = 0; i < 9999; i++) console.log('line')", Limits { printed: 50 })
+        assert many.printed.len() == 11 && many.printed[10] == "..."
+    }
+}
+
+/// A made-up home: two lamps, of which one is on, and a clock that moves when a script waits.
+service Pretend { fn lamp(i: u64) -> bool; fn set(i: u64, on: bool); fn clock() -> u64; fn pass(ms: u64) }
+
+layer Pretend.Two: Pretend {
+    let on: Shared<Mutex<Vec<bool>>> = Shared.new_mutex<Vec<bool>>([true, false])
+    let now: Shared<Mutex<u64>> = Shared.new_mutex<u64>(0)
+    fn lamp(i: u64) -> bool { Shared.with_mutex(on, { o => o[i] }) }
+    fn set(i: u64, value: bool) { Shared.with_mutex(on, { mut o => o[i] = value }) }
+    fn clock() -> u64 { Shared.with_mutex(now, { n => n + 0 }) }
+    fn pass(ms: u64) { Shared.with_mutex(now, { mut n => n += ms }) }
+}
+
+priv fn lamp_number(of: Ref) -> u64 { if of.id == "a" { 0 } else { 1 } }
+
+layer Outside.Pretend: Outside needs { Pretend } {
+    fn read(of: Ref, name: str) -> Found {
+        if of.kind == 0 { return if name == "lights" { Found.Value(.List { items: [.Thing(Ref { kind: 1, id: "a" }), .Thing(Ref { kind: 1, id: "b" })] }) } else { Found.Missing } }
+        match name {
+            "name" => .Value(.Text(if of.id == "a" { "Desk" } else { "Shelf" }))
+            "on" => .Value(.Yes(Pretend.lamp(lamp_number(of))))
+            "id" => .Value(.Text(of.id.clone()))
+            "turnOn" | "turnOff" => .Action
+            _ => .Missing
+        }
+    }
+    fn fields(of: Ref) -> Vec<str> { if of.kind == 0 { ["lights"] } else { ["name", "on"] } }
+    fn actions(of: Ref) -> Vec<str> { if of.kind == 0 { [] } else { ["turnOn", "turnOff"] } }
+    fn act(of: Ref, name: str, args: Vec<Plain>) -> Result<Plain, str> {
+        if !args.is_empty() { return .Err("$name takes nothing") }
+        Pretend.set(lamp_number(of), name == "turnOn")
+        .Ok(.Undefined)
+    }
+    fn wait(ms: u64) -> bool {
+        // The desk lamp goes off by itself after five seconds.
+        Pretend.pass(std.num.min(ms, 500))
+        if Pretend.clock() >= 5_000 { Pretend.set(0, false) }
+        true
+    }
+    fn is_trial() -> bool { false }
+    fn now_ms() -> i64 { 1_798_664_400_000 }
+    fn offset_ms(at_ms: i64) -> i64 { -18_000_000 }
+    fn spent_ms() -> u64 { Pretend.clock() }
+}
+
+test "a script reads, changes and shows the home" {
+    provide { Pretend.Two, Outside.Pretend } {
+        assert answer("home.lights.filter(l => l.on).map(l => l.name)") == r#"["Desk"]"#
+        assert answer("home.lights.forEach(l => l.on ? l.turnOff() : l.turnOn()); return home") == r#"{"lights":[{"name":"Desk","on":false},{"name":"Shelf","on":true}]}"#
+        assert answer("home.lights[0] === home.lights[0] && home.lights[0] !== home.lights[1]") == "true"
+        assert answer("const {name, on} = home.lights[1]; [name, on, home.lights[1].id]") == r#"["Shelf",true,"b"]"#
+        assert answer("`$${home.lights[0].name}`") == "\"Desk\""
+        assert answer("lights.length") == "1: \"lights\" is not defined. Write home.lights"
+        assert answer("home.lihgts") == "1: \"lihgts\" is not part of home. Did you mean \"lights\"?"
+        assert answer("home.lights[0].turnon()") == "1: \"turnon\" is not part of this. Did you mean \"turnOn\"?"
+        assert answer("home.lights[0].colour") == "1: \"colour\" is not part of this. There is: name, on, turnOn(), turnOff()."
+        assert answer("home.lights[0].turnOn") == "1: \"turnOn\" is an action. Call it: turnOn(...)"
+        assert answer("home.lights[0].on = true") == "1: \"on\" cannot be set with =. Call an action to change something: turnOn(...), turnOff(...)"
+        assert answer("home.lights()") == "1: \"lights\" is a value, not a function. Write it without ()"
+        assert answer("home.lights[0].turnOn(5)") == "1: turnOn takes nothing"
+    }
+}
+
+test "a script waits for a change, or until its time is up" {
+    provide { Pretend.Two, Outside.Pretend } {
+        assert answer("await home.waitFor(() => home.lights[1].on, 2)") == "false"
+        assert Pretend.clock() == 2_000
+        assert answer("return await home.waitFor(() => !home.lights[0].on, {seconds: 10})") == "true"
+        assert Pretend.clock() == 5_000
+        assert answer("await home.sleep(1); return 1") == "1"
+        assert Pretend.clock() == 6_000
+        assert answer("home.waitFor(() => false, 5000)").contains("at most 45 seconds")
+        assert answer("home.waitFor(true)").contains("waitFor needs a function")
+        let e = run("while (true) await home.sleep(40)", Limits { total_ms: 50_000 })
+        assert (e.fault ?? fail std.NotFound {}).why.contains("waited too long")
+    }
+}
+
+test "dates are in the home's own time" {
+    provide { Pretend.Two, Outside.Pretend } {
+        // 21:00 UTC is 16:00 here.
+        assert answer("new Date().getHours()") == "16"
+        assert answer("const d = new Date(); d.setHours(22, 30, 0, 0); return [d.getHours(), d > new Date(), d.toISOString()]") == r#"[22,true,"2026-12-31T03:30:00Z"]"#
+        assert answer("new Date(2026, 11, 31, 8).toISOString()") == "\"2026-12-31T13:00:00Z\""
+        assert answer("new Date('nonsense').getHours()") == "1: this is not a valid date"
+        assert answer("new Date().getDay()") == "3"
+    }
+}

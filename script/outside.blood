@@ -1,0 +1,57 @@
+/// The only things a script can reach. Whoever runs scripts writes a layer for this.
+namespace script
+
+/// Something outside that a script holds, such as one lamp. `kind` 0 is `home` itself.
+@derive(Eq, Show)
+pub struct Ref { pub kind: u32, pub id: str }
+
+/// A value on its way in or out.
+@derive(Eq, Show)
+pub enum Plain {
+    Undefined
+    Null
+    Yes { b: bool }
+    Num { n: f64 }
+    Text { s: str }
+    List { items: Vec<Plain> }
+    Record { keys: Vec<str>, values: Vec<Plain> }
+    Thing { of: Ref }
+}
+
+pub enum Found {
+    Value { v: Plain }
+    /// It is something to call.
+    Action
+    Missing
+}
+
+pub service Outside {
+    fn read(of: Ref, name: str) -> Found
+    /// The fields to show when the whole thing is printed or returned.
+    fn fields(of: Ref) -> Vec<str>
+    fn actions(of: Ref) -> Vec<str>
+    /// Does something. The error is a sentence for whoever wrote the script.
+    fn act(of: Ref, name: str, args: Vec<Plain>) -> Result<Plain, str>
+    /// Waits until anything changes, at most this long. Returns false when the script must stop.
+    fn wait(ms: u64) -> bool
+    /// Whether nothing really happens, so waiting is pointless.
+    fn is_trial() -> bool
+    /// The wall clock, and how far local time is ahead of UTC at a moment.
+    fn now_ms() -> i64
+    fn offset_ms(at_ms: i64) -> i64
+    /// Time since the script began.
+    fn spent_ms() -> u64
+}
+
+/// An outside with nothing in it, for plain calculations.
+pub layer Outside.Empty: Outside {
+    fn read(of: Ref, name: str) -> Found { .Missing }
+    fn fields(of: Ref) -> Vec<str> { [] }
+    fn actions(of: Ref) -> Vec<str> { [] }
+    fn act(of: Ref, name: str, args: Vec<Plain>) -> Result<Plain, str> { .Err("there is no \"$name\"") }
+    fn wait(ms: u64) -> bool { true }
+    fn is_trial() -> bool { true }
+    fn now_ms() -> i64 { 0 }
+    fn offset_ms(at_ms: i64) -> i64 { 0 }
+    fn spent_ms() -> u64 { 0 }
+}

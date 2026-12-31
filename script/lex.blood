@@ -1,0 +1,226 @@
+/// Cuts a script into words, numbers, texts and signs.
+namespace script
+
+@derive(Eq, Show)
+pub enum Token {
+    Word { s: str }
+    Number { n: f64 }
+    Text { s: str }
+    /// A stretch of a `template`. With `more`, an expression in `${...}` follows.
+    Piece { s: str, starts: bool, more: bool }
+    Sign { s: str }
+    End
+}
+
+pub struct Tokens {
+    pub list: Vec<Token>
+    pub lines: Vec<u32>
+    /// Whether a new line starts before the token, which can end a statement.
+    pub fresh: Vec<bool>
+}
+
+/// Why a script cannot be read, or why it stopped.
+@derive(Eq, Show)
+pub struct Fault { pub line: u32, pub why: str }
+
+/// Longer signs come first, so that `===` is not read as `==` and `=`.
+priv const SIGNS: [str; 54] = [
+    "===", "!==", "**=", "&&=", "||=", "??=", "...", ">>>", "<<=", ">>=",
+    "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "**", "<<", ">>",
+    "{", "}", "(", ")", "[", "]", ";", ",", "<", ">", "+", "-", "*", "/", "%", "!", "?", ":", "=", ".", "&", "|", "^", "~", "#",
+]
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' || b >= 128 }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+struct Reader { at: u64, line: u32, out: Tokens }
+
+priv fn Reader.put(mut r: Reader, move t: Token, fresh: bool) {
+    r.out.list.push(move t)
+    r.out.lines.push(r.line)
+    r.out.fresh.push(fresh)
+}
+
+priv fn text_of(b: [u8], from: u64, to: u64) -> str { std.text.from_utf8_lossy(b[from..to]) }
+
+/// Reads what follows a backslash, and returns where to go on.
+priv fn escape(b: [u8], at: u64, line: u32, mut out: std.bytes.Bytes) -> u64 fails { Fault } {
+    if at >= b.len() { fail Fault { line, why: "a text is not closed" } }
+    match b[at] {
+        'n' => out.push_byte('\n')
+        't' => out.push_byte('\t')
+        'r' => out.push_byte('\r')
+        '0' => out.push_byte(0)
+        '\n' => {}
+        'u' => {
+            let open = at + 1 < b.len() && b[at + 1] == '{'
+            let i = if open { at + 2 } else { at + 1 }
+            let end = if open { std.num.min(i + 6, b.len()) } else { std.num.min(i + 4, b.len()) }
+            let code: u32 = 0
+            let from = i
+            while i < end && std.text.is_ascii_hexdigit(b[i]) {
+                let c = std.text.ascii_lower(b[i])
+                code = code * 16 + (if is_digit(c) { c - '0' } else { c - 'a' + 10 }).to_u32()
+                i += 1
+            }
+            let whole = if open { i > from && i < b.len() && b[i] == '}' } else { i == from + 4 }
+            if !whole { fail Fault { line, why: "a \\u needs four hexadecimal digits, or some in {}" } }
+            // Half of a pair stands for nothing by itself.
+            let known = code < 0xD800 || (code > 0xDFFF && code <= 0x10FFFF)
+            out.push_str(std.text.from_scalar(if known { code } else { 0xFFFD }))
+            return if open { i + 1 } else { i }
+        }
+        c => out.push_byte(c)
+    }
+    at + 1
+}
+
+/// Reads a stretch of a template, starting after its backtick or closing brace.
+priv fn Reader.piece(mut r: Reader, b: [u8], starts: bool, fresh: bool) -> bool fails { Fault } {
+    let out = std.bytes.Bytes.new()
+    let began = r.line
+    while r.at < b.len() {
+        let c = b[r.at]
+        if c == '`' {
+            r.at += 1
+            r.put(.Piece { s: std.text.from_utf8_lossy(out.view_of()), starts, more: false }, fresh)
+            return false
+        }
+        if c == '$' && r.at + 1 < b.len() && b[r.at + 1] == '{' {
+            r.at += 2
+            r.put(.Piece { s: std.text.from_utf8_lossy(out.view_of()), starts, more: true }, fresh)
+            return true
+        }
+        if c == '\n' { r.line += 1 }
+        if c == '\\' {
+            r.at = escape(b, r.at + 1, r.line, mut out)?
+            continue
+        }
+        out.push_byte(c)
+        r.at += 1
+    }
+    fail Fault { line: began, why: "a `text` is not closed" }
+}
+
+priv fn Reader.number(mut r: Reader, b: [u8], fresh: bool) fails { Fault } {
+    let bad = Fault { line: r.line, why: "that is not a number" }
+    let from = r.at
+    if b[from] == '0' && from + 1 < b.len() && is_letter(b[from + 1]) && b[from + 1] != 'e' && b[from + 1] != 'E' {
+        fail Fault { line: r.line, why: "write numbers in decimal" }
+    }
+    let clean = std.bytes.Bytes.new()
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        let after_e = i > from && (b[i - 1] == 'e' || b[i - 1] == 'E')
+        if is_digit(c) || c == '.' || c == 'e' || c == 'E' || (after_e && (c == '+' || c == '-')) { clean.push_byte(c) } else if c != '_' { break }
+        i += 1
+    }
+    if i < b.len() && is_letter(b[i]) { fail bad }
+    let text = std.text.from_utf8_lossy(clean.view_of())
+    // `.5` and `5.` are fine in JavaScript.
+    let whole = if text.starts_with(".") { "0$text" } else { text.clone() }
+    if whole.ends_with(".") { whole = "${whole}0" }
+    let n = std.num.parse_f64(whole.replace(".e", ".0e").replace(".E", ".0E")) catch { _ => fail bad }
+    r.at = i
+    r.put(.Number(n), fresh)
+}
+
+pub fn read_tokens(source: str) -> Tokens fails { Fault } {
+    let b: [u8] = source
+    let r = Reader { at: 0, line: 1, out: Tokens { list: [], lines: [], fresh: [] } }
+    // How many braces are open inside each `${`.
+    let holes: Vec<u64> = []
+    let fresh = true
+    while r.at < b.len() {
+        let c = b[r.at]
+        if c == '\n' {
+            r.line += 1
+            r.at += 1
+            fresh = true
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\r' { r.at += 1; continue }
+        let next: u8 = if r.at + 1 < b.len() { b[r.at + 1] } else { 0 }
+        if c == '/' && next == '/' {
+            while r.at < b.len() && b[r.at] != '\n' { r.at += 1 }
+            continue
+        }
+        if c == '/' && next == '*' {
+            let began = r.line
+            r.at += 2
+            while r.at + 1 < b.len() && !(b[r.at] == '*' && b[r.at + 1] == '/') {
+                if b[r.at] == '\n' {
+                    r.line += 1
+                    fresh = true
+                }
+                r.at += 1
+            }
+            if r.at + 1 >= b.len() { fail Fault { line: began, why: "a comment is not closed" } }
+            r.at += 2
+            continue
+        }
+        let starts = fresh
+        fresh = false
+        if is_letter(c) {
+            let from = r.at
+            while r.at < b.len() && (is_letter(b[r.at]) || is_digit(b[r.at])) { r.at += 1 }
+            r.put(.Word(text_of(b, from, r.at)), starts)
+            continue
+        }
+        if is_digit(c) || (c == '.' && is_digit(next)) {
+            r.number(b, starts)?
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let out = std.bytes.Bytes.new()
+            r.at += 1
+            while r.at < b.len() && b[r.at] != c {
+                if b[r.at] == '\n' { break }
+                if b[r.at] == '\\' {
+                    let split = r.at + 1 < b.len() && b[r.at + 1] == '\n'
+                    r.at = escape(b, r.at + 1, r.line, mut out)?
+                    if split { r.line += 1 }
+                    continue
+                }
+                out.push_byte(b[r.at])
+                r.at += 1
+            }
+            if r.at >= b.len() || b[r.at] != c { fail Fault { line: r.line, why: "a text is not closed. Use `backticks` for text over several lines" } }
+            r.at += 1
+            r.put(.Text(std.text.from_utf8_lossy(out.view_of())), starts)
+            continue
+        }
+        if c == '`' {
+            r.at += 1
+            if r.piece(b, true, starts)? { holes.push(0) }
+            continue
+        }
+        if c == '}' && !holes.is_empty() && holes[holes.len() - 1] == 0 {
+            r.at += 1
+            if !r.piece(b, false, false)? { let _ = holes.pop() ?? 0 }
+            continue
+        }
+        let found = ""
+        for s in SIGNS {
+            if source.matches_at(r.at, s) {
+                found = s.clone()
+                break
+            }
+        }
+        if found.is_empty() { fail Fault { line: r.line, why: "a script cannot contain \"${text_of(b, r.at, r.at + 1)}\" here" } }
+        // `a?.5:b` is a choice between numbers.
+        if found == "?." && r.at + 2 < b.len() && is_digit(b[r.at + 2]) { found = "?" }
+        if !holes.is_empty() {
+            let top = holes.len() - 1
+            if found == "{" { holes[top] += 1 }
+            if found == "}" { holes[top] -= 1 }
+        }
+        r.at += found.len()
+        r.put(.Sign(move found), starts)
+    }
+    if !holes.is_empty() { fail Fault { line: r.line, why: "a $${ in a `text` is not closed" } }
+    r.put(.End, true)
+    let Reader { out, .. } = move r
+    out
+}

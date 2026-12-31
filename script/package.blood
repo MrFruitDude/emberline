@@ -1,0 +1,6 @@
+/// `script`: runs small programs that someone else wrote, in a strict part of JavaScript.
+/// They reach nothing but the `Outside` they are given, and every run has hard limits. No I/O.
+Package {
+    name: "script"
+    caps: []
+}

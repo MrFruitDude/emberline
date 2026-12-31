@@ -1,0 +1,953 @@
+/// Runs a script: statements, expressions, variables and calls. Every step counts against the
+/// limits, so nothing a script does can go on for long or grow large.
+namespace script
+
+@derive(Copy)
+pub struct Limits {
+    /// Small pieces of work, such as reading a variable.
+    pub steps: u64 = 2_000_000
+    /// Bytes of texts, lists and objects, counted and never given back.
+    pub memory: u64 = 8_388_608
+    /// Milliseconds of work, and of work and waiting together.
+    pub work_ms: u64 = 2_000
+    pub total_ms: u64 = 50_000
+    /// Bytes of the result, and of everything printed.
+    pub result: u64 = 24_000
+    pub printed: u64 = 4_000
+}
+
+@derive(Copy)
+enum Value {
+    Undefined
+    Null
+    Yes { b: bool }
+    Num { n: f64 }
+    Text { at: u32 }
+    Cell { at: u32 }
+    /// Something built in, by its name: `Math`, or `Math.round`.
+    Native { name: u32 }
+    Thing { at: u32 }
+}
+
+@derive(Copy)
+enum Shape {
+    List
+    /// An object. `names[i]` names `items[i]`.
+    Record
+    Closure { f: u32, scope: u32 }
+    Date { ms: f64 }
+    /// `keys[i]` stands for `items[i]`, or for nothing in a set.
+    Map
+    Set
+}
+
+struct Cell { shape: Shape, items: Vec<Value>, names: Vec<u32>, keys: Vec<Value> }
+
+@derive(Copy)
+struct Var { name: u32, value: Value, hold: Hold }
+
+struct Scope { up: u32, vars: Vec<Var> }
+
+@derive(Copy)
+enum Flow { Next, Break, Continue, Return { v: Value } }
+
+/// Why a script stopped. `is_final` when the script itself may not catch it.
+struct Halt { line: u32, why: str, value: Option<Value>, is_final: bool }
+
+struct Run {
+    limits: Limits
+    steps: u64
+    used: u64
+    deep: u64
+    line: u32
+    waited_ms: u64
+    texts: Vec<str>
+    cells: Vec<Cell>
+    things: Vec<Ref>
+    scopes: Vec<Scope>
+    names: Vec<str>
+    known: Map<str, u32>
+    /// How many functions the script has made. While that stands still, scopes can be reused.
+    closures: u64
+    /// Inside `a?.b.c`: a `?.` found nothing, so the rest gives undefined.
+    broke: bool
+    printed: Vec<str>
+    printed_len: u64
+}
+
+/// Calls inside calls, and values inside values. Each takes stack, of which a task has 8 MiB.
+const DEEPEST_RUN: u64 = 400
+const MOST_SCOPES: u64 = 60_000
+
+fn Run.trouble(r: Run, why: str) -> Halt { Halt { line: r.line, why: why.clone(), value: .None, is_final: false } }
+fn Run.over(r: Run, why: str) -> Halt { Halt { line: r.line, why: why.clone(), value: .None, is_final: true } }
+
+fn Run.work(mut r: Run, n: u64) needs { Outside } fails { Halt } {
+    let before = r.steps / 4096
+    r.steps += n
+    if r.steps > r.limits.steps { fail r.over("the script did too much work and was stopped. Is there a loop without an end?") }
+    if r.steps / 4096 != before {
+        let spent = Outside.spent_ms()
+        if spent > r.limits.work_ms + r.waited_ms { fail r.over("the script took too long and was stopped") }
+    }
+}
+
+fn Run.take(mut r: Run, bytes: u64) fails { Halt } {
+    r.used += bytes
+    if r.used > r.limits.memory { fail r.over("the script used too much memory and was stopped") }
+}
+
+fn Run.down(mut r: Run) fails { Halt } {
+    r.deep += 1
+    if r.deep > DEEPEST_RUN { fail r.over("this goes too deep. Does a function call itself, or an object contain itself, without an end?") }
+}
+
+fn Run.symbol(mut r: Run, s: str) -> u32 fails { Halt } {
+    if r.known.lookup(s) is .Some(at) { return at }
+    r.take(64 + 2 * s.len())?
+    let at = r.names.len().to_u32()
+    r.names.push(s.clone())
+    r.known.insert(s.clone(), at)
+    at
+}
+
+fn Run.text(mut r: Run, move s: str) -> Value fails { Halt } {
+    r.take(24 + s.len())?
+    r.texts.push(move s)
+    .Text((r.texts.len() - 1).to_u32())
+}
+
+fn Run.cell(mut r: Run, shape: Shape, move items: Vec<Value>, move names: Vec<u32>) -> Value {
+    r.cells.push(Cell { shape, items, names, keys: [] })
+    .Cell((r.cells.len() - 1).to_u32())
+}
+
+fn Run.shape(r: Run, at: u32) -> Shape { r.cells[at.to_u64()].shape }
+fn Run.is_list(r: Run, at: u32) -> bool { r.shape(at) is .List }
+
+fn Run.list(mut r: Run, move items: Vec<Value>) -> Value fails { Halt } {
+    r.take(48 + 16 * items.len())?
+    r.cell(.List, move items, [])
+}
+
+fn Run.record(mut r: Run, move keys: Vec<u32>, move values: Vec<Value>) -> Value fails { Halt } {
+    r.take(80 + 20 * keys.len())?
+    r.cell(.Record, move values, move keys)
+}
+
+fn Run.thing(mut r: Run, of: Ref) -> Value fails { Halt } {
+    r.take(40 + of.id.len())?
+    r.things.push(of.clone())
+    .Thing((r.things.len() - 1).to_u32())
+}
+
+/// The error that a `catch` receives.
+fn Run.error(mut r: Run, why: str) -> Value fails { Halt } {
+    let keys = [r.symbol("name")?, r.symbol("message")?]
+    let values = [r.text("Error")?, r.text(why.clone())?]
+    r.record(keys.to_vec(), values.to_vec())?
+}
+
+fn is_nothing(v: Value) -> bool { v is .Undefined | .Null }
+
+fn Run.is_true(r: Run, v: Value) -> bool {
+    match v {
+        .Undefined | .Null => false
+        .Yes(b) => b
+        .Num(n) => n != 0.0 && !std.f64.is_nan(n)
+        .Text(at) => !r.texts[at.to_u64()].is_empty()
+        _ => true
+    }
+}
+
+/// `===`
+fn Run.same(r: Run, a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Undefined, .Undefined) => true
+        (.Null, .Null) => true
+        (.Yes(x), .Yes(y)) => x == y
+        (.Num(x), .Num(y)) => x == y
+        (.Text(x), .Text(y)) => x == y || r.texts[x.to_u64()] == r.texts[y.to_u64()]
+        (.Cell(x), .Cell(y)) => x == y
+        (.Native(x), .Native(y)) => x == y
+        (.Thing(x), .Thing(y)) => r.things[x.to_u64()] == r.things[y.to_u64()]
+        _ => false
+    }
+}
+
+/// What a value is, for an error.
+fn Run.kind(r: Run, v: Value) -> str {
+    match v {
+        .Undefined => "undefined"
+        .Null => "null"
+        .Yes(_) => "true or false"
+        .Num(_) => "a number"
+        .Text(_) => "a text"
+        .Native(_) => "a function"
+        .Thing(_) => "a part of the home"
+        .Cell(at) => match r.shape(at) {
+            .List => "a list"
+            .Record => "an object"
+            .Closure { .. } => "a function"
+            .Date(_) => "a date"
+            .Map | .Set => "a Map or Set"
+        }
+    }
+}
+
+fn Run.find_var(r: Run, scope: u32, name: u32) -> Option<(u32, u64)> {
+    let at = scope
+    while true {
+        let vars = r.scopes[at.to_u64()].vars.view_of()
+        for i in 0..vars.len() { if vars[i].name == name { return .Some((at, i)) } }
+        if at == 0 { return .None }
+        at = r.scopes[at.to_u64()].up
+    }
+    .None
+}
+
+fn Run.open(mut r: Run, up: u32) -> u32 fails { Halt } {
+    if r.scopes.len() > MOST_SCOPES { fail r.over("the script used too much memory and was stopped") }
+    r.scopes.push(Scope { up, vars: [] })
+    (r.scopes.len() - 1).to_u32()
+}
+
+/// Throws away the scopes from `from` on, unless a function made since `closures` may need them.
+fn Run.close(mut r: Run, from: u32, closures: u64) { if r.closures == closures { r.scopes.truncate(from.to_u64()) } }
+
+fn Run.declare(mut r: Run, scope: u32, name: u32, value: Value, hold: Hold) fails { Halt } {
+    let s = scope.to_u64()
+    for v in r.scopes[s].vars { if v.name == name { fail r.trouble("\"${r.names[name.to_u64()]}\" is already declared") } }
+    r.take(24)?
+    r.scopes[s].vars.push(Var { name, value, hold })
+}
+
+/// Stores a value in a name, or takes it apart.
+fn bind(t: Tree, mut r: Run, scope: u32, to: Pattern, v: Value, hold: Hold) needs { Outside } fails { Halt } {
+    match to {
+        .Skip => {}
+        .Name(name) => r.declare(scope, name, v, hold)?
+        .Fields(at) => {
+            if is_nothing(v) { fail r.trouble("cannot take fields from ${r.kind(v)}") }
+            r.down()?
+            let used: Vec<u32> = []
+            for i in 0..t.patterns[at.to_u64()].len() {
+                let p = t.patterns[at.to_u64()][i]
+                if p.rest {
+                    let keys: Vec<u32> = []
+                    let values: Vec<Value> = []
+                    for k in keys_of(mut r, v)? {
+                        if used.contains(k) { continue }
+                        keys.push(k)
+                        values.push(field(mut r, v, k)?)
+                    }
+                    let rest = r.record(move keys, move values)?
+                    bind(t, mut r, scope, p.to, rest, hold)?
+                    continue
+                }
+                used.push(p.key)
+                let part = field(mut r, v, p.key)?
+                bind_part(t, mut r, scope, p, part, hold)?
+            }
+            r.deep -= 1
+        }
+        .Items(at) => {
+            r.down()?
+            let items = items_of(mut r, v)?
+            bind_all(t, mut r, scope, t.patterns[at.to_u64()].view_of(), items, hold)?
+            r.deep -= 1
+        }
+    }
+}
+
+fn bind_part(t: Tree, mut r: Run, scope: u32, p: Part, v: Value, hold: Hold) needs { Outside } fails { Halt } {
+    let got = v
+    if v is .Undefined { if p.fallback is .Some(f) { got = eval(t, mut r, scope, f)? } }
+    bind(t, mut r, scope, p.to, got, hold)?
+}
+
+/// Gives each part its item, in order. Used for lists and for a function's parameters.
+fn bind_all(t: Tree, mut r: Run, scope: u32, parts: [Part], items: Vec<Value>, hold: Hold) needs { Outside } fails { Halt } {
+    for i in 0..parts.len() {
+        if parts[i].rest {
+            let rest: Vec<Value> = if i < items.len() { items.view_of()[i..items.len()].to_vec() } else { [] }
+            let all = r.list(move rest)?
+            bind(t, mut r, scope, parts[i].to, all, hold)?
+            return
+        }
+        bind_part(t, mut r, scope, parts[i], if i < items.len() { items[i] } else { .Undefined }, hold)?
+    }
+}
+
+fn exec_list(t: Tree, mut r: Run, scope: u32, list: [u32]) -> Flow needs { Outside } fails { Halt } {
+    // Functions exist from the start of their block.
+    for id in list {
+        if t.nodes[id.to_u64()] is .Declare(f) {
+            r.line = t.lines[id.to_u64()]
+            let made = closure(mut r, f, scope)?
+            r.declare(scope, t.functions[f.to_u64()].name, made, .Changes)?
+        }
+    }
+    for id in list {
+        let flow = exec(t, mut r, scope, id)?
+        if !(flow is .Next) { return flow }
+    }
+    .Next
+}
+
+fn closure(mut r: Run, f: u32, scope: u32) -> Value fails { Halt } {
+    r.take(32)?
+    r.closures += 1
+    r.cell(.Closure { f, scope }, [], [])
+}
+
+fn exec(t: Tree, mut r: Run, scope: u32, id: u32) -> Flow needs { Outside } fails { Halt } {
+    r.down()?
+    r.work(1)?
+    r.line = t.lines[id.to_u64()]
+    let flow: Flow = match t.nodes[id.to_u64()] {
+        .Let { hold, to, value } => {
+            let v: Value = if value is .Some(x) { eval(t, mut r, scope, x)? } else { .Undefined }
+            bind(t, mut r, scope, to, v, hold)?
+            .Next
+        }
+        .Do(of) => {
+            let _ = eval(t, mut r, scope, of)?
+            .Next
+        }
+        .Declare(_) => .Next
+        .Block { list, own } => {
+            if own {
+                let made = r.closures
+                let inner = r.open(scope)?
+                let flow = exec_list(t, mut r, inner, list)?
+                r.close(inner, made)
+                flow
+            } else {
+                exec_list(t, mut r, scope, list)?
+            }
+        }
+        .If { when, yes, no } => {
+            let c = eval(t, mut r, scope, when)?
+            if r.is_true(c) { exec(t, mut r, scope, yes)? } else if no is .Some(other) { exec(t, mut r, scope, other)? } else { .Next }
+        }
+        .Return { value } => .Return(if value is .Some(x) { eval(t, mut r, scope, x)? } else { .Undefined })
+        .Break => .Break
+        .Continue => .Continue
+        .Throw(value) => {
+            let v = eval(t, mut r, scope, value)?
+            r.line = t.lines[id.to_u64()]
+            fail thrown(mut r, v)?
+        }
+        .For { .. } => exec_for(t, mut r, scope, id)?
+        .ForOf { .. } => exec_each(t, mut r, scope, id)?
+        .While { .. } => exec_while(t, mut r, scope, id)?
+        .Switch { .. } => exec_switch(t, mut r, scope, id)?
+        .Try { .. } => exec_try(t, mut r, scope, id)?
+        _ => .Next
+    }
+    r.deep -= 1
+    flow
+}
+
+/// The error for `throw v`.
+fn thrown(mut r: Run, v: Value) -> Halt needs { Outside } fails { Halt } {
+    let message = r.symbol("message")?
+    let why: Value = if v is .Cell(_) { field(mut r, v, message)? } else { v }
+    let said = to_text(mut r, if why is .Undefined { v } else { why })?
+    Halt { line: r.line, why: said, value: .Some(v), is_final: false }
+}
+
+fn exec_while(t: Tree, mut r: Run, scope: u32, id: u32) -> Flow needs { Outside } fails { Halt } {
+    let .While { when, body, after } = t.nodes[id.to_u64()] else { return .Next }
+    let first = after
+    while true {
+        if !first {
+            let c = eval(t, mut r, scope, when)?
+            if !r.is_true(c) { break }
+        }
+        first = false
+        match exec(t, mut r, scope, body)? {
+            .Break => break
+            .Return(v) => return .Return(v)
+            _ => {}
+        }
+    }
+    .Next
+}
+
+fn exec_for(t: Tree, mut r: Run, scope: u32, id: u32) -> Flow needs { Outside } fails { Halt } {
+    let .For { first, when, step, body } = t.nodes[id.to_u64()] else { return .Next }
+    let made = r.closures
+    let base = r.open(scope)?
+    let own = base
+    if first is .Some(f) { let _ = exec(t, mut r, own, f)? }
+    let result: Flow = .Next
+    while true {
+        if when is .Some(w) {
+            let c = eval(t, mut r, own, w)?
+            if !r.is_true(c) { break }
+        }
+        let before = r.closures
+        match exec(t, mut r, own, body)? {
+            .Break => break
+            .Return(v) => {
+                result = .Return(v)
+                break
+            }
+            _ => {}
+        }
+        // A function made in this round keeps this round's variables.
+        if r.closures != before {
+            let vars = r.scopes[own.to_u64()].vars.clone()
+            own = r.open(scope)?
+            r.scopes[own.to_u64()].vars = move vars
+        }
+        if step is .Some(s) { let _ = eval(t, mut r, own, s)? }
+    }
+    r.close(base, made)
+    result
+}
+
+fn exec_each(t: Tree, mut r: Run, scope: u32, id: u32) -> Flow needs { Outside } fails { Halt } {
+    let .ForOf { hold, to, over, body, keys } = t.nodes[id.to_u64()] else { return .Next }
+    let v = eval(t, mut r, scope, over)?
+    r.line = t.lines[id.to_u64()]
+    let items: Vec<Value> = []
+    if keys {
+        if !is_nothing(v) { for k in keys_of(mut r, v)? { items.push(r.text(r.names[k.to_u64()].clone())?) } }
+    } else {
+        items = items_of(mut r, v)?
+    }
+    for item in items {
+        let made = r.closures
+        let own = r.open(scope)?
+        bind(t, mut r, own, to, item, hold)?
+        let flow = exec(t, mut r, own, body)?
+        r.close(own, made)
+        match flow {
+            .Break => break
+            .Return(x) => return .Return(x)
+            _ => {}
+        }
+    }
+    .Next
+}
+
+fn exec_switch(t: Tree, mut r: Run, scope: u32, id: u32) -> Flow needs { Outside } fails { Halt } {
+    let .Switch { of, cases, body } = t.nodes[id.to_u64()] else { return .Next }
+    let v = eval(t, mut r, scope, of)?
+    let start: Option<u32> = .None
+    for i in 0..cases.len() {
+        let .Some(w) = cases[i].when else { continue }
+        let c = eval(t, mut r, scope, w)?
+        if r.same(v, c) {
+            start = .Some(cases[i].from)
+            break
+        }
+    }
+    if start.is_none() { for i in 0..cases.len() { if cases[i].when.is_none() { start = .Some(cases[i].from) } } }
+    let .Some(from) = start else { return .Next }
+    let made = r.closures
+    let own = r.open(scope)?
+    let flow = exec_list(t, mut r, own, body.view_of()[from.to_u64()..body.len()])?
+    r.close(own, made)
+    if flow is .Break { .Next } else { flow }
+}
+
+fn exec_try(t: Tree, mut r: Run, scope: u32, id: u32) -> Flow needs { Outside } fails { Halt } {
+    let .Try { body, caught, rescue, last } = t.nodes[id.to_u64()] else { return .Next }
+    let deep = r.deep
+    let done = try exec(t, mut r, scope, body)
+    if done is .Err(e) {
+        if !e.is_final {
+            if rescue is .Some(c) {
+                r.deep = deep
+                r.broke = false
+                done = try exec_rescue(t, mut r, scope, caught, c, e)
+            }
+        }
+    }
+    if last is .Some(l) {
+        // Only the clean end of `finally` lets the earlier outcome stand.
+        let final = if done is .Err(e) { e.is_final } else { false }
+        if !final {
+            r.deep = deep
+            r.broke = false
+            let flow = exec(t, mut r, scope, l)?
+            if !(flow is .Next) { return flow }
+        }
+    }
+    done?
+}
+
+fn exec_rescue(t: Tree, mut r: Run, scope: u32, caught: Pattern, body: u32, e: Halt) -> Flow needs { Outside } fails { Halt } {
+    let made = r.closures
+    let own = r.open(scope)?
+    let v = if e.value is .Some(x) { x } else { r.error("Line ${e.line}: ${e.why}")? }
+    bind(t, mut r, own, caught, v, .Changes)?
+    let flow = exec(t, mut r, own, body)?
+    r.close(own, made)
+    flow
+}
+
+fn eval(t: Tree, mut r: Run, scope: u32, id: u32) -> Value needs { Outside } fails { Halt } {
+    r.down()?
+    r.work(1)?
+    let v: Value = match t.nodes[id.to_u64()] {
+        .Undefined => .Undefined
+        .Null => .Null
+        .Yes(b) => .Yes(b)
+        .Number(n) => .Num(n)
+        .Text(s) => r.text(s.clone())?
+        .Name(name) => {
+            r.line = t.lines[id.to_u64()]
+            read_name(mut r, scope, name)?
+        }
+        .Function(f) => closure(mut r, f, scope)?
+        .Field { of, name, maybe } => eval_field(t, mut r, scope, id, of, name, maybe)?
+        .Item { of, at, maybe } => eval_item(t, mut r, scope, id, of, at, maybe)?
+        .Call { .. } => eval_call(t, mut r, scope, id)?
+        .Math { op, a, b } => {
+            let x = eval(t, mut r, scope, a)?
+            let y = eval(t, mut r, scope, b)?
+            r.line = t.lines[id.to_u64()]
+            calculate(mut r, op, x, y)?
+        }
+        .Joined { how, a, b } => {
+            let x = eval(t, mut r, scope, a)?
+            if stops(r, how, x) { x } else { eval(t, mut r, scope, b)? }
+        }
+        .Choice { when, yes, no } => {
+            let c = eval(t, mut r, scope, when)?
+            eval(t, mut r, scope, if r.is_true(c) { yes } else { no })?
+        }
+        .Chain(of) => {
+            let x = eval(t, mut r, scope, of)?
+            r.broke = false
+            x
+        }
+        .Template { .. } => eval_template(t, mut r, scope, id)?
+        .List { items } => {
+            let all = eval_all(t, mut r, scope, items)?
+            r.list(move all)?
+        }
+        .Object { .. } => eval_object(t, mut r, scope, id)?
+        .Turned { how, of } => eval_turned(t, mut r, scope, id, how, of)?
+        .Assign { .. } | .AssignIf { .. } | .Step { .. } => eval_change(t, mut r, scope, id)?
+        .Make { name, args } => {
+            let all = eval_all(t, mut r, scope, args)?
+            r.line = t.lines[id.to_u64()]
+            make(mut r, r.names[name.to_u64()].clone(), all)?
+        }
+        _ => .Undefined
+    }
+    r.deep -= 1
+    v
+}
+
+/// Whether `a && b`, `a || b` or `a ?? b` ends with `a`.
+fn stops(r: Run, how: Join, a: Value) -> bool {
+    match how {
+        .And => !r.is_true(a)
+        .Or => r.is_true(a)
+        .Else => !is_nothing(a)
+    }
+}
+
+fn read_name(mut r: Run, scope: u32, name: u32) -> Value needs { Outside } fails { Halt } {
+    if r.find_var(scope, name) is .Some((s, i)) { return r.scopes[s.to_u64()].vars[i].value }
+    let word = r.names[name.to_u64()].clone()
+    match word {
+        "home" => return r.thing(Ref { kind: 0, id: "" })?
+        "NaN" => return .Num(std.f64.NAN)
+        "Infinity" => return .Num(std.f64.INFINITY)
+        _ => {}
+    }
+    if is_built_in(word) { return .Native(name) }
+    let home = Ref { kind: 0, id: "" }
+    if !(Outside.read(home, word) is .Missing) { fail r.trouble("\"$word\" is not defined. Write home.$word") }
+    match word {
+        "setTimeout" | "setInterval" | "sleep" | "delay" => fail r.trouble("\"$word\" is not available. To wait, write: await home.sleep(seconds)")
+        "waitFor" => fail r.trouble("\"waitFor\" is not defined. Write home.waitFor(() => condition, seconds)")
+        "fetch" | "XMLHttpRequest" | "WebSocket" => fail r.trouble("a script cannot reach the network. Everything it can use is in \"home\"")
+        "process" | "require" | "module" | "global" | "globalThis" | "window" | "document" | "Bun" | "Deno" | "eval" | "Function" => fail r.trouble("\"$word\" is not available. Everything a script can use is in \"home\"")
+        "RegExp" => fail r.trouble("regular expressions are not available. Use includes, startsWith, endsWith, split or indexOf")
+        _ => {}
+    }
+    let near: Vec<str> = []
+    let at = scope
+    while true {
+        for v in r.scopes[at.to_u64()].vars { near.push(r.names[v.name.to_u64()].clone()) }
+        if at == 0 { break }
+        at = r.scopes[at.to_u64()].up
+    }
+    for n in BUILT_IN { near.push(n.clone()) }
+    near.push("home")
+    let close = if nearest(word, near) is .Some(n) { " Did you mean \"$n\"?" } else { "" }
+    fail r.trouble("\"$word\" is not defined.$close")
+}
+
+fn eval_field(t: Tree, mut r: Run, scope: u32, id: u32, of: u32, name: u32, maybe: bool) -> Value needs { Outside } fails { Halt } {
+    let v = eval(t, mut r, scope, of)?
+    if r.broke { return .Undefined }
+    r.line = t.lines[id.to_u64()]
+    if is_nothing(v) {
+        if maybe {
+            r.broke = true
+            return .Undefined
+        }
+        fail r.trouble(nothing_there(t, r, of, v, r.names[name.to_u64()]))
+    }
+    field(mut r, v, name)?
+}
+
+/// Explains `x.name` where `x` is undefined or null.
+fn nothing_there(t: Tree, r: Run, of: u32, v: Value, name: str) -> str {
+    let what = match t.nodes[of.to_u64()] {
+        .Name(n) => "\"${r.names[n.to_u64()]}\" is ${r.kind(v)}"
+        .Field { name: n, .. } => "\"${r.names[n.to_u64()]}\" is ${r.kind(v)}"
+        .Call { f, .. } => match t.nodes[f.to_u64()] {
+            .Field { name: n, .. } => "${r.names[n.to_u64()]}(...) gave ${r.kind(v)}"
+            _ => "this is ${r.kind(v)}"
+        }
+        _ => "this is ${r.kind(v)}"
+    }
+    "$what, so it has no \"$name\". Check it first, or write ?. instead of the dot"
+}
+
+fn eval_item(t: Tree, mut r: Run, scope: u32, id: u32, of: u32, at: u32, maybe: bool) -> Value needs { Outside } fails { Halt } {
+    let v = eval(t, mut r, scope, of)?
+    if r.broke { return .Undefined }
+    if is_nothing(v) {
+        r.line = t.lines[id.to_u64()]
+        if maybe {
+            r.broke = true
+            return .Undefined
+        }
+        fail r.trouble(nothing_there(t, r, of, v, "[...]"))
+    }
+    let k = eval(t, mut r, scope, at)?
+    r.line = t.lines[id.to_u64()]
+    item(mut r, v, k)?
+}
+
+/// Evaluates the values of a list or a call, spreading `...x`.
+fn eval_all(t: Tree, mut r: Run, scope: u32, ids: Vec<u32>) -> Vec<Value> needs { Outside } fails { Halt } {
+    let out: Vec<Value> = []
+    for id in ids {
+        if t.nodes[id.to_u64()] is .Spread(of) {
+            let v = eval(t, mut r, scope, of)?
+            r.line = t.lines[id.to_u64()]
+            for x in items_of(mut r, v)? { out.push(x) }
+        } else {
+            out.push(eval(t, mut r, scope, id)?)
+        }
+    }
+    out
+}
+
+fn eval_call(t: Tree, mut r: Run, scope: u32, id: u32) -> Value needs { Outside } fails { Halt } {
+    let .Call { f, args, maybe } = t.nodes[id.to_u64()] else { return .Undefined }
+    if t.nodes[f.to_u64()] is .Field { of, name, maybe: maybe_of } {
+        let v = eval(t, mut r, scope, of)?
+        if r.broke { return .Undefined }
+        if is_nothing(v) {
+            r.line = t.lines[f.to_u64()]
+            if maybe_of {
+                r.broke = true
+                return .Undefined
+            }
+            fail r.trouble(nothing_there(t, r, of, v, r.names[name.to_u64()]))
+        }
+        let given = eval_all(t, mut r, scope, args)?
+        r.line = t.lines[f.to_u64()]
+        return call_method(t, mut r, v, name, given, maybe)?
+    }
+    let v = eval(t, mut r, scope, f)?
+    if r.broke { return .Undefined }
+    if maybe && is_nothing(v) {
+        r.broke = true
+        return .Undefined
+    }
+    let given = eval_all(t, mut r, scope, args)?
+    r.line = t.lines[id.to_u64()]
+    call(t, mut r, v, given)?
+}
+
+/// Calls a function with its values.
+fn call(t: Tree, mut r: Run, f: Value, args: Vec<Value>) -> Value needs { Outside } fails { Halt } {
+    match f {
+        .Native(name) => return native(t, mut r, r.names[name.to_u64()].clone(), args)?
+        .Cell(at) => {
+            if r.shape(at) is .Closure { f: which, scope } {
+                r.down()?
+                let made = r.closures
+                let own = r.open(scope)?
+                let fun = t.functions.get_view(which.to_u64()) ?? return .Undefined
+                bind_all(t, mut r, own, fun.takes.view_of(), args, .Changes)?
+                let result: Value = .Undefined
+                if fun.gives_body {
+                    result = eval(t, mut r, own, fun.body)?
+                } else if exec(t, mut r, own, fun.body)? is .Return(v) {
+                    result = v
+                }
+                r.close(own, made)
+                r.deep -= 1
+                return result
+            }
+        }
+        _ => {}
+    }
+    fail r.trouble("this is ${r.kind(f)}, not a function")
+}
+
+fn eval_template(t: Tree, mut r: Run, scope: u32, id: u32) -> Value needs { Outside } fails { Halt } {
+    let .Template { pieces, holes } = t.nodes[id.to_u64()] else { return .Undefined }
+    let out = std.bytes.Bytes.new()
+    for i in 0..pieces.len() {
+        out.push_str(pieces[i])
+        if i < holes.len() {
+            let v = eval(t, mut r, scope, holes[i])?
+            let s = to_text(mut r, v)?
+            r.take(s.len())?
+            out.push_str(s)
+        }
+    }
+    r.text(std.text.from_utf8_lossy(out.view_of()))?
+}
+
+fn put(mut keys: Vec<u32>, mut values: Vec<Value>, key: u32, v: Value) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            values[i] = v
+            return
+        }
+    }
+    keys.push(key)
+    values.push(v)
+}
+
+fn eval_object(t: Tree, mut r: Run, scope: u32, id: u32) -> Value needs { Outside } fails { Halt } {
+    let .Object { entries } = t.nodes[id.to_u64()] else { return .Undefined }
+    let keys: Vec<u32> = []
+    let values: Vec<Value> = []
+    for e in entries {
+        match e {
+            .Named { name, value } => {
+                let v = eval(t, mut r, scope, value)?
+                put(mut keys, mut values, name, v)
+            }
+            .Computed { key, value } => {
+                let k = eval(t, mut r, scope, key)?
+                let name = to_text(mut r, k)?
+                let v = eval(t, mut r, scope, value)?
+                put(mut keys, mut values, r.symbol(name)?, v)
+            }
+            .All(from) => {
+                let v = eval(t, mut r, scope, from)?
+                if is_nothing(v) { continue }
+                for k in keys_of(mut r, v)? {
+                    r.work(1 + keys.len() / 8)?
+                    let x = field(mut r, v, k)?
+                    put(mut keys, mut values, k, x)
+                }
+            }
+        }
+    }
+    r.record(move keys, move values)?
+}
+
+fn eval_turned(t: Tree, mut r: Run, scope: u32, id: u32, how: Turn, of: u32) -> Value needs { Outside } fails { Halt } {
+    if how == .Remove { return remove(t, mut r, scope, of)? }
+    // `typeof x` may ask about a name that does not exist.
+    if how == .TypeOf {
+        if t.nodes[of.to_u64()] is .Name(name) {
+            let word = r.names[name.to_u64()].clone()
+            if r.find_var(scope, name).is_none() && !is_built_in(word) && word != "home" { return r.text("undefined")? }
+        }
+    }
+    let v = eval(t, mut r, scope, of)?
+    r.line = t.lines[id.to_u64()]
+    match how {
+        .Not => .Yes(!r.is_true(v))
+        .Minus => .Num(-to_number(r, v)?)
+        .Plus => .Num(to_number(r, v)?)
+        _ => r.text(match v {
+            .Undefined => "undefined"
+            .Yes(_) => "boolean"
+            .Num(_) => "number"
+            .Text(_) => "string"
+            .Native(_) => "function"
+            .Cell(at) if r.shape(at) is .Closure { .. } => "function"
+            _ => "object"
+        })?
+    }
+}
+
+/// `delete object.field`
+fn remove(t: Tree, mut r: Run, scope: u32, of: u32) -> Value needs { Outside } fails { Halt } {
+    let (from, key): (Value, u32) = match t.nodes[of.to_u64()] {
+        .Field { of: x, name, .. } => (eval(t, mut r, scope, x)?, name)
+        .Item { of: x, at, .. } => {
+            let v = eval(t, mut r, scope, x)?
+            let k = eval(t, mut r, scope, at)?
+            let s = to_text(mut r, k)?
+            (v, r.symbol(s)?)
+        }
+        _ => fail r.trouble("delete removes a field, as in: delete object.field")
+    }
+    if from is .Cell(at) {
+        if r.shape(at) is .Record {
+            let c = at.to_u64()
+            if r.cells[c].names.find_index({ k => k == key }) is .Some(i) {
+                let _ = r.cells[c].names.remove(i) ?? 0
+                let _ = r.cells[c].items.remove(i) ?? .Undefined
+            }
+            return .Yes(true)
+        }
+    }
+    fail r.trouble("a field of ${r.kind(from)} cannot be removed")
+}
+
+/// Where `=` puts its value, with everything on the way already worked out.
+@derive(Copy)
+enum Spot { Var { name: u32 }, Field { of: Value, name: u32 }, Item { of: Value, at: Value } }
+
+fn spot(t: Tree, mut r: Run, scope: u32, to: u32) -> Spot needs { Outside } fails { Halt } {
+    match t.nodes[to.to_u64()] {
+        .Field { of, name, .. } => {
+            let v = eval(t, mut r, scope, of)?
+            if is_nothing(v) { fail r.trouble(nothing_there(t, r, of, v, r.names[name.to_u64()])) }
+            .Field { of: v, name }
+        }
+        .Item { of, at, .. } => {
+            let v = eval(t, mut r, scope, of)?
+            if is_nothing(v) { fail r.trouble(nothing_there(t, r, of, v, "[...]")) }
+            .Item { of: v, at: eval(t, mut r, scope, at)? }
+        }
+        .Name(name) => .Var(name)
+        _ => fail r.trouble("only a variable or a field can be changed")
+    }
+}
+
+fn read_spot(mut r: Run, scope: u32, s: Spot) -> Value needs { Outside } fails { Halt } {
+    match s {
+        .Var(name) => read_name(mut r, scope, name)?
+        .Field { of, name } => field(mut r, of, name)?
+        .Item { of, at } => item(mut r, of, at)?
+    }
+}
+
+fn write_spot(mut r: Run, scope: u32, s: Spot, v: Value) needs { Outside } fails { Halt } {
+    match s {
+        .Var(name) => {
+            let word = r.names[name.to_u64()].clone()
+            let .Some((at, i)) = r.find_var(scope, name) else { fail r.trouble("\"$word\" is not declared. Write: let $word = ...") }
+            if r.scopes[at.to_u64()].vars[i].hold == .Fixed { fail r.trouble("\"$word\" is a const and cannot change. Declare it with let") }
+            r.scopes[at.to_u64()].vars[i].value = v
+        }
+        .Field { of, name } => set_field(mut r, of, name, v)?
+        .Item { of, at } => set_item(mut r, of, at, v)?
+    }
+}
+
+fn eval_change(t: Tree, mut r: Run, scope: u32, id: u32) -> Value needs { Outside } fails { Halt } {
+    match t.nodes[id.to_u64()] {
+        .Assign { to, op, value } => {
+            r.line = t.lines[id.to_u64()]
+            let s = spot(t, mut r, scope, to)?
+            if op is .Some(o) {
+                let old = read_spot(mut r, scope, s)?
+                let v = eval(t, mut r, scope, value)?
+                r.line = t.lines[id.to_u64()]
+                let new = calculate(mut r, o, old, v)?
+                write_spot(mut r, scope, s, new)?
+                new
+            } else {
+                let v = eval(t, mut r, scope, value)?
+                r.line = t.lines[id.to_u64()]
+                write_spot(mut r, scope, s, v)?
+                v
+            }
+        }
+        .AssignIf { to, how, value } => {
+            r.line = t.lines[id.to_u64()]
+            let s = spot(t, mut r, scope, to)?
+            let old = read_spot(mut r, scope, s)?
+            if stops(r, how, old) { return old }
+            let v = eval(t, mut r, scope, value)?
+            write_spot(mut r, scope, s, v)?
+            v
+        }
+        .Step { to, by, before } => {
+            r.line = t.lines[id.to_u64()]
+            let s = spot(t, mut r, scope, to)?
+            let old = to_number(r, read_spot(mut r, scope, s)?)?
+            write_spot(mut r, scope, s, .Num(old + by))?
+            .Num(if before { old + by } else { old })
+        }
+        _ => .Undefined
+    }
+}
+
+/// How a script ended.
+@derive(Eq, Show)
+pub struct Ended {
+    /// What it returned, as JSON. `None` for nothing.
+    pub result: Option<str>
+    /// Whether the result was too long and is cut off.
+    pub is_cut: bool
+    /// Why it stopped early, and where.
+    pub fault: Option<Fault>
+    pub printed: Vec<str>
+    pub steps: u64
+    pub memory: u64
+}
+
+priv fn run_all(t: Tree, mut r: Run) -> Value needs { Outside } fails { Halt } {
+    let .Block { list, .. } = t.nodes[t.root.to_u64()] else { return .Undefined }
+    let scope = r.open(0)?
+    if list.is_empty() { return .Undefined }
+    // The last line's value is the result when nothing is returned.
+    let last = list[list.len() - 1]
+    let value: Value = .Undefined
+    if t.nodes[last.to_u64()] is .Do(of) {
+        let flow = exec_list(t, mut r, scope, list.view_of()[0..list.len() - 1])?
+        if flow is .Return(v) { return v }
+        value = eval(t, mut r, scope, of)?
+    } else {
+        if exec_list(t, mut r, scope, list.view_of())? is .Return(v) { return v }
+    }
+    // Some write the whole script as one function and expect it to be called.
+    if value is .Cell(at) { if r.shape(at) is .Closure { .. } { return call(t, mut r, value, [])? } }
+    value
+}
+
+/// Runs a script until its end or a limit.
+pub fn run(source: str, limits: Limits) -> Ended needs { Outside } {
+    let t = read(source) catch { Fault { line, why } => return Ended { result: .None, is_cut: false, fault: .Some(Fault { line, why }), printed: [], steps: 0, memory: 0 } }
+    let r = Run {
+        limits, steps: 0, used: 0, deep: 0, line: 1, waited_ms: 0, texts: [], cells: [], things: [], scopes: [Scope { up: 0, vars: [] }],
+        names: t.names.clone(), known: Map.new(), closures: 0, broke: false, printed: [], printed_len: 0,
+    }
+    for i in 0..t.names.len() { r.known.insert(t.names[i].clone(), i.to_u32()) }
+    let result: Option<str> = .None
+    let is_cut = false
+    let fault: Option<Fault> = .None
+    match (try finish(t, mut r)) {
+        .Ok((text, cut)) => {
+            result = text.clone()
+            is_cut = cut
+        }
+        .Err(e) => { fault = .Some(Fault { line: e.line, why: e.why.clone() }) }
+    }
+    Ended { result, is_cut, fault, printed: r.printed.clone(), steps: r.steps, memory: r.used }
+}
+
+priv fn finish(t: Tree, mut r: Run) -> (Option<str>, bool) needs { Outside } fails { Halt } {
+    let v = run_all(t, mut r)?
+    if v is .Undefined { return (Option<str>.None, false) }
+    let (text, cut) = to_json(mut r, v, r.limits.result)?
+    (Option<str>.Some(text), cut)
+}

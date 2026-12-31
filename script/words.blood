@@ -1,0 +1,41 @@
+/// Numbers and names as people write them.
+namespace script
+
+/// A number as JavaScript shows it: `20`, not `20.0`.
+pub fn number_text(n: f64) -> str {
+    if std.f64.is_nan(n) { return "NaN" }
+    if std.f64.is_infinite(n) { return if n > 0.0 { "Infinity" } else { "-Infinity" } }
+    if n == std.f64.trunc(n) && std.f64.abs(n) < 1.0e15 { return "${n.to_i64()}" }
+    let s = "$n"
+    if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }
+}
+
+/// The name that someone most likely meant, or `None` when nothing is close.
+pub fn nearest(wrong: str, names: Vec<str>) -> Option<str> {
+    if wrong.len() > 64 { return .None }
+    let low = std.text.ascii_lower_str(wrong)
+    let best: Option<str> = .None
+    let least: u64 = 99
+    for n in names {
+        let other = std.text.ascii_lower_str(n)
+        // One name inside the other is a good sign: `brightness` and `setBrightness`.
+        let inside = low.len() >= 3 && other.len() >= 3 && (other.contains(low) || low.contains(other))
+        let limit = std.num.max(1, low.len() / 3)
+        let far = std.text.damerau_levenshtein(low, other, limit) ?? (if inside { limit } else { 99 })
+        if far < least {
+            least = far
+            best = .Some(n.clone())
+        }
+    }
+    best
+}
+
+/// `Did you mean "x"?`, or the names there are.
+pub fn hint(wrong: str, names: Vec<str>) -> str {
+    if nearest(wrong, names) is .Some(n) { return " Did you mean \"$n\"?" }
+    if names.is_empty() { return "" }
+    let some: Vec<str> = []
+    for n in names { if some.len() < 24 { some.push(n.clone()) } }
+    let more = if names.len() > some.len() { ", and ${names.len() - some.len()} more" } else { "" }
+    " There is: ${std.text.join(some, ", ")}$more."
+}

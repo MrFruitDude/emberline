@@ -1,0 +1,139 @@
+/// A script after reading. Everything sits in lists and refers to other parts by number, so even
+/// a hostile script cannot make cleaning up go deep. A `name` is a place in `Tree.names`, and any
+/// other `u32` in a node is a place in `Tree.nodes`.
+namespace script
+
+@derive(Copy, Eq, Show)
+pub enum Op { Add, Sub, Mul, Div, Rem, Pow, Same, Differs, LooselySame, LooselyDiffers, Less, LessOrSame, More, MoreOrSame, In, IsA }
+
+@derive(Copy, Eq, Show)
+pub enum Join { And, Or, Else }
+
+@derive(Copy, Eq, Show)
+pub enum Turn { Not, Minus, Plus, TypeOf, Remove }
+
+/// How a variable may be used.
+@derive(Copy, Eq, Show)
+pub enum Hold { Changes, Fixed }
+
+/// One entry of `{...}`: a fixed name, a computed one, or everything from another object.
+@derive(Copy)
+pub enum Entry {
+    Named { name: u32, value: u32 }
+    Computed { key: u32, value: u32 }
+    All { from: u32 }
+}
+
+/// Where a value goes when a variable or a parameter takes it apart.
+@derive(Copy)
+pub enum Pattern {
+    /// Nothing to store, as in `[, second]`.
+    Skip
+    Name { name: u32 }
+    Fields { at: u32 }
+    Items { at: u32 }
+}
+
+@derive(Copy)
+pub struct Part {
+    /// The field to read. Unused in lists.
+    pub key: u32
+    pub to: Pattern
+    /// Used when the value is missing.
+    pub fallback: Option<u32>
+    /// `...rest`
+    pub rest: bool
+}
+
+@derive(Copy)
+pub struct Case { pub when: Option<u32>, pub from: u32 }
+
+pub struct Function {
+    pub name: u32
+    pub takes: Vec<Part>
+    pub body: u32
+    /// `x => x + 1` gives its body's value without `return`.
+    pub gives_body: bool
+}
+
+pub enum Node {
+    Undefined
+    Null
+    Yes { b: bool }
+    Number { n: f64 }
+    Text { s: str }
+    Template { pieces: Vec<str>, holes: Vec<u32> }
+    Name { name: u32 }
+    List { items: Vec<u32> }
+    /// `...x`, inside a list or a call.
+    Spread { of: u32 }
+    Object { entries: Vec<Entry> }
+    Function { f: u32 }
+    Turned { how: Turn, of: u32 }
+    Math { op: Op, a: u32, b: u32 }
+    Joined { how: Join, a: u32, b: u32 }
+    Choice { when: u32, yes: u32, no: u32 }
+    /// `op` is what `+=` and its kind do first.
+    Assign { to: u32, op: Option<Op>, value: u32 }
+    /// `??=`, `||=` and `&&=`.
+    AssignIf { to: u32, how: Join, value: u32 }
+    Step { to: u32, by: f64, before: bool }
+    Field { of: u32, name: u32, maybe: bool }
+    Item { of: u32, at: u32, maybe: bool }
+    Call { f: u32, args: Vec<u32>, maybe: bool }
+    /// The whole of `a?.b.c`, which is undefined as soon as one `?.` finds nothing.
+    Chain { of: u32 }
+    Make { name: u32, args: Vec<u32> }
+
+    Let { hold: Hold, to: Pattern, value: Option<u32> }
+    /// Several statements. `own` when it has variables of its own.
+    Block { list: Vec<u32>, own: bool }
+    If { when: u32, yes: u32, no: Option<u32> }
+    For { first: Option<u32>, when: Option<u32>, step: Option<u32>, body: u32 }
+    /// `keys` for `for (... in ...)`.
+    ForOf { hold: Hold, to: Pattern, over: u32, body: u32, keys: bool }
+    /// `after` for `do ... while`.
+    While { when: u32, body: u32, after: bool }
+    Switch { of: u32, cases: Vec<Case>, body: Vec<u32> }
+    Return { value: Option<u32> }
+    Break
+    Continue
+    Throw { value: u32 }
+    Try { body: u32, caught: Pattern, rescue: Option<u32>, last: Option<u32> }
+    /// A function declared by name. It exists from the start of its block.
+    Declare { f: u32 }
+    /// An expression used as a statement.
+    Do { of: u32 }
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node>
+    pub lines: Vec<u32>
+    pub names: Vec<str>
+    pub functions: Vec<Function>
+    /// The parts of `{a, b}` and `[a, b]` in patterns.
+    pub patterns: Vec<Vec<Part>>
+    /// The outermost block.
+    pub root: u32
+    priv known: Map<str, u32>
+}
+
+pub fn Tree.new() -> Tree {
+    Tree { nodes: [], lines: [], names: [], functions: [], patterns: [], root: 0, known: Map.new() }
+}
+
+/// The number of a name, which it gets on first use.
+pub fn Tree.symbol(mut t: Tree, s: str) -> u32 {
+    if t.known.lookup(s) is .Some(at) { return at }
+    let at = t.names.len().to_u32()
+    t.names.push(s.clone())
+    t.known.insert(s.clone(), at)
+    at
+}
+
+pub fn Tree.add(mut t: Tree, move n: Node, line: u32) -> u32 {
+    let at = t.nodes.len().to_u32()
+    t.nodes.push(move n)
+    t.lines.push(line)
+    at
+}
