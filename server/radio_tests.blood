@@ -1,0 +1,19 @@
+namespace server
+
+test "a search for stations is understood" {
+    assert wish_of("Jazz Canada") == Wish { whole: "jazz canada", rest: "jazz", country: "CA" }
+    assert wish_of("  Österreich ").country == "AT" && wish_of("Österreich").rest.is_empty()
+    assert wish_of("États-Unis blues") == Wish { whole: "etats unis blues", rest: "blues", country: "US" }
+    // Part of another word is no country.
+    assert wish_of("Francesca").country.is_empty()
+    assert wish_of("https://tunein.com/radio/CBC-Radio-One-Montreal-885-s25436/") == Wish { whole: "cbc radio one montreal", rest: "cbc radio one montreal", country: "" }
+    assert tunein_name("https://tunein.com/radio/s25436/").is_none() && tunein_name("https://radio.example/a-b").is_none() && tunein_name("jazz").is_none()
+}
+
+priv fn station(title: str, tags: str) -> music.library.Item { music.library.Item { uri: title.clone(), kind: .Station, title: title.clone(), artists: tags.clone() } }
+
+test "a wrong letter is forgiven, a wrong word is not" {
+    let all: Vec<music.library.Item> = [station("Radio Canada Première", "talk"), station("Radio Caraïbes", "news"), station("FIP", "jazz, eclectic")]
+    assert fitting(all, ["cannada", "radio"]).map { i => i.uri.clone() } == ["Radio Canada Première"]
+    assert fitting(all, ["jaz"]).len() == 1 && fitting(all, ["rock"]).is_empty()
+}

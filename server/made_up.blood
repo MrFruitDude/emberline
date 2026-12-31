@@ -65,7 +65,7 @@ fn keep_player() needs { server.State, server.MusicOrders, server.Library, http.
 }
 
 /// Plays the internet: every search finds the same three.
-fn keep_searching() needs { server.State, server.Errands, http.SseHub, std.sys.Clock } {
+fn keep_searching() needs { server.State, server.Errands, server.Facts, http.SseHub, std.sys.Clock } {
     while !std.tasks.scope_cancelled() {
         let .Some(e) = server.Errands.take(1_000_000_000) else { continue }
         std.sys.Clock.sleep(std.time.millis(SLOW_MS))
@@ -79,6 +79,12 @@ fn keep_searching() needs { server.State, server.Errands, http.SseHub, std.sys.C
             .FindSpotify { id: i, .. } => {
                 id = i
                 for s in ["Blue Morning", "Slow River", "Open Window"] { found.push(music.library.Item { uri: "spotify:track:${server.slug(s)}", title: s.clone(), artists: "The Example Band", seconds: 200 }) }
+            }
+            .OpenPodcast { uri, from } => {
+                let t = server.Talk { uri: "spotify:episode:0000000000000000000001", title: "The First Evening", about: "How it began", seconds: 1_800, date: "2026-12-24", art: "", elsewhere: false }
+                server.Facts.keep(server.podcast_key(uri, from), "ready", std.json.encode(server.Talks { show: "Evening Talks", about: "Talks for the evening", items: [t], more: false }))
+                server.tell_changed("facts")
+                continue
             }
             _ => continue
         }
@@ -141,12 +147,32 @@ const RULES: str = r#"[{"name":"Evening","at":"sunset","offset_min":-20,"then":[
 fn furnish_music() needs { server.Library } {
     let records: Vec<music.library.Record> = []
     for s in [("rain-song", "Rain Song"), ("sunny-side", "Sunny Side"), ("night-train", "Night Train")] {
-        records.push(music.library.Record.of(music.library.Item { uri: "spotify:track:${s.0}", title: s.1.clone(), artists: "The Example Band", album: "First", seconds: 180 }))
+        records.push(music.library.Record.of(music.library.Item { uri: "spotify:track:${s.0}", title: s.1.clone(), artists: "The Example Band", album: "First", seconds: 180, kept: true }))
     }
     records.push(music.library.Record.of(music.library.Item { uri: "stream:https://radio.example/classic", kind: .Station, title: "Classic Hour", address: "https://radio.example/classic" }))
     let id = server.Library.new_list_id()
     records.push(music.library.Record { op: "list", id: .Some(id), title: "Dinner", uris: ["spotify:track:rain-song", "spotify:track:night-train"] })
+    records.push(music.library.Record.of(music.library.Item { uri: "apple:track:1", title: "Only Elsewhere", artists: "The Example Band", album: "First", seconds: 200, kept: true }))
+    records.push(music.library.Record { op: "match", uri: "apple:track:1", title: "missing" })
+    records.push(music.library.Record.of(music.library.Item { uri: SHOW, title: "Evening Talks", artists: "Example Radio", kept: true }))
     let _ = server.Library.change(records)
+}
+
+const SHOW: str = "spotify:show:0000000000000000000001"
+
+/// Plays the directories that know lyrics and artists.
+fn keep_facts() needs { server.State, server.Facts, http.SseHub, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        let .Some(q) = server.Facts.take(1_000_000_000) else { continue }
+        std.sys.Clock.sleep(std.time.millis(SLOW_MS))
+        let data = match q {
+            .Lyrics(_) => std.json.encode(server.Lyrics { timed: true, instrumental: false, lines: [server.LyricLine { at: 5.0, text: "A made-up line" }, server.LyricLine { at: 9.5, text: "And one more" }], source: "Made up" })
+            .Artist(name) => std.json.encode(server.ArtistFacts { about: "They play in a home that does not exist.", about_link: "https://example.com/band", albums: [server.Release { title: "First", year: 2020, kind: "album", art: "" }], source: "Made up", ..server.no_artist(name) })
+            .Art(_) => std.json.encode(server.ArtFound { art: "https://example.com/cover.jpg" })
+        }
+        server.Facts.keep(q.key(), "ready", data)
+        server.tell_changed("facts")
+    }
 }
 
 fn in_hours(now: i64, hours: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: (now / 1000 + hours * 3600) * 1_000_000_000 }) }
@@ -233,7 +259,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
         let setup = server.MusicSetup {}
-        provide { server.Library.File(move library), server.History.Files(past), server.Shopping.File(list, dir), server.Rules.Book(move plans), server.Actions.Nothing, server.Actions.Home(dir), server.Actions.Records, server.Actions.Music(setup.clone()), server.Actions.Timing(dir), server.Actions.House(dir, backups), server.Keyring.File(move keys, dir.clone()), server.Actions.Displays } {
+        provide { server.Library.File(move library), server.History.Files(past), server.Shopping.File(list, dir), server.Rules.Book(move plans), server.Actions.Nothing, server.Actions.Home(dir), server.Actions.Records, server.Actions.Music(setup.clone()), server.Actions.Timing(dir), server.Actions.House(dir, backups), server.Facts.File(dir), server.Actions.Sources, server.Keyring.File(move keys, dir.clone()), server.Actions.Displays } {
         furnish_music()
         server.announce_list()
         server.mind_the_door(dir)?
@@ -255,6 +281,8 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
             defer std.tasks.Task.cancel(move searches)
             let memory = fork { server.keep_records(dir, backups) }
             defer std.tasks.Task.cancel(move memory)
+            let facts = fork { keep_facts() }
+            defer std.tasks.Task.cancel(move facts)
             let own_rules = fork { server.keep_rules() }
             defer std.tasks.Task.cancel(move own_rules)
             let screens = fork { keep_displays(display_port, web_port) }
@@ -267,7 +295,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
             let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: web_port, max_conns: 64 })?
             defer http.ServerHandle.release(move handle)
             std.sys.Stdio.eprintln("A made-up home is on http://localhost:$web_port")
-            provide { server.Web("", "", dir, access, page), server.MusicPages(access, setup), server.HousePages(access, dir, backups), server.DisplayPages(access), server.AgentDoor(access.owner, token), http.WorkerLane.FromPool(scripts) } { bound.run_on_signals(signals)? }
+            provide { server.Web("", "", dir, access, page), server.MusicPages(access, setup), server.HousePages(access, dir, backups), server.DisplayPages(access), server.SourcePages(access), server.AgentDoor(access.owner, token), http.WorkerLane.FromPool(scripts) } { bound.run_on_signals(signals)? }
         }
         }
         }

@@ -1,7 +1,7 @@
 namespace server
 
 /// Answers requests one after another with what was prepared, and returns what was asked.
-priv fn stand_in(listener: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sys.Net } {
+fn stand_in(listener: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sys.Net } {
     let asked: Vec<str> = []
     for a in answers {
         let fd = std.sys.Net.accept(listener) catch { _ => return asked }
@@ -31,17 +31,17 @@ priv fn link_header(head: str, name: str) -> str {
     ""
 }
 
-priv fn reply(status: str, body: str) -> str { "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body" }
+fn reply(status: str, body: str) -> str { "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body" }
 
-priv fn stand_in_account(port: u16) -> SpotifyAccount {
+fn stand_in_account(port: u16) -> SpotifyAccount {
     SpotifyAccount { client_id: "abc123", device: "Emberline", api: "http://127.0.0.1:$port", accounts: "http://127.0.0.1:$port", reach: .Anywhere, dir: "" }
 }
 
-priv const SONG_A: str = "spotify:track:aaaaaaaaaaaaaaaaaaaaaa"
-priv const SONG_B: str = "spotify:track:bbbbbbbbbbbbbbbbbbbbbb"
+const SONG_A: str = "spotify:track:aaaaaaaaaaaaaaaaaaaaaa"
+const SONG_B: str = "spotify:track:bbbbbbbbbbbbbbbbbbbbbb"
 priv const LIST_P: str = "spotify:playlist:pppppppppppppppppppppp"
 
-priv fn song_json(uri: str, name: str) -> str {
+fn song_json(uri: str, name: str) -> str {
     r#"{"uri":"URI","name":"NAME","duration_ms":61000,"artists":[{"name":"One"},{"name":"Two"}],"album":{"name":"Record","images":[{"url":"https://i.example/big","width":640},{"url":"https://i.example/mid","width":300},{"url":"https://i.example/small","width":64}]}}"#.replace("URI", uri).replace("NAME", name)
 }
 

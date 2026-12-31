@@ -1,0 +1,107 @@
+/// Words of songs from LRCLIB, a directory that anyone may use without an account.
+namespace server
+
+@derive(std.Json, Eq, Show)
+pub struct LyricLine { pub at: f64, pub text: str }
+
+/// What the page gets, apart from the state.
+@derive(std.Json, Eq, Show)
+pub struct Lyrics { pub timed: bool, pub instrumental: bool, pub lines: Vec<LyricLine>, pub source: str }
+
+pub fn no_lyrics() -> Lyrics { Lyrics { timed: false, instrumental: false, lines: [], source: "" } }
+
+@derive(std.Json)
+priv struct Sheet {
+    trackName: Option<str>, artistName: Option<str>, albumName: Option<str>, duration: Option<f64>
+    instrumental: Option<bool>, plainLyrics: Option<str>, syncedLyrics: Option<str>
+}
+
+priv const MOST_LINES: u64 = 1_000
+
+/// Asks for a song by its exact length first, and then looks through others of the same name.
+pub fn find_lyrics(want: music.match.Known, from: Directories) -> Option<Lyrics>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NoFact } {
+    let end = want.artists.find(", ") catch { _ => want.artists.len() }
+    let artist = want.artists[0..end].clone()
+    if want.seconds > 0 {
+        let exact = "${from.lyrics}/api/get?duration=${want.seconds}"
+        for q in [("artist_name", artist.clone()), ("track_name", want.title.clone()), ("album_name", want.album.clone())] {
+            if q.1.is_empty() { continue }
+            exact.push("&")
+            std.url.push_query(mut exact, q.0, q.1)
+        }
+        if from.ask(exact)? is .Some(text) {
+            let s = std.json.decode<Sheet>(text) catch { _ => fail .Garbled }
+            if s.lyrics() is .Some(l) { return .Some(l) }
+        }
+    }
+    let query = "${from.lyrics}/api/search?"
+    std.url.push_query(mut query, "track_name", music.match.name_only(want.title))
+    query.push("&")
+    std.url.push_query(mut query, "artist_name", artist)
+    let .Some(text) = from.ask(query)? else { return .None }
+    let all = std.json.decode<Vec<Sheet>>(text) catch { _ => fail .Garbled }
+    let best: Option<Lyrics> = .None
+    for s in all {
+        let known = music.match.Known { title: (s.trackName ?? "").clone(), artists: (s.artistName ?? "").clone(), seconds: seconds_of(s.duration) }
+        if !music.match.same_words(want, known) { continue }
+        let .Some(l) = s.lyrics() else { continue }
+        if l.timed { return .Some(l) }
+        if best.is_none() { best = .Some(l) }
+    }
+    best
+}
+
+priv fn seconds_of(d: Option<f64>) -> u32 { std.f64.min(std.f64.max(d ?? 0.0, 0.0), 86_400.0).to_u32() }
+
+priv fn Sheet.lyrics(s: Sheet) -> Option<Lyrics> {
+    if s.instrumental == .Some(true) { return .Some(Lyrics { instrumental: true, source: "LRCLIB", ..no_lyrics() }) }
+    let lines = read_lrc(s.syncedLyrics ?? "")
+    if !lines.is_empty() { return .Some(Lyrics { timed: true, lines, source: "LRCLIB", ..no_lyrics() }) }
+    for l in (s.plainLyrics ?? "").lines() { if lines.len() < MOST_LINES { lines.push(LyricLine { at: 0.0, text: clean_line(l) }) } }
+    if lines.is_empty() { .None } else { .Some(Lyrics { lines, source: "LRCLIB", ..no_lyrics() }) }
+}
+
+priv fn clean_line(l: str) -> str { link.stream.clean_text(std.bytes.of_str(l), 500) }
+
+/// `mm:ss.xx` in seconds.
+priv fn stamp(text: str) -> Option<f64> {
+    let colon = text.find(":") catch { _ => return .None }
+    let minutes = std.num.parse_u64(text[0..colon].clone()) catch { _ => return .None }
+    let seconds = std.num.parse_f64(text[colon + 1..text.len()].clone()) catch { _ => return .None }
+    if minutes > 1_000 || !(seconds >= 0.0 && seconds < 60.0) { return .None }
+    .Some(minutes.to_f64() * 60.0 + seconds)
+}
+
+/// Lines with their times, in order. One line may be sung at several times. Times inside a line, for
+/// single words, are left out.
+fn read_lrc(text: str) -> Vec<LyricLine> {
+    let out: Vec<LyricLine> = []
+    let shift: f64 = 0.0
+    for raw in text.lines() {
+        let rest = raw.trim()
+        let at: Vec<f64> = []
+        while rest.starts_with("[") {
+            let end = rest.find("]") catch { _ => break }
+            let tag = rest[1..end].clone()
+            if stamp(tag) is .Some(s) { at.push(s) } else {
+                // A line that begins with a bracket of its own, or something about the file.
+                if tag.starts_with("offset:") { shift = (std.num.parse_f64(tag[7..tag.len()].clone().replace("+", "")) ?? 0.0) / 1000.0 }
+                break
+            }
+            rest = rest[end + 1..rest.len()].clone()
+        }
+        let words = ""
+        let parts = rest.split("<")
+        for i in 0..parts.len() {
+            if i == 0 { words.push(parts[i]); continue }
+            let end = parts[i].find(">") catch { _ => 0 }
+            if end > 0 && stamp(parts[i][0..end].clone()).is_some() { words.push(parts[i][end + 1..parts[i].len()].clone()) } else { words.push("<${parts[i]}") }
+        }
+        for s in at { if out.len() < MOST_LINES { out.push(LyricLine { at: s, text: clean_line(words) }) } }
+    }
+    // A positive offset means that everything comes sooner.
+    if shift > -60.0 && shift < 60.0 { for i in 0..out.len() { out[i].at = std.f64.max(out[i].at - shift, 0.0) } }
+    out.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+    out
+}

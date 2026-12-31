@@ -5,7 +5,7 @@ namespace server
 /// No address of an item is longer.
 priv const LONGEST_URI: f64 = 2048.0
 /// What a list of music holds. `Thing.about` of the music explains it once.
-priv const ITEM: str = "Item"
+const ITEM: str = "Item"
 
 priv fn uris(about: str) -> Arg { Arg { name: "uris", kind: .Texts, most: LONGEST_URI, count: music.library.MOST_IN_LIST, about: about.clone() } }
 priv fn list_id() -> Arg { Arg { name: "id", kind: .Whole, most: 9007199254740991.0, about: "from playlists()" } }
@@ -17,6 +17,8 @@ pub fn music_actions() -> Vec<Action> {
             args: [
                 uris("what to play, in order")
                 Arg { name: "playlist", kind: .Whole, most: 9007199254740991.0, about: "or the id of a playlist" }
+                Arg { name: "list", kind: .Text, about: "or the id of one of autoLists()" }
+                Arg { name: "seed", kind: .Whole, most: 9007199254740991.0, about: "with list: which of the random ones", needs: "list" }
                 Arg { name: "address", kind: .Text, most: LONGEST_URI, about: "or the web address of a radio stream" }
                 Arg { name: "when", kind: .Text, words: ["now", "next", "last"], about: "now replaces the queue, and is meant when left out" }
                 Arg { name: "first", kind: .Whole, most: 20_000.0, about: "the place in the list to begin at, from 0" }
@@ -137,7 +139,7 @@ pub fn music_actions() -> Vec<Action> {
 
 /// An item as agents see it, without its picture.
 @derive(std.Json)
-priv struct TextItem { uri: str, kind: str, title: str, artists: str, album: str, seconds: u32, favourite: bool }
+struct TextItem { uri: str, kind: str, title: str, artists: str, album: str, seconds: u32, favourite: bool, @std.Json(omit_empty) note: str }
 @derive(std.Json)
 priv struct TextRow { id: u64, item: TextItem }
 @derive(std.Json)
@@ -151,10 +153,10 @@ priv struct TextList { id: u64, name: str, favourite: bool, items: u64, spotify:
 @derive(std.Json)
 priv struct TextListItems { id: u64, name: str, items: Vec<TextItem> }
 
-priv fn told_item(i: Shown) -> TextItem {
-    TextItem { uri: i.uri.clone(), kind: i.kind.clone(), title: i.title.clone(), artists: i.artists.clone(), album: i.album.clone(), seconds: i.seconds, favourite: i.favourite }
+fn told_item(i: Shown) -> TextItem {
+    TextItem { uri: i.uri.clone(), kind: i.kind.clone(), title: i.title.clone(), artists: i.artists.clone(), album: i.album.clone(), seconds: i.seconds, favourite: i.favourite, note: i.note.clone() }
 }
-priv fn told_items(list: Vec<music.library.Item>) -> Vec<TextItem> { list.map { i => told_item(shown(i)) } }
+fn told_items(list: Vec<music.library.Item>) -> Vec<TextItem> { list.map { i => told_item(shown(i)) } }
 
 /// The answer of the page's own function, with the pictures left out.
 priv fn folder_of(r: http.Response) -> Result<TextFolder, Done> {

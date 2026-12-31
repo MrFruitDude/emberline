@@ -61,7 +61,7 @@ pub fn home_things() -> Vec<Thing> {
             fields: [Field { name: "rooms", from: "rooms", look: .Names, kind: .Texts }, Field { name: "spotify", from: "spotify", kind: .Yes, about: "Whether it is a speaker of its own in the Spotify app" }]
         }
         Thing {
-            name: "music", about: "What is playing. An Item is {uri, kind, title, artists, album, seconds, favourite}, with kind track, station, recording or ambient", prefix: "music.", words: "song track artist spotify play"
+            name: "music", about: "What is playing. An Item is {uri, kind, title, artists, album, seconds, favourite, note?}, with kind track, station, recording, ambient, episode or podcast. A note says why it cannot be played", prefix: "music.", words: "song track artist spotify play"
             fields: [
                 Field { name: "playing", from: "playing", kind: .Yes }
                 Field { name: "title", from: "title", kind: .Text }

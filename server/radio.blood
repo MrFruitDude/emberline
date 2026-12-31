@@ -12,14 +12,119 @@ priv struct Listed {
     favicon: str = ""
     tags: str = ""
     countrycode: str = ""
+    state: str = ""
 }
 
 /// Asks the directory. It learns the words and nothing about who asks.
+///
+/// The directory only knows names that contain exactly what was typed. So a country and a style are
+/// asked for as such, words may come in any order, and a wrong letter is forgiven.
 pub fn find_stations(text: str, reach: link.stream.Reach) -> Vec<music.library.Item>
     needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { link.stream.Error } {
-    let query = "$DIRECTORY/json/stations/search?limit=60&hidebroken=true&order=clickcount&reverse=true&"
-    std.url.push_query(mut query, "name", text)
-    ask_directory(query, reach)?
+    let w = wish_of(text)
+    let out: Vec<music.library.Item> = []
+    if w.rest.is_empty() && w.country.is_empty() { return out }
+    let place = if w.country.is_empty() { "" } else { "&countrycode=${w.country}" }
+    if w.rest.is_empty() { return ask_directory(station_query("", "", place, 60), reach)? }
+    add_new(mut out, ask_directory(station_query("name", w.rest, place, 60), reach)?)
+    // "Radio Canada" is a name, though it has a country in it.
+    if !w.country.is_empty() && out.len() < FEW { add_new(mut out, ask_directory(station_query("name", w.whole, "", 60), reach)?) }
+    let words = w.rest.split(" ")
+    if words.len() <= 2 { add_new(mut out, ask_directory(station_query("tag", w.rest, place, 40), reach)?) }
+    if out.len() >= FEW { return out }
+    let longest = ""
+    for x in words { if x.len() > longest.len() { longest = x.clone() } }
+    if words.len() > 1 {
+        add_new(mut out, fitting(ask_directory(station_query("name", longest, place, 300), reach)?, words))
+        if !out.is_empty() { return out }
+    }
+    // With one wrong letter, one half of the word is still right.
+    if longest.len() < 5 { return out }
+    let half = longest.floor_char_boundary(longest.len() / 2)
+    for part in [longest[0..half].clone(), longest[half..longest.len()].clone()] {
+        if part.len() >= 2 { add_new(mut out, fitting(ask_directory(station_query("name", part, place, 400), reach)?, words)) }
+    }
+    out
+}
+
+/// Fewer than this, and it is worth looking in another way too.
+priv const FEW: u64 = 5
+priv const MOST_FOUND: u64 = 60
+
+priv fn station_query(what: str, words: str, more: str, limit: u64) -> str {
+    let q = "$DIRECTORY/json/stations/search?limit=$limit&hidebroken=true&order=clickcount&reverse=true$more"
+    if !what.is_empty() { q.push("&"); std.url.push_query(mut q, what, words) }
+    q
+}
+
+priv fn add_new(mut out: Vec<music.library.Item>, more: Vec<music.library.Item>) {
+    for i in more { if out.len() < MOST_FOUND && !(out.any { o => o.uri == i.uri }) { out.push(i.clone()) } }
+}
+
+/// Stations whose name or styles have every word, or one that is nearly the same.
+fn fitting(all: Vec<music.library.Item>, words: Vec<str>) -> Vec<music.library.Item> {
+    all.filter { i =>
+        let there = music.match.plain("${i.title} ${i.artists}").split(" ")
+        words.all { w => there.any { t => t == w || t.starts_with(w) || is_nearly(t, w) } }
+    }
+}
+
+priv fn is_nearly(a: str, b: str) -> bool {
+    if b.len() < 5 { return false }
+    std.text.damerau_levenshtein(a, b, if b.len() > 7 { 2 } else { 1 }).is_some()
+}
+
+/// What somebody looks for.
+@derive(Eq, Show)
+struct Wish {
+    /// Everything they typed, in plain letters.
+    whole: str
+    /// The same without the country.
+    rest: str
+    /// Two letters, or empty.
+    country: str
+}
+
+/// How countries are called in English, French, Spanish and German, in plain letters.
+priv const COUNTRIES: [(str, str); 74] = [
+    ("united states", "US"), ("usa", "US"), ("etats unis", "US"), ("estados unidos", "US"), ("canada", "CA"), ("kanada", "CA"), ("mexico", "MX"), ("mexique", "MX"), ("mexiko", "MX")
+    ("united kingdom", "GB"), ("england", "GB"), ("great britain", "GB"), ("royaume uni", "GB"), ("angleterre", "GB"), ("ireland", "IE"), ("irlande", "IE"), ("irland", "IE")
+    ("france", "FR"), ("francia", "FR"), ("frankreich", "FR"), ("germany", "DE"), ("allemagne", "DE"), ("alemania", "DE"), ("deutschland", "DE"), ("austria", "AT"), ("autriche", "AT"), ("osterreich", "AT")
+    ("switzerland", "CH"), ("suisse", "CH"), ("schweiz", "CH"), ("suiza", "CH"), ("italy", "IT"), ("italie", "IT"), ("italia", "IT"), ("italien", "IT"), ("spain", "ES"), ("espagne", "ES"), ("espana", "ES"), ("spanien", "ES")
+    ("portugal", "PT"), ("belgium", "BE"), ("belgique", "BE"), ("belgien", "BE"), ("netherlands", "NL"), ("pays bas", "NL"), ("niederlande", "NL"), ("denmark", "DK"), ("danemark", "DK"), ("danmark", "DK")
+    ("sweden", "SE"), ("suede", "SE"), ("schweden", "SE"), ("norway", "NO"), ("norvege", "NO"), ("norwegen", "NO"), ("finland", "FI"), ("finlande", "FI"), ("poland", "PL"), ("pologne", "PL"), ("polen", "PL")
+    ("greece", "GR"), ("grece", "GR"), ("griechenland", "GR"), ("turkey", "TR"), ("turquie", "TR"), ("brazil", "BR"), ("bresil", "BR"), ("brasil", "BR"), ("argentina", "AR"), ("argentine", "AR")
+    ("japan", "JP"), ("japon", "JP"), ("australia", "AU"), ("australie", "AU")
+]
+
+fn wish_of(text: str) -> Wish {
+    let whole = music.match.plain(tunein_name(text) ?? text)
+    let padded = " $whole "
+    for c in COUNTRIES {
+        if !padded.contains(" ${c.0} ") { continue }
+        return Wish { whole, rest: "${padded.replace(" ${c.0} ", " ").trim()}", country: c.1.clone() }
+    }
+    Wish { whole: whole.clone(), rest: whole, country: "" }
+}
+
+/// The station's name in the address of its page at TuneIn, such as `Some-Station-885-s1234`. TuneIn
+/// itself is not asked: it allows programs to do that only under a contract.
+fn tunein_name(text: str) -> Option<str> {
+    let u = std.url.parse(text.trim()) catch { _ => return .None }
+    if u.host != "tunein.com" && !u.host.ends_with(".tunein.com") { return .None }
+    let last = ""
+    for p in u.path.split("/") { if !p.is_empty() { last = p.clone() } }
+    let name = ""
+    std.url.decode_segment(last, mut name) catch { _ => return .None }
+    let out: Vec<str> = []
+    for w in name.split("-") {
+        // The number of the page, and the frequency without its dot.
+        let digits = if w.len() > 1 { w[1..w.len()].clone() } else { "" }
+        let is_number = (w.starts_with("s") || w.starts_with("p")) && (std.num.parse_u64(digits) ?? 0) > 0
+        if w.is_empty() || is_number || (w.len() >= 3 && (std.num.parse_u64(w) ?? 0) > 0) { continue }
+        out.push(w.clone())
+    }
+    if out.is_empty() { .None } else { .Some(std.text.join(out, " ")) }
 }
 
 priv fn ask_directory(query: str, reach: link.stream.Reach) -> Vec<music.library.Item>

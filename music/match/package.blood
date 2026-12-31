@@ -1,0 +1,8 @@
+/// `music.match`: decides whether two services mean the same recording. No I/O.
+Package {
+    name: "music.match"
+    caps: []
+    deps: [
+        Dep { name: "music.library", caps: [] }
+    ]
+}

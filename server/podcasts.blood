@@ -1,0 +1,116 @@
+/// Podcasts of Spotify: which shows somebody follows, what their episodes are, and where somebody
+/// stopped. They are played like songs, by our own Spotify player.
+namespace server
+
+/// An episode as the page sees it, apart from what only the library knows.
+@derive(std.Json, Eq, Show)
+pub struct Talk { pub uri: str, pub title: str, pub about: str, pub seconds: u32, pub date: str, pub art: str, pub elsewhere: bool }
+
+/// Fifty episodes, as they are kept for a while in the file of facts.
+@derive(std.Json, Eq, Show)
+pub struct Talks { pub show: str, pub about: str, pub items: Vec<Talk>, pub more: bool }
+
+@derive(std.Json)
+priv struct ShowFound { uri: Option<str>, name: Option<str>, description: Option<str>, images: Option<Vec<Picture>>, publisher: Option<str> }
+@derive(std.Json)
+priv struct ShowEntry { show: Option<ShowFound> }
+@derive(std.Json)
+priv struct ShowPage { items: Vec<Option<ShowEntry>>, next: Option<str> }
+@derive(std.Json)
+priv struct Episode {
+    uri: Option<str>, name: Option<str>, description: Option<str>, duration_ms: Option<u64>, release_date: Option<str>
+    images: Option<Vec<Picture>>, is_externally_hosted: Option<bool>, is_playable: Option<bool>
+}
+@derive(std.Json)
+priv struct EpisodePage { items: Vec<Option<Episode>>, next: Option<str> }
+
+pub fn podcast_key(uri: str, from: u64) -> str { "podcast $uri $from" }
+
+priv fn words(t: Option<str>, most: u64) -> str { link.stream.clean_text(std.bytes.of_str(t ?? ""), most) }
+
+fn talks_of(text: str, show: str, about: str) -> Talks fails { SpotifyTrouble } {
+    let page = std.json.decode<EpisodePage>(text) catch { _ => fail .NoAnswer }
+    let out = Talks { show: show.clone(), about: about.clone(), items: [], more: page.next.is_some() }
+    for x in page.items {
+        // Spotify sends nothing for an episode that is not available here.
+        let .Some(e) = x else { continue }
+        let uri = (e.uri ?? "").clone()
+        if !is_spotify_uri(uri, "episode") { continue }
+        out.items.push(Talk {
+            uri, title: words(e.name, 300), about: words(e.description, 1_000), seconds: std.num.min((e.duration_ms ?? 0) / 1000, 86_400).to_u32()
+            date: words(e.release_date, 16), art: best_picture(e.images), elsewhere: e.is_externally_hosted == .Some(true) || e.is_playable == .Some(false)
+        })
+    }
+    out
+}
+
+/// Fetches fifty episodes from the place `from` on.
+fn SpotifyAccount.open_podcast(mut a: SpotifyAccount, uri: str, from: u64) -> str
+    needs { Library, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
+    if !is_spotify_uri(uri, "show") { fail .NoDevice }
+    let id = after_colon(after_colon(uri))
+    let known = Library.find(uri)
+    let (title, about) = (if known is .Some(k) { k.title.clone() } else { "" }, "")
+    if from == 0 || title.is_empty() {
+        let s = std.json.decode<ShowFound>(a.ask("GET", "/shows/$id", "")?) catch { std.json.Bad { .. } => fail .NoAnswer, e => fail e }
+        title = words(s.name, 300)
+        about = words(s.description, 2_000)
+        if known is .Some(k) && k.art.is_empty() {
+            let new = k.clone()
+            new.art = best_picture(s.images)
+            let _ = Library.change([music.library.Record.of(new)])
+        }
+    }
+    std.json.encode(talks_of(a.ask("GET", "/shows/$id/episodes?limit=50&offset=$from", "")?, title, about)?)
+}
+
+/// Brings the shows that somebody follows at Spotify over. One that was taken out here stays out.
+fn SpotifyAccount.sync_podcasts(mut a: SpotifyAccount)
+    needs { Library, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
+    let records: Vec<music.library.Record> = []
+    for n in 0..20u64 {
+        let page = std.json.decode<ShowPage>(a.ask("GET", "/me/shows?limit=50&offset=${n * 50}", "")?) catch { std.json.Bad { .. } => fail .NoAnswer, e => fail e }
+        for x in page.items {
+            let .Some(entry) = x else { continue }
+            let .Some(s) = entry.show else { continue }
+            let uri = (s.uri ?? "").clone()
+            if !is_spotify_uri(uri, "show") || Library.find(uri).is_some() { continue }
+            records.push(music.library.Record.of(music.library.Item { uri, title: words(s.name, 300), artists: words(s.publisher, 300), art: best_picture(s.images), kept: true }))
+        }
+        if page.next.is_none() { break }
+    }
+    if !records.is_empty() { let _ = Library.change(records) }
+}
+
+pub fn Talk.item(t: Talk, show: str) -> music.library.Item {
+    music.library.Item { uri: t.uri.clone(), title: t.title.clone(), artists: show.clone(), album: show.clone(), seconds: t.seconds, art: t.art.clone() }
+}
+
+/// So close to the end, an episode counts as heard: what is left is music and thanks.
+priv const NEARLY_OVER_MS: u64 = 30_000
+/// Nobody wants to come back to this.
+priv const JUST_BEGUN_MS: u64 = 10_000
+
+/// Remembers where somebody stopped in an episode, for the next time. Does nothing for songs.
+/// `length_ms` is 0 when nobody knows it.
+pub fn keep_stop(uri: str, ms: u64, length_ms: u64) needs { Library } {
+    if !is_spotify_uri(uri, "episode") || ms < JUST_BEGUN_MS { return }
+    let done = length_ms > NEARLY_OVER_MS && ms >= length_ms - NEARLY_OVER_MS
+    let was = Library.stop_in(uri)
+    let seconds = if done { 0 } else { std.num.min(ms / 1000, 86_400) }
+    if was.done == done && was.seconds.to_u64() == seconds { return }
+    let _ = Library.change([stop_record(uri, seconds, done)])
+}
+
+pub fn stop_record(uri: str, seconds: u64, done: bool) -> music.library.Record {
+    music.library.Record { op: "stop", uri: uri.clone(), at: .Some(seconds.to_i64()), on: .Some(done) }
+}
+
+/// The shows in the library whose name or maker has every word.
+pub fn find_podcasts(text: str) -> Vec<music.library.Item> needs { Library } {
+    let words = music.match.plain(text).split(" ")
+    Library.podcasts().filter { i =>
+        let all = music.match.plain("${i.title} ${i.artists}")
+        words.all { w => all.contains(w) }
+    }
+}

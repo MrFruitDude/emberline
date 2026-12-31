@@ -1,0 +1,77 @@
+namespace music.match
+
+priv fn song(title: str, artists: str, album: str, seconds: u32) -> Known { Known { uri: "x", title: title.clone(), artists: artists.clone(), album: album.clone(), seconds } }
+
+priv fn one(a: Known) -> Vec<Known> { [a.clone()] }
+priv fn two(a: Known, b: Known) -> Vec<Known> { [a.clone(), b.clone()] }
+
+test "titles are read as people mean them" {
+    assert read_title("Dreams (feat. Someone) [2011 Remaster]") == Title { name: "dreams", version: [] }
+    assert read_title("Dreams - Remastered 2003").version.is_empty()
+    assert read_title("Dreams - Live at Wembley") == Title { name: "dreams", version: ["live", "wembley"] }
+    assert read_title("Dreams (Acoustic Version)") == read_title("Dréams - Acoustic")
+    assert read_title("(I Can’t Get No) Satisfaction").name == read_title("I Can't Get No Satisfaction").name
+    assert read_title("Rock & Roll").name == read_title("Rock and Roll").name
+    assert read_title("Song - Le Club Mix").version != read_title("Song - Remix").version
+    assert read_title("Song (Original Mix)").version.is_empty()
+    assert read_title("Part One - The Return").name == "part one the return"
+    assert read_title("Broken (bracket").name == "broken bracket" && read_title("").name.is_empty()
+}
+
+test "a different version is never taken for the song" {
+    let want = song("Dreams", "The Band", "Record", 200)
+    for bad in [
+        song("Dreams (Live)", "The Band", "Record", 200)
+        song("Dreams", "The Band", "Live at the Hall", 200)
+        song("Dreams", "The Band", "Acoustic Porch Jam - EP", 200)
+        song("Dreams (Someone Remix)", "The Band", "Record", 200)
+        song("Dreams - Radio Edit", "The Band", "Record", 200)
+        song("Dreams - Instrumental", "The Band", "Record", 200)
+        song("Dreams (Karaoke Version)", "The Band", "Record", 200)
+        song("Dreams", "The Band", "Record", 214)
+    ] { assert by_name(want, one(bad)) == .OtherVersion }
+    for bad in [song("Dreams", "Another Band", "Record", 200), song("Dreaming", "The Band", "Record", 200)] { assert by_name(want, one(bad)) == .NotThere }
+    assert by_name(song("Dreams", "The Band", "", 200), [song("Dreams", "Band, The Band Tribute", "Karaoke Hits", 200)]) == .OtherVersion
+    assert by_name(song("Dreams (Live)", "The Band", "Record", 200), one(want)) == .OtherVersion
+    assert by_name(want, []) == .NotThere
+    // And not the other way around.
+    assert by_name(song("Dreams", "The Band", "Acoustic Porch Jam - EP", 200), one(want)) == .OtherVersion
+    assert by_name(song("Dreams (Acoustic)", "The Band", "Dreams - EP", 200), one(song("Dreams", "The Band", "Dreams (Acoustic)", 200))) == .Same(0)
+}
+
+test "the same recording is found, best from the same album" {
+    let want = song("Dreams (feat. Guest)", "The Band, Guest", "Record", 200)
+    let hits = song("Dreams", "Band", "Greatest Hits", 200)
+    let own = song("Dreams - 2004 Remaster", "The Band", "Record (Deluxe Edition)", 202)
+    assert by_name(want, two(hits, own)) == .Same(1)
+    assert by_name(want, one(hits)) == .Same(0)
+}
+
+test "clean and explicit are not mixed up" {
+    let clean = Known { explicit: .Some(false), ..song("Dreams", "Band", "Record", 200) }
+    let rough = Known { explicit: .Some(true), ..song("Dreams", "Band", "Record", 200) }
+    let open = song("Dreams", "Band", "Record", 200)
+    assert by_name(open, two(clean, rough)) == .CleanOrExplicit && by_name(open, one(rough)) == .Same(0)
+    assert by_name(rough, two(clean, rough)) == .Same(1) && by_name(clean, two(rough, clean)) == .Same(1)
+    assert by_name(rough, one(clean)) == .OtherVersion && by_name(clean, one(rough)) == .OtherVersion
+    assert by_code(rough, one(clean)) == .NotThere
+    assert song("Dreams (Clean Version)", "Band", "", 1).rated().explicit == .Some(false)
+}
+
+test "a code is trusted only when the rest fits" {
+    let want = song("Dreams (Acoustic)", "The Band", "Quiet", 200)
+    // The other service left the word out, but everything else agrees to the second.
+    assert by_code(want, [song("Dreams", "The Band", "Quiet", 201)]) == .Same(0)
+    assert by_code(want, [song("Dreams", "The Band", "Quiet", 206)]) == .NotThere
+    assert by_code(want, [song("Dreams - Acoustic", "The Band", "Quiet", 206)]) == .Same(0)
+    assert by_code(want, [song("Nothing Alike", "Nobody", "", 200)]) == .NotThere
+}
+
+test "fuzz: no title can stop the program" (seed: u64, mut t: std.Tape) {
+    let pieces = ["(", ")", "[", "]", " - ", "live", "Dreams", "’", "é", "&", "feat.", " ", "2011", "…"]
+    let text = ""
+    for _ in 0..t.pick(20) { text = "$text${pieces[t.pick(pieces.len())]}" }
+    let k = song(text, text, text, 100)
+    let _ = by_name(k.rated(), two(k, song("Dreams", "live", "", 100)))
+    let _ = by_code(k, one(k))
+}

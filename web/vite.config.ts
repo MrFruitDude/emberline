@@ -32,5 +32,5 @@ export default defineConfig({
       },
     },
   },
-  server: { proxy: { '/api': 'http://localhost:8150', '/things': 'http://localhost:8150' } },
+  server: { proxy: { '/api': 'http://localhost:8150', '/things': 'http://localhost:8150', '/art': 'http://localhost:8150' } },
 });

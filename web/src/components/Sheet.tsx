@@ -5,6 +5,7 @@ import { animate, motion, useMotionValue, useTransform, type AnimationPlaybackCo
 import { X } from 'lucide-react';
 import { createContext, use, useCallback, useEffect, useRef, type PointerEvent, type ReactNode } from 'react';
 import { Dot } from '@/components/Dot';
+import { Notice } from '@/components/Notice';
 import { cn } from '@/lib/utils';
 
 const wide = matchMedia('(min-width: 64rem)');
@@ -142,6 +143,7 @@ export function Sheet({ onClosed, tall, children }: { onClosed: () => void; /** 
       >
         <Context value={handle}>{children}</Context>
       </motion.div>
+      <Notice />
     </dialog>
   );
 }
@@ -170,13 +172,18 @@ export function SheetFrame({
 }) {
   const { close, grip } = useSheet();
   const body = useRef<HTMLDivElement>(null);
+  const head = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     if (body.current) body.current.scrollTop = 0;
   }, [viewKey]);
+  // One card that takes the place of another has to take the focus too.
+  useEffect(() => {
+    if (document.activeElement === document.body) head.current?.focus({ preventScroll: true });
+  }, []);
   return (
     <>
       <div className="relative shrink-0 cursor-grab touch-none px-16 pt-7 text-center lg:pt-8" {...grip}>
-        <h2 id="sheet-title" tabIndex={-1} className="text-[28px] leading-8 font-semibold tracking-[-0.03em] text-balance [overflow-wrap:anywhere]">
+        <h2 ref={head} id="sheet-title" tabIndex={-1} className="text-[28px] leading-8 font-semibold tracking-[-0.03em] text-balance [overflow-wrap:anywhere]">
           {title}
         </h2>
         <button
@@ -202,8 +209,10 @@ export function SheetFrame({
             aria-live="polite"
             className={cn('mx-auto mb-6 flex max-w-[34ch] items-center justify-center gap-2 text-center text-[13px] leading-[18px] text-balance text-muted-foreground', !stage && 'mt-2')}
           >
-            {tone && <Dot tone={tone} />}
-            <span>{about}</span>
+            <span>
+              {tone && <Dot tone={tone} className="mr-2 mb-0.5 inline-block" />}
+              {about}
+            </span>
           </p>
         )}
         {children}

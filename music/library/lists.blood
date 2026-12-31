@@ -1,0 +1,188 @@
+/// Lists that make themselves from what is in the library: what was played lately, chance, and mixes
+/// without an end. Nothing is kept for them. Each is made when somebody asks.
+namespace music.library
+
+@derive(Eq, Show)
+pub struct AutoList {
+    /// Never changes, as pages and agents remember it.
+    pub id: str
+    pub name: str
+    pub about: str
+    pub endless: bool = false
+    /// Another one each time.
+    pub chance: bool = false
+}
+
+pub fn auto_lists() -> Vec<AutoList> {
+    [
+        AutoList { id: "recently-played", name: "Recently played", about: "What was heard last, newest first" }
+        AutoList { id: "recently-added", name: "Recently added", about: "The newest songs of the library" }
+        AutoList { id: "most-played", name: "Most played", about: "The songs heard most often" }
+        AutoList { id: "favourites", name: "Favourites", about: "Every song with a heart" }
+        AutoList { id: "random-songs", name: "Random songs", about: "Fifty songs from the library", chance: true }
+        AutoList { id: "random-album", name: "Random album", about: "One album of the library", chance: true }
+        AutoList { id: "random-artist", name: "Random artist", about: "One artist of the library", chance: true }
+        AutoList { id: "endless-library", name: "Endless library", about: "Songs from the library, for ever", endless: true, chance: true }
+        AutoList { id: "endless-favourites", name: "Endless favourites", about: "Favourites, for ever", endless: true, chance: true }
+    ]
+}
+
+pub fn auto_list(id: str) -> Option<AutoList> {
+    for l in auto_lists() { if l.id == id { return .Some(l.clone()) } }
+    .None
+}
+
+priv const MOST_AUTO: u64 = 100
+priv const MOST_RANDOM: u64 = 50
+/// How many songs an endless list begins with, how few may be left before more come, how many then
+/// come, and how many that were heard stay to go back to.
+pub const FIRST_ENDLESS: u64 = 25
+priv const FEW_LEFT: u64 = 8
+priv const MORE: u64 = 20
+priv const KEEP_HEARD: u64 = 50
+
+/// Songs of the library that can be played, oldest first.
+priv fn Shelf.songs(s: Shelf, only_favourites: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..s.items.len() {
+        let x = s.items[i]
+        if !x.is_song() || !x.kept || (only_favourites && !x.favourite) || s.is_double(i.to_u32()) || !s.is_playable(i.to_u32()) { continue }
+        out.push(i.to_u32())
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn stir(s: u64) -> u64 {
+    let x = s ^ s << 13
+    x = x ^ x >> 7
+    x ^ x << 17
+}
+
+/// Draws `n` of these without taking one twice.
+priv fn draw(from: Vec<u32>, n: u64, seed: u64) -> Vec<u32> {
+    let all = from.clone()
+    // Neighbouring seeds would begin alike.
+    let state = stir(stir(stir(seed ^ 0x9e37_79b9_7f4a_7c15 | 1)))
+    let most = std.num.min(n, all.len())
+    for i in 0..most {
+        state = stir(state)
+        let k = i + (state >> 7) % (all.len() - i)
+        let a = all[i]
+        all[i] = all[k]
+        all[k] = a
+    }
+    all.truncate(most)
+    all
+}
+
+priv fn first_artist(x: Item) -> str {
+    let end = x.artists.find(", ") catch { _ => x.artists.len() }
+    x.artists[0..end].clone()
+}
+
+/// The songs in groups with the same album or artist, in the order in which they first appear.
+priv fn Shelf.groups(s: Shelf, songs: Vec<u32>, by_album: bool) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let at: Map<str, u64> = Map.new()
+    for p in songs {
+        let x = s.items[p.to_u64()]
+        // Two artists may each have a record called "Greatest Hits".
+        let who = std.bytes.to_str(fold(first_artist(x))) ?? ""
+        let key = if by_album { if x.album.is_empty() { "" } else { "${std.bytes.to_str(fold(x.album)) ?? ""}\n$who" } } else { who }
+        if key.is_empty() { continue }
+        if at.lookup(key) is .Some(i) { out[i].push(p); continue }
+        at.insert(key, out.len())
+        out.push([p])
+    }
+    // One song is hardly an album. Take real ones when there are enough to choose from.
+    let real: u64 = 0
+    for g in out { if g.len() >= 3 { real += 1 } }
+    if real >= 4 { out.retain { g => g.len() >= 3 } }
+    out
+}
+
+/// What is in one of these lists. The same `seed` brings the same songs, as long as the library does
+/// not change. Unknown ids are empty.
+pub fn Shelf.auto(s: Shelf, id: str, seed: u64) -> Vec<u32> {
+    match id {
+        "recently-played" => {
+            let out: Vec<u32> = []
+            for n in 0..s.history.len() {
+                let p = s.history[s.history.len() - 1 - n].item
+                if out.len() < MOST_AUTO && !out.contains(p) { out.push(p) }
+            }
+            out
+        }
+        "recently-added" => s.search("", .Some(.Track), false, MOST_AUTO)
+        "favourites" => s.search("", .Some(.Track), true, MOST_IN_LIST)
+        "most-played" => {
+            let out: Vec<u32> = []
+            for i in 0..s.items.len() { if s.items[i].is_song() && s.items[i].plays > 0 { out.push(i.to_u32()) } }
+            out.sort_by { (a: u32, b: u32) -> Ordering =>
+                let x = s.items[a.to_u64()]
+                let y = s.items[b.to_u64()]
+                if x.plays != y.plays { y.plays.cmp(x.plays) } else { y.last.cmp(x.last) }
+            }
+            out.truncate(MOST_AUTO)
+            out
+        }
+        "random-songs" => draw(s.songs(false), MOST_RANDOM, seed)
+        "random-album" | "random-artist" => {
+            let all = s.groups(s.songs(false), id == "random-album")
+            let picked = draw(numbers(all.len()), 1, seed)
+            if picked.is_empty() { [] } else { all[picked[0].to_u64()].clone() }
+        }
+        "endless-library" => draw(s.songs(false), FIRST_ENDLESS, seed)
+        "endless-favourites" => draw(s.songs(true), FIRST_ENDLESS, seed)
+        _ => []
+    }
+}
+
+priv fn numbers(n: u64) -> Vec<u32> { [i.to_u32() for i in 0..n] }
+
+/// How many are in the list, or how many there are to choose from.
+pub fn Shelf.auto_len(s: Shelf, id: str) -> u64 {
+    match id {
+        "random-songs" | "endless-library" => s.songs(false).len()
+        "endless-favourites" => s.songs(true).len()
+        "random-album" | "random-artist" => s.groups(s.songs(false), id == "random-album").len()
+        _ => s.auto(id, 0).len()
+    }
+}
+
+/// Begins an endless list. False when it has no songs.
+pub fn Shelf.play_endless(mut s: Shelf, id: str, seed: u64) -> bool {
+    let first = s.auto(id, seed)
+    if first.is_empty() { return false }
+    s.queue.replace(first, 0, seed)
+    s.endless = id.clone()
+    true
+}
+
+/// Adds songs before an endless list runs out, and drops what was heard long ago. Returns whether
+/// the queue changed.
+pub fn Shelf.refill(mut s: Shelf, seed: u64) -> bool {
+    let now = std.num.max(s.queue.now_index(), 0).to_u64()
+    if s.endless.is_empty() || s.queue.rows().len() > now + FEW_LEFT { return false }
+    let old: Vec<u64> = []
+    for i in 0..now - std.num.min(now, KEEP_HEARD) { old.push(s.queue.rows()[i].id) }
+    for id in old { let _ = s.queue.remove(id) }
+    let there: Set<u32> = Set.new()
+    for r in s.queue.rows() { let _ = there.insert(r.item) }
+    let all = s.songs(s.endless == "endless-favourites")
+    let new = all.clone()
+    new.retain { p => !there.contains(p) }
+    // In a small library songs have to come again, though not right away.
+    if new.len() < MORE {
+        let near: Set<u32> = Set.new()
+        let rows = s.queue.rows()
+        let few = std.num.min(all.len() / 2, rows.len())
+        for r in rows[rows.len() - few..rows.len()] { let _ = near.insert(r.item) }
+        new = all.clone()
+        new.retain { p => !near.contains(p) }
+    }
+    if new.is_empty() { return false }
+    s.queue.add(draw(new, MORE, seed))
+    true
+}

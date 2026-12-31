@@ -1,0 +1,166 @@
+/// Who an artist is: MusicBrainz knows their records and which page of Wikipedia is about them, and
+/// the Cover Art Archive has the pictures of the records.
+namespace server
+
+@derive(std.Json, Eq, Show)
+pub struct Release { pub title: str, pub year: u32, pub kind: str, pub art: str }
+
+/// What the page gets, apart from the state and the songs of the library.
+@derive(std.Json, Eq, Show)
+pub struct ArtistFacts { pub name: str, pub about: str, pub about_link: str, pub picture: str, pub albums: Vec<Release>, pub source: str }
+
+pub fn no_artist(name: str) -> ArtistFacts { ArtistFacts { name: name.clone(), about: "", about_link: "", picture: "", albums: [], source: "" } }
+
+@derive(std.Json)
+priv struct Alias { name: Option<str> }
+@derive(std.Json)
+priv struct Listing { id: str, name: Option<str>, score: Option<u32>, aliases: Option<Vec<Alias>> }
+@derive(std.Json)
+priv struct Listings { artists: Vec<Listing> }
+@derive(std.Json)
+priv struct Target { resource: Option<str> }
+@derive(std.Json)
+priv struct Relation { @std.Json(rename: "type") kind: Option<str>, url: Option<Target> }
+@derive(std.Json)
+priv struct Links { relations: Option<Vec<Relation>> }
+@derive(std.Json)
+priv struct RecordGroup {
+    id: str, title: Option<str>
+    @std.Json(rename: "primary-type") main_kind: Option<str>
+    @std.Json(rename: "secondary-types") more_kinds: Option<Vec<str>>
+    @std.Json(rename: "first-release-date") date: Option<str>
+}
+@derive(std.Json)
+priv struct RecordGroups { @std.Json(rename: "release-groups") groups: Vec<RecordGroup> }
+@derive(std.Json)
+priv struct Wiki { title: Option<str> }
+@derive(std.Json)
+priv struct Wikis { enwiki: Option<Wiki> }
+@derive(std.Json)
+priv struct Entity { sitelinks: Option<Wikis> }
+@derive(std.Json)
+priv struct Entities { entities: Map<str, Entity> }
+@derive(std.Json)
+priv struct Thumb { source: Option<str> }
+@derive(std.Json)
+priv struct Desktop { page: Option<str> }
+@derive(std.Json)
+priv struct Pages { desktop: Option<Desktop> }
+@derive(std.Json)
+priv struct Summary { @std.Json(rename: "type") kind: Option<str>, extract: Option<str>, thumbnail: Option<Thumb>, content_urls: Option<Pages> }
+
+priv const MOST_RELEASES: u64 = 60
+
+/// A number that MusicBrainz gives everything, before it goes into another address.
+priv fn is_mbid(t: str) -> bool { is_uuid(t) }
+
+/// A name in a question to MusicBrainz, whose signs would otherwise have a meaning.
+priv fn quoted(t: str) -> str { "\"${t.replace("\\", " ").replace("\"", " ")}\"" }
+
+priv fn Directories.names_ask(d: Directories, path: str, query: str) -> Option<str>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NoFact } {
+    std.sys.Clock.sleep(std.time.nanos(d.pause_ns))
+    let address = "${d.names}/ws/2/$path"
+    if !query.is_empty() { std.url.push_query(mut address, "query", query, .Percent) }
+    d.ask("$address&fmt=json")?
+}
+
+/// The JSON of an `ArtistFacts`, or `None` when nobody knows the name.
+pub fn find_artist(name: str, from: Directories) -> Option<str>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NoFact } {
+    let .Some(text) = from.names_ask("artist/?limit=8&", "artist:${quoted(name)}")? else { return .None }
+    let all = std.json.decode<Listings>(text) catch { _ => fail .Garbled }
+    let id = ""
+    let out = no_artist(name)
+    for a in all.artists {
+        if !id.is_empty() || (a.score ?? 0) < 80 || !is_mbid(a.id) { continue }
+        let same = music.match.same_artist(a.name ?? "", name)
+        for x in a.aliases ?? [] { if music.match.same_artist(x.name ?? "", name) { same = true } }
+        if !same { continue }
+        id = a.id.clone()
+        out.name = clean_part(a.name, 200)
+    }
+    if id.is_empty() { return .None }
+    out.source = "MusicBrainz"
+    if from.names_ask("release-group?artist=$id&type=album%7Csingle%7Cep&limit=100", "")? is .Some(t) { out.albums = from.releases(t)? }
+    if from.names_ask("artist/$id?inc=url-rels", "")? is .Some(t) {
+        // What Wikipedia says is a welcome extra. Without it, the records are still worth showing.
+        if (try from.about(t)) is .Ok(.Some(s)) {
+            out.about = clean_part(s.extract, 3_000)
+            if s.thumbnail is .Some(p) { out.picture = without_query(safe_picture(p.source ?? "")) }
+            if s.content_urls is .Some(u) && u.desktop is .Some(d) { out.about_link = safe_picture(d.page ?? "") }
+            // Its text may only be shown with where it is from.
+            if out.about_link.is_empty() { out.about = "" } else { out.source = "MusicBrainz, Wikipedia" }
+        }
+    }
+    .Some(std.json.encode(out))
+}
+
+priv fn clean_part(t: Option<str>, most: u64) -> str { link.stream.clean_text(std.bytes.of_str(t ?? ""), most) }
+priv fn without_query(u: str) -> str { let end = u.find("?") catch { _ => u.len() }; u[0..end].clone() }
+
+/// Their own records, newest first. Collections and concerts are left out.
+priv fn Directories.releases(d: Directories, text: str) -> Vec<Release> fails { NoFact } {
+    let all = std.json.decode<RecordGroups>(text) catch { _ => fail .Garbled }
+    let dated: Vec<(str, Release)> = []
+    for g in all.groups {
+        if !(g.more_kinds ?? []).is_empty() || !is_mbid(g.id) { continue }
+        let date = (g.date ?? "").clone()
+        let year = if date.len() >= 4 { std.num.parse_u64(std.text.from_utf8_lossy(std.bytes.of_str(date).view_of()[0..4])) ?? 0 } else { 0 }
+        let kind = std.text.ascii_lower_str(g.main_kind ?? "")
+        dated.push((date, Release { title: clean_part(g.title, 300), year: std.num.min(year, 9_999).to_u32(), kind, art: d.cover(g.id, 250) }))
+    }
+    dated.sort_by { a, b => b.0.cmp(a.0) }
+    dated.truncate(MOST_RELEASES)
+    dated.map { x => x.1.clone() }
+}
+
+priv fn Directories.cover(d: Directories, group: str, size: u64) -> str { "${d.covers}/release-group/$group/front-$size" }
+
+/// Follows the artist's number at Wikidata to the page about them.
+priv fn Directories.about(d: Directories, text: str) -> Option<Summary>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NoFact } {
+    let links = std.json.decode<Links>(text) catch { _ => fail .Garbled }
+    let q = ""
+    for r in links.relations ?? [] {
+        if (r.kind ?? "") != "wikidata" { continue }
+        if r.url is .Some(u) && (try (u.resource ?? "").rfind("/")) is .Ok(at) { q = (u.resource ?? "")[at + 1..(u.resource ?? "").len()].clone() }
+    }
+    if !q.starts_with("Q") || (std.num.parse_u64(q[1..q.len()].clone()) ?? 0) == 0 { return .None }
+    let .Some(answer) = d.ask("${d.links}/w/api.php?action=wbgetentities&ids=$q&props=sitelinks&sitefilter=enwiki&format=json")? else { return .None }
+    let known = std.json.decode<Entities>(answer) catch { _ => fail .Garbled }
+    let .Some(e) = known.entities.lookup(q) else { return .None }
+    let .Some(sites) = e.sitelinks else { return .None }
+    let .Some(wiki) = sites.enwiki else { return .None }
+    let page = "${d.texts}/api/rest_v1/page/summary/"
+    std.url.encode_component(mut page, (wiki.title ?? "").replace(" ", "_"))
+    let .Some(summary) = d.ask(page)? else { return .None }
+    let s = std.json.decode<Summary>(summary) catch { _ => fail .Garbled }
+    if (s.kind ?? "") == "standard" { .Some(s) } else { .None }
+}
+
+@derive(std.Json)
+pub struct ArtFound { pub art: str }
+
+/// Looks for the record that an item is on, and gives the item its picture.
+fn find_art(uri: str, from: Directories) -> Option<str>
+    needs { Library, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NoFact } {
+    let .Some(i) = Library.find(uri) else { return .None }
+    let name = if i.album.is_empty() { music.match.name_only(i.title) } else { music.match.name_only(i.album) }
+    let end = i.artists.find(", ") catch { _ => i.artists.len() }
+    let artist = i.artists[0..end].clone()
+    if i.kind == .Station || name.is_empty() || artist.is_empty() { return .None }
+    let .Some(text) = from.names_ask("release-group/?limit=3&", "releasegroup:${quoted(name)} AND artist:${quoted(artist)}")? else { return .None }
+    let all = std.json.decode<RecordGroups>(text) catch { _ => fail .Garbled }
+    for g in all.groups {
+        if !is_mbid(g.id) || music.match.name_only(g.title ?? "") != name { continue }
+        // Not every record has a picture, and only the archive knows.
+        if from.ask("${from.covers}/release-group/${g.id}")?.is_none() { continue }
+        let art = from.cover(g.id, 500)
+        let new = i.clone()
+        new.art = art.clone()
+        let _ = Library.change([music.library.Record.of(new)])
+        return .Some(std.json.encode(ArtFound { art }))
+    }
+    .None
+}
