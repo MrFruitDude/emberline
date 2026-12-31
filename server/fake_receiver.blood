@@ -12,6 +12,7 @@ priv struct Desk {
     speaker: server.fake_speaker.Fake
     out: std.bytes.Bytes
     app: bool
+    stopped: bool
     url: str
     muted: bool
     /// When a request will have had its effect: launching and loading take a moment.
@@ -64,9 +65,17 @@ priv fn Desk.hear(mut d: Desk, m: link.cast.Message, now: i64) fails { std.json.
         }
     } else {
         match kind {
-            "LAUNCH" => { d.launch_at = now + 800_000 }
+            "LAUNCH" => {
+                // The page that keeps time by itself does not run on old speakers.
+                if c.field("appId")?.as_str()? == "CC1AD845" {
+                    d.launch_at = now + 800_000
+                } else {
+                    d.say("receiver-0", m.topic, "{\"type\":\"LAUNCH_ERROR\",\"requestId\":$id,\"reason\":\"NOT_FOUND\"}")
+                }
+            }
             "STOP" => {
                 d.app = false
+                d.stopped = true
                 d.tell_apps(id)
             }
             "GET_STATUS" | "SET_VOLUME" => d.tell_apps(id)
@@ -103,7 +112,7 @@ priv fn open_stream(url: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys
     move fd
 }
 
-/// Answers one caller on `port` for `seconds`, or until it hangs up. The speaker's clock is
+/// Answers on `port` for `seconds`, or until it is told to stop. The speaker's clock is
 /// `slower` millionths slow. `on_look` gets the result so far, twice a minute.
 pub fn serve(port: u16, seconds: u64, slower: f64, on_look: (Result) -> ()) -> Result
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.NotFound, std.json.Bad, link.cast.Error } {
@@ -115,13 +124,13 @@ pub fn serve(port: u16, seconds: u64, slower: f64, on_look: (Result) -> ()) -> R
     make.args = ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=speaker", "-keyout", key.clone(), "-out", cert.clone()]
     let _ = std.sys.Process.run(make)?
     let tls = std.sys.command("openssl")
-    tls.args = ["s_server", "-accept", "127.0.0.1:$port", "-key", key.clone(), "-cert", cert.clone(), "-tls1_2", "-quiet", "-naccept", "1"]
+    tls.args = ["s_server", "-accept", "127.0.0.1:$port", "-key", key.clone(), "-cert", cert.clone(), "-tls1_2", "-quiet"]
     let child = std.sys.spawn_io(tls, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
     defer std.sys.IoChild.abort(move child)
 
     let began = server.steady_us()
     let until = began + seconds.to_i64() * 1_000_000
-    let d = Desk { speaker: server.fake_speaker.Fake.new(began.to_f64(), slower, 11), out: std.bytes.Bytes.new(), app: false, url: "", muted: false, launch_at: 0, load_at: 0, asked: 0, offs: [], sum: 0.0, first: 0 }
+    let d = Desk { speaker: server.fake_speaker.Fake.new(began.to_f64(), slower, 11), out: std.bytes.Bytes.new(), app: false, stopped: false, url: "", muted: false, launch_at: 0, load_at: 0, asked: 0, offs: [], sum: 0.0, first: 0 }
     let rx = std.bytes.Bytes.new()
     while d.url.is_empty() || d.load_at != 0 {
         if server.steady_us() > until || !d.talk(mut child, mut rx)? { return d.result() }
@@ -169,13 +178,14 @@ pub fn serve(port: u16, seconds: u64, slower: f64, on_look: (Result) -> ()) -> R
     d.result()
 }
 
-/// One turn of the conversation. Returns whether the caller is still there.
+/// One turn of the conversation. Returns whether it goes on.
 priv fn Desk.talk(mut d: Desk, mut child: std.sys.IoChild, mut rx: std.bytes.Bytes) -> bool
     needs { std.sys.Clock } fails { std.sys.IoError, std.json.Bad, link.cast.Error } {
     if d.out.len() > 0 {
         child.write_all(d.out.view_of())?
         d.out.clear()
     }
+    if d.stopped { return false }
     let got = child.read_stdout_within(mut rx, 5_000_000) catch {
         std.sys.IoError { kind, .. } if kind is .TimedOut => 1
         e => fail e

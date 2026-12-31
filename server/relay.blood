@@ -55,6 +55,8 @@ pub shareable service Relays {
     fn ask(token: str, now: i64) -> bool
     /// The speaker's answer. See `Hearing.heard`.
     fn heard(token: str, asked: i64, answered: i64, at_us: f64)
+    /// Whether enough answers agree to play by them.
+    fn is_sure(token: str) -> bool
     /// The speaker ran out of sound.
     fn stalled(token: str)
     /// Whether what is heard now should not be. `playing` is the present programme.
@@ -147,6 +149,13 @@ pub layer Relays.Memory: Relays needs { std.os.Libc } {
     fn heard(token: str, asked: i64, answered: i64, at_us: f64) {
         Shared.with_mutex(relays, { mut all =>
             if find_relay(all, token) is .Some(i) { if all[i].hearing.heard(asked.to_f64(), answered.to_f64(), at_us) { all[i].stall() } }
+        })
+    }
+    fn is_sure(token: str) -> bool {
+        Shared.with_mutex(relays, { all =>
+            let i = find_relay(all, token) ?? return false
+            let l = all[i].hearing.line ?? return false
+            l.sure
         })
     }
     fn stalled(token: str) {

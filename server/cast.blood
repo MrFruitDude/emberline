@@ -27,6 +27,9 @@ priv struct SavedCasts { speakers: Vec<CastSpeaker> }
 
 /// How long speakers stay ready after the music stops, so the next song starts at once.
 priv const LINGER_NS: u64 = 120_000_000_000
+/// A speaker that plays but does not say how far it is cannot keep time. This long is enough to
+/// start and find out, also after it ran dry.
+priv const TELL_NS: u64 = 60_000_000_000
 
 pub fn load_casts() -> Vec<CastSpeaker> needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
     let .Some(text) = load_private("cast.json")? else { return [] }
@@ -104,6 +107,7 @@ priv fn stream_once(s: CastSpeaker, port: u16) needs { State, http.SseHub, Progr
         Relays.close(token)
     }
     let w = Watch { seen: Rooms.order(s.name, true).number, last_wanted: std.sys.Clock.now(), muted: false }
+    let told = std.sys.Clock.now()
     link.cast.run(addr, .Stream { url: relay_url(us, port, token), kind: RELAY_KIND, title: "Emberline" }, { news =>
         match news {
             .Volume(percent) => { if Rooms.heard_volume(s.name, percent) { publish([room_volume(s.name, percent)], unix_ms()) } }
@@ -120,6 +124,11 @@ priv fn stream_once(s: CastSpeaker, port: u16) needs { State, http.SseHub, Progr
     }, { now =>
         Relays.set_late(token, heard_late_us(s))
         let us_now = (now / 1000).to_i64()
+        if Relays.is_sure(token) { told = now }
+        if now - told > TELL_NS {
+            std.sys.Stdio.eprintln("${s.name} does not say how much it has played, so it cannot join the others")
+            return link.cast.Order.Stop
+        }
         let quiet = Relays.quiet(token, us_now, Programme.current())
         if quiet != w.muted {
             w.muted = quiet

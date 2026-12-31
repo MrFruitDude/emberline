@@ -1,0 +1,55 @@
+namespace server
+
+/// A port nobody uses just now.
+fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+/// Plays the test sound to one speaker for a while, then switches its room off.
+fn play_to(s: CastSpeaker, listener: std.os.Fd, seconds: i64)
+    needs { State, http.SseHub, Programme, Relays, Rooms, Keyring, link.noise.Curve, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let serving = fork { serve_speakers(listener) }
+        defer std.tasks.Task.cancel(move serving)
+        let playing = fork { keep_casts_on([s.clone()], port) }
+        defer std.tasks.Task.cancel(move playing)
+        Rooms.set_music(true)
+        let _ = Programme.begin((steady_us() / 1_000 + 1_200) * 1_000)
+        let until = steady_us() + seconds * 1_000_000
+        while steady_us() < until {
+            while Programme.end_at() < steady_us() + 4_000_000 { Programme.add(server.fake_speaker.test_chunk(Programme.end_at())) }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        Rooms.choose(s.name, false)
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+// This one runs in real time, over real sockets and TLS 1.2. Nobody said that the speaker is old.
+test "an older speaker is woken, plays in time with the others and is let go" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.tls.Native, link.noise.Curve, State.Memory, Programme.Memory, Relays.Memory, Rooms.Memory([]), http.SseHub.Memory(http.SseHubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("emberline-cast")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        let keys = open_keys(path)?
+        provide { Keyring.File(move keys, move path) } {
+            let port = free_port()?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let r = scope {
+                let player = fork {
+                    std.sys.Clock.sleep(std.time.millis(700))
+                    let _ = try play_to(CastSpeaker { name: "Hall", addr: "127.0.0.1", port: port.to_u64() }, listener, 13)
+                }
+                defer std.tasks.Task.cancel(move player)
+                server.fake_receiver.serve(port, 25, 50.0, { _ => () })?
+            }
+            assert r.seconds > 4.0 && r.stops == 0
+            assert r.typical < 15.0
+            assert State.snapshot().items.any({ i => i.id == "room.hall.connected" && i.on == .Some(false) })
+        }
+    }
+}
