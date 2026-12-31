@@ -127,7 +127,8 @@ priv fn Visit.field(v: Visit, t: Thing, id: str, f: Field) -> script.Plain needs
 
 priv fn Visit.name_of(v: Visit, of: script.Ref) -> str {
     let k = of.kind.to_u64()
-    if k == 0 || k > v.things.len() { return "home" }
+    if k == 0 { return "home" }
+    if k > v.things.len() { return v.areas[k - 1].clone() }
     let t = v.things[k - 1]
     if t.one.is_empty() { return t.name.clone() }
     if v.item(t, of.id, t.key) is .Some(i) { i.name ?? of.id } else { of.id.clone() }
@@ -137,9 +138,11 @@ priv fn Visit.name_of(v: Visit, of: script.Ref) -> str {
 priv fn Visit.find(v: Visit, area: str, word: str) -> Option<(u64, Option<u64>)> {
     for i in 0..v.actions.len() {
         if area_of(v.actions[i].name) != area { continue }
-        if verb_of(v.actions[i].name) == word { return .Some((i, Option<u64>.None)) }
+        if verb_of(v.actions[i].name) == word && !v.actions[i].only_shorts { return .Some((i, Option<u64>.None)) }
         for s in 0..v.actions[i].shorts.len() { if v.actions[i].shorts[s].name == word { return .Some((i, Option<u64>.Some(s))) } }
     }
+    // What every thing with fields can do.
+    if area != "any" && v.things.any({ t => t.name == area }) { return v.find("any", word) }
     .None
 }
 
@@ -187,8 +190,8 @@ priv fn Visit.verbs(v: Visit, of: script.Ref) -> Vec<str> {
     let area = if of.kind == 0 { "home" } else { v.areas[of.kind.to_u64() - 1].clone() }
     if of.kind == 0 { for t in v.things { if !t.one.is_empty() { out.push(t.one.clone()) } } }
     for a in v.actions {
-        if area_of(a.name) != area { continue }
-        out.push(verb_of(a.name))
+        if area_of(a.name) != area && (area_of(a.name) != "any" || of.kind == 0 || of.kind.to_u64() > v.things.len()) { continue }
+        if !a.only_shorts { out.push(verb_of(a.name)) }
         for s in a.shorts { out.push(s.name.clone()) }
     }
     if of.kind == 0 {
@@ -227,7 +230,8 @@ priv fn json_of(v: Visit, p: script.Plain) -> std.json.Value {
     match p {
         .Undefined | .Null => .Null
         .Yes(b) => .Bool(b)
-        .Num(n) => if std.f64.is_finite(n) { std.json.Value.from_f64(n) } else { .Null }
+        // Whole numbers are written without a point, or they could not be read as ids.
+        .Num(n) => if !std.f64.is_finite(n) { .Null } else if n == std.f64.trunc(n) && std.f64.abs(n) < 9007199254740992.0 { std.json.Value.from_i64(n.to_i64()) } else { std.json.Value.from_f64(n) }
         .Text(s) => .Str(s.clone())
         // Where a name is expected, the thing itself will do.
         .Thing(of) => .Str(v.name_of(of))
@@ -246,10 +250,12 @@ priv fn Visit.arguments(v: Visit, a: Action, short: Option<u64>, args: Vec<scrip
     for x in a.args { if x.is_plain { shown.push(x.name.clone()) } }
     let o = std.json.object()
     let names = shown.clone()
+    let fixed_count: u64 = 0
     if short is .Some(s) {
         let fixed = std.json.Value.parse(a.shorts[s].fixed) ?? .Null
         if fixed is .Object { keys, values } { for i in 0..fixed.len() { o.push(std.buf.get(keys, i), std.buf.get(values, i)) } }
-        names = if a.shorts[s].arg.is_empty() { [] } else { [a.shorts[s].arg.clone()] }
+        fixed_count = fixed.len()
+        names = a.shorts[s].args.clone()
     }
     let count = args.len()
     while count > 0 && args[count - 1] is .Undefined { count -= 1 }
@@ -259,16 +265,30 @@ priv fn Visit.arguments(v: Visit, a: Action, short: Option<u64>, args: Vec<scrip
     }
     if count == 1 && args[0] is .Record { .. } {
         let given = json_of(v, args[0])
-        // Only the argument that is still open may be given to a short name.
-        if short.is_some() && given.get_view(names[0]).is_none() { fail WrongArgs { why: "give ${names[0]} alone, as in: (${names[0]})" } }
-        return check_args(a, given, true)?
+        if short.is_none() { return check_args(a, given, true)? }
+        // Only the arguments that are still open may be given to a short name.
+        for n in names {
+            let .Some(x) = given.get_view(n) else { fail WrongArgs { why: "$n is missing. Write: (${std.text.join(names, ", ")})" } }
+            o.push(n, x.to_owned())
+        }
+        return check_args(a, o.finish(), true)?
     }
     // One value for an action of several arguments says nothing about which one is meant.
-    let first_only = a.args.len() == 1 || short.is_some() || a.args.any({ x => x.required })
+    let first_only = a.in_order() || short.is_some()
     if count > names.len() || (count > 0 && !first_only) { fail WrongArgs { why: "give an object, such as {${names[0]}: ...}. It takes: ${std.text.join(names, ", ")}" } }
     for i in 0..count { o.push(names[i], json_of(v, args[i])) }
-    if count == 0 && short.is_some() { fail WrongArgs { why: "${names[0]} is missing" } }
+    if count < names.len() && short.is_some() { fail WrongArgs { why: "${names[count]} is missing" } }
+    // Nothing at all is fine where nothing is needed, as for the newest entries of a log.
+    if count + fixed_count == 0 && a.effect == .Read { return check_args(a, std.json.object().finish(), false)? }
     check_args(a, o.finish(), true)?
+}
+
+/// What a shorter name was given, in words: `"Milk"`, or `id 2, name "Rye bread"`.
+priv fn told_open(args: std.json.Value, open: Vec<str>) -> str {
+    let own = std.json.object()
+    for n in open { if args.get_view(n) is .Some(x) { own.push(n, x.to_owned()) } }
+    let all = told(own.finish())
+    if open.len() == 1 && all.starts_with("${open[0]} ") { " ${all[open[0].len() + 1..all.len()]}" } else if all.is_empty() { "" } else { " $all" }
 }
 
 /// Arguments in words: `on, percent 20`.
@@ -326,15 +346,24 @@ priv fn Visit.decide(mut v: Visit, of: script.Ref, word: str, args: Vec<script.P
     let given = v.arguments(a, short, args) catch { WrongArgs { why } => return .Finished(.Err("$word: $why")) }
     let name = a.name.clone()
     let effect = a.effect
+    if short is .Some(s) { effect = a.shorts[s].effect ?? effect }
+    if area_of(name) == "any" {
+        // The stored name of the value, in place of the field's.
+        let t = v.things[of.kind.to_u64() - 1]
+        let wanted = if given.get_view("field") is .Some(f) { f.as_str() ?? "" } else { "" }
+        let .Some(f) = t.fields.find_index({ x => x.name == wanted }) else { return .Finished(.Err("$word: there is no field \"$wanted\".${script.hint(wanted, t.fields.map { x => x.name.clone() })}")) }
+        let target = if t.one.is_empty() { "${t.prefix}${t.fields[f].from}" } else { "${t.prefix}${of.id}.${t.fields[f].from}" }
+        return .Perform { action: name, target, args: given }
+    }
     if effect == .Read { return .Perform { action: name, target: of.id.clone(), args: given } }
     if effect == .Disruptive && v.leave == .Act {
-        return .Finished(.Err("$word can disturb people or lose something: ${a.about}. Ask the person first, then run this again with allow_disruptive set to true"))
+        return .Finished(.Err("$word can disturb people or lose something. Ask the person first, then run this again with allow_disruptive set to true"))
     }
     if v.acts >= MOST_ACTS { return .Finished(.Err("one script may change at most $MOST_ACTS things")) }
     v.acts += 1
     let what = told(given)
     let who = v.name_of(of)
-    let said = if what.is_empty() { "$who: ${verb_of(name)}" } else { "$who: $what" }
+    let said = if what.is_empty() { "$who: $word" } else if a.only_shorts && short is .Some(s) { "$who: $word${told_open(given, a.shorts[s].args)}" } else { "$who: $what" }
     if v.leave == .Trial {
         let a = v.actions[at]
         v.done.push(said)

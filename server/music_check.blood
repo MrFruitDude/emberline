@@ -1,0 +1,113 @@
+/// Plays a queue without any speaker, and says what would be heard and what it costs:
+/// `music_check 30 /music/a.mp3 /music/b.flac`, `music_check 30 https://radio.example/live`,
+/// `music_check 30 ambient:rain`. `music_check --library 10000` measures a library of that size.
+namespace server.music_check
+
+priv fn memory_kb() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/smaps_rollup") catch { _ => return 0 }
+    for l in text.lines() {
+        if l.starts_with("Private_Dirty:") { return std.num.parse_u64(l.replace("Private_Dirty:", "").replace("kB", "").trim()) ?? 0 }
+    }
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, link.decode.Native } {
+        let args = std.os.args()
+        if args.len() == 4 && args[0] == link.decode.ROLE {
+            link.decode.run_child(args)
+            return 1
+        }
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: music_check SECONDS ITEM... | --library SONGS")
+            return 2
+        }
+        if args[0] == "--library" { return measure(std.num.parse_u64(args[1]) ?? 10_000)? }
+        let folder = ""
+        let records: Vec<music.library.Record> = []
+        let uris: Vec<str> = []
+        for a in args.view_of()[1..args.len()] {
+            let i = music.library.Item { uri: a.clone(), kind: .Ambient, title: a.clone() }
+            if a.starts_with("/") {
+                folder = std.path.parent(a) ?? "/"
+                i = music.library.Item { uri: "file:${a[folder.len() + 1..a.len()]}", kind: .Recording, title: a.clone() }
+            } else if a.starts_with("http") { i = music.library.Item { uri: "stream:$a", kind: .Station, title: a.clone(), address: a.clone() } }
+            uris.push(i.uri.clone())
+            records.push(music.library.Record.of(i))
+        }
+        let sources = server.Sources { me: std.sys.Process.self_path()?, folder, loops: "", reach: .Internet }
+        provide { server.State.Memory, http.SseHub.None, server.Programme.Memory, server.Rooms.Memory([]), server.Library.File(server.no_library()), server.Tap.Worker, server.MusicOrders.Queue, server.SpotifyInbox.Queue, server.Errands.Queue } {
+            let _ = server.Library.change(records)
+            let _ = server.Library.edit(.Replace { uris, first: 0 })
+            scope {
+                let worker = fork { server.run_tap(sources) }
+                defer std.tasks.Task.cancel(move worker)
+                let player = fork { server.keep_music(3_000) }
+                defer std.tasks.Task.cancel(move player)
+                let _ = server.MusicOrders.give(.Start)
+                follow(std.num.parse_u64(args[0]) ?? 30)
+            }
+        }
+    }
+}
+
+/// Takes each chunk when it is due, as a speaker would.
+priv fn follow(seconds: u64) -> u8 needs { server.Programme, server.State, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let began = server.steady_us()
+    let (run, next, late, heard) = (0u64, 0u64, 0u64, 0u64)
+    let told = ""
+    while server.steady_us() - began < (seconds * 1_000_000).to_i64() {
+        let now = server.Programme.current()
+        if now != run {
+            std.sys.Stdio.eprintln("${(server.steady_us() - began) / 1000} ms: programme $now")
+            run = now
+            next = 0
+        }
+        while run != 0 && server.Programme.chunk(next) is .Some(c) && c.at <= server.steady_us() {
+            if next > 0 && c.number != next { late += 1 }
+            next = c.number + 1
+            heard += 1
+        }
+        let line = ""
+        for i in server.State.snapshot().items {
+            if i.text is .Some(t) && (i.id == "music.title" || i.id == "music.artists" || i.id == "music.station" || i.id == "music.problem") && !t.is_empty() { line = "$line  ${i.id[6..i.id.len()]}: $t" }
+        }
+        if line != told {
+            std.sys.Stdio.eprintln("${(server.steady_us() - began) / 1000} ms:$line")
+            told = line
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    std.sys.Stdio.eprintln("Heard ${heard * 20 / 1000} s, $late gaps, ${memory_kb()} KB of memory")
+    0
+}
+
+priv fn measure(songs: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, server.BadConfig } {
+    let dir = std.r#test.TempDir.with_prefix("library")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let out = std.bytes.Bytes.new()
+    for n in 0..songs {
+        // As long as in a real library.
+        music.library.Record.of(music.library.Item {
+            uri: "spotify:track:${1_000_000_000_000 + n}abcdefghi", title: "Song number $n of many", artists: "Some Artist ${n % 900}, Another One",
+            album: "An album called ${n / 11}", seconds: 200, art: "https://i.example/image/${1_000_000_000_000 + n / 11}ab67616d00001e02ff9ca10b55ce82ae", kept: true,
+        }).write(mut out)
+    }
+    let size = out.len()
+    std.sys.Fs.write(std.path.join(dir.path(), "library.log"), std.bytes.Bytes.into_vec(move out))?
+    let before = memory_kb()
+    let at = std.sys.Clock.now()
+    let library = server.open_library(dir.path())?
+    let opened = std.sys.Clock.now() - at
+    provide { server.Library.File(move library) } {
+        let after = memory_kb()
+        at = std.sys.Clock.now()
+        for _ in 0..20u64 { let _ = server.Library.search("number many 77", .None, false, 50) }
+        let searched = (std.sys.Clock.now() - at) / 20
+        at = std.sys.Clock.now()
+        for _ in 0..20u64 { let _ = server.Library.change([music.library.Record { op: "love", uri: "spotify:track:1000000000001abcdefghi", on: .Some(true) }]) }
+        let stored = (std.sys.Clock.now() - at) / 20
+        std.sys.Stdio.eprintln("$songs songs: file ${size / 1024} KB, memory ${after - std.num.min(before, after)} KB more ($after in all), opened in ${opened / 1_000_000} ms, a search ${searched / 1000} us, a change ${stored / 1000} us")
+    }
+    0
+}

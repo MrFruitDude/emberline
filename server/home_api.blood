@@ -1,0 +1,67 @@
+/// The addresses for looking back, the shopping list and the rules. `web.blood` has already checked
+/// who is asking.
+namespace server
+
+/// Route numbers from here on belong to this file.
+pub const HOME_ROUTES: u32 = 40
+
+pub fn add_home_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/history/{id}", 40)?
+    b.add(.Get, "/api/log", 41)?
+    b.add(.Get, "/api/list", 42)?
+    b.add(.Post, "/api/list", 43)?
+    b.add(.Post, "/api/list/import", 44)?
+    b.add(.Get, "/api/rules", 45)?
+    b.add(.Post, "/api/rule/{id}", 46)?
+    b.add(.Post, "/api/rule/{id}/run", 47)?
+}
+
+priv const HOUR_MS: i64 = 3_600_000
+priv const LONGEST_MS: i64 = 34_560_000_000
+priv const MOST_POINTS: u64 = 2000
+priv const MOST_TOLD: u64 = 500
+
+/// A whole number from the part of the address behind `?`, or `None` if it is not there.
+priv fn asked(q: str, name: str) -> Option<i64> fails { std.Malformed } {
+    let text = std.url.query_param(q, name) catch { std.NotFound { .. } => return .None, _ => ? }
+    .Some(std.num.parse_i64(text) catch { _ => fail std.Malformed { at: 0 } })
+}
+
+priv fn history_answer(id: str, q: str) -> http.Response needs { History, std.sys.Clock } fails { std.Malformed } {
+    let to_ms = asked(q, "to")? ?? unix_ms()
+    let from_ms = asked(q, "from")? ?? to_ms - 24 * HOUR_MS
+    let points = asked(q, "points")? ?? 300
+    if from_ms < 0 || to_ms <= from_ms || to_ms - from_ms > LONGEST_MS || points < 1 || points > MOST_POINTS.to_i64() { fail std.Malformed { at: 0 } }
+    http.Response.json(200, History.chart(id, from_ms, to_ms, points.to_u64()))
+}
+
+priv fn log_answer(q: str) -> http.Response needs { History, std.sys.Clock } fails { std.Malformed } {
+    let before = asked(q, "before")? ?? unix_ms() + 1
+    let most = asked(q, "limit")? ?? 50
+    if before < 0 || most < 1 || most > MOST_TOLD.to_i64() { fail std.Malformed { at: 0 } }
+    http.Response.json(200, History.told(before, most.to_u64()))
+}
+
+pub fn home_answer(route: u32, mut req: http.Request) -> http.Response needs { State, History, Shopping, Rules, Commands, HeatOrders, http.SseHub, std.sys.Clock } {
+    // Other websites cannot add this header, so they cannot make a visitor's browser change things.
+    if req.method() != .Get && req.header("x-emberline").is_none() { return http.Response.text(403, "missing X-Emberline header\n") }
+    let q = std.bytes.to_str(req.query()) ?? ""
+    let refused = http.Response.text(400, "that time range or number is not valid\n")
+    match route {
+        40 => history_answer(req.param(0) ?? "", q) catch { _ => refused }
+        41 => log_answer(q) catch { _ => refused }
+        42 => http.Response.json(200, Shopping.list())
+        44 => {
+            let old = req.json<Vec<OldItem>>() catch { http.Answered { answer } => return answer }
+            list_answer(Shopping.take_over(old))
+        }
+        45 => http.Response.json(200, Rules.list(unix_ms(), local_offset(unix_ms())))
+        43 | 46 | 47 => {
+            let all = record_actions()
+            let .Some(i) = all.find_index({ a => a.route == route }) else { return http.Response.empty(404) }
+            let args = all[i].web_args(mut req) catch { http.Answered { answer } => return answer }
+            perform_record(all[i].name, req.param(0) ?? "", args).answer()
+        }
+        _ => http.Response.empty(404)
+    }
+}

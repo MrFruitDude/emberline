@@ -31,6 +31,8 @@ pub struct Arg {
     pub required: bool = false
     /// Another argument that must come with this one.
     pub needs: str = ""
+    /// The most texts in a list.
+    pub count: u64 = 64
     /// The only texts that are allowed, when there are any.
     pub words: Vec<str> = []
     /// The field that shows this value afterwards, when it has another name.
@@ -53,14 +55,17 @@ pub enum Effect {
 /// A shorter name for an action with some of its arguments filled in.
 pub struct Short {
     pub name: str
-    /// The argument that the caller still gives, or empty.
-    pub arg: str = ""
+    /// The arguments that the caller still gives, in order. All are needed.
+    pub args: Vec<str> = []
     /// The arguments that are filled in, as JSON.
     pub fixed: str = "{}"
+    /// Stronger than the action's own, for the one that loses something.
+    pub effect: Option<Effect> = .None
 }
 
 pub struct Action {
-    /// `lights.set`: the thing it belongs to, and what it does. `home.` for the home as a whole.
+    /// `lights.set`: the thing it belongs to, and what it does. `home.` for the home as a whole, and
+    /// `any.` for every thing with fields.
     pub name: str
     /// One plain sentence.
     pub about: str
@@ -72,6 +77,8 @@ pub struct Action {
     pub path: str = ""
     pub route: u32 = 0
     pub shorts: Vec<Short> = []
+    /// Agents only see the shorter names, because the action itself is several in one.
+    pub only_shorts: bool = false
     /// Other words people use for it, for searching.
     pub words: str = ""
 }
@@ -178,7 +185,7 @@ priv fn check_arg(a: Arg, v: std.json.Value) -> Option<str> {
             if s.len().to_f64() > a.most { return .Some("$name is too long") }
         }
         .Texts => {
-            if !v.is_array() || v.len() > 64 { return .Some("$name must be a list of at most 64 texts") }
+            if !v.is_array() || v.len() > a.count { return .Some("$name must be a list of at most ${a.count} texts") }
             for i in 0..v.len() {
                 let ok = if v.at_view(i) is .Some(x) { x.is_str() && (x.as_str() ?? "").len().to_f64() <= a.most } else { false }
                 if !ok { return .Some("$name must be a list of texts") }

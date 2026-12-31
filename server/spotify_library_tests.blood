@@ -1,0 +1,151 @@
+namespace server
+
+/// Answers requests one after another with what was prepared, and returns what was asked.
+priv fn stand_in(listener: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sys.Net } {
+    let asked: Vec<str> = []
+    for a in answers {
+        let fd = std.sys.Net.accept(listener) catch { _ => return asked }
+        let rx = std.bytes.Bytes.new()
+        while true {
+            let got = std.sys.Net.recv_upto(fd, mut rx, 65_536) catch { _ => 0 }
+            let seen: u64 = 0
+            if (try http.scan_head(rx.view_of(), mut seen)) is .Ok(end) {
+                let head = std.bytes.to_str(rx.view_of()[0..end]) ?? ""
+                if rx.len() >= end + (std.num.parse_u64(link_header(head, "content-length")) ?? 0) { break }
+            }
+            if got == 0 { break }
+        }
+        asked.push(std.bytes.to_str(rx.view_of()) ?? "")
+        std.sys.Net.send(fd, std.bytes.of_str(a)) ?? ()
+        std.sys.Net.close(move fd) ?? ()
+    }
+    asked
+}
+
+priv fn link_header(head: str, name: str) -> str {
+    for l in head.split("\r\n") {
+        let colon = l.find(":") catch { _ => continue }
+        let key: str = "${l[0..colon]}"
+        if std.text.eq_ignore_ascii_case(key, name) { return "${l[colon + 1..l.len()].trim()}" }
+    }
+    ""
+}
+
+priv fn reply(status: str, body: str) -> str { "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body" }
+
+priv fn stand_in_account(port: u16) -> SpotifyAccount {
+    SpotifyAccount { client_id: "abc123", device: "Emberline", api: "http://127.0.0.1:$port", accounts: "http://127.0.0.1:$port", reach: .Anywhere, dir: "" }
+}
+
+priv const SONG_A: str = "spotify:track:aaaaaaaaaaaaaaaaaaaaaa"
+priv const SONG_B: str = "spotify:track:bbbbbbbbbbbbbbbbbbbbbb"
+priv const LIST_P: str = "spotify:playlist:pppppppppppppppppppppp"
+
+priv fn song_json(uri: str, name: str) -> str {
+    r#"{"uri":"URI","name":"NAME","duration_ms":61000,"artists":[{"name":"One"},{"name":"Two"}],"album":{"name":"Record","images":[{"url":"https://i.example/big","width":640},{"url":"https://i.example/mid","width":300},{"url":"https://i.example/small","width":64}]}}"#.replace("URI", uri).replace("NAME", name)
+}
+
+test "a sign-in only ends with its own answer" {
+    provide { std.sys.Host } {
+        let a = stand_in_account(1)
+        let page = a.begin()?
+        assert page.contains("client_id=abc123") && page.contains("code_challenge_method=S256") && page.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A5589%2Fcallback")
+        // The secret itself is not in the address.
+        assert !page.contains(a.verifier) && a.verifier.len() == 64
+        assert a.code_in("$SPOTIFY_RETURN?code=c1&state=${a.state}") == .Some("c1")
+        assert a.code_in("$SPOTIFY_RETURN?code=c1&state=guess").is_none()
+        assert a.code_in("http://evil.example/callback?code=c1&state=${a.state}").is_none()
+        assert a.code_in("$SPOTIFY_RETURN?error=access_denied&state=${a.state}").is_none()
+        // The example in RFC 7636.
+        assert challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        let none = SpotifyAccount { client_id: "", device: "", dir: "" }
+        assert (try none.begin()).is_err()
+    }
+}
+
+test "the library comes over, and songs are started on our own player" {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, http.SseHub.None, Library.File(no_library()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let a = stand_in_account(port)
+        let _ = a.begin()?
+        let state = a.state.clone()
+        let verifier = a.verifier.clone()
+        let token = r#"{"access_token":"T1","token_type":"Bearer","expires_in":3600,"refresh_token":"R1"}"#
+        let newer = r#"{"access_token":"T2","token_type":"Bearer","expires_in":3600,"refresh_token":"R2"}"#
+        let song = song_json(SONG_A, "First")
+        let other = song_json(SONG_B, "Second")
+        let answers: Vec<str> = [
+            reply("200 OK", token)
+            // The token ended early. A new one is fetched, and the request made again.
+            reply("401 Unauthorized", "{}")
+            reply("200 OK", newer)
+            reply("200 OK", r#"{"items":[{"track":SONG},{"track":null}],"next":null}"#.replace("SONG", song))
+            reply("200 OK", r#"{"items":[{"uri":"LIST","name":"Road trip"},null],"next":null}"#.replace("LIST", LIST_P))
+            reply("200 OK", r#"{"items":[{"item":SONG},{"item":{"uri":"spotify:episode:x","name":"Talk"}}],"next":null}"#.replace("SONG", other))
+            reply("200 OK", r#"{"tracks":{"items":[SONG]}}"#.replace("SONG", other))
+            reply("200 OK", r#"{"devices":[{"id":"d0","name":"Phone"},{"id":"d1","name":"Emberline"}]}"#)
+            reply("204 No Content", "")
+            reply("204 No Content", "")
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\n\r\n"
+        ]
+        scope {
+            let server = fork { stand_in(listener, answers) }
+            let found = try use_account(mut a, state)
+            let asked = std.tasks.Task.join_ok(move server)
+            assert asked[0].starts_with("POST /api/token ") && asked[0].contains("code_verifier=$verifier") && !asked[0].contains("Authorization")
+            assert asked[1].contains("Authorization: Bearer T1\r\n") && asked[2].contains("grant_type=refresh_token&refresh_token=R1&client_id=abc123")
+            assert asked[3].starts_with("GET /v1/me/tracks?limit=50&offset=0 ") && asked[3].contains("Bearer T2")
+            assert asked[5].starts_with("GET /v1/playlists/pppppppppppppppppppppp/items?")
+            assert asked[6].contains("q=sec+%26+ond")
+            assert asked[8].starts_with("PUT /v1/me/player/shuffle?state=false&device_id=d1 ")
+            assert asked[9].starts_with("PUT /v1/me/player/play?device_id=d1 ") && asked[9].contains(r#"{"uris":["spotify:track:aaaaaaaaaaaaaaaaaaaaaa","spotify:track:bbbbbbbbbbbbbbbbbbbbbb"]}"#)
+            // The page asks who wants to know, and learns nothing.
+            for q in asked { assert q.contains("User-Agent: radio/1.0\r\n") }
+            assert found is .Ok(all) && all.len() == 1 && all[0].title == "Second"
+        }
+        let first = Library.find(SONG_A) ?? file_item("", "")
+        assert first.kept && first.title == "First" && first.artists == "One, Two" && first.seconds == 61 && first.art == "https://i.example/mid"
+        let .Some(list) = Library.list(1) else { assert false; return }
+        assert list.0.name == "Road trip" && list.1.len() == 1 && list.1[0].uri == SONG_B && !list.1[0].kept
+    }
+}
+
+/// Everything a person does, in order.
+priv fn use_account(mut a: SpotifyAccount, state: str) -> Vec<music.library.Item>
+    needs { Library, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
+    a.finish("$SPOTIFY_RETURN?code=c1&state=$state")?
+    assert a.refresh == "R1"
+    let (songs, lists) = a.sync()?
+    assert songs == 1 && lists == 1 && a.refresh == "R2"
+    a.open_list(1)?
+    let found = a.search("sec & ond")?
+    a.play([SONG_A, SONG_B])?
+    assert (try a.search("x")) is .Err(.TooMuch)
+    // From now on nobody is asked until the time is over.
+    assert (try a.search("x")) is .Err(.TooMuch)
+    found
+}
+
+test "songs that were removed at Spotify leave the library, favourites stay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, Library.File(no_library()) } {
+        let _ = Library.change([
+            music.library.Record.of(music.library.Item { uri: SONG_A, title: "A", kept: true })
+            music.library.Record.of(music.library.Item { uri: SONG_B, title: "B", kept: true, favourite: true })
+        ])
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let a = stand_in_account(std.sys.Net.local_port(listener)?)
+        a.access = "T"
+        a.until = std.u64.MAX
+        a.refresh = "R"
+        scope {
+            let server = fork { stand_in(listener, [reply("200 OK", r#"{"items":[],"next":null}"#), reply("200 OK", r#"{"items":[],"next":null}"#)]) }
+            let done = try a.sync()
+            let _ = std.tasks.Task.join_ok(move server)
+            assert done.is_ok()
+        }
+        assert !(Library.find(SONG_A) ?? file_item("", "")).kept && (Library.find(SONG_B) ?? file_item("", "")).kept
+    }
+}

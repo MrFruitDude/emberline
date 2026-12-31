@@ -55,13 +55,13 @@ layer AtOnce: http.Exchange needs { http.WorkerHandler } {
 
 priv const META: str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"tester","version":"1"}}"#
 
-priv fn post() -> http.TestReq {
+priv fn to_desk() -> http.TestReq {
     http.TestReq.post("/mcp").host("localhost:8140").bearer(PASS).header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream")
 }
 
 /// A message in the present form of the protocol, with the headers that repeat it.
 priv fn modern(method: str, more: str, name: str) -> http.TestReq {
-    let r = post().header("MCP-Protocol-Version", "2026-07-28").header("Mcp-Method", method)
+    let r = to_desk().header("MCP-Protocol-Version", "2026-07-28").header("Mcp-Method", method)
     if !name.is_empty() { r = r.header("Mcp-Name", name) }
     r.body_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":{$more$META}}")
 }
@@ -95,7 +95,7 @@ test "the present protocol: discover, list, call, and its errors" {
             // Headers that say something else than the message are refused.
             let lie = web.call(modern("tools/call", call, "read_home"))
             assert lie.status == 400 && lie.body_text()?.contains("-32020") && Commands.take().is_none()
-            let old = post().header("MCP-Protocol-Version", "1999-01-01").header("Mcp-Method", "tools/list").body_text(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"1999-01-01","io.modelcontextprotocol/clientCapabilities":{}}}}"#)
+            let old = to_desk().header("MCP-Protocol-Version", "1999-01-01").header("Mcp-Method", "tools/list").body_text(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"1999-01-01","io.modelcontextprotocol/clientCapabilities":{}}}}"#)
             let refused = web.call(old)
             assert refused.status == 400 && refused.body_text()?.contains("-32022")
         }
@@ -107,11 +107,11 @@ test "the protocol before it: a session from hello to goodbye" {
         let desk = new_agent_server(Actions.things(), Actions.all())?
         provide { AgentDesk(move desk, .None, PASS), AtOnce } {
             let web = http.TestServer.new()?
-            let hello = web.call(post().body_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"old","version":"1"}}}"#))
+            let hello = web.call(to_desk().body_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"old","version":"1"}}}"#))
             assert hello.status == 200 && hello.body_text()?.contains("2025-06-18")
             let session = (hello.header("mcp-session-id") ?? "").to_owned()
             assert session.len() == 32
-            let next = post().header("Mcp-Session-Id", session).header("MCP-Protocol-Version", "2025-06-18")
+            let next = to_desk().header("Mcp-Session-Id", session).header("MCP-Protocol-Version", "2025-06-18")
             assert web.call(next.clone().body_text(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)).status == 202
             assert web.call(next.clone().body_text(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)).status == 200
             let sum = web.call(next.clone().body_text(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_home","arguments":{"code":"return 2 + 3"}}}"#))
@@ -124,7 +124,7 @@ test "the protocol before it: a session from hello to goodbye" {
 }
 
 test "strangers are turned away before their message is read" {
-    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), TvInbox.Queue, SpotifyInbox.Queue } {
+    provide { std.sys.Host, State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), TvInbox.Queue, SpotifyInbox.Queue } {
         let access = Access { owner: .None }
         let page_files = Page.empty()
         provide { Web("", "", "", access, page_files), AgentDoor(.None, PASS) } {
@@ -132,7 +132,7 @@ test "strangers are turned away before their message is read" {
             let bare = web.call(http.TestReq.post("/mcp").host("localhost").body_text("{}"))
             assert bare.status == 401 && bare.header("www-authenticate") == .Some("Bearer")
             assert web.call(http.TestReq.post("/mcp").host("evil.example").bearer(PASS).body_text("{}")).status == 403
-            assert web.call(post().header("Origin", "https://evil.example").body_text("{}")).status == 403
+            assert web.call(to_desk().header("Origin", "https://evil.example").body_text("{}")).status == 403
             // There is no stream to open, and the rest of the web interface is still there.
             assert web.call(http.TestReq.get("/mcp").host("localhost").bearer(PASS)).status == 405
             assert web.call(http.TestReq.get("/api/home").host("localhost")).status == 200

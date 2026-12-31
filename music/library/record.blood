@@ -1,0 +1,119 @@
+/// One change, and how it is written down: a line with a checksum and JSON. A line that a power cut
+/// left half written fails its checksum and is dropped.
+namespace music.library
+
+@derive(std.Json, Eq, Show)
+pub struct Record {
+    pub op: str
+    @std.Json(omit_empty)
+    pub uri: str = ""
+    @std.Json(omit_empty)
+    pub kind: str = ""
+    @std.Json(omit_empty)
+    pub title: str = ""
+    @std.Json(omit_empty)
+    pub artists: str = ""
+    @std.Json(omit_empty)
+    pub album: str = ""
+    @std.Json(omit_empty)
+    pub seconds: Option<u32> = .None
+    @std.Json(omit_empty)
+    pub address: str = ""
+    @std.Json(omit_empty)
+    pub art: str = ""
+    @std.Json(omit_empty)
+    pub gain: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub favourite: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub kept: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub plays: Option<u32> = .None
+    @std.Json(omit_empty)
+    pub on: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub at: Option<i64> = .None
+    @std.Json(omit_empty)
+    pub id: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub uris: Vec<str> = []
+    @std.Json(omit_empty)
+    pub places: Vec<u32> = []
+}
+
+/// `None` for zero, which keeps the lines short.
+priv fn some(n: u32) -> Option<u32> { if n == 0 { .None } else { .Some(n) } }
+fn yes(b: bool) -> Option<bool> { if b { .Some(true) } else { .None } }
+
+pub fn Record.of(i: Item) -> Record {
+    Record {
+        op: "item", uri: i.uri.clone(), kind: if i.kind == .Track { "" } else { i.kind.word() }, title: i.title.clone(),
+        artists: i.artists.clone(), album: i.album.clone(), seconds: some(i.seconds), address: i.address.clone(), art: i.art.clone(),
+        gain: if i.gain == 0.0 { .None } else { .Some(i.gain.to_f64()) }, favourite: yes(i.favourite), kept: yes(i.kept), plays: some(i.plays),
+        at: if i.last == 0 { .None } else { .Some(i.last) },
+    }
+}
+
+fn Record.item(r: Record) -> Item {
+    Item {
+        uri: r.uri.clone(), kind: Kind.from_word(r.kind), title: r.title.clone(), artists: r.artists.clone(), album: r.album.clone(),
+        seconds: r.seconds ?? 0, address: r.address.clone(), art: r.art.clone(), gain: r.safe_gain(),
+        favourite: r.favourite ?? false, kept: r.kept ?? false, plays: r.plays ?? 0, last: r.at ?? 0,
+    }
+}
+
+fn Record.safe_gain(r: Record) -> f32 { std.f32.min(std.f32.max((r.gain ?? 0.0).to_f32(), 0.0), 4.0) }
+
+priv const SUM: u64 = 8
+
+/// Appends the record as one line.
+pub fn Record.write(r: Record, mut out: std.bytes.Bytes) {
+    let body = std.json.encode(r)
+    let sum = std.hash.crc32c(std.bytes.of_str(body))
+    for i in 0..SUM { out.push_byte("0123456789abcdef".byte((sum >> (28 - i.to_u32() * 4) & 15).to_u64())) }
+    out.push_byte(' ')
+    out.push_str(body)
+    out.push_byte('\n')
+}
+
+/// What reading a file led to.
+pub struct Reading {
+    pub shelf: Shelf
+    /// How much of the file is good. Everything after it is a torn end, to be cut off.
+    pub good: u64
+    /// Lines in the middle that were damaged, which no power cut explains.
+    pub damaged: u64
+}
+
+/// `key` is a fresh secret for `Shelf.new`.
+pub fn read_log(data: [u8], key: std.crypto.SipKey) -> Reading {
+    let r = Reading { shelf: Shelf.new(key), good: 0, damaged: 0 }
+    let bad: u64 = 0
+    let at: u64 = 0
+    while at < data.len() {
+        let from = at
+        let end = data.find_byte(at, data.len(), '\n')
+        at = std.num.min(end + 1, data.len())
+        if end < data.len() && read_line(data[from..end]) is .Some(rec) {
+            r.shelf.apply(rec)
+            r.good = at
+            r.damaged += bad
+            bad = 0
+        } else { bad += 1 }
+    }
+    r
+}
+
+priv fn read_line(line: [u8]) -> Option<Record> {
+    if line.len() < SUM + 2 || line[SUM] != ' ' { return .None }
+    let sum: u32 = 0
+    for i in 0..SUM {
+        let c = line[i]
+        let n = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }
+        sum = sum << 4 | n.to_u32()
+    }
+    let body = line[SUM + 1..line.len()]
+    if std.hash.crc32c(body) != sum { return .None }
+    let text = std.bytes.to_str(body) catch { _ => return .None }
+    (try std.json.decode<Record>(text)).ok()
+}

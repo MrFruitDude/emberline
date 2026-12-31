@@ -42,7 +42,7 @@ priv fn page_file(route: u32, page: Page) -> http.Response {
 
 /// `hook` is the secret name the TV launcher posts to. It is empty when there is no launcher.
 /// `access` says who may use everything else.
-pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page: view Page): http.Exchange needs { State, Forecast, Commands, HeatOrders, TvInbox, SpotifyInbox, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
+pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page: view Page): http.Exchange needs { State, History, Shopping, Rules, Forecast, Commands, HeatOrders, TvInbox, SpotifyInbox, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/home", 1)?
         b.add(.Get, "/api/changes/{since}", 2)?
@@ -52,6 +52,7 @@ pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page
         b.add(.Get, "/api/forecast", 9)?
         b.add(.Post, "/api/spotify/{key}", 14)?
         b.add(.Post, "/api/sign-in/spotify", 16)?
+        add_home_routes(mut b)?
         b.add(.Get, "/", 10)?
         b.add(.Get, "/page.css", 11)?
         b.add(.Get, "/page.js", 12)?
@@ -71,6 +72,7 @@ pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page
             if (try req.json<SpotifyEvent>()) is .Ok(e) { let _ = SpotifyInbox.give(e) }
             return .Reply(http.Response.empty(200))
         }
+        if meta.route_id >= HOME_ROUTES { return .Reply(home_answer(meta.route_id, mut req)) }
         if meta.route_id >= 10 && meta.route_id <= 13 { return .Reply(page_file(meta.route_id, page)) }
         if meta.route_id == 1 { return .Reply(http.Response.json(200, State.snapshot())) }
         if meta.route_id == 9 { return .Reply(http.Response.json(200, Forecast.get())) }

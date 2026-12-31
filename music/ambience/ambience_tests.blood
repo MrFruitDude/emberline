@@ -1,0 +1,27 @@
+namespace music.ambience
+
+test "every sound is audible, never too loud, and stereo" {
+    for s in all() {
+        let a = Ambience.new(s.0, 42)
+        let out = std.bytes.Bytes.new()
+        a.play(44_100 * 6, mut out)
+        assert out.len() == 44_100 * 6 * 4
+        let b = out.view_of()
+        let sum: f64 = 0.0
+        let top: i64 = 0
+        let same: u64 = 0
+        for i in 44_100..44_100 * 6u64 {
+            let l = b[i * 4].to_i64() | b[i * 4 + 1].to_i64() << 8
+            let r = b[i * 4 + 2].to_i64() | b[i * 4 + 3].to_i64() << 8
+            if l == r { same += 1 }
+            let v = if l > 32_767 { l - 65_536 } else { l }
+            sum += v.to_f64() * v.to_f64()
+            top = std.num.max(top, if v < 0 { -v } else { v })
+        }
+        let level = std.f64.sqrt(sum / (44_100.0 * 5.0))
+        assert level > 300.0 && level < 9_000.0
+        assert top < 32_767 && same < 20_000
+        assert Sound.from_word(s.1) == .Some(s.0)
+    }
+    assert Sound.from_word("thunder").is_none()
+}

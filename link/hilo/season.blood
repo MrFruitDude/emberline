@@ -1,0 +1,212 @@
+/// Challenges (Hilo's requests to use less power at peak times), what the season has earned, and the
+/// weather Hilo sees. Only reads answers. No I/O.
+namespace link.hilo
+
+@derive(Copy, Eq, Show)
+pub struct Span { pub start_ms: i64, pub end_ms: i64 }
+
+priv fn Span.holds(s: Span, now_ms: i64) -> bool { now_ms >= s.start_ms && now_ms < s.end_ms }
+
+@derive(Eq, Show)
+pub struct Challenge {
+    pub id: u64
+    /// Whether it was called off, or is over.
+    pub closed: bool
+    /// Whether this home takes part.
+    pub joined: bool
+    /// Heating up beforehand. Some homes skip it.
+    pub preheat: Option<Span>
+    /// The time that counts. Unknown until Hilo gives the details.
+    pub reduction: Option<Span>
+    pub recovery: Option<Span>
+}
+
+/// A challenge without times has been announced but not planned yet, so it comes after all others.
+priv const SOMEDAY_MS: i64 = 9_000_000_000_000
+
+pub fn Challenge.end_ms(c: Challenge) -> i64 {
+    if c.recovery is .Some(s) { return s.end_ms }
+    if c.reduction is .Some(s) { return s.end_ms }
+    SOMEDAY_MS
+}
+
+/// `none`, `planned`, `preheat`, `reduction` or `recovery`. Worked out from the published times, so
+/// a phase begins on time even while Hilo cannot be reached.
+pub fn Challenge.phase(c: Challenge, now_ms: i64) -> str {
+    if c.closed || !c.joined { return "none" }
+    if c.preheat is .Some(s) { if s.holds(now_ms) { return "preheat" } }
+    if c.reduction is .Some(s) { if s.holds(now_ms) { return "reduction" } }
+    if c.recovery is .Some(s) { if s.holds(now_ms) { return "recovery" } }
+    if now_ms < c.end_ms() { "planned" } else { "none" }
+}
+
+/// Times come under names that differ only in upper and lower case.
+priv fn moment_in(phases: std.json.Cursor, name: str) -> Option<i64> fails { std.json.Bad } {
+    let fields = phases
+    while fields.next_field()? is .Some(f) {
+        if std.text.ascii_lower_str(std.bytes.to_str(f.key_raw) ?? "") != name || f.value.kind()? != .Str { continue }
+        let t = std.time.parse_rfc3339(f.value.as_str()?) catch { _ => return .None }
+        return .Some(t.ns / 1_000_000)
+    }
+    .None
+}
+
+priv fn span_in(phases: std.json.Cursor, name: str) -> Option<Span> fails { std.json.Bad } {
+    let .Some(start_ms) = moment_in(phases, "${name}startdateutc")? else { return .None }
+    let .Some(end_ms) = moment_in(phases, "${name}enddateutc")? else { return .None }
+    if end_ms > start_ms { .Some(Span { start_ms, end_ms }) } else { .None }
+}
+
+/// Later messages repeat only part of a challenge, so what they leave out stays.
+priv fn read_challenge(e: std.json.Cursor, mut known: Vec<Challenge>) fails { std.json.Bad } {
+    let .Some(id) = e.opt_u64("id")? else { return }
+    let at = known.find_index({ k => k.id == id }) ?? known.len()
+    if at == known.len() { known.push(Challenge { id, closed: false, joined: true, preheat: .None, reduction: .None, recovery: .None }) }
+    if e.opt_str("progress")? is .Some(p) {
+        let how = std.text.ascii_lower_str(p)
+        known[at].closed = how == "completed" || how == "cancelled" || how == "canceled"
+    }
+    if e.opt_bool("isParticipating")? is .Some(joined) { known[at].joined = joined }
+    let .Some(phases) = e.opt_field("phases")? else { return }
+    if phases.kind()? != .Object { return }
+    if span_in(phases, "preheat")? is .Some(s) { known[at].preheat = .Some(s) }
+    if span_in(phases, "reduction")? is .Some(s) { known[at].reduction = .Some(s) }
+    if span_in(phases, "recovery")? is .Some(s) { known[at].recovery = .Some(s) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Heard {
+    /// The whole list has come.
+    pub list: bool
+    /// Hilo refused something we asked for.
+    pub refused: bool
+}
+
+/// Reads messages of Hilo's challenge connection, which each end in byte 0x1e, into `known`.
+pub fn read_challenges(text: str, mut known: Vec<Challenge>) -> Heard fails { std.json.Bad } {
+    let heard = Heard { list: false, refused: false }
+    for part in text.split("\u{1e}") {
+        if part.trim().is_empty() { continue }
+        let m = std.json.Cursor.new(std.bytes.of_str(part))
+        // Kind 3 answers one of our requests, and 7 closes the connection.
+        let kind = m.u64_or("type", 0)?
+        if (kind == 3 || kind == 7) && m.opt_field("error")?.is_some() { heard.refused = true }
+        let target = m.str_or("target", "")?
+        if !(target.starts_with("Event") || target.starts_with("Challenge")) || target.contains("Consumption") { continue }
+        if target == "EventListInitialValuesReceived" { heard.list = true }
+        let .Some(args) = m.opt_field("arguments")? else { continue }
+        while args.next_elem()? is .Some(a) {
+            match a.kind()? {
+                .Object => read_challenge(a, mut known)?
+                .Array => {
+                    let list = a
+                    while list.next_elem()? is .Some(e) { if e.kind()? == .Object { read_challenge(e, mut known)? } }
+                }
+                _ => {}
+            }
+        }
+    }
+    heard
+}
+
+/// The one that is going on, or else the next one.
+pub fn next_challenge(known: Vec<Challenge>, now_ms: i64) -> Option<Challenge> {
+    let best: Option<Challenge> = .None
+    for c in known {
+        if c.closed || c.end_ms() <= now_ms { continue }
+        let sooner = match best { .Some(b) => c.end_ms() < b.end_ms(), .None => true }
+        if sooner { best = .Some(c.clone()) }
+    }
+    best
+}
+
+priv fn moment(id: str, name: str, at: Option<i64>) -> core.Report {
+    let value: core.Value = match at {
+        .Some(ms) => .Text(std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }))
+        .None => .Unknown
+    }
+    core.Report { id: id.clone(), name: .Some(name.clone()), value: move value }
+}
+
+/// What the home shows about challenges at this moment.
+pub fn challenge_reports(known: Vec<Challenge>, now_ms: i64) -> Vec<core.Report> {
+    let phase = "none"
+    let joined: core.Value = .Unknown
+    let preheat: Option<i64> = .None
+    let start: Option<i64> = .None
+    let end: Option<i64> = .None
+    let recovery: Option<i64> = .None
+    if next_challenge(known, now_ms) is .Some(c) {
+        phase = c.phase(now_ms)
+        joined = .Switch(c.joined)
+        if c.preheat is .Some(s) { preheat = .Some(s.start_ms) }
+        if c.reduction is .Some(s) {
+            start = .Some(s.start_ms)
+            end = .Some(s.end_ms)
+        }
+        if c.recovery is .Some(s) { recovery = .Some(s.end_ms) }
+    }
+    [
+        core.Report { id: "hilo.challenge.phase", name: .Some("Hilo challenge"), value: .Text(phase) },
+        core.Report { id: "hilo.challenge.joined", name: .Some("Taking part in the challenge"), value: move joined },
+        moment("hilo.challenge.preheat", "Heating up beforehand from", preheat),
+        moment("hilo.challenge.start", "Challenge starts", start),
+        moment("hilo.challenge.end", "Challenge ends", end),
+        moment("hilo.challenge.recovery", "Back to normal by", recovery),
+    ]
+}
+
+@derive(Eq, Show)
+pub struct Season { pub year: u64, pub rate: str, pub period: str }
+
+/// The newest season on Hilo's list, or `None` before the first one.
+pub fn read_seasons(body: [u8]) -> Option<Season> fails { std.json.Bad } {
+    let best: Option<Season> = .None
+    let all = std.json.Cursor.new(body)
+    while all.next_elem()? is .Some(s) {
+        let year = s.u64_or("season", 0)?
+        let newer = match best { .Some(b) => year > b.year, .None => year > 0 }
+        if newer { best = .Some(Season { year, rate: s.str_or("ratePlan", "")?, period: s.str_or("periodId", "")? }) }
+    }
+    best
+}
+
+/// Dollars earned in a season. Flex D gives a total. Winter Credits only give each challenge.
+pub fn read_savings(body: [u8]) -> f64 fails { std.json.Bad } {
+    let s = std.json.Cursor.new(body)
+    if s.opt_f64("totalSavings")? is .Some(total) { return total }
+    let sum = 0.0
+    if s.opt_field("events")? is .Some(events) {
+        let list = events
+        while list.next_elem()? is .Some(e) { sum += e.f64_or("reward", 0.0)? }
+    }
+    std.f64.round(sum * 100.0) / 100.0
+}
+
+/// The weather where Hilo thinks the home is.
+pub fn read_weather(body: [u8]) -> Vec<core.Report> fails { std.json.Bad } {
+    let w = std.json.Cursor.new(body)
+    let sky: core.Value = match w.opt_str("condition")? { .Some(c) => .Text(c), .None => .Unknown }
+    [
+        core.Report { id: "hilo.weather.temperature", name: .Some("Outside, by Hilo"), value: number(w.opt_f64("temperature")?, true) },
+        core.Report { id: "hilo.weather.humidity", name: .Some("Outside humidity, by Hilo"), value: number(w.opt_f64("humidity")?, true) },
+        core.Report { id: "hilo.weather.condition", name: .Some("Weather, by Hilo"), value: move sky },
+    ]
+}
+
+/// The first home of the account. The rate is `Flex` or `CH`, and decides how to ask for challenges.
+@derive(Eq, Show)
+pub struct Place { pub id: u64, pub urn: str, pub rate: str }
+
+pub fn read_place(body: [u8]) -> Place fails { std.json.Bad } {
+    let l = std.json.Cursor.new(body).index(0)?
+    let rate = ""
+    if l.opt_field("ratePlan")? is .Some(r) {
+        match r.kind()? {
+            .Str => { rate = r.as_str()? }
+            .Object => { rate = r.str_or("current", "")? }
+            _ => {}
+        }
+    }
+    Place { id: l.field("id")?.as_u64()?, urn: l.field("locationHiloId")?.as_str()?, rate }
+}

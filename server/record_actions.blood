@@ -1,0 +1,174 @@
+/// Looking back, the shopping list and the home's own rules, as things and actions. See
+/// `actions.blood`.
+namespace server
+
+pub fn record_things() -> Vec<Thing> {
+    [
+        Thing {
+            name: "rules", one: "rule", about: "One of Emberline's own rules, which act by the clock, the sun or a change", prefix: "rule.", key: "on", goes: true, words: "automation schedule timer"
+            fields: [
+                Field { name: "enabled", from: "on", kind: .Yes }
+                Field { name: "ran", from: "ran", kind: .Text, look: .Time, about: "When it last ran. Empty if it has not since the start" }
+            ]
+        }
+        Thing {
+            name: "challenge", about: "The electricity company's next peak event, when the heating is turned down for a reward", prefix: "hilo.challenge.", words: "hilo peak event saving reward"
+            fields: [
+                Field { name: "phase", from: "phase", kind: .Text, about: "\"none\" when nothing is planned" }
+                Field { name: "joined", from: "joined", kind: .Yes }
+                Field { name: "preheat", from: "preheat", kind: .Text, look: .Time }
+                Field { name: "start", from: "start", kind: .Text, look: .Time }
+                Field { name: "end", from: "end", kind: .Text, look: .Time }
+                Field { name: "recovery", from: "recovery", kind: .Text, look: .Time }
+            ]
+        }
+        Thing {
+            name: "season", about: "What those events have earned", prefix: "hilo.season.", words: "hilo saving reward money dollars challenge"
+            fields: [Field { name: "savings", from: "savings", about: "Dollars" }, Field { name: "year", from: "year" }]
+        }
+    ]
+}
+
+priv const MOST_ID: f64 = 9007199254740991.0
+
+pub fn record_actions() -> Vec<Action> {
+    [
+        Action {
+            name: "any.history", about: "How one of its values went, oldest first. Each value holds until the next. Averages when there are many", effect: .Read, words: "past yesterday trend chart was since when"
+            args: [
+                Arg { name: "field", kind: .Text, form: "\"temperature\"", required: true, about: "one of its fields" }
+                Arg { name: "hours", kind: .Number, least: 0.1, most: 9600.0, about: "how far back, 24 when left out" }
+                Arg { name: "points", kind: .Whole, least: 1.0, most: 2000.0, about: "at most this many, 100 when left out" }
+            ]
+            gives: "{time: string, value: number | boolean | string | null, low?: number, high?: number}[]"
+        }
+        Action {
+            name: "home.log", about: "What happened lately in the home, newest first, in words", effect: .Read, words: "past history events recently who when changed"
+            args: [Arg { name: "most", kind: .Whole, least: 1.0, most: 500.0, about: "how many, 50 when left out" }]
+            gives: "{time: string, text: string}[]"
+        }
+        Action {
+            name: "rules.setEnabled", about: "Switches the rule on or off", path: "/api/rule/{id}", route: 46
+            args: [Arg { name: "enabled", kind: .Yes, required: true }]
+        }
+        Action { name: "rules.run", about: "Does what the rule does, now", path: "/api/rule/{id}/run", route: 47, words: "trigger start" }
+        Action {
+            name: "rules.details", about: "What the rule does, and when it runs next", effect: .Read
+            gives: "{at?: string, offset_min?: number, days?: string[], when?: object, then: object[], next: string | null}"
+        }
+        Action {
+            name: "shopping.items", about: "The shopping list, in order", effect: .Read, gives: "{id: number, name: string, done: boolean}[]", words: "groceries buy list"
+        }
+        Action {
+            name: "shopping.change", about: "Changes the shopping list. An id comes from items()", path: "/api/list", route: 43, only_shorts: true, words: "groceries buy list tick"
+            args: [
+                Arg { name: "add", kind: .Text, about: "a new item" }
+                Arg { name: "id", kind: .Whole, most: MOST_ID }
+                Arg { name: "name", kind: .Text }
+                Arg { name: "before", kind: .Whole, most: MOST_ID, about: "the id of the item that follows, or 0 for the end" }
+                Arg { name: "done", kind: .Yes }
+                Arg { name: "remove", kind: .Yes }
+                Arg { name: "clear_done", kind: .Yes }
+            ]
+            shorts: [
+                Short { name: "add", args: ["add"] }
+                Short { name: "tick", args: ["id"], fixed: r#"{"done":true}"# }
+                Short { name: "untick", args: ["id"], fixed: r#"{"done":false}"# }
+                Short { name: "rename", args: ["id", "name"] }
+                Short { name: "move", args: ["id", "before"] }
+                Short { name: "remove", args: ["id"], fixed: r#"{"remove":true}"# }
+                Short { name: "clearDone", fixed: r#"{"clear_done":true}"# }
+            ]
+        }
+    ]
+}
+
+@derive(std.Json)
+priv struct ShownPoint {
+    time: str
+    value: std.json.Value
+    @std.Json(omit_empty)
+    low: Option<f64>
+    @std.Json(omit_empty)
+    high: Option<f64>
+}
+@derive(std.Json)
+priv struct ShownEvent { time: str, text: str }
+
+/// A moment on the clock on the wall.
+pub fn local_ms(ms: i64) -> str needs { std.sys.Clock } { local_time(std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1_000_000_000 })) }
+
+priv fn cents(n: f64) -> f64 { std.f64.round(n * 100.0) / 100.0 }
+
+priv fn past_of(id: str, args: std.json.Value) -> Done needs { History, std.sys.Clock } {
+    if !is_kept(id) { return Done.refused(400, "no history is kept of this value") }
+    let to = unix_ms()
+    let from = to - ((number_of(args, "hours") ?? 24.0) * 3_600_000.0).to_i64()
+    let out: Vec<ShownPoint> = []
+    for p in History.chart(id, from, to, (number_of(args, "points") ?? 100.0).to_u64()).points {
+        let value: std.json.Value = .Null
+        if p.number is .Some(n) { value = std.json.Value.from_f64(cents(n)) }
+        if p.on is .Some(b) { value = .Bool(b) }
+        if p.text is .Some(s) { value = .Str(s.clone()) }
+        out.push(ShownPoint { time: local_ms(p.at_ms), value, low: p.low.map { move n => cents(n) }, high: p.high.map { move n => cents(n) } })
+    }
+    Done { status: 200, data: std.json.encode(out) }
+}
+
+/// Carries out the actions of this file.
+pub fn perform_record(name: str, target: str, args: std.json.Value) -> Done
+    needs { State, History, Shopping, Rules, Commands, HeatOrders, http.SseHub, std.sys.Clock } {
+    let now = unix_ms()
+    match name {
+        "any.history" => return past_of(target, args)
+        "home.log" => {
+            let out: Vec<ShownEvent> = []
+            for t in History.told(now + 1, (number_of(args, "most") ?? 50.0).to_u64()) { out.push(ShownEvent { time: local_ms(t.at_ms), text: t.text.clone() }) }
+            return Done { status: 200, data: std.json.encode(out) }
+        }
+        "shopping.items" => return Done { status: 200, data: std.json.encode(Shopping.list().items) }
+        "shopping.change" => {
+            let order = std.json.decode<ListOrder>(args.encode()) catch { _ => return Done.refused(400, "that is not a change to the list") }
+            return Done.from_answer(list_answer(Shopping.change(order)))
+        }
+        _ => {}
+    }
+    let all = Rules.list(now, local_offset(now))
+    let .Some(i) = all.find_index({ r => r.id == target && r.problem.is_none() }) else { return Done.refused(404, if name.starts_with("rules.") { "no such rule" } else { "there is no action \"$name\"" }) }
+    match name {
+        "rules.run" => if run_rule(all[i], now) { Done.accepted() } else { Done.refused(503, "too many commands are waiting") }
+        "rules.setEnabled" => {
+            let on = yes_of(args, "enabled") ?? false
+            if !Rules.set_on(target, on) { return Done.refused(500, "the choice could not be stored, so nothing was changed") }
+            all[i].on = on
+            publish([rule_switch(all[i])], now)
+            Done.accepted()
+        }
+        "rules.details" => {
+            let shown = std.json.object()
+            let written = std.json.Value.parse(std.json.encode(all[i].rule)) ?? .Null
+            if written is .Object { keys, values } { for k in 0..written.len() { if !std.buf.get(values, k).is_null() { shown.push(std.buf.get(keys, k), std.buf.get(values, k)) } } }
+            shown.push("next", if all[i].next_ms is .Some(ms) { std.json.Value.Str(local_ms(ms)) } else { std.json.Value.Null })
+            Done { status: 200, data: shown.finish().encode() }
+        }
+        _ => Done.refused(404, "there is no action \"$name\"")
+    }
+}
+
+/// The things and actions of this file, in front of those of `Actions` below it.
+pub layer Actions.Records: Actions needs { Actions, State, History, Shopping, Rules, Commands, HeatOrders, http.SseHub, std.sys.Clock } {
+    fn things() -> Vec<Thing> {
+        let all = Actions.things()
+        all.append_move(record_things())
+        all
+    }
+    fn all() -> Vec<Action> {
+        let list = Actions.all()
+        list.append_move(record_actions())
+        list
+    }
+    fn perform(name: str, target: str, args: std.json.Value) -> Done {
+        if find_action(record_actions(), name).is_none() { return Actions.perform(name, target, args) }
+        perform_record(name, target, args)
+    }
+}

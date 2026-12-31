@@ -1,0 +1,274 @@
+/// Copies Emberline's own settings and data once a day, on this machine only. The copies hold keys,
+/// so only this user may read them.
+///
+/// Settings and the present day go into a small archive. A finished day of history never changes, so
+/// it is copied once and shared by all archives.
+namespace server
+
+/// After a failure, try again this much later.
+priv const TRY_AGAIN_MS: i64 = 3_600_000
+/// A larger file is not a setting, and is left out with a message.
+priv const MOST_BYTES: u64 = 8_388_608
+priv const MOST_UNPACKED: u64 = 268_435_456
+/// The newest of each of the last 7 days, 4 weeks and 6 months are kept.
+priv const DAYS: u64 = 7
+priv const WEEKS: u64 = 4
+priv const MONTHS: u64 = 6
+
+@derive(std.Json)
+priv struct BackupPlace { folder: str }
+
+/// Where copies go: the folder named in `backup.json`, or one beside the settings.
+pub fn backup_dir(dir: str) -> str needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let .Some(text) = load_private("backup.json")? else { return "$dir-backups" }
+    let p = std.json.decode<BackupPlace>(text) catch { _ => fail BadConfig { why: "backup.json is damaged" } }
+    if !p.folder.starts_with("/") || p.folder == dir || p.folder.starts_with("$dir/") {
+        fail BadConfig { why: "the folder in backup.json must be a full path outside the settings" }
+    }
+    p.folder
+}
+
+priv fn archive_name(ms: i64) -> str {
+    let t = std.time.utc(std.time.Timestamp { ns: ms * 1_000_000 })
+    "emberline-${std.time.format_civil(t, "%Y-%m-%d-%H%M%S")}.tar.gz"
+}
+
+/// When an archive was made, from its name.
+priv fn archive_time(name: str) -> Option<i64> {
+    if name.len() != 34 || !name.starts_with("emberline-") || !name.ends_with(".tar.gz") { return .None }
+    let stamp = "${name[10..20]}T${name[21..23]}:${name[23..25]}:${name[25..27]}Z"
+    let t = std.time.parse_rfc3339(stamp) catch { _ => return .None }
+    .Some(t.ns / 1_000_000)
+}
+
+priv fn archives(folder: str) -> Vec<i64> needs { std.sys.Fs } {
+    let out: Vec<i64> = []
+    let all = std.sys.Fs.list(folder) catch { _ => return [] }
+    for e in all { if archive_time(e.name) is .Some(ms) { out.push(ms) } }
+    out.sort()
+    out
+}
+
+/// Which of the archives, given by their times in order, are worth keeping.
+pub fn worth_keeping(times: Vec<i64>) -> Vec<i64> {
+    let kept: Vec<i64> = []
+    let days: Vec<i64> = []
+    let weeks: Vec<i64> = []
+    let months: Vec<i64> = []
+    let i = times.len()
+    while i > 0 {
+        i -= 1
+        let day = times[i] / DAY_MS
+        let date = std.time.civil_from_days(std.num.clamp(day, 0, 2_000_000))
+        // 1 January 1970 was a Thursday, so weeks begin on Monday.
+        let week = (day + 3) / 7
+        let month = date.year.to_i64() * 12 + date.month.to_i64()
+        let keep = false
+        if !days.contains(day) && days.len() < DAYS { days.push(day); keep = true }
+        if !weeks.contains(week) && weeks.len() < WEEKS { weeks.push(week); keep = true }
+        if !months.contains(month) && months.len() < MONTHS { months.push(month); keep = true }
+        if keep { kept.push(times[i]) }
+    }
+    kept
+}
+
+priv struct Gathered { files: Vec<Packed>, left_out: Vec<str> }
+
+priv fn gather(mut g: Gathered, dir: str, within: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let here = if within.is_empty() { dir.clone() } else { std.path.join(dir, within) }
+    for e in std.sys.Fs.list(here)? {
+        let name = if within.is_empty() { e.name.clone() } else { "$within/${e.name}" }
+        let path = std.path.join(dir, name)
+        if e.kind == .Dir {
+            if within.is_empty() && name != "history" && !name.starts_with("before-restore") { gather(mut g, dir, name)? }
+            continue
+        }
+        // A file that is just being written has another name for a moment.
+        if name.ends_with(".new") { continue }
+        if e.kind != .File || std.sys.Fs.stat(path)?.len > MOST_BYTES {
+            g.left_out.push(name)
+            continue
+        }
+        // One that was renamed since the list was made comes along tomorrow.
+        let bytes = std.sys.Fs.read(path) catch {
+            std.sys.IoError { path, kind } => if kind == .NotFound { continue } else { fail std.sys.IoError { path, kind } }
+        }
+        g.files.push(Packed { name, bytes })
+    }
+}
+
+priv fn write_new(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fresh = "$path.new"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh), .Truncate, 0x180)?
+    let wrote = try write_whole(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    if wrote is .Err(e) { fail e }
+    std.sys.Fs.rename(fresh, path)?
+}
+
+/// Copies finished days that are not in the backup yet, and drops the ones that are too old.
+priv fn copy_days(dir: str, folder: str, today: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = std.path.join(dir, "history")
+    let to = std.path.join(folder, "history")
+    make_private_dir(to)?
+    if std.sys.Fs.exists(from)? {
+        for e in std.sys.Fs.list(from)? {
+            let .Some(day) = day_in(e.name) else { continue }
+            let copy = std.path.join(to, e.name)
+            if day < today && !std.sys.Fs.exists(copy)? { write_new(copy, std.sys.Fs.read(std.path.join(from, e.name))?)? }
+        }
+    }
+    for e in std.sys.Fs.list(to)? {
+        if day_in(e.name) is .Some(day) { if day < today - KEEP_DAYS { std.sys.Fs.remove(std.path.join(to, e.name))? } }
+    }
+}
+
+priv fn leaf(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn open_archive(path: str) -> Vec<Packed> needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    let packed = std.sys.Fs.read(path)?
+    let tar = std.compress.gzip.decompress(packed, MOST_UNPACKED) catch { _ => fail BadArchive { why: "it is damaged" } }
+    unpack(tar)?
+}
+
+@derive(Eq, Show)
+pub struct Made { pub path: str, pub files: u64, pub left_out: Vec<str> }
+
+/// Makes one backup, reads it back to prove it, and only then drops old ones.
+pub fn make_backup(dir: str, folder: str, now_ms: i64) -> Made needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    make_private_dir(folder)?
+    let today = day_of(now_ms)
+    copy_days(dir, folder, today)?
+    let g = Gathered { files: [], left_out: [] }
+    gather(mut g, dir, "")?
+    let present = std.path.join(std.path.join(dir, "history"), day_name(today))
+    if std.sys.Fs.exists(present)? { g.files.push(Packed { name: "history/${day_name(today)}", bytes: std.sys.Fs.read(present)? }) }
+    let path = std.path.join(folder, archive_name(now_ms))
+    write_new(path, std.compress.gzip.compress(pack(g.files, (now_ms / 1000).to_u64())?))?
+    if open_archive(path)? != g.files {
+        std.sys.Fs.remove(path)?
+        fail BadArchive { why: "it did not read back the same" }
+    }
+    let times = archives(folder)
+    let keep = worth_keeping(times)
+    for t in times { if !keep.contains(t) { std.sys.Fs.remove(std.path.join(folder, archive_name(t)))? } }
+    Made { path, files: g.files.len(), left_out: g.left_out.clone() }
+}
+
+@derive(Eq, Show)
+pub struct Restored { pub files: u64, pub days: u64, pub aside: Option<str> }
+
+/// Puts an archive back into `dir`. The whole archive is checked before anything is touched, and a
+/// file that would be replaced is moved aside, never deleted.
+pub fn restore_backup(archive: str, dir: str, now_ms: i64) -> Restored needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    let files = open_archive(archive)?
+    let folder = std.path.parent(archive) ?? "."
+    make_private_dir(dir)?
+    let aside = std.path.join(dir, "before-restore-${now_ms / 1000}")
+    let moved = false
+    for f in files {
+        let path = std.path.join(dir, f.name)
+        let up = std.path.parent(path) ?? dir
+        make_private_dir(up)?
+        if std.sys.Fs.exists(path)? {
+            if std.sys.Fs.read(path)? == f.bytes { continue }
+            let old = std.path.join(aside, f.name)
+            make_private_dir(aside)?
+            make_private_dir(std.path.parent(old) ?? aside)?
+            std.sys.Fs.rename(path, old)?
+            moved = true
+        }
+        write_new(path, f.bytes.clone())?
+    }
+    let days: u64 = 0
+    let past = std.path.join(folder, "history")
+    let until = day_of(archive_time(leaf(archive)) ?? now_ms)
+    if std.sys.Fs.exists(past)? {
+        let to = std.path.join(dir, "history")
+        make_private_dir(to)?
+        for e in std.sys.Fs.list(past)? {
+            let .Some(day) = day_in(e.name) else { continue }
+            let path = std.path.join(to, e.name)
+            if day >= until || std.sys.Fs.exists(path)? { continue }
+            write_new(path, std.sys.Fs.read(std.path.join(past, e.name))?)?
+            days += 1
+        }
+    }
+    Restored { files: files.len(), days, aside: if moved { .Some(aside) } else { .None } }
+}
+
+/// Makes a backup when the last one is a day old, and says how it went.
+pub struct Nightly { priv dir: str, priv folder: str, priv next_ms: i64 }
+
+pub fn Nightly.new(dir: str, folder: str) -> Nightly needs { std.sys.Fs } {
+    let times = archives(folder)
+    Nightly { dir: dir.clone(), folder: folder.clone(), next_ms: if times.is_empty() { 0 } else { times[times.len() - 1] + DAY_MS } }
+}
+
+priv fn Nightly.back_up(n: Nightly, now_ms: i64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let made = make_backup(n.dir, n.folder, now_ms) catch {
+        std.sys.IoError { path: _, kind } => {
+            std.sys.Stdio.eprintln("Backup failed: $kind. Trying again in an hour.")
+            return false
+        }
+        BadArchive { why } => {
+            std.sys.Stdio.eprintln("Backup failed: $why. Trying again in an hour.")
+            return false
+        }
+    }
+    for name in made.left_out { std.sys.Stdio.eprintln("Backup: $name is too large and was left out") }
+    true
+}
+
+pub fn Nightly.tick(mut n: Nightly, now_ms: i64) -> Option<core.Report> needs { std.sys.Fs, std.sys.Stdio } {
+    // A clock that was wrong when the last one was made must not stop backups for years.
+    if now_ms < n.next_ms && n.next_ms - now_ms <= DAY_MS { return .None }
+    let good = n.back_up(now_ms)
+    n.next_ms = now_ms + (if good { DAY_MS } else { TRY_AGAIN_MS })
+    .Some(core.Report { id: "backup.good", name: .Some("Daily backup"), value: .Switch(good) })
+}
+
+priv fn is_running() -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(PORT), .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { _ => return false }
+    std.sys.Net.close(move fd) ?? ()
+    true
+}
+
+/// Runs `emberline backup` and `emberline restore ARCHIVE [FOLDER]`.
+pub fn run_backup_command(restore: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { BadConfig, std.sys.IoError } {
+    back_up_or_restore(restore) catch {
+        BadConfig { why } => {
+            std.sys.Stdio.eprintln("Nothing was done: $why")
+            fail BadConfig { why }
+        }
+        _ => ?
+    }
+}
+
+priv fn back_up_or_restore(restore: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { BadConfig, std.sys.IoError } {
+    let dir = config_dir()?
+    if !restore {
+        let m = make_backup(dir, backup_dir(dir)?, unix_ms()) catch {
+            BadArchive { why } => fail BadConfig { why: "the backup failed: $why" }
+            _ => ?
+        }
+        for name in m.left_out { std.sys.Stdio.eprintln("Too large, left out: $name") }
+        std.sys.Stdio.eprintln("Saved ${m.files} files to ${m.path}")
+        return
+    }
+    let .Some(archive) = std.sys.Env.arg(1) else { fail BadConfig { why: "say which archive to restore" } }
+    let to = std.sys.Env.arg(2) ?? dir
+    if to == dir {
+        // A running server would write its own settings over the restored ones.
+        if is_running() { fail BadConfig { why: "stop Emberline first" } }
+    }
+    let r = restore_backup(archive, to, unix_ms()) catch {
+        BadArchive { why } => fail BadConfig { why: "this archive cannot be restored, $why" }
+        _ => ?
+    }
+    std.sys.Stdio.eprintln("Restored ${r.files} files and ${r.days} days of history to $to")
+    if r.aside is .Some(a) { std.sys.Stdio.eprintln("What was there before is in $a") }
+}

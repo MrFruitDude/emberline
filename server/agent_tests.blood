@@ -126,7 +126,7 @@ test "another lane joins with a layer, and what disturbs people needs leave" {
     provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent"), Actions.Loud } {
         furnish()
         assert ask("return home.tuning.measure()", .Act).contains("Ask the person first")
-        assert ask("return home.tuning.measure()", .Disrupt) == "7\nDone: home: measure"
+        assert ask("return home.tuning.measure()", .Disrupt) == "7\nDone: tuning: measure"
         assert ask("return home.tuning.measure()", .Trial).contains("Nothing was changed")
         assert ask("home.light('desk').turnOff()", .Act) == "Done: Desk lamp: off"
         let tools = agent_tools(Actions.things(), Actions.all())?
@@ -136,16 +136,23 @@ test "another lane joins with a layer, and what disturbs people needs leave" {
 }
 
 /// Addresses that change something but belong to no action, and why.
-priv const APART: [(str, str); 3] = [
+priv const APART: [(str, str); 5] = [
     ("/api/webhook/x", "the TV launcher reports with its own secret")
     ("/api/spotify/x", "librespot reports with its own secret")
     ("/api/sign-in/spotify", "signing in is for the person, and its link is a secret")
+    ("/api/sign-in/spotify-library", "the same")
+    ("/api/list/import", "brings over another program's list once, when moving in")
 ]
 
 test "every web address that changes something is an action" {
     let access = Access { owner: .None }
     let page_files = Page.empty()
-    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent"), Web("secret-name", "spotify-key", "", access, page_files) } {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("routes")?
+    let path = dir.path()
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let library = open_library(path)?
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}), Web("secret-name", "spotify-key", "", access, page_files), MusicPages(access, MusicSetup {}) } {
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
@@ -166,31 +173,38 @@ test "every web address that changes something is an action" {
             if !known { dbg("$path changes something, but no Action in the lists of actions.blood names it as its path") }
             assert known
         }
-        assert changing >= 10
+        assert changing >= 22
         // Nothing is listed that does not exist.
         for a in listed {
             if a.path.is_empty() { continue }
             assert router.route_pattern(a.route) is .Some(p) && p.to_owned() == a.path
         }
     }
+    }
 }
 
 test "each action is carried out, and each argument belongs to something" {
-    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("each")?
+    let path = dir.path()
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let library = open_library(path)?
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}) } {
         let empty = std.json.object().finish()
         let seen: Vec<str> = []
         for a in Actions.all() {
             assert !seen.contains(a.name)
             seen.push(a.name.clone())
-            assert !Actions.perform(a.name, "x", empty).why.starts_with("there is no action")
+            // A search would wait for the internet.
+            if a.name != "music.search" { assert !Actions.perform(a.name, "x", empty).why.starts_with("there is no action") }
             assert !a.about.is_empty() && !a.about.ends_with(".")
             for s in a.shorts {
-                let fixed = std.json.Value.parse(s.fixed)?
-                let _ = check_args(a, fixed, false)?
-                assert s.arg.is_empty() || a.args.any({ x => x.name == s.arg })
+                let _ = std.json.Value.parse(s.fixed)?
+                for w in s.args { assert a.args.any({ x => x.name == w }) }
             }
         }
         assert Actions.perform("lights.explode", "x", empty).status == 404
+    }
     }
 }
 
@@ -210,4 +224,64 @@ test "colours survive the way to a lamp and back" {
         for i in 0..3u64 { assert std.num.max(back[i], want[i]) - std.num.min(back[i], want[i]) <= 3 }
     }
     assert xy_of("#000000").is_none() && xy_of("red").is_none() && xy_of("#12345").is_none() && xy_of("#gggggg").is_none()
+}
+
+/// Finds one song after a moment, as the internet would.
+priv fn answer_one_search() needs { State, Errands, http.SseHub, std.sys.Clock } {
+    if Errands.take(5_000_000_000) is .Some(.FindSpotify { id, text }) {
+        std.sys.Clock.sleep(std.time.millis(30))
+        Errands.answer(Answer { id, items: [music.library.Item { uri: "spotify:track:abc", title: "Found: $text", art: "https://pictures.example/1" }], problem: "" })
+        publish([core.Report { id: "music.found", name: .Some("Found"), value: .Number(id.to_f64()) }], unix_ms())
+    }
+}
+
+test "music, the shopping list, rules and the past are in reach of a script" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let dir = std.r#test.TempDir.with_prefix("more")?
+    let path = dir.path()
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let library = open_library(path)?
+    let written = std.json.decode<Vec<rules.Rule>>(r#"[{"name":"Night","at":"23:30","then":[{"thermostat":7,"celsius":17}]}]"#)?
+    let plans = new_rules(written, [], .None, path, unix_ms())
+    let past = std.path.join(path, "history")
+    provide { State.Memory, History.Files(past), Shopping.File(ShoppingList { version: 0, items: [] }, path), Rules.Book(move plans), Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Actions.Nothing, Actions.Home(path), Actions.Records, Actions.Music(MusicSetup {}) } {
+        furnish()
+        for r in Rules.list(unix_ms(), 0) { publish([rule_switch(r)], 1) }
+        // The shopping list.
+        assert ask("home.shopping.add('Milk'); home.shopping.add('Bread'); const milk = home.shopping.items().find(i => i.name === 'Milk'); home.shopping.tick(milk.id); return home.shopping.items().map(i => [i.name, i.done])", .Act).starts_with(r#"[["Milk",true],["Bread",false]]"#)
+        assert ask("home.shopping.rename(2, 'Rye bread'); home.shopping.move(2, 1); home.shopping.clearDone(); return home.shopping.items()", .Act).starts_with(r#"[{"id":2,"name":"Rye bread","done":false}]"#)
+        assert ask("home.shopping.remove(99)", .Act).contains("not on the list anymore")
+        assert ask("home.shopping.add()", .Act).contains("add is missing")
+        assert ask("home.shopping.change({clear_done: true})", .Act).contains("\"change\" is not part of this")
+        // Rules.
+        assert ask("const r = home.rule('night'); return [r.enabled, r.details().at, r.details().then[0].celsius]", .Act) == r#"[true,"23:30",17]"#
+        assert ask("home.rule('night').run(); home.rule('night').setEnabled(false); return home.rule('night').enabled", .Act) == "false\nDone: Night: run; Night: not enabled"
+        assert HeatOrders.take() == .Some(HeatOrder { device: 7, celsius: 17.0 })
+        // The past of a value, by the name of its field.
+        publish([core.Report { id: "hilo.7.temperature", name: .None, value: .Number(20.5) }], unix_ms())
+        assert ask("const h = home.thermostat('office').history('temperature', 1); return h[h.length - 1].value", .Act) == "20.5"
+        assert ask("home.thermostat('office').history('temprature')", .Act).contains("Did you mean \"temperature\"?")
+        assert ask("home.music.history('title')", .Act).contains("no history is kept")
+        assert !ask("return home.log(5)", .Act).starts_with("Line")
+        // Music.
+        assert ask("const s = home.music.ambientSounds()[0]; home.music.play({uris: [s.uri]}); return home.music.queue().rows.length", .Act).starts_with("1\n")
+        assert MusicOrders.take(0) is .Some(.Start)
+        assert ask("home.music.pause(); home.music.next(); home.music.setCrossfade(5)", .Act) == "Done: music: pause; music: next; music: setCrossfade 5"
+        assert MusicOrders.take(0) is .Some(.Pause) && MusicOrders.take(0) is .Some(.Next) && MusicOrders.take(0) is .Some(.Crossfade(5_000))
+        assert ask("home.music.setCrossfade(50)", .Act).contains("seconds must be from 0 to 12")
+        assert ask("home.music.play({uris: ['file:../../etc/passwd']})", .Act).contains("not known here")
+        assert ask("home.music.setRepeat('twice')", .Act).contains("how must be one of: off, all, one")
+        assert ask("home.music.addPlaylist('Night', ['ambient:rain']); return home.music.playlists().map(p => p.name)", .Act).starts_with(r#"["Night"]"#)
+        assert ask("home.music.removePlaylist(home.music.playlists()[0].id)", .Act).contains("Ask the person first")
+        assert ask("home.music.removePlaylist(home.music.playlists()[0].id); return home.music.playlists().length", .Disrupt).starts_with("0\n")
+        // A search waits for the internet by itself, and pictures are left out.
+        let found = scope {
+            let net = fork { answer_one_search() }
+            let said = ask("const songs = await home.music.search('spotify', 'river'); return songs[0]", .Act)
+            std.tasks.Task.join_ok(move net)
+            said
+        }
+        assert found.contains("Found: river") && !found.contains("pictures.example")
+    }
+    }
 }

@@ -1,0 +1,7 @@
+/// `history`: what changed and when, packed small, thinned for a chart, and told in plain words.
+/// No I/O.
+Package {
+    name: "history"
+    caps: []
+    deps: [Dep { name: "core", caps: [] }]
+}

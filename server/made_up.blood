@@ -21,6 +21,42 @@ const GROUPS: [(str, str, str); 5] = [("gb", "Bedroom", "b"), ("gk", "Kitchen", 
 const HEATING: [(str, str, f64, f64, f64); 3] = [("101", "bedroom", 20.5, 20.0, 450.0), ("102", "kitchen", 19.0, 18.0, 0.0), ("103", "living room", 21.0, 21.0, 800.0)]
 const SPEAKERS: [(str, u64, bool); 4] = [("Kitchen", 35, true), ("Bedroom", 20, true), ("Office", 45, false), ("Living Room", 60, false)]
 
+/// Plays the music player, without sound.
+fn keep_player() needs { server.State, server.MusicOrders, server.Library, http.SseHub, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        let .Some(o) = server.MusicOrders.take(1_000_000_000) else { continue }
+        let playing = !(o is .Pause | .Stop)
+        if o is .Next | .Back | .Start {
+            if o is .Next { if server.Library.current() is .Some(c) { let _ = server.Library.follow(c.id) } }
+            if server.Library.current() is .Some(c) { server.publish([text("music.title", "Title", c.item.title), text("music.artists", "Artists", c.item.artists), text("music.source", "Source", c.item.kind.word())], server.unix_ms()) }
+        }
+        server.publish([on("music.playing", "Music", playing)], server.unix_ms())
+    }
+}
+
+/// Plays the internet: every search finds the same three.
+fn keep_searching() needs { server.State, server.Errands, http.SseHub, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        let .Some(e) = server.Errands.take(1_000_000_000) else { continue }
+        std.sys.Clock.sleep(std.time.millis(SLOW_MS))
+        let found: Vec<music.library.Item> = []
+        let id: u64 = 0
+        match e {
+            .FindStations { id: i, .. } => {
+                id = i
+                for s in ["Jazz at Night", "Quiet Jazz", "News and Talk"] { found.push(music.library.Item { uri: "stream:https://radio.example/${server.slug(s)}", kind: .Station, title: s.clone(), address: "https://radio.example/${server.slug(s)}" }) }
+            }
+            .FindSpotify { id: i, .. } => {
+                id = i
+                for s in ["Blue Morning", "Slow River", "Open Window"] { found.push(music.library.Item { uri: "spotify:track:${server.slug(s)}", title: s.clone(), artists: "The Example Band", seconds: 200 }) }
+            }
+            _ => continue
+        }
+        server.Errands.answer(server.Answer { id, items: move found, problem: "" })
+        server.publish([number("music.found", "Found", id.to_f64())], server.unix_ms())
+    }
+}
+
 fn first_reports() -> Vec<core.Report> {
     let out: Vec<core.Report> = []
     for l in LAMPS {
@@ -50,6 +86,9 @@ fn first_reports() -> Vec<core.Report> {
     out.push(text("music.title", "Title", "Morning Light"))
     out.push(text("music.artists", "Artists", "The Example Band"))
     out.push(text("music.account", "Spotify", "ready"))
+    out.push(text("music.library_account", "Spotify library", "ready"))
+    out.push(text("music.source", "Source", "spotify"))
+    out.push(text("music.library_sign_in", "Sign-in page", "https://secret.example/authorize?code=SECRET"))
     // Never to be shown to an agent. The checks look for this word.
     out.push(text("music.sign_in", "Sign-in page", "https://secret.example/authorize?code=SECRET"))
     out.push(number("weather.temperature", "Outside", -4.2))
@@ -59,6 +98,20 @@ fn first_reports() -> Vec<core.Report> {
     out.push(text("weather.symbol", "Weather", "lightsnow"))
     out.push(on("sun.up", "Sun is up", false))
     out
+}
+
+const RULES: str = r#"[{"name":"Evening","at":"sunset","offset_min":-20,"then":[{"scene":"s1"}]},{"name":"Night","at":"23:30","then":[{"thermostat":101,"celsius":17}]}]"#
+
+/// A few things in the library, and two playlists.
+fn furnish_music() needs { server.Library } {
+    let records: Vec<music.library.Record> = []
+    for s in [("rain-song", "Rain Song"), ("sunny-side", "Sunny Side"), ("night-train", "Night Train")] {
+        records.push(music.library.Record.of(music.library.Item { uri: "spotify:track:${s.0}", title: s.1.clone(), artists: "The Example Band", album: "First", seconds: 180 }))
+    }
+    records.push(music.library.Record.of(music.library.Item { uri: "stream:https://radio.example/classic", kind: .Station, title: "Classic Hour", address: "https://radio.example/classic" }))
+    let id = server.Library.new_list_id()
+    records.push(music.library.Record { op: "list", id: .Some(id), title: "Dinner", uris: ["spotify:track:rain-song", "spotify:track:night-train"] })
+    let _ = server.Library.change(records)
 }
 
 fn in_hours(now: i64, hours: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: (now / 1000 + hours * 3600) * 1_000_000_000 }) }
@@ -111,7 +164,7 @@ fn keep_heat() needs { server.State, server.HeatOrders, http.SseHub, std.sys.Clo
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
-    provide { std.sys.Host, std.tasks.PoolTasks, server.State.Memory, server.Forecast.Memory, server.Commands.Queue, server.HeatOrders.Queue, server.TvInbox.Queue, http.SseHub.Memory(http.SseHubConfig {}), server.SpotifyInbox.Queue, http.Ticker.None, http.PipeLane.None, server.Rooms.Memory(["Office", "Living Room"]), server.Groups.Memory([server.Group { name: "Evening", rooms: ["Kitchen", "Bedroom"] }]) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, server.State.Memory, server.Forecast.Memory, server.Commands.Queue, server.HeatOrders.Queue, server.TvInbox.Queue, server.MusicOrders.Queue, server.Errands.Queue, http.SseHub.Memory(http.SseHubConfig {}), server.SpotifyInbox.Queue, http.Ticker.None, http.PipeLane.None, server.Rooms.Memory(["Office", "Living Room"]), server.Groups.Memory([server.Group { name: "Evening", rooms: ["Kitchen", "Bedroom"] }]) } {
         if std.sys.Env.arg(0) == .Some("mcp") { return server.pass_on_messages(MADE_UP_PORT)? }
         if std.sys.Env.var("EMBERLINE_CONFIG").is_none() { fail server.BadConfig { why: "set EMBERLINE_CONFIG to an empty folder first" } }
         let dir = server.config_dir()?
@@ -130,11 +183,19 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
             hours.push(sky.Hour { time, temperature: -4.0 - (i % 5).to_f64(), humidity: .Some(70.0), wind: .Some(15.0), cloud: .Some(90.0), rain: .Some(if i > 5 && i < 9 { 1.2 } else { 0.0 }), symbol: if i > 5 && i < 9 { "snow" } else { "cloudy" } })
         }
         server.Forecast.set(move hours)
+        let written = std.json.decode<Vec<rules.Rule>>(RULES) catch { _ => fail server.BadConfig { why: "the made-up rules are wrong" } }
+        let plans = server.new_rules(written, [], .Some(server.HomePlace { latitude: 45.5, longitude: -73.6 }), dir, now)
+        let library = server.open_library(dir)?
+        let list = server.ShoppingList { version: 1, items: [server.ListItem { id: 1, name: "Milk", done: false }, server.ListItem { id: 2, name: "Bread", done: true }] }
+        let past = std.path.join(dir, "history")
         let access = server.Access { owner: .Some("owner@example.com") }
         let page = server.Page.empty()
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
-        provide { server.Actions.Nothing, server.Actions.Home(dir) } {
+        let setup = server.MusicSetup {}
+        provide { server.Library.File(move library), server.History.Files(past), server.Shopping.File(list, dir), server.Rules.Book(move plans), server.Actions.Nothing, server.Actions.Home(dir), server.Actions.Records, server.Actions.Music(setup.clone()) } {
+        furnish_music()
+        server.announce_list()
         let desk = server.new_agent_server(server.Actions.things(), server.Actions.all()) catch { _ => fail server.BadConfig { why: "the list of actions is not valid" } }
         let scripts = http.WorkerPool.new(server.agent_workers()) catch { _ => fail server.BadConfig { why: "there is no room for scripts" } }
         defer scripts.release()
@@ -144,13 +205,19 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
             defer std.tasks.Task.cancel(move lights)
             let heat = fork { keep_heat() }
             defer std.tasks.Task.cancel(move heat)
+            let player = fork { keep_player() }
+            defer std.tasks.Task.cancel(move player)
+            let searches = fork { keep_searching() }
+            defer std.tasks.Task.cancel(move searches)
+            let own_rules = fork { server.keep_rules() }
+            defer std.tasks.Task.cancel(move own_rules)
             let agents = fork { scripts.run() }
             defer std.tasks.Task.cancel(move agents)
             defer scripts.close()
             let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: MADE_UP_PORT, max_conns: 64 })?
             defer http.ServerHandle.release(move handle)
             std.sys.Stdio.eprintln("A made-up home is on http://localhost:$MADE_UP_PORT")
-            provide { server.Web("", "", dir, access, page), server.AgentDoor(access.owner, token), http.WorkerLane.FromPool(scripts) } { bound.run_on_signals(signals)? }
+            provide { server.Web("", "", dir, access, page), server.MusicPages(access, setup), server.AgentDoor(access.owner, token), http.WorkerLane.FromPool(scripts) } { bound.run_on_signals(signals)? }
         }
         }
         }

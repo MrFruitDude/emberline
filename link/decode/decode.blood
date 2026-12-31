@@ -1,0 +1,112 @@
+/// Both ends of the decoder: the child that decodes, and the parent that reads what it says.
+namespace link.decode
+
+pub shareable extern service Native {
+    priv fn run(path: [u8], from_ms: i64, rate: i32) = "ember_decode"
+}
+
+/// The first argument that makes Emberline a decoder and nothing else.
+pub const ROLE: str = "decode"
+
+/// What the child does. Its arguments are the file, or an empty text for standard input, then
+/// where to start in milliseconds, and the sample rate wanted. Does not return.
+pub fn run_child(args: Vec<str>) needs { Native } {
+    if args.len() != 4 || args[0] != ROLE { return }
+    let from = std.num.parse_u64(args[2]) ?? return
+    let rate = std.num.parse_u64(args[3]) ?? return
+    if from > 1_000_000_000 || rate < 8_000 || rate > 192_000 { return }
+    Native.run(std.bytes.of_str(args[1]), from.to_i64(), rate.to_i32())
+}
+
+/// Starts a decoder. `me` is Emberline's own program, `file` what to play, or empty to feed the
+/// child through its standard input.
+pub fn start(me: str, file: str, from_ms: u64, rate: u64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(me)
+    cmd.args = [ROLE, file.clone(), "$from_ms", "$rate"]
+    // Nothing of ours goes along, such as keys in the environment.
+    cmd.env = .Some(["PATH=/usr/bin"])
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: if file.is_empty() { .Pipe } else { .Null }, stdout: .Capture, stderr: .Inherit,
+        own_group: true, reset_sigpipe: true, detached: false,
+    })?
+}
+
+/// Why a decoder stopped.
+@derive(Copy, Eq, Show)
+pub enum End {
+    /// The sound is over.
+    Proper
+    /// There is nothing in it that can be played.
+    NoSound
+    /// The file could not be opened.
+    NoFile
+    /// FFmpeg is missing, or was updated since Emberline was built.
+    NoDecoder
+    Broken
+}
+
+pub fn why(exit: std.sys.Exit) -> End {
+    match exit {
+        .Code(0) => .Proper
+        .Code(10) | .Code(11) => .NoDecoder
+        .Code(12) => .NoFile
+        .Code(13) => .NoSound
+        _ => .Broken
+    }
+}
+
+@derive(Eq, Show)
+pub enum Said {
+    /// 16-bit stereo.
+    Sound { pcm: Vec<u8> }
+    /// Raw text of unknown quality.
+    Title { artist: Vec<u8>, title: Vec<u8> }
+    Length { ms: u64 }
+}
+
+/// Reads the child's words. A child that was taken over could say anything, so this trusts none
+/// of it.
+pub struct Listener { priv rx: std.bytes.Bytes, priv broken: bool }
+
+priv const HEAD: u64 = 5
+priv const MOST: u64 = 16_384
+
+pub fn Listener.new() -> Listener { Listener { rx: std.bytes.Bytes.new(), broken: false } }
+
+/// Where newly read bytes go.
+pub fn Listener.hear(mut l: Listener, bytes: [u8]) { l.rx.push_bytes(bytes) }
+
+/// Whether the child stopped making sense, so it has to go.
+pub fn Listener.is_broken(l: Listener) -> bool { l.broken }
+
+/// The next whole word, if it has arrived.
+pub fn Listener.next(mut l: Listener) -> Option<Said> {
+    while !l.broken && l.rx.len() >= HEAD {
+        let b = l.rx.view_of()
+        let len = b[1].to_u64() | b[2].to_u64() << 8 | b[3].to_u64() << 16 | b[4].to_u64() << 24
+        if len > MOST {
+            l.broken = true
+            return .None
+        }
+        if b.len() < HEAD + len { return .None }
+        let kind = b[0]
+        let body = b[HEAD..HEAD + len].to_vec()
+        l.rx.consume(HEAD + len)
+        match kind {
+            1 if len % 4 == 0 => return .Some(.Sound(body))
+            2 => {
+                let zero = body.view_of().find_byte(0, body.len(), 0)
+                let rest = std.num.min(zero + 1, body.len())
+                return .Some(.Title { artist: body.view_of()[0..zero].to_vec(), title: body.view_of()[rest..body.len()].to_vec() })
+            }
+            3 if len == 8 => {
+                let ms: u64 = 0
+                for i in 0..8u64 { ms = ms << 8 | body[7 - i].to_u64() }
+                // Longer than a month is a mistake in the file.
+                if ms < 2_678_400_000 { return .Some(.Length(ms)) }
+            }
+            _ => { l.broken = true }
+        }
+    }
+    .None
+}

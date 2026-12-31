@@ -1,0 +1,271 @@
+/// Keeps the history on disk: one small file for each day (UTC), in a folder only this user may
+/// read. Changes wait in memory and are written together, so the disk rests in between. A power cut
+/// loses at most the last quarter of an hour.
+namespace server
+
+/// About 13 months, so that a month can be compared with the same one a year before.
+priv const KEEP_DAYS: i64 = 400
+priv const DAY_MS: i64 = 86_400_000
+/// How long a change may wait before it is written.
+priv const WAIT_MS: i64 = 900_000
+/// Written sooner if this much is waiting.
+priv const WAIT_BYTES: u64 = 16_384
+/// How far back the log looks for something to tell.
+priv const LOOK_BACK_DAYS: i64 = 31
+/// When the disk refuses for so long that this much piled up, the oldest changes are given up.
+priv const MOST_UNSENT: u64 = 524_288
+
+pub shareable service History {
+    /// Takes in what changed since the last call, and writes when it is time or when `write_now`.
+    fn catch_up(now_ms: i64, write_now: bool)
+    fn chart(id: str, from_ms: i64, to_ms: i64, most: u64) -> history.Drawn
+    /// The newest things that happened before a moment, newest first.
+    fn told(before_ms: i64, most: u64) -> Vec<history.Told>
+}
+
+priv struct Book {
+    dir: str
+    seq: u64
+    /// The day the open file is for, counted from 1970. None before the first change.
+    day: Option<i64>
+    /// Bytes of the open file that are known to be good.
+    size: u64
+    writer: history.Writer
+    /// Blocks the disk has not taken yet.
+    unsent: Vec<u8>
+    oldest_ms: i64
+    /// The newest value of everything, with the name it goes by.
+    now: std.OrderedMap<str, core.Value>
+    names: Map<str, str>
+}
+
+pub fn Book.new(dir: str) -> Book {
+    Book {
+        dir: dir.clone(), seq: 0, day: .None, size: 0, writer: history.Writer.new(history.Names.new()), unsent: [], oldest_ms: 0,
+        now: std.OrderedMap.new<str, core.Value>(), names: Map.new<str, str>(),
+    }
+}
+
+pub fn Item.value(i: Item) -> core.Value {
+    if i.on is .Some(on) { return .Switch(on) }
+    if i.number is .Some(n) { return .Number(n) }
+    if i.text is .Some(s) { return .Text(s.clone()) }
+    .Unknown
+}
+
+/// Only what is worth looking back at. Colours, sun times and sign-in pages are not, and anything
+/// new stays out until it is added here.
+pub fn is_kept(id: str) -> bool {
+    if id.starts_with("hue.") {
+        for end in [".color_x", ".color_y", ".mirek", ".group_on", ".group_brightness"] { if id.ends_with(end) { return false } }
+        return true
+    }
+    if id.starts_with("room.") { return id.ends_with(".chosen") || id.ends_with(".volume") }
+    id.starts_with("hilo.") || id.starts_with("weather.") || id.starts_with("rule.") || id == "sun.up" || id == "music.playing" || id == "backup.good"
+}
+
+/// Rounds down, also before 1970.
+priv fn day_of(ms: i64) -> i64 { if ms >= 0 { ms / DAY_MS } else { (ms + 1) / DAY_MS - 1 } }
+
+priv fn day_name(day: i64) -> str { "${std.time.format_date(std.time.civil_from_days(std.num.clamp(day, 0, 2_000_000)))}.log" }
+
+/// The day a file is for, or `None` if it is not one of ours.
+priv fn day_in(name: str) -> Option<i64> {
+    if name.len() != 14 || !name.ends_with(".log") { return .None }
+    let d = std.time.parse_date(name[0..10]) catch { _ => return .None }
+    .Some(std.time.days_from_civil(d))
+}
+
+priv fn Book.path(b: Book, day: i64) -> str { std.path.join(b.dir, day_name(day)) }
+
+/// Removes days that are too old. Files with other names are left alone.
+priv fn Book.forget(b: Book, today: i64) needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(b.dir) catch { _ => return }
+    for e in all {
+        if day_in(e.name) is .Some(day) {
+            if day < today - KEEP_DAYS { std.sys.Fs.remove(std.path.join(b.dir, e.name)) ?? () }
+        }
+    }
+}
+
+priv fn read_day(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read(path) catch { _ => [] }
+}
+
+/// Goes on with a day's file, cutting off what a power cut left half written.
+priv fn Book.open_day(mut b: Book, day: i64) needs { std.sys.Fs, std.sys.Stdio } {
+    let file = read_day(b.path(day))
+    let r = history.read(file, { _, _ => {} })
+    if r.good < file.len() {
+        let kept = try cut_file(b.path(day), r.good)
+        std.sys.Stdio.eprintln(if kept.is_ok() { "History: dropped ${file.len() - r.good} damaged bytes at the end of a day" } else { "History: a damaged file could not be repaired" })
+    }
+    b.day = .Some(day)
+    b.size = r.good
+    let history.Read { names, .. } = move r
+    b.writer = history.Writer.new(move names)
+    b.unsent.clear()
+}
+
+priv fn cut_file(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    let done = try std.sys.Fs.truncate(fd, size)
+    std.sys.Fs.close(move fd)?
+    if done is .Err(e) { fail e }
+}
+
+/// Appends to a file that must still have `size` bytes. A failed write is taken back, because
+/// nothing behind a torn block could be read.
+priv fn append(path: str, size: u64, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0x180)?
+    let done = try append_to(fd, path, size, bytes)
+    if done.is_err() { std.sys.Fs.truncate(fd, size) ?? () }
+    std.sys.Fs.close(move fd)?
+    if done is .Err(e) { fail e }
+}
+
+priv fn append_to(fd: std.os.Fd, path: str, size: u64, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.size(fd)? != size { fail std.sys.IoError { path: path.clone(), kind: .Invalid } }
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+/// Writes everything that waits. What the disk refuses is kept for the next try.
+priv fn Book.save(mut b: Book) needs { std.sys.Fs, std.sys.Stdio } {
+    b.unsent.append_move(b.writer.take())
+    let .Some(day) = b.day else { return }
+    if b.unsent.is_empty() { return }
+    make_private_dir(b.dir) ?? ()
+    match (try append(b.path(day), b.size, b.unsent)) {
+        .Ok(_) => {
+            b.size += b.unsent.len()
+            b.unsent.clear()
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("History: could not write. ${e.kind}")
+            // Someone changed the file, or this has gone on for too long: start over from what is there.
+            if e.kind == .Invalid || b.unsent.len() > MOST_UNSENT { b.day = .None }
+        }
+    }
+}
+
+priv fn Book.name(b: Book, id: str) -> str { b.names.lookup(id) ?? id }
+
+/// Starts the next day with how things stand.
+priv fn Book.turn_page(mut b: Book, day: i64) needs { std.sys.Fs, std.sys.Stdio } {
+    b.save()
+    let so_far: Vec<(history.Known, core.Value)> = []
+    b.now.for_each { id, v => so_far.push((history.Known { id: id.clone(), name: b.name(id) }, v.clone())) }
+    b.open_day(day)
+    b.forget(day)
+    // A file that is already there has its own beginning.
+    if b.size > 0 { return }
+    b.writer = history.carry(so_far, day * DAY_MS)
+    b.unsent = b.writer.opened()
+    b.oldest_ms = day * DAY_MS
+}
+
+priv fn Book.note(mut b: Book, at_ms: i64, id: str, value: core.Value) needs { std.sys.Fs, std.sys.Stdio } {
+    let day = day_of(at_ms)
+    match b.day {
+        .None => {
+            b.open_day(day)
+            b.forget(day)
+            b.oldest_ms = at_ms
+            b.writer.add(at_ms, history.SELF, "Emberline", .Text("started"))
+        }
+        // A clock that was set back stays in the open file.
+        .Some(open) => if day > open { b.turn_page(day) }
+    }
+    if b.writer.waiting() == 0 && b.unsent.is_empty() { b.oldest_ms = at_ms }
+    b.writer.add(at_ms, id, b.name(id), value)
+    b.now.insert(id.clone(), value.clone())
+}
+
+priv fn Book.learn_names(mut b: Book, s: Snapshot) {
+    for i in s.items { if i.name is .Some(n) { b.names.insert(i.id.clone(), n.clone()) } }
+}
+
+/// `now_ms` is left out when somebody only wants to look.
+priv fn Book.catch_up(mut b: Book, now_ms: Option<i64>, write_now: bool) needs { State, std.sys.Fs, std.sys.Stdio } {
+    let news = match State.since(b.seq) {
+        .Some(s) => s
+        // More changed at once than the home remembers. Go on from how things are now.
+        .None => {
+            let s = State.snapshot()
+            std.sort.sort_by_key(mut s.items, { x => x.changed_ms })
+            s
+        }
+    }
+    b.seq = news.seq
+    for i in news.items {
+        if !is_kept(i.id) { continue }
+        let value = history.as_kept(i.value())
+        if b.now.get_cloned(i.id) == .Some(value.clone()) { continue }
+        if b.names.lookup(i.id).is_none() { b.learn_names(State.snapshot()) }
+        b.note(i.changed_ms, i.id, value)
+    }
+    let .Some(now) = now_ms else { return }
+    // A quiet night also gets its new day.
+    if b.day is .Some(open) { if day_of(now) > open { b.turn_page(day_of(now)) } }
+    let waiting = b.writer.waiting() + b.unsent.len()
+    if waiting > 0 && (write_now || waiting >= WAIT_BYTES || now - b.oldest_ms >= WAIT_MS) { b.save() }
+}
+
+/// A day as it stands, with what is not written yet.
+priv fn Book.whole(b: Book, day: i64) -> Vec<u8> needs { std.sys.Fs } {
+    let file = read_day(b.path(day))
+    if b.day == .Some(day) {
+        file.append_move(b.unsent.clone())
+        file.append_move(b.writer.peek())
+    }
+    file
+}
+
+priv fn open_book(dir: str) -> Shared<Mutex<Book>> { Shared.new_mutex(Book.new(dir)) }
+
+pub layer History.Files(dir: str): History needs { State, std.sys.Fs, std.sys.Stdio } {
+    let book: Shared<Mutex<Book>> = open_book(dir)
+
+    fn catch_up(now_ms: i64, write_now: bool) { Shared.with_mutex(book, { mut b => b.catch_up(.Some(now_ms), write_now) }) }
+
+    fn chart(id: str, from_ms: i64, to_ms: i64, most: u64) -> history.Drawn {
+        Shared.with_mutex(book, { mut b =>
+            b.catch_up(.None, false)
+            let c = history.Chart.new(id, from_ms, to_ms, most)
+            for day in day_of(from_ms)..=day_of(to_ms) {
+                let _ = history.read(b.whole(day), { e, who => c.see(e, who) })
+            }
+            c.draw()
+        })
+    }
+
+    fn told(before_ms: i64, most: u64) -> Vec<history.Told> {
+        Shared.with_mutex(book, { mut b =>
+            b.catch_up(.None, false)
+            // Names may have changed since.
+            b.learn_names(State.snapshot())
+            let names = b.names.clone()
+            let out: Vec<history.Told> = []
+            for back in 0..LOOK_BACK_DAYS {
+                if out.len() >= most { break }
+                let t = history.Teller.new()
+                let _ = history.read(b.whole(day_of(before_ms) - back), { e, who => t.see(e, who, names.lookup(who.id)) })
+                out.append_move(t.tell(before_ms, most - out.len()))
+            }
+            out
+        })
+    }
+}
+
+/// Collects changes once a minute, and makes the daily backup, until the program stops. `main`
+/// writes the rest.
+pub fn keep_records(dir: str, backups: str) needs { State, History, Shopping, http.SseHub, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    announce_list()
+    let nightly = Nightly.new(dir, backups)
+    while !std.tasks.scope_cancelled() {
+        History.catch_up(unix_ms(), false)
+        if nightly.tick(unix_ms()) is .Some(r) { publish([r], unix_ms()) }
+        std.tasks.sleep(std.time.seconds(60)) catch { std.tasks.Cancelled { .. } => return }
+    }
+}

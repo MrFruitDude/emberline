@@ -1,4 +1,4 @@
-/// One request on one connection. Every device and cloud service goes through here, so timeouts,
+/// Requests over one connection. Every device and cloud service goes through here, so timeouts,
 /// size limits and shutdown behave the same for all of them.
 namespace link.web
 
@@ -44,23 +44,18 @@ priv fn wait(mut p: std.sys.Poller, fd: i32, step: link.tls.Step, deadline: u64)
     }
 }
 
-/// Sends one request on a new connection. Calls `on_part` with the status and no bytes as soon as
-/// the bridge answers, then with each decoded piece of the body, until it returns false or the
-/// body ends. Returns the bridge's key.
-pub fn exchange(
-    addr: std.sys.SocketAddr,
-    trust: link.tls.Trust,
-    request: str,
-    idle_ms: u64,
-    on_part: (u16, [u8]) -> bool,
-) -> Vec<u8> needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+/// An open connection that has passed its trust check.
+pub linear struct Line { priv conn: link.tls.Conn, priv poller: std.sys.Poller }
+
+pub fn Line.open(addr: std.sys.SocketAddr, trust: link.tls.Trust) -> Line
+    needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { _ => fail .Unreachable }
     std.sys.Net.set_nonblocking(fd, true) ?? ()
     let conn = link.tls.Conn.start(move fd, trust) catch { e => fail from_tls(e) }
-    defer link.tls.Conn.close(move conn)
+    errdefer link.tls.Conn.close(move conn)
     let raw = conn.raw_fd()
     let poller = std.sys.Poll.open() catch { _ => fail .Unreachable }
-    defer { std.sys.Poll.close(mut poller) ?? () }
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
     std.sys.Poll.register(mut poller, raw, TOKEN, std.sys.Interest.of(.Readable)) catch { _ => fail .Unreachable }
 
     let deadline = std.sys.Clock.now() + REPLY_MS * 1_000_000
@@ -70,16 +65,48 @@ pub fn exchange(
         if step == .Closed { fail .Unreachable }
         wait(mut poller, raw, step, deadline)?
     }
-    let key = conn.peer_key() ?? fail .Untrusted
+    Line { conn: move conn, poller: move poller }
+}
 
+pub fn Line.close(move l: Line) needs { link.tls.Native, std.sys.Net, std.sys.Poll } {
+    let Line { conn, poller } = move l
+    std.sys.Poll.close(mut poller) ?? ()
+    link.tls.Conn.close(move conn)
+}
+
+/// Whether a connection that has been resting can be used again. The other side may have closed it
+/// meanwhile, and anything it sent without being asked makes the next answer ambiguous.
+pub fn Line.is_quiet(l: Line) -> bool needs { link.tls.Native } {
+    let chunk: Vec<u8> = Vec.filled(16, 0)
+    let step = l.conn.read(mut chunk.slice_mut(0, 16)) catch { _ => return false }
+    step == .WantRead
+}
+
+/// Whether the other side will take another request after this answer.
+priv fn stays_open(h: http.ReplyHead) -> bool {
+    if h.minor == 0 { return false }
+    for l in h.headers.lines() {
+        let low = std.text.ascii_lower_str(l)
+        if low.starts_with("connection:") && low.contains("close") { return false }
+    }
+    true
+}
+
+/// Sends one request. Calls `on_part` with the status and no bytes as soon as the other side
+/// answers, then with each decoded piece of the body, until it returns false or the body ends.
+/// Returns whether the connection is clean and may carry another request.
+pub fn Line.ask(mut l: Line, request: str, idle_ms: u64, on_part: (u16, [u8]) -> bool) -> bool
+    needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let raw = l.conn.raw_fd()
+    let deadline = std.sys.Clock.now() + REPLY_MS * 1_000_000
     let out = std.bytes.of_str(request)
     let sent: u64 = 0
     while sent < out.len() {
-        let step = conn.write(out.view_of()[sent..out.len()]) catch { e => fail from_tls(e) }
+        let step = l.conn.write(out.view_of()[sent..out.len()]) catch { e => fail from_tls(e) }
         match step {
             .Done(n) => { sent += n }
             .Closed => fail .Unreachable
-            _ => wait(mut poller, raw, step, deadline)?
+            _ => wait(mut l.poller, raw, step, deadline)?
         }
     }
 
@@ -92,7 +119,7 @@ pub fn exchange(
     let last_seen = std.sys.Clock.now()
     while true {
         let ended = false
-        let step = conn.read(mut chunk.slice_mut(0, 8192)) catch { e => fail from_tls(e) }
+        let step = l.conn.read(mut chunk.slice_mut(0, 8192)) catch { e => fail from_tls(e) }
         match step {
             .Done(n) => {
                 rx.push_bytes(chunk.view_of()[0..n])
@@ -101,7 +128,7 @@ pub fn exchange(
             .Closed => { ended = true }
             _ => {
                 let limit = if head.is_none() { deadline } else { last_seen + idle_ms * 1_000_000 }
-                wait(mut poller, raw, step, limit)?
+                wait(mut l.poller, raw, step, limit)?
                 continue
             }
         }
@@ -115,7 +142,7 @@ pub fn exchange(
             let parsed = http.parse_reply_head(rx.view_of(), false) catch { _ => fail .Garbled }
             rx.consume(parsed.body_start)
             let nothing: Vec<u8> = []
-            if !on_part(parsed.status, nothing) { return key }
+            if !on_part(parsed.status, nothing) { return false }
             head = .Some(parsed)
         }
         let .Some(h) = head else { continue }
@@ -140,12 +167,28 @@ pub fn exchange(
             }
         }
         if body.len() > 0 {
-            if !on_part(h.status, body.view_of()) { return key }
+            if !on_part(h.status, body.view_of()) { return false }
             body.clear()
         }
-        if done { return key }
+        // Bytes left over belong to no answer we asked for.
+        if done { return !ended && rx.len() == 0 && h.framing != .UntilClose && stays_open(h) }
         // Closed in the middle of the body.
         if ended { fail .Unreachable }
     }
+    false
+}
+
+/// Sends one request on a connection of its own. Returns the other side's key.
+pub fn exchange(
+    addr: std.sys.SocketAddr,
+    trust: link.tls.Trust,
+    request: str,
+    idle_ms: u64,
+    on_part: (u16, [u8]) -> bool,
+) -> Vec<u8> needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let l = Line.open(addr, trust)?
+    defer Line.close(move l)
+    let key = l.conn.peer_key() ?? fail .Untrusted
+    let _ = l.ask(request, idle_ms, on_part)?
     key
 }

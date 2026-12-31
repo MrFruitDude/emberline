@@ -49,7 +49,7 @@ priv fn group_report(name: str, rooms: Vec<str>) -> core.Report {
 }
 
 /// Lets exactly these rooms play along, or every room when `rooms` is `None`.
-pub fn gather(rooms: Option<Vec<str>>) needs { State, Rooms, http.SseHub, std.sys.Clock } {
+pub fn bring_in(rooms: Option<Vec<str>>) needs { State, Rooms, http.SseHub, std.sys.Clock } {
     let now: Vec<core.Report> = []
     for name in Rooms.known() {
         let on = if rooms is .Some(list) { list.contains(name) } else { true }
@@ -91,7 +91,7 @@ pub fn change_group(name: str, want: GroupWant, dir: str) -> http.Response
             for g in Groups.all() { if slug(g.name) == place { chosen = .Some(g.rooms.clone()) } }
             if chosen.is_none() { return http.Response.text(404, "no such group\n") }
         }
-        gather(chosen)
+        bring_in(chosen)
         if !save_rooms(dir) { return http.Response.text(500, "the choice works now, but could not be stored\n") }
     }
     http.Response.empty(202)

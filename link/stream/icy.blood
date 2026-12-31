@@ -1,0 +1,91 @@
+/// Titles inside a radio stream. After every `interval` bytes of sound, the server puts one byte
+/// with the length of a short text in units of 16, and then that text.
+namespace link.stream
+
+priv enum Part { Sound { left: u64 }, Length, Text { left: u64 } }
+
+pub struct Icy {
+    /// 0 when the stream has no titles inside.
+    priv interval: u64
+    priv part: Part
+    priv text: std.bytes.Bytes
+    /// The newest title, until someone takes it.
+    priv title: Option<str>
+}
+
+/// Servers use 8 to 64 KiB. Anything absurd would only make us wait.
+priv const MAX_INTERVAL: u64 = 4_194_304
+
+pub fn Icy.new(interval: u64) -> Icy {
+    let n = if interval > MAX_INTERVAL { 0 } else { interval }
+    Icy { interval: n, part: .Sound(n), text: std.bytes.Bytes.new(), title: .None }
+}
+
+/// Appends the sound in `data` to `out`, without the titles.
+pub fn Icy.feed(mut i: Icy, data: [u8], mut out: std.bytes.Bytes) {
+    if i.interval == 0 {
+        out.push_bytes(data)
+        return
+    }
+    let at: u64 = 0
+    while at < data.len() {
+        match i.part {
+            .Sound(left) => {
+                let n = std.num.min(left, data.len() - at)
+                out.push_bytes(data[at..at + n])
+                at += n
+                i.part = if n == left { .Length } else { .Sound(left - n) }
+            }
+            .Length => {
+                let n = data[at].to_u64() * 16
+                at += 1
+                i.text.clear()
+                i.part = if n == 0 { .Sound(i.interval) } else { .Text(n) }
+            }
+            .Text(left) => {
+                let n = std.num.min(left, data.len() - at)
+                i.text.push_bytes(data[at..at + n])
+                at += n
+                i.part = if n == left { .Sound(i.interval) } else { .Text(left - n) }
+                if n == left && stream_title(i.text.view_of()) is .Some(t) { i.title = .Some(t) }
+            }
+        }
+    }
+}
+
+/// The title that has arrived since the last call.
+pub fn Icy.take_title(mut i: Icy) -> Option<str> { std.mem.replace(mut i.title, .None) }
+
+/// Reads `StreamTitle='Artist - Song';`. A quote inside the title is common, so the end is `';`.
+priv fn stream_title(text: [u8]) -> Option<str> {
+    let start = std.bytes.find(text, 0, text.len(), "StreamTitle='")
+    if start == text.len() { return .None }
+    let from = start + 13
+    let end = std.bytes.find(text, from, text.len(), "';")
+    if end == text.len() {
+        // Cut off, or the last field without its semicolon.
+        end = from
+        while end < text.len() && text[end] != 0 { end += 1 }
+        if end > from && text[end - 1] == '\'' { end -= 1 }
+    }
+    .Some(clean_text(text[from..end], 300))
+}
+
+/// Text from outside, safe to store and show: valid, on one line and not longer than `most` bytes.
+/// Old stations send Latin-1 instead of UTF-8.
+pub fn clean_text(raw: [u8], most: u64) -> str {
+    let wide = std.bytes.Bytes.new()
+    let valid = (try std.bytes.validate_utf8(raw)).is_ok()
+    for b in raw {
+        if wide.len() + 2 > most { break }
+        if b < ' ' || b == 127 { wide.push_byte(' ') } else if valid || b < 128 { wide.push_byte(b) } else {
+            wide.push_byte(192 | b >> 6)
+            wide.push_byte(128 | b & 63)
+        }
+    }
+    // The limit may have cut a character in two.
+    let end = wide.len()
+    while end > 0 && end + 4 > wide.len() && (try std.bytes.validate_utf8(wide.view_of()[0..end])).is_err() { end -= 1 }
+    let text = std.bytes.to_str(wide.view_of()[0..end]) ?? ""
+    text.trim()
+}

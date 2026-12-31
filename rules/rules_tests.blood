@@ -1,0 +1,129 @@
+namespace rules
+
+priv const HOUR: i64 = 3_600_000
+/// Friday, 1 January 2027, midnight UTC.
+priv const NEW_YEAR: i64 = 1_798_761_600_000
+/// Five hours behind UTC, as in Montréal in winter.
+priv const WINTER: i64 = -18_000
+priv const SUMMER: i64 = -14_400
+
+priv fn lamp() -> Vec<Act> { [Act { light: .Some("l1"), on: .Some(true) }] }
+priv fn at(time: str) -> Rule { Rule { name: "R", at: .Some(time.clone()), then: lamp() } }
+priv fn town() -> Option<sky.Place> { .Some(sky.Place { latitude: 45.5, longitude: -73.6 }) }
+
+/// Lets a fake clock run in half minutes, and returns the times at which the only rule ran.
+priv fn run(r: Rule, from: i64, hours: i64, offset_s: i64) -> Vec<i64> {
+    let w = Watch.new([r.clone()], town(), from)
+    let ran: Vec<i64> = []
+    let now = from
+    while now < from + hours * HOUR {
+        now += 30_000
+        for _ in w.tick(now, offset_s) { ran.push(now) }
+    }
+    ran
+}
+
+test "a time on the wall clock comes once a day" {
+    let ran = run(at("06:30"), NEW_YEAR, 72, WINTER)
+    assert ran == [NEW_YEAR + 11 * HOUR + HOUR / 2, NEW_YEAR + 35 * HOUR + HOUR / 2, NEW_YEAR + 59 * HOUR + HOUR / 2]
+}
+
+test "only on the days that were named" {
+    let r = at("06:30")
+    r.days = .Some(["sat", "sun"])
+    // From Thursday evening local time, for a week.
+    let ran = run(r, NEW_YEAR, 168, WINTER)
+    assert ran == [NEW_YEAR + 35 * HOUR + HOUR / 2, NEW_YEAR + 59 * HOUR + HOUR / 2]
+    let w = Watch.new([r], town(), NEW_YEAR)
+    assert w.wake_ms(NEW_YEAR, WINTER) == .Some(ran[0])
+}
+
+test "the sun decides, with an offset" {
+    let plain = run(at("sunset"), NEW_YEAR, 24, WINTER)
+    let r = at("sunset")
+    r.offset_min = .Some(-20)
+    let early = run(r, NEW_YEAR, 24, WINTER)
+    // Sunset in Montréal on 1 January is around 16:20, which is 21:20 UTC.
+    assert plain.len() == 1 && plain[0] > NEW_YEAR + 21 * HOUR && plain[0] < NEW_YEAR + 22 * HOUR
+    assert early.len() == 1 && plain[0] - early[0] >= 1_170_000 && plain[0] - early[0] <= 1_230_000
+    let nowhere = Watch.new([at("sunset")], .None, NEW_YEAR)
+    assert nowhere.tick(NEW_YEAR + 23 * HOUR, WINTER).is_empty() && nowhere.wake_ms(NEW_YEAR, WINTER).is_none()
+}
+
+test "changing the clocks neither skips nor repeats a rule" {
+    // 14 March 2027: 2:00 becomes 3:00 at 7:00 UTC. 7 November 2027: 2:00 becomes 1:00 at 6:00 UTC.
+    let spring: i64 = 1_805_007_600_000
+    let autumn: i64 = 1_825_567_200_000
+    let w = Watch.new([at("02:30")], .None, spring - 60_000)
+    assert w.tick(spring - 30_000, WINTER).is_empty()
+    assert w.tick(spring, SUMMER) == [0]
+    assert w.tick(spring + HOUR, SUMMER).is_empty()
+    let v = Watch.new([at("01:30")], .None, autumn - HOUR)
+    assert v.tick(autumn - HOUR / 2, SUMMER) == [0]
+    let again: u64 = 0
+    for i in 1..240i64 { again += v.tick(autumn - HOUR / 2 + i * 30_000, if i < 60 { SUMMER } else { WINTER }).len() }
+    assert again == 0
+}
+
+test "what was missed for long stays missed" {
+    let w = Watch.new([at("06:30")], .None, NEW_YEAR + 11 * HOUR)
+    assert w.tick(NEW_YEAR + 11 * HOUR + HOUR / 2 + 300_000, WINTER) == [0]
+    let v = Watch.new([at("06:30")], .None, NEW_YEAR + 11 * HOUR)
+    assert v.tick(NEW_YEAR + 14 * HOUR, WINTER).is_empty()
+    // A clock set back does not run anything either.
+    assert v.tick(NEW_YEAR + 11 * HOUR, WINTER).is_empty()
+}
+
+priv fn on_change(w: When) -> Watch {
+    Watch.new([Rule { name: "R", when: .Some(w.clone()), then: lamp() }], .None, NEW_YEAR)
+}
+
+test "a change counts when it begins, not while it lasts" {
+    let w = on_change(When { id: "t", below: .Some(18.0) })
+    let ran: Vec<u64> = []
+    let now = NEW_YEAR
+    for v in [17.0f64, 17.5, 19.0, 17.9, 17.0, 18.0, 17.0] {
+        now += HOUR
+        ran.push(w.hear("t", .Number(v), now, WINTER).len())
+    }
+    // The first value only tells how things stood.
+    assert ran == [0, 0, 0, 1, 0, 0, 1]
+    assert w.hear("other", .Number(1.0), now, WINTER).is_empty()
+}
+
+test "a device that comes back unchanged sets nothing off" {
+    let w = on_change(When { id: "door", on: .Some(true) })
+    assert w.hear("door", .Switch(true), NEW_YEAR, WINTER).is_empty()
+    assert w.hear("door", .Unknown, NEW_YEAR + 1, WINTER).is_empty()
+    assert w.hear("door", .Switch(true), NEW_YEAR + 2, WINTER).is_empty()
+    assert w.hear("door", .Switch(false), NEW_YEAR + 3, WINTER).is_empty()
+    assert w.hear("door", .Switch(true), NEW_YEAR + 4, WINTER) == [0]
+}
+
+test "every press of a button counts, until it runs wild" {
+    let w = on_change(When { id: "b", text: .Some("initial_press") })
+    let ran: u64 = 0
+    for i in 0..20i64 { ran += w.hear("b", .Text("initial_press $i"), NEW_YEAR + i * 1000, WINTER).len() }
+    assert ran == 6
+    assert w.hear("b", .Text("long_release 1"), NEW_YEAR + 100_000, WINTER).is_empty()
+    assert w.hear("b", .Text("initial_press 99"), NEW_YEAR + 100_001, WINTER) == [0]
+    // The bridge was away and repeats the last press.
+    assert w.hear("b", .Unknown, NEW_YEAR + 200_000, WINTER).is_empty()
+    assert w.hear("b", .Text("initial_press 99"), NEW_YEAR + 200_001, WINTER).is_empty()
+}
+
+test "mistakes are explained" {
+    let bad = [
+        r#"{"name":"","at":"06:30","then":[{"scene":"s"}]}"#,
+        r#"{"name":"A","then":[{"scene":"s"}]}"#,
+        r#"{"name":"A","at":"6:30","then":[{"scene":"s"}]}"#,
+        r#"{"name":"A","at":"24:00","then":[{"scene":"s"}]}"#,
+        r#"{"name":"A","at":"06:30","offset_min":5,"then":[{"scene":"s"}]}"#,
+        r#"{"name":"A","at":"06:30","days":["monday"],"then":[{"scene":"s"}]}"#,
+        r#"{"name":"A","at":"06:30","when":{"id":"x","on":true},"then":[{"scene":"s"}]}"#,
+        r#"{"name":"A","when":{"id":"x"},"then":[{"scene":"s"}]}"#,
+        r#"{"name":"A","at":"sunset","then":[]}"#,
+    ]
+    for text in bad { assert (try std.json.decode<Rule>(text)?.check()).is_err() }
+    std.json.decode<Rule>(r#"{"name":"A","at":"dusk","offset_min":-15,"days":["fri"],"then":[{"scene":"s"}]}"#)?.check() catch { _ => assert false }
+}

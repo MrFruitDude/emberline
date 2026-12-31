@@ -1,0 +1,421 @@
+/// The web interface of the music: search, browse, play and the queue. It wraps the rest of the
+/// web interface, so neither has to know the other's addresses. `docs` for the page are in
+/// `server/music_web.md`.
+namespace server
+
+@derive(std.Json)
+pub struct MusicSetup {
+    /// Folders on this machine, or empty.
+    pub recordings: str = ""
+    pub loops: str = ""
+    pub crossfade_ms: u64 = 0
+}
+
+pub fn load_music() -> MusicSetup needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let .Some(text) = load_private("music.json")? else { return MusicSetup {} }
+    let m = std.json.decode<MusicSetup>(text) catch { _ => fail BadConfig { why: "music.json is damaged" } }
+    m.crossfade_ms = std.num.min(m.crossfade_ms, MOST_CROSSFADE)
+    m
+}
+
+pub fn MusicSetup.sources(m: MusicSetup, me: str) -> Sources {
+    Sources { me: me.clone(), folder: m.recordings.clone(), loops: m.loops.clone(), reach: .Internet }
+}
+
+/// More would hold back a lot of sound, and nobody wants a longer one.
+priv const MOST_CROSSFADE: u64 = 12_000
+
+/// An item as the page sees it.
+@derive(std.Json, Eq, Show)
+pub struct Shown {
+    pub uri: str
+    pub kind: str
+    pub title: str
+    pub artists: str
+    pub album: str
+    pub seconds: u32
+    pub art: str
+    pub favourite: bool
+}
+
+pub fn shown(i: music.library.Item) -> Shown {
+    Shown {
+        uri: i.uri.clone(), kind: i.kind.word(), title: i.title.clone(), artists: i.artists.clone(), album: i.album.clone(),
+        seconds: i.seconds, art: i.art.clone(), favourite: i.favourite,
+    }
+}
+
+@derive(std.Json)
+priv struct ItemsAnswer { items: Vec<Shown>, folders: Vec<str>, problem: str }
+@derive(std.Json)
+priv struct SearchAnswer { items: Vec<Shown>, look: Option<u64> }
+@derive(std.Json)
+priv struct QueueRow { id: u64, item: Shown }
+@derive(std.Json)
+priv struct QueueAnswer { rows: Vec<QueueRow>, now: u64, shuffled: bool, repeat: str }
+@derive(std.Json)
+priv struct ListRow { id: u64, name: str, favourite: bool, items: u64, spotify: bool }
+@derive(std.Json)
+priv struct ListsAnswer { playlists: Vec<ListRow> }
+@derive(std.Json)
+priv struct ListAnswer { id: u64, name: str, favourite: bool, spotify: bool, items: Vec<Shown> }
+@derive(std.Json)
+priv struct PlayedRow { at: i64, item: Shown }
+@derive(std.Json)
+priv struct HistoryAnswer { plays: Vec<PlayedRow> }
+
+/// What to play. One of these is given.
+@derive(std.Json)
+priv struct PlayWant {
+    uris: Option<Vec<str>>
+    playlist: Option<u64>
+    /// A stream's address that someone typed.
+    address: Option<str>
+    /// `now`, `next` or `last`.
+    when: Option<str>
+    /// Which of them comes first.
+    first: Option<u64>
+}
+@derive(std.Json)
+priv struct QueueWant { op: str, id: Option<u64>, to: Option<u64>, on: Option<bool>, how: Option<str> }
+@derive(std.Json)
+priv struct ControlWant { op: str, seconds: Option<f64> }
+@derive(std.Json)
+priv struct LookWant { place: str, text: str }
+@derive(std.Json)
+priv struct LoveWant { uri: Option<str>, playlist: Option<u64>, on: bool }
+@derive(std.Json)
+priv struct KeepWant { uri: str, on: bool }
+@derive(std.Json)
+priv struct ListWant { id: Option<u64>, name: Option<str>, uris: Option<Vec<str>>, add: Option<Vec<str>>, remove: Option<bool> }
+
+/// The routes, numbered well apart from those of `Web`.
+priv const FIRST: u32 = 200
+
+/// `access` is the same as for `Web`.
+pub layer MusicPages(access: view Access, setup: view MusicSetup): http.Exchange needs { http.Exchange, State, http.SseHub, Library, Errands, MusicOrders, std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        b.add(.Get, "/api/music/library", 200)?
+        b.add(.Get, "/api/music/browse", 201)?
+        b.add(.Get, "/api/music/playlists", 202)?
+        b.add(.Get, "/api/music/playlist/{id}", 203)?
+        b.add(.Get, "/api/music/queue", 204)?
+        b.add(.Get, "/api/music/history", 205)?
+        b.add(.Get, "/api/music/found/{id}", 206)?
+        b.add(.Post, "/api/music/look", 210)?
+        b.add(.Post, "/api/music/play", 211)?
+        b.add(.Post, "/api/music/queue", 212)?
+        b.add(.Post, "/api/music/control", 213)?
+        b.add(.Post, "/api/music/favourite", 214)?
+        b.add(.Post, "/api/music/keep", 215)?
+        b.add(.Post, "/api/music/playlist", 216)?
+        b.add(.Post, "/api/sign-in/spotify-library", 217)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id < FIRST || http.unmatched_response(req).is_some() { return http.Exchange.handle(meta, mut req, body) }
+        if !is_allowed(req.header("host"), req.header("tailscale-user-login"), access.owner) {
+            return .Reply(http.Response.text(403, "this account may not use this home\n"))
+        }
+        // As in `Web`: other websites cannot add this header.
+        if meta.route_id >= 210 && req.header("x-emberline").is_none() { return .Reply(http.Response.text(403, "missing X-Emberline header\n")) }
+        let answer = music_answer(meta.route_id, mut req, setup) catch { http.Answered { answer } => answer }
+        .Reply(answer.with_header("Cache-Control", "no-store"))
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict { http.Exchange.check_head(meta, req) }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) { http.Exchange.on_close(meta, reason) }
+}
+
+/// Longer texts are no search anyone types.
+priv const MOST_WORDS: u64 = 200
+priv const MOST_SHOWN: u64 = 500
+
+priv fn refuse(status: u16, why: str) -> http.Response { http.Response.text(status, "$why\n") }
+
+priv fn query(req: http.Request, name: str) -> str {
+    let all = std.bytes.to_str(req.query()) catch { _ => return "" }
+    std.url.query_param(all, name) ?? ""
+}
+
+priv fn number(req: http.Request) -> u64 { std.num.parse_u64(req.param(0) ?? "") ?? 0 }
+
+priv fn music_answer(route: u32, mut req: http.Request, setup: MusicSetup) -> http.Response
+    needs { State, http.SseHub, Library, Errands, MusicOrders, std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+    match route {
+        200 => {
+            let kind = query(req, "kind")
+            let text = query(req, "text")
+            if text.len() > MOST_WORDS { return refuse(400, "that is too long to search for") }
+            let only = if kind.is_empty() { Option<music.library.Kind>.None } else { Option.Some(music.library.Kind.from_word(kind)) }
+            let items = Library.search(text, only, query(req, "favourites") == "1", MOST_SHOWN)
+            http.Response.json(200, ItemsAnswer { items: items.map { i => shown(i) }, folders: [], problem: "" })
+        }
+        201 => browse(query(req, "place"), query(req, "path"), setup)
+        202 => http.Response.json(200, ListsAnswer { playlists: Library.lists().map { l => ListRow { id: l.id, name: l.name.clone(), favourite: l.favourite, items: l.items, spotify: !l.uri.is_empty() } } })
+        203 => {
+            let .Some(found) = Library.list(number(req)) else { return refuse(404, "no such playlist") }
+            let (l, items) = move found
+            // Its songs come when Spotify has answered. `music.library` then changes.
+            if items.is_empty() && l.uri.starts_with("spotify:") { let _ = Errands.give(.OpenSpotifyList(l.id)) }
+            http.Response.json(200, ListAnswer { id: l.id, name: l.name.clone(), favourite: l.favourite, spotify: !l.uri.is_empty(), items: items.map { i => shown(i) } })
+        }
+        204 => {
+            let q = Library.queue()
+            http.Response.json(200, QueueAnswer { rows: q.rows.map { r => QueueRow { id: r.id, item: shown(r.item) } }, now: q.now, shuffled: q.shuffled, repeat: q.repeat.clone() })
+        }
+        205 => http.Response.json(200, HistoryAnswer { plays: Library.history(200).map { h => PlayedRow { at: h.1, item: shown(h.0) } } })
+        206 => {
+            let .Some(a) = Errands.answered(number(req)) else { return refuse(404, "no such search, or not finished yet") }
+            http.Response.json(200, ItemsAnswer { items: a.items.map { i => shown(i) }, folders: [], problem: a.problem.clone() })
+        }
+        210 | 211 | 212 | 213 | 214 | 215 | 216 => {
+            let all = music_actions()
+            let .Some(i) = all.find_index({ a => a.route == route }) else { return refuse(404, "no such page") }
+            change_music(route, all[i].web_args(mut req)?, setup)
+        }
+        217 => {
+            let a = req.json<SignIn>()?
+            let e = if a.address is .Some(address) { Errand.SpotifySignedIn(address) } else { Errand.SpotifySignIn }
+            if Errands.give(move e) { http.Response.empty(202) } else { busy() }
+        }
+        _ => refuse(404, "no such page")
+    }
+}
+
+/// Does what one of the addresses from 210 to 216 is for. `args` have passed `check_args`.
+pub fn change_music(route: u32, args: std.json.Value, setup: MusicSetup) -> http.Response
+    needs { State, http.SseHub, Library, Errands, MusicOrders, std.sys.Fs, std.sys.Clock } {
+    let text = args.encode()
+    let done = try {
+        match route {
+            210 => look(std.json.decode<LookWant>(text)?)
+            211 => play_want(std.json.decode<PlayWant>(text)?, setup)
+            212 => change_queue(std.json.decode<QueueWant>(text)?)
+            213 => control(std.json.decode<ControlWant>(text)?)
+            214 => love(std.json.decode<LoveWant>(text)?, setup)
+            215 => {
+                let want = std.json.decode<KeepWant>(text)?
+                let .Some(records) = known(want.uri, setup) else { return refuse(404, "that is not known here") }
+                records.push(music.library.Record { op: "keep", uri: want.uri.clone(), on: .Some(want.on) })
+                stored(records)
+            }
+            216 => change_list(std.json.decode<ListWant>(text)?, setup)
+            _ => refuse(404, "no such page")
+        }
+    }
+    if move done is .Ok(answer) { answer } else { refuse(400, "something is missing in that") }
+}
+
+priv fn busy() -> http.Response { refuse(503, "too many commands are waiting") }
+
+priv fn stored(records: Vec<music.library.Record>) -> http.Response needs { State, http.SseHub, Library, std.sys.Clock } {
+    let done = Library.change(records)
+    tell_changed("library")
+    if done { http.Response.empty(202) } else { refuse(500, "it works now, but could not be stored") }
+}
+
+/// Starts a search elsewhere. The answer is ready when `music.found` shows its number.
+priv fn look(want: LookWant) -> http.Response needs { Errands } {
+    if want.text.trim().is_empty() || want.text.len() > MOST_WORDS { return refuse(400, "search for something, in at most $MOST_WORDS letters") }
+    let id = Errands.new_id()
+    let e = match want.place {
+        "stations" => Errand.FindStations { id, text: want.text.clone() }
+        "spotify" => Errand.FindSpotify { id, text: want.text.clone() }
+        _ => return refuse(400, "the place must be stations or spotify")
+    }
+    if Errands.give(move e) { http.Response.json(202, SearchAnswer { items: [], look: .Some(id) }) } else { busy() }
+}
+
+priv const SOUNDS: [str; 11] = [".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".flac", ".wav", ".mp4", ".ts", ".m4b"]
+
+/// The name without its ending, if it is a kind of file that can be played.
+fn sound_title(name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(name)
+    for s in SOUNDS { if lower.ends_with(s) && name.len() > s.len() { return .Some("${name[0..name.len() - s.len()]}") } }
+    .None
+}
+
+/// Ambient sounds, or what is in a folder.
+priv fn browse(place: str, path: str, setup: MusicSetup) -> http.Response needs { std.sys.Fs, Library } {
+    let out = ItemsAnswer { items: [], folders: [], problem: "" }
+    if place == "ambient" && path.is_empty() {
+        for s in music.ambience.all() { out.items.push(shown(ambient_item(s.1, s.2))) }
+    } else if place != "recordings" && place != "ambient" { return refuse(400, "the place must be recordings or ambient") }
+    let (folder, start) = if place == "ambient" { (setup.loops.clone(), "loop:") } else { (setup.recordings.clone(), "file:") }
+    if folder.is_empty() { return http.Response.json(200, out) }
+    let dir = folder.clone()
+    let inside = ""
+    if !path.is_empty() {
+        let .Some(d) = recording_path(folder, "$start$path") else { return refuse(404, "no such folder") }
+        let real = std.sys.Fs.resolve(d) catch { _ => return refuse(404, "no such folder") }
+        let root = std.sys.Fs.resolve(folder) catch { _ => return refuse(404, "no such folder") }
+        if !real.starts_with("$root/") { return refuse(404, "no such folder") }
+        dir = real
+        inside = "$path/"
+    }
+    let entries = std.sys.Fs.list(dir) catch { _ => return refuse(404, "no such folder") }
+    for e in entries {
+        if e.name.starts_with(".") || out.items.len() + out.folders.len() >= 5_000 { continue }
+        if e.kind == .Dir { out.folders.push("$inside${e.name}"); continue }
+        // Links are left out: they may lead out of the folder, and then could not be played.
+        if e.kind != .File { continue }
+        let .Some(title) = sound_title(e.name) else { continue }
+        let uri = "$start$inside${e.name}"
+        out.items.push(shown(Library.find(uri) ?? file_item(uri, title)))
+    }
+    http.Response.json(200, out)
+}
+
+priv fn ambient_item(word: str, title: str) -> music.library.Item {
+    music.library.Item { uri: "ambient:$word", kind: .Ambient, title: title.clone() }
+}
+
+priv fn file_item(uri: str, title: str) -> music.library.Item {
+    music.library.Item { uri: uri.clone(), kind: if uri.starts_with("loop:") { .Ambient } else { .Recording }, title: title.clone() }
+}
+
+/// The records that put an item into the library, none if it is there, or `None` if nobody knows
+/// it. The page only names items, so what they are never depends on what it says.
+priv fn known(uri: str, setup: MusicSetup) -> Option<Vec<music.library.Record>> needs { Library, Errands, std.sys.Fs } {
+    if Library.find(uri).is_some() { return .Some([]) }
+    if Errands.found(uri) is .Some(i) { return .Some([music.library.Record.of(i)]) }
+    if uri.starts_with("ambient:") {
+        for s in music.ambience.all() { if uri == "ambient:${s.1}" { return .Some([music.library.Record.of(ambient_item(s.1, s.2))]) } }
+    }
+    let folder = if uri.starts_with("loop:") { setup.loops.clone() } else { setup.recordings.clone() }
+    let .Some(path) = recording_path(folder, uri) else { return .None }
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let name = path.clone()
+    while (try name.find("/")) is .Ok(at) { name = "${name[at + 1..name.len()]}" }
+    let .Some(title) = sound_title(name) else { return .None }
+    .Some([music.library.Record.of(file_item(uri, title))])
+}
+
+/// The records and names for a list of items.
+priv fn all_known(uris: Vec<str>, setup: MusicSetup) -> Option<Vec<music.library.Record>> needs { Library, Errands, std.sys.Fs } {
+    if uris.len() > music.library.MOST_IN_LIST { return .None }
+    let out: Vec<music.library.Record> = []
+    for u in uris {
+        let .Some(r) = known(u, setup) else { return .None }
+        out.append_move(move r)
+    }
+    .Some(out)
+}
+
+priv fn play_want(want: PlayWant, setup: MusicSetup) -> http.Response needs { State, http.SseHub, Library, Errands, MusicOrders, std.sys.Fs, std.sys.Clock } {
+    let uris: Vec<str> = []
+    let records: Vec<music.library.Record> = []
+    if want.uris is .Some(list) {
+        let .Some(r) = all_known(list, setup) else { return refuse(404, "one of these is not known here") }
+        records = move r
+        uris = list.clone()
+    } else if want.playlist is .Some(id) {
+        let .Some(l) = Library.list(id) else { return refuse(404, "no such playlist") }
+        uris = l.1.map { i => i.uri.clone() }
+        if uris.is_empty() { return refuse(409, "this playlist is empty, or its songs are not here yet") }
+    } else if want.address is .Some(typed) {
+        let at = link.stream.parse_address(typed) catch { _ => return refuse(400, "that is not the address of a stream") }
+        let uri = "stream:${at.text}"
+        uris.push(uri.clone())
+        records.push(music.library.Record.of(music.library.Item { uri, kind: .Station, title: at.host.clone(), address: at.text.clone() }))
+    }
+    if uris.is_empty() { return refuse(400, "say what to play") }
+    if !records.is_empty() { let _ = Library.change(records) }
+    match want.when ?? "now" {
+        "now" => {
+            if !Library.edit(.Replace { uris, first: want.first ?? 0 }) { return refuse(404, "there is nothing to play") }
+            tell_changed("queue")
+            if !MusicOrders.give(.Start) { return busy() }
+        }
+        "next" => { let _ = Library.edit(.Next(uris)); tell_changed("queue") }
+        "last" => { let _ = Library.edit(.Add(uris)); tell_changed("queue") }
+        _ => return refuse(400, "when must be now, next or last")
+    }
+    http.Response.empty(202)
+}
+
+priv fn change_queue(want: QueueWant) -> http.Response needs { State, http.SseHub, Library, MusicOrders, std.sys.Clock } {
+    let id = want.id ?? 0
+    let was = Library.current()
+    let playing = State.has_switch("music.playing", true)
+    let done = match want.op {
+        "go" => Library.edit(.GoTo(id))
+        "remove" => Library.edit(.Remove(id))
+        "move" => Library.edit(.Move { id, to: want.to ?? 0 })
+        "clear" => Library.edit(.Clear(playing))
+        "shuffle" => Library.edit(.Shuffle(want.on ?? false))
+        "repeat" => {
+            let how = (want.how ?? "").clone()
+            if how != "off" && how != "all" && how != "one" { return refuse(400, "how must be off, all or one") }
+            Library.edit(.Repeat(how))
+        }
+        _ => return refuse(400, "no such change")
+    }
+    if !done { return refuse(404, "no such row") }
+    let q = Library.queue()
+    publish([
+        core.Report { id: "music.shuffle", name: .Some("Shuffle"), value: .Switch(q.shuffled) }
+        now_text("repeat", "Repeat", q.repeat)
+    ], unix_ms())
+    tell_changed("queue")
+    // A row that plays and is taken out must stop.
+    let gone = want.op == "remove" && playing && was is .Some(w) && w.id == id
+    if (want.op == "go" || gone) && !MusicOrders.give(.Start) { return busy() }
+    http.Response.empty(202)
+}
+
+priv fn control(want: ControlWant) -> http.Response needs { MusicOrders } {
+    let seconds = want.seconds ?? 0.0
+    let order = match want.op {
+        "play" => MusicOrder.Play
+        "pause" => MusicOrder.Pause
+        "stop" => MusicOrder.Stop
+        "next" => MusicOrder.Next
+        "previous" => MusicOrder.Back
+        "seek" => {
+            if !(seconds >= 0.0 && seconds < 1_000_000.0) { return refuse(400, "seconds must be from 0 on") }
+            MusicOrder.Seek((seconds * 1000.0).to_u64())
+        }
+        "crossfade" => {
+            if !(seconds >= 0.0 && seconds <= 12.0) { return refuse(400, "seconds must be from 0 to 12") }
+            MusicOrder.Crossfade((seconds * 1000.0).to_u64())
+        }
+        _ => return refuse(400, "no such command")
+    }
+    if MusicOrders.give(move order) { http.Response.empty(202) } else { busy() }
+}
+
+priv fn love(want: LoveWant, setup: MusicSetup) -> http.Response needs { State, http.SseHub, Library, Errands, std.sys.Fs, std.sys.Clock } {
+    if want.playlist is .Some(id) {
+        if Library.list(id).is_none() { return refuse(404, "no such playlist") }
+        return stored([music.library.Record { op: "love_list", id: .Some(id), on: .Some(want.on) }])
+    }
+    let uri = (want.uri ?? "").clone()
+    let .Some(records) = known(uri, setup) else { return refuse(404, "that is not known here") }
+    records.push(music.library.Record { op: "love", uri, on: .Some(want.on) })
+    stored(records)
+}
+
+/// Makes, renames, fills or removes a playlist of our own.
+priv fn change_list(want: ListWant, setup: MusicSetup) -> http.Response needs { State, http.SseHub, Library, Errands, std.sys.Fs, std.sys.Clock } {
+    let id = want.id ?? 0
+    let name = link.stream.clean_text(std.bytes.of_str(want.name ?? ""), 200)
+    let uris: Vec<str> = []
+    if want.id is .Some(_) {
+        let .Some(l) = Library.list(id) else { return refuse(404, "no such playlist") }
+        if want.remove == .Some(true) { return stored([music.library.Record { op: "drop_list", id: .Some(id) }]) }
+        if !l.0.uri.is_empty() { return refuse(409, "this playlist is changed where it lives") }
+        if name.is_empty() { name = l.0.name.clone() }
+        uris = l.1.map { i => i.uri.clone() }
+    } else {
+        if name.is_empty() { return refuse(400, "a playlist needs a name") }
+        id = Library.new_list_id()
+    }
+    if want.uris is .Some(all) { uris = all.clone() }
+    if want.add is .Some(more) { for u in more { uris.push(u.clone()) } }
+    let .Some(records) = all_known(uris, setup) else { return refuse(404, "one of these is not known here") }
+    records.push(music.library.Record { op: "list", id: .Some(id), title: name, uris })
+    stored(records)
+}

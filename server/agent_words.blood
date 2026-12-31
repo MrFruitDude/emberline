@@ -12,7 +12,11 @@ priv fn Action.shown(a: Action) -> Vec<u64> {
 }
 
 /// Whether the arguments are given in order. Otherwise they go into one object.
-priv fn Action.in_order(a: Action) -> bool { a.args.len() == 1 || (!a.args.is_empty() && a.args.len() <= 2 && a.args.all({ x => x.required })) }
+pub fn Action.in_order(a: Action) -> bool {
+    let optional: u64 = 0
+    for x in a.args { if !x.required { optional += 1 } }
+    a.args.len() == 1 || (!a.args.is_empty() && a.args.len() <= 3 && a.args[0].required && (optional == 0 || a.effect == .Read))
+}
 
 /// `percent: 1-100`, or only the name where that says enough.
 priv fn Arg.brief(x: Arg) -> str {
@@ -28,8 +32,13 @@ priv fn Action.brief(a: Action) -> str {
     for i in a.shown() { names.push(a.args[i].brief()) }
     let inner = std.text.join(names, ", ")
     if !a.in_order() && !names.is_empty() { inner = "{$inner}" }
-    let calls: Vec<str> = ["${verb_of(a.name)}($inner)"]
-    for s in a.shorts { calls.push("${s.name}(${s.arg})") }
+    let calls: Vec<str> = []
+    if !a.only_shorts { calls.push("${verb_of(a.name)}($inner)") }
+    for s in a.shorts {
+        let own: Vec<str> = []
+        for w in s.args { if a.args.find_index({ x => x.name == w }) is .Some(i) { own.push(if a.only_shorts { a.args[i].brief() } else { w.clone() }) } }
+        calls.push("${s.name}(${std.text.join(own, ", ")})")
+    }
     std.text.join(calls, ", ")
 }
 
@@ -54,10 +63,13 @@ priv fn Action.full(a: Action, start: str) -> str {
     if args.is_empty() { inner = "" }
     let gives = if a.gives.is_empty() { "void" } else { a.gives.clone() }
     let warning = if a.effect == .Disruptive { ". Needs allow_disruptive" } else { "" }
-    let out = "$indent/** ${a.about}$warning */\n$start${verb_of(a.name)}($inner): $gives\n"
+    let out = "$indent/** ${a.about}$warning */\n"
+    if !a.only_shorts { out.push("$start${verb_of(a.name)}($inner): $gives\n") }
     for s in a.shorts {
-        let kind = if a.args.find_index({ x => x.name == s.arg }) is .Some(i) { "${s.arg}: ${type_of(a.args[i].kind)}${a.args[i].told()}" } else { "" }
-        out.push("$start${s.name}($kind): $gives\n")
+        let own: Vec<str> = []
+        for w in s.args { if a.args.find_index({ x => x.name == w }) is .Some(i) { own.push("$w: ${type_of(a.args[i].kind)}${a.args[i].told()}") } }
+        let note = if s.effect == .Some(.Disruptive) { "  // needs allow_disruptive" } else { "" }
+        out.push("$start${s.name}(${std.text.join(own, ", ")}): $gives$note\n")
     }
     out
 }
@@ -93,7 +105,7 @@ priv fn loose_areas(things: Vec<Thing>, actions: Vec<Action>) -> Vec<str> {
     out
 }
 
-priv fn before(area: str) -> str { if area == "home" { "home." } else { "home.$area." } }
+priv fn before(area: str) -> str { if area == "home" { "home." } else if area == "any" { "(any thing)." } else { "home.$area." } }
 
 /// Everything there is, a line each.
 pub fn describe_briefly(things: Vec<Thing>, actions: Vec<Action>) -> str {

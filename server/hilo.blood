@@ -29,8 +29,41 @@ pub layer HeatOrders.Queue: HeatOrders {
     fn take() -> Option<HeatOrder> { waiting.recv_timeout(1_000_000_000).ok() }
 }
 
+/// Ask for challenges and Hilo's weather this often. Challenges are announced a day ahead, and their
+/// phases then begin by our own clock.
+priv const AROUND_EVERY: u64 = 30
+/// Savings change once a day.
+priv const SAVINGS_EVERY: u64 = 720
+
+/// What comes along less often than readings. None of it may hold up the heating.
+priv struct Around { challenges: Option<Vec<link.hilo.Challenge>>, failed: bool }
+
+priv fn Around.look(mut x: Around, a: link.hilo.Account, round: u64)
+    needs { State, http.SseHub, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let failure: Option<link.hilo.Error> = .None
+    if round % AROUND_EVERY == 0 {
+        match (try a.challenges()) {
+            .Ok(all) => { x.challenges = .Some(all) }
+            .Err(e) => { failure = .Some(e) }
+        }
+        match (try a.weather()) {
+            .Ok(r) => publish(r, unix_ms())
+            .Err(e) => { failure = .Some(e) }
+        }
+    }
+    if round % SAVINGS_EVERY == 0 {
+        match (try a.savings()) {
+            .Ok(r) => publish(r, unix_ms())
+            .Err(e) => { failure = .Some(e) }
+        }
+    }
+    if failure is .Some(e) { if !x.failed && e != .Stopped { std.sys.Stdio.eprintln("Hilo: challenges, savings or weather: $e. Trying again later.") } }
+    if round % AROUND_EVERY == 0 { x.failed = failure.is_some() }
+    if x.challenges is .Some(all) { publish(link.hilo.challenge_reports(all, unix_ms()), unix_ms()) }
+}
+
 /// One round: stay signed in, know the devices, read them.
-priv fn hilo_round(mut a: link.hilo.Account, relist: bool, dir: str)
+priv fn hilo_round(mut a: link.hilo.Account, mut line: link.web.Keeper, relist: bool, dir: str)
     needs { State, http.SseHub, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { link.hilo.Error } {
     if a.renew_if_due()? is .Some(fresh) {
         if (try save_private_in(dir, "hilo.json", std.json.encode(fresh))).is_err() {
@@ -38,7 +71,7 @@ priv fn hilo_round(mut a: link.hilo.Account, relist: bool, dir: str)
         }
     }
     if relist || a.devices.is_empty() { a.load()? }
-    publish(a.read()?, unix_ms())
+    publish(a.read(mut line)?, unix_ms())
 }
 
 /// `dir` is where a renewed login is stored.
@@ -49,19 +82,28 @@ pub fn keep_hilo(saved: Option<link.hilo.Tokens>, dir: str)
         return
     }
     let a = link.hilo.Account.from_tokens(tokens)
+    let line = link.hilo.new_line()
+    defer link.web.Keeper.release(move line)
     let failures: u64 = 0
     let rounds: u64 = 0
+    let around = Around { challenges: .None, failed: false }
+    let good_rounds: u64 = 0
     while !std.tasks.scope_cancelled() {
-        let round = try hilo_round(mut a, rounds % RELIST_EVERY == 0, dir)
+        let round = try hilo_round(mut a, mut line, rounds % RELIST_EVERY == 0, dir)
         rounds += 1
         match round {
-            .Ok(_) => { failures = 0 }
+            .Ok(_) => {
+                failures = 0
+                around.look(a, good_rounds)
+                good_rounds += 1
+            }
             .Err(.Stopped) => return
             .Err(e) => {
                 failures += 1
                 if failures == 1 { std.sys.Stdio.eprintln("Hilo: $e. Trying again.") }
                 if failures == GIVE_UP_AFTER {
-                    let lost: Vec<core.Report> = []
+                    // Nobody knows about the gateway while Hilo itself is away.
+                    let lost: Vec<core.Report> = [core.Report { id: "hilo.gateway.connected", name: .None, value: .Unknown }]
                     for d in a.devices {
                         for what in ["temperature", "target", "power"] {
                             if d.kind != "Thermostat" && what != "power" { continue }

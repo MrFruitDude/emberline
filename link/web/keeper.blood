@@ -1,0 +1,76 @@
+/// One connection to one cloud service, kept open between requests, because opening a new one costs
+/// far more than the request itself.
+namespace link.web
+
+/// A connection that rested longer than this is replaced. Many services hang up after a few minutes.
+priv const LONGEST_REST_NS: u64 = 240_000_000_000
+
+pub linear struct Keeper { priv host: str, priv line: Option<Line>, priv used_ns: u64, priv opened: u64 }
+
+pub fn Keeper.new(host: str) -> Keeper { Keeper { host: host.clone(), line: .None, used_ns: 0, opened: 0 } }
+
+/// How many connections it has opened so far.
+pub fn Keeper.opened(k: Keeper) -> u64 { k.opened }
+
+pub fn Keeper.hang_up(mut k: Keeper) needs { link.tls.Native, std.sys.Net, std.sys.Poll } {
+    if k.line.take() is .Some(l) { Line.close(move l) }
+}
+
+pub fn Keeper.release(move k: Keeper) needs { link.tls.Native, std.sys.Net, std.sys.Poll } {
+    k.hang_up()
+    let Keeper { line, .. } = move k
+    if move line is .Some(l) { Line.close(move l) }
+}
+
+/// Opens a connection to the first address that answers.
+priv fn dial(host: str) -> Line needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let names = std.sys.Dns.resolve(host) catch { _ => fail .Unreachable }
+    let addrs = std.sys.SocketAddr.from_dns(names, 443) catch { _ => fail .Unreachable }
+    for addr in addrs {
+        return Line.open(addr, .Cloud(host.clone())) catch { e => if e == .Unreachable { continue } else { fail e } }
+    }
+    fail .Unreachable
+}
+
+/// Reads a whole answer. The other side may hang up just as a request is on its way, and nobody can
+/// tell then whether it was heard. So it is sent once more on a new connection, and only requests
+/// that may safely run twice belong here.
+pub fn Keeper.fetch(mut k: Keeper, ask: Ask) -> Answer
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } requires ask.host == k.host {
+    let request = request_text(ask, true)
+    if k.line is .Some(l) {
+        if std.sys.Clock.now() - k.used_ns > LONGEST_REST_NS || !l.is_quiet() { k.hang_up() }
+    }
+    for _ in 0..2u64 {
+        let used_before = k.line.is_some()
+        let line = match k.line.take() {
+            .Some(l) => l
+            .None => {
+                k.opened += 1
+                dial(k.host)?
+            }
+        }
+        let answer = Answer { status: 0, body: [] }
+        let too_long = false
+        let end = try line.ask(request, 30_000, { status, part =>
+            answer.status = status
+            too_long = answer.body.len() + part.len() > MAX_ANSWER
+            if !too_long { answer.body.append_move(part.to_vec()) }
+            !too_long
+        })
+        if end == .Ok(true) {
+            // The place is empty, as the line was taken from it.
+            if std.mem.replace(mut k.line, .Some(move line)) is .Some(old) { Line.close(move old) }
+            k.used_ns = std.sys.Clock.now()
+        } else {
+            Line.close(move line)
+        }
+        if too_long { fail .Garbled }
+        match end {
+            .Ok(_) => return answer
+            .Err(.Unreachable) if used_before && answer.status == 0 => continue
+            .Err(e) => fail e
+        }
+    }
+    fail .Unreachable
+}

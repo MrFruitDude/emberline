@@ -1,0 +1,73 @@
+/// Slow questions to the internet, answered one after another by a worker, so that neither the web
+/// page nor the music ever waits for them.
+namespace server
+
+pub enum Errand {
+    /// Look for stations. The answer is kept under `id`.
+    FindStations { id: u64, text: str }
+    /// Look for songs in Spotify.
+    FindSpotify { id: u64, text: str }
+    /// Let Spotify play these songs on Emberline, one after another.
+    PlaySpotify { uris: Vec<str> }
+    /// Skip a song that was started in the Spotify app, or go back to the one before.
+    SkipSpotify { back: bool }
+    /// Bring our copy of the person's Spotify library up to date.
+    SyncSpotify
+    /// Fetch what is in a Spotify playlist.
+    OpenSpotifyList { id: u64 }
+    /// Begin to sign in to the Spotify library.
+    SpotifySignIn
+    /// The end of a sign-in, as the address where it ended.
+    SpotifySignedIn { address: str }
+}
+
+@derive(Eq, Show)
+pub struct Answer { pub id: u64, pub items: Vec<music.library.Item>, pub problem: str }
+
+pub shareable service Errands {
+    /// False when too many are waiting.
+    fn give(move e: Errand) -> bool
+    fn take(wait_ns: u64) -> Option<Errand>
+    fn new_id() -> u64
+    fn answer(move a: Answer)
+    /// An answer, for as long as it is one of the last few.
+    fn answered(id: u64) -> Option<Answer>
+    /// Something that was found, by its name.
+    fn found(uri: str) -> Option<music.library.Item>
+}
+
+struct Answers { next: u64, kept: Vec<Answer> }
+/// Each open page may look at another one.
+priv const KEPT_ANSWERS: u64 = 4
+
+priv fn new_errands() -> std.sync.Channel<Errand> { std.sync.Channel.new(16) }
+priv fn drop_errands(move q: std.sync.Channel<Errand>) { std.sync.Channel.release(move q) }
+
+pub layer Errands.Queue: Errands {
+    let waiting: std.sync.Channel<Errand> = new_errands()
+    defer drop_errands(move waiting)
+    let answers: Shared<Mutex<Answers>> = Shared.new_mutex(Answers { next: 1, kept: [] })
+
+    fn give(move e: Errand) -> bool { waiting.try_send(move e).is_ok() }
+    fn take(wait_ns: u64) -> Option<Errand> { waiting.recv_timeout(wait_ns).ok() }
+    fn new_id() -> u64 { Shared.with_mutex(answers, { mut a => a.next += 1; a.next }) }
+    fn answer(move a: Answer) {
+        let fresh = Option.Some(move a)
+        Shared.with_mutex(answers, { mut all =>
+            if all.kept.len() >= KEPT_ANSWERS { let _ = try all.kept.remove(0) }
+            if std.mem.replace(mut fresh, .None) is .Some(x) { all.kept.push(x) }
+        })
+    }
+    fn answered(id: u64) -> Option<Answer> {
+        Shared.with_mutex(answers, { all =>
+            for a in all.kept { if a.id == id { return .Some(a.clone()) } }
+            Option<Answer>.None
+        })
+    }
+    fn found(uri: str) -> Option<music.library.Item> {
+        Shared.with_mutex(answers, { all =>
+            for a in all.kept { for i in a.items { if i.uri == uri { return .Some(i.clone()) } } }
+            Option<music.library.Item>.None
+        })
+    }
+}

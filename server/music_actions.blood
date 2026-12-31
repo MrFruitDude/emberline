@@ -1,0 +1,225 @@
+/// Radio, recordings, the library, playlists and the queue, as actions. See `actions.blood`.
+/// `music_web.blood` does the work for both the page and this.
+namespace server
+
+/// No address of an item is longer.
+priv const LONGEST_URI: f64 = 2048.0
+priv const ITEM: str = "{uri: string, kind: \"track\" | \"station\" | \"recording\" | \"ambient\", title: string, artists: string, album: string, seconds: number, favourite: boolean}"
+
+priv fn uris(about: str) -> Arg { Arg { name: "uris", kind: .Texts, most: LONGEST_URI, count: music.library.MOST_IN_LIST, about: about.clone() } }
+priv fn list_id() -> Arg { Arg { name: "id", kind: .Whole, most: 9007199254740991.0, about: "from playlists()" } }
+
+pub fn music_actions() -> Vec<Action> {
+    [
+        Action {
+            name: "music.play", about: "Plays songs, stations, recordings or ambient sounds in the rooms that play along. Every item's uri comes from another call here", path: "/api/music/play", route: 211, words: "start song radio listen"
+            args: [
+                uris("what to play, in order")
+                Arg { name: "playlist", kind: .Whole, most: 9007199254740991.0, about: "or the id of a playlist" }
+                Arg { name: "address", kind: .Text, most: LONGEST_URI, about: "or the web address of a radio stream" }
+                Arg { name: "when", kind: .Text, words: ["now", "next", "last"], about: "now replaces the queue, and is meant when left out" }
+                Arg { name: "first", kind: .Whole, most: 20_000.0, about: "the place in the list to begin at, from 0" }
+            ]
+        }
+        Action {
+            name: "music.control", about: "Pauses, goes on and skips. Seeking works in recordings only", path: "/api/music/control", route: 213, only_shorts: true, words: "pause resume stop skip next previous"
+            args: [
+                Arg { name: "op", kind: .Text, required: true, words: ["play", "pause", "stop", "next", "previous", "seek", "crossfade"] }
+                Arg { name: "seconds", kind: .Number, most: 999_999.0 }
+            ]
+            shorts: [
+                Short { name: "pause", fixed: r#"{"op":"pause"}"# }
+                Short { name: "resume", fixed: r#"{"op":"play"}"# }
+                Short { name: "stop", fixed: r#"{"op":"stop"}"# }
+                Short { name: "next", fixed: r#"{"op":"next"}"# }
+                Short { name: "previous", fixed: r#"{"op":"previous"}"# }
+                Short { name: "seek", args: ["seconds"], fixed: r#"{"op":"seek"}"# }
+                Short { name: "setCrossfade", args: ["seconds"], fixed: r#"{"op":"crossfade"}"# }
+            ]
+        }
+        Action {
+            name: "music.search", about: "Looks for radio stations or for songs in Spotify", effect: .Read, path: "/api/music/look", route: 210, words: "find radio station song artist"
+            args: [
+                Arg { name: "place", kind: .Text, required: true, words: ["stations", "spotify"], form: "\"stations\"|\"spotify\"" }
+                Arg { name: "text", kind: .Text, required: true }
+            ]
+            gives: "$ITEM[]"
+        }
+        Action {
+            name: "music.library", about: "The home's own collection, at most 500, best match first", effect: .Read, words: "songs favourites collection saved"
+            args: [
+                Arg { name: "text", kind: .Text, about: "everything when left out" }
+                Arg { name: "kind", kind: .Text, words: ["track", "station", "recording", "ambient"] }
+                Arg { name: "favourites", kind: .Yes }
+            ]
+            gives: "$ITEM[]"
+        }
+        Action { name: "music.recordings", about: "Recordings on this server, in a folder or at the top", effect: .Read, args: [Arg { name: "folder", kind: .Text, most: LONGEST_URI }], gives: "{items: $ITEM[], folders: string[]}" }
+        Action { name: "music.ambientSounds", about: "Rain, waves and other sounds without an end", effect: .Read, gives: "$ITEM[]", words: "sleep noise relax" }
+        Action { name: "music.queue", about: "What plays now and next, in order", effect: .Read, gives: "{now: number, shuffled: boolean, repeat: string, rows: {id: number, item: $ITEM}[]}" }
+        Action {
+            name: "music.changeQueue", about: "Changes the queue. An id comes from queue()", path: "/api/music/queue", route: 212, only_shorts: true, words: "shuffle repeat"
+            args: [
+                Arg { name: "op", kind: .Text, required: true, words: ["go", "remove", "move", "clear", "shuffle", "repeat"] }
+                Arg { name: "id", kind: .Whole, most: 9007199254740991.0 }
+                Arg { name: "to", kind: .Whole, most: 20_000.0, about: "the new place, from 0" }
+                Arg { name: "on", kind: .Yes }
+                Arg { name: "how", kind: .Text, words: ["off", "all", "one"], form: "\"off\"|\"all\"|\"one\"" }
+            ]
+            shorts: [
+                Short { name: "goTo", args: ["id"], fixed: r#"{"op":"go"}"# }
+                Short { name: "unqueue", args: ["id"], fixed: r#"{"op":"remove"}"# }
+                Short { name: "moveInQueue", args: ["id", "to"], fixed: r#"{"op":"move"}"# }
+                Short { name: "clearQueue", fixed: r#"{"op":"clear"}"# }
+                Short { name: "setShuffle", args: ["on"], fixed: r#"{"op":"shuffle"}"# }
+                Short { name: "setRepeat", args: ["how"], fixed: r#"{"op":"repeat"}"# }
+            ]
+        }
+        Action { name: "music.played", about: "The last 200 things played, newest first", effect: .Read, gives: "{time: string, item: $ITEM}[]", words: "history yesterday heard" }
+        Action {
+            name: "music.setFavourite", about: "Marks an item or a playlist as a favourite, or no longer", path: "/api/music/favourite", route: 214, words: "love like heart"
+            args: [
+                Arg { name: "uri", kind: .Text, most: LONGEST_URI }
+                Arg { name: "playlist", kind: .Whole, most: 9007199254740991.0, about: "or the id of a playlist" }
+                Arg { name: "on", kind: .Yes, required: true }
+            ]
+        }
+        Action {
+            name: "music.keep", about: "Puts an item into the library, or takes it out", path: "/api/music/keep", route: 215, words: "save add"
+            args: [Arg { name: "uri", kind: .Text, most: LONGEST_URI, required: true }, Arg { name: "on", kind: .Yes, required: true }]
+        }
+        Action { name: "music.playlists", about: "All playlists. Those from Spotify cannot be changed here", effect: .Read, gives: "{id: number, name: string, favourite: boolean, items: number, spotify: boolean}[]" }
+        Action {
+            name: "music.playlist", about: "One playlist with its items. A Spotify playlist may be empty at first: its songs are then being fetched", effect: .Read
+            args: [Arg { name: "id", kind: .Whole, most: 9007199254740991.0, required: true, about: "from playlists()" }]
+            gives: "{id: number, name: string, items: $ITEM[]}"
+        }
+        Action {
+            name: "music.changePlaylist", about: "Makes and changes playlists of the home's own", path: "/api/music/playlist", route: 216, only_shorts: true
+            args: [
+                list_id()
+                Arg { name: "name", kind: .Text }
+                uris("its items, in order")
+                Arg { name: "add", kind: .Texts, most: LONGEST_URI, count: music.library.MOST_IN_LIST, about: "uris" }
+                Arg { name: "remove", kind: .Yes }
+            ]
+            shorts: [
+                Short { name: "addPlaylist", args: ["name", "uris"] }
+                Short { name: "renamePlaylist", args: ["id", "name"] }
+                Short { name: "addToPlaylist", args: ["id", "add"] }
+                // What was in the list before is lost.
+                Short { name: "replacePlaylist", args: ["id", "uris"], effect: .Some(.Disruptive) }
+                Short { name: "removePlaylist", args: ["id"], fixed: r#"{"remove":true}"#, effect: .Some(.Disruptive) }
+            ]
+        }
+    ]
+}
+
+/// An item as agents see it, without its picture.
+@derive(std.Json)
+priv struct TextItem { uri: str, kind: str, title: str, artists: str, album: str, seconds: u32, favourite: bool }
+@derive(std.Json)
+priv struct TextRow { id: u64, item: TextItem }
+@derive(std.Json)
+priv struct TextQueue { now: u64, shuffled: bool, repeat: str, rows: Vec<TextRow> }
+@derive(std.Json)
+priv struct TextPlayed { time: str, item: TextItem }
+@derive(std.Json)
+priv struct TextFolder { items: Vec<TextItem>, folders: Vec<str> }
+@derive(std.Json)
+priv struct TextList { id: u64, name: str, favourite: bool, items: u64, spotify: bool }
+@derive(std.Json)
+priv struct TextListItems { id: u64, name: str, items: Vec<TextItem> }
+
+priv fn told_item(i: Shown) -> TextItem {
+    TextItem { uri: i.uri.clone(), kind: i.kind.clone(), title: i.title.clone(), artists: i.artists.clone(), album: i.album.clone(), seconds: i.seconds, favourite: i.favourite }
+}
+priv fn told_items(list: Vec<music.library.Item>) -> Vec<TextItem> { list.map { i => told_item(shown(i)) } }
+
+/// The answer of the page's own function, with the pictures left out.
+priv fn folder_of(r: http.Response) -> Result<TextFolder, Done> {
+    let d = Done.from_answer(r)
+    if !d.is_good() { return .Err(d) }
+    let a = std.json.decode<ItemsAnswer>(d.data) catch { _ => return .Err(Done.refused(500, "that could not be read")) }
+    .Ok(TextFolder { items: a.items.map { i => told_item(i) }, folders: a.folders.clone() })
+}
+
+priv fn word_of(args: std.json.Value, name: str) -> str { if args.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// How long a search on the internet may take.
+priv const SEARCH_MS: u64 = 15_000
+
+/// Waits for the answer of a search, which the page would hear of by itself.
+priv fn searched(id: u64) -> Done needs { State, Errands, std.sys.Clock } {
+    let end = std.sys.Clock.now() + SEARCH_MS * 1_000_000
+    while true {
+        let seq = State.snapshot().seq
+        if Errands.answered(id) is .Some(a) {
+            if a.items.is_empty() && !a.problem.is_empty() { return Done.refused(502, a.problem) }
+            return Done { status: 200, data: std.json.encode(told_items(a.items)) }
+        }
+        let now = std.sys.Clock.now()
+        if now >= end || std.tasks.scope_cancelled() { return Done.refused(504, "the search took too long. Try again") }
+        State.wait(seq, (end - now) / 1_000_000 + 1)
+    }
+    Done.refused(504, "the search took too long. Try again")
+}
+
+/// The actions of this file that only read.
+priv fn read_music(name: str, args: std.json.Value, setup: MusicSetup) -> Done needs { State, Library, Errands, std.sys.Fs, std.sys.Clock } {
+    let data = match name {
+        "music.library" => {
+            let kind = word_of(args, "kind")
+            let only = if kind.is_empty() { Option<music.library.Kind>.None } else { Option.Some(music.library.Kind.from_word(kind)) }
+            std.json.encode(told_items(Library.search(word_of(args, "text"), only, yes_of(args, "favourites") ?? false, 500)))
+        }
+        "music.recordings" => match folder_of(browse("recordings", word_of(args, "folder"), setup)) { .Ok(f) => std.json.encode(f), .Err(d) => return d.clone() }
+        "music.ambientSounds" => match folder_of(browse("ambient", "", setup)) { .Ok(f) => std.json.encode(f.items), .Err(d) => return d.clone() }
+        "music.queue" => {
+            let q = Library.queue()
+            std.json.encode(TextQueue { now: q.now, shuffled: q.shuffled, repeat: q.repeat.clone(), rows: q.rows.map { r => TextRow { id: r.id, item: told_item(shown(r.item)) } } })
+        }
+        "music.played" => {
+            let out: Vec<TextPlayed> = []
+            for h in Library.history(200) { out.push(TextPlayed { time: local_ms(h.1 * 1000), item: told_item(shown(h.0)) }) }
+            std.json.encode(out)
+        }
+        "music.playlists" => std.json.encode(Library.lists().map { l => TextList { id: l.id, name: l.name.clone(), favourite: l.favourite, items: l.items, spotify: !l.uri.is_empty() } })
+        "music.playlist" => {
+            let .Some(found) = Library.list((number_of(args, "id") ?? 0.0).to_u64()) else { return Done.refused(404, "no such playlist") }
+            let (l, items) = move found
+            if items.is_empty() && l.uri.starts_with("spotify:") { let _ = Errands.give(.OpenSpotifyList(l.id)) }
+            std.json.encode(TextListItems { id: l.id, name: l.name.clone(), items: told_items(items) })
+        }
+        _ => return Done.refused(404, "there is no action \"$name\"")
+    }
+    Done { status: 200, data }
+}
+
+@derive(std.Json)
+priv struct Looked { look: Option<u64> }
+
+/// Carries out the actions of this file for agents.
+pub fn perform_music(name: str, args: std.json.Value, setup: MusicSetup) -> Done
+    needs { State, http.SseHub, Library, Errands, MusicOrders, std.sys.Fs, std.sys.Clock } {
+    let all = music_actions()
+    let .Some(i) = find_action(all, name) else { return Done.refused(404, "there is no action \"$name\"") }
+    if all[i].route == 0 { return read_music(name, args, setup) }
+    let d = Done.from_answer(change_music(all[i].route, args, setup))
+    if name != "music.search" || !d.is_good() { return d }
+    let id = (std.json.decode<Looked>(d.data) catch { _ => return Done.refused(500, "that could not be read") }).look
+    searched(id ?? 0)
+}
+
+pub layer Actions.Music(setup: MusicSetup): Actions needs { Actions, State, http.SseHub, Library, Errands, MusicOrders, std.sys.Fs, std.sys.Clock } {
+    fn things() -> Vec<Thing> { Actions.things() }
+    fn all() -> Vec<Action> {
+        let list = Actions.all()
+        list.append_move(music_actions())
+        list
+    }
+    fn perform(name: str, target: str, args: std.json.Value) -> Done {
+        if find_action(music_actions(), name).is_none() { return Actions.perform(name, target, args) }
+        perform_music(name, args, setup)
+    }
+}

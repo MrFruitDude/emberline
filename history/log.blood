@@ -1,0 +1,255 @@
+/// How a day of changes is written down. A file is a row of blocks. Each block carries its length
+/// and a checksum, so a block that a power cut tore apart is noticed and dropped, and everything
+/// before it stays good. A file names each entity once and stands on its own.
+namespace history
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub at_ms: i64
+    /// Its place in `Names`.
+    pub who: u64
+    pub value: core.Value
+    /// Only repeats what was already so when the file began. Nothing happened at this moment.
+    pub carried: bool
+}
+
+@derive(Eq, Show)
+pub struct Known { pub id: str, pub name: str }
+
+/// The entities a file has named so far, in order.
+pub struct Names { pub list: Vec<Known>, priv places: Map<str, u64> }
+
+pub fn Names.new() -> Names { Names { list: [], places: Map.new<str, u64>() } }
+pub fn Names.find(n: Names, id: str) -> Option<u64> { n.places.lookup(id) }
+
+priv fn Names.add(mut n: Names, id: str, name: str) -> u64 {
+    let place = n.list.len()
+    n.places.insert(id.clone(), place)
+    n.list.push(Known { id: id.clone(), name: name.clone() })
+    place
+}
+
+/// Length and checksum in front of each block.
+priv const HEAD: u64 = 8
+/// Larger than any block we write. A longer one is damage.
+priv const MAX_BLOCK: u64 = 1_048_576
+priv const MAX_TEXT: u64 = 200
+/// Times are kept to a tenth of a second.
+priv const TICK_MS: i64 = 100
+
+priv const IS_UNKNOWN: u64 = 0
+priv const IS_OFF: u64 = 1
+priv const IS_ON: u64 = 2
+priv const IS_WHOLE: u64 = 3
+priv const IS_TENTHS: u64 = 4
+priv const IS_HUNDREDTHS: u64 = 5
+priv const IS_TEXT: u64 = 6
+priv const IS_NAME: u64 = 7
+
+/// Small numbers take one byte, larger ones more.
+priv fn put(mut out: std.bytes.Bytes, n: u64) {
+    let rest = n
+    while rest >= 128 {
+        out.push_byte((rest % 128 + 128).to_u8())
+        rest = rest / 128
+    }
+    out.push_byte(rest.to_u8())
+}
+
+priv fn put_signed(mut out: std.bytes.Bytes, n: i64) {
+    put(mut out, if n < 0 { (-(n + 1)).to_u64() * 2 + 1 } else { n.to_u64() * 2 })
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, s: str) {
+    let end = if s.len() > MAX_TEXT { s.floor_char_boundary(MAX_TEXT) } else { s.len() }
+    put(mut out, end)
+    out.push_str(s[0..end])
+}
+
+/// What a value looks like once it has been written down and read again. Two decimals are plenty
+/// for a home, and they keep the noise of a sensor from filling the disk.
+pub fn as_kept(v: core.Value) -> core.Value {
+    match v {
+        .Number(n) => {
+            if !(n > -1.0e12 && n < 1.0e12) { return .Unknown }
+            .Number(std.f64.round(n * 100.0) / 100.0)
+        }
+        .Text(s) => if s.len() > MAX_TEXT { .Text(s[0..s.floor_char_boundary(MAX_TEXT)].clone()) } else { v.clone() }
+        _ => v.clone()
+    }
+}
+
+/// Collects changes until they are worth writing.
+pub struct Writer {
+    pub names: Names
+    priv body: std.bytes.Bytes
+    priv last_tick: i64
+    priv begun: bool
+    priv carried: bool
+}
+
+pub fn Writer.new(move names: Names) -> Writer {
+    Writer { names: move names, body: std.bytes.Bytes.new(), last_tick: 0, begun: false, carried: false }
+}
+
+pub fn Writer.waiting(w: Writer) -> u64 { w.body.len() }
+
+/// Adds one change. `name` is only used the first time a file mentions the entity.
+pub fn Writer.add(mut w: Writer, at_ms: i64, id: str, name: str, value: core.Value) {
+    let tick = at_ms / TICK_MS
+    if !w.begun {
+        w.begun = true
+        w.body.push_byte(if w.carried { 1 } else { 0 })
+        put_signed(mut w.body, tick)
+        w.last_tick = tick
+    }
+    let who = match w.names.find(id) {
+        .Some(at) => at
+        .None => {
+            put(mut w.body, IS_NAME)
+            put_text(mut w.body, id)
+            put_text(mut w.body, name)
+            w.names.add(id, name)
+        }
+    }
+    let kind = IS_UNKNOWN
+    let amount: i64 = 0
+    match value {
+        .Unknown => {}
+        .Switch(on) => { kind = if on { IS_ON } else { IS_OFF } }
+        .Text(_) => { kind = IS_TEXT }
+        .Number(n) => {
+            if n > -1.0e12 && n < 1.0e12 {
+                let cents = std.f64.round(n * 100.0).to_i64()
+                if cents % 100 == 0 {
+                    kind = IS_WHOLE
+                    amount = cents / 100
+                } else if cents % 10 == 0 {
+                    kind = IS_TENTHS
+                    amount = cents / 10
+                } else {
+                    kind = IS_HUNDREDTHS
+                    amount = cents
+                }
+            }
+        }
+    }
+    put(mut w.body, who * 8 + kind)
+    // A clock that was set back must not break the file, so steps may be negative.
+    put_signed(mut w.body, tick - w.last_tick)
+    w.last_tick = tick
+    if kind == IS_WHOLE || kind == IS_TENTHS || kind == IS_HUNDREDTHS { put_signed(mut w.body, amount) }
+    if value is .Text(s) { put_text(mut w.body, s) }
+}
+
+/// The block that `take` would give, which stays waiting.
+pub fn Writer.peek(w: Writer) -> Vec<u8> {
+    if !w.begun { return [] }
+    let out = std.bytes.Bytes.with_capacity(HEAD + w.body.len())
+    out.push_u32_le(w.body.len().to_u32())
+    out.push_u32_le(std.hash.crc32(w.body.view_of()))
+    out.push_bytes(w.body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The block to append to the file, or nothing when there is nothing to write. Changes added after
+/// this start a new block.
+pub fn Writer.take(mut w: Writer) -> Vec<u8> {
+    let out = w.peek()
+    w.body.clear()
+    w.begun = false
+    out
+}
+
+/// Starts a file with how things stand, so that it can be read without the one before it.
+pub fn carry(now: Vec<(Known, core.Value)>, at_ms: i64) -> Writer {
+    let w = Writer.new(Names.new())
+    w.carried = true
+    for (who, value) in now { w.add(at_ms, who.id, who.name, value) }
+    w
+}
+
+/// Ends the opening block and goes on with real changes.
+pub fn Writer.opened(mut w: Writer) -> Vec<u8> {
+    let first = w.take()
+    w.carried = false
+    first
+}
+
+struct Reader { at: u64, bad: bool }
+
+priv fn Reader.number(mut r: Reader, b: [u8]) -> u64 {
+    let out: u64 = 0
+    let scale: u64 = 1
+    for i in 0..9u64 {
+        if r.at >= b.len() { break }
+        let c = b[r.at].to_u64()
+        r.at += 1
+        out += c % 128 * scale
+        if c < 128 { return out }
+        scale = scale * 128
+    }
+    r.bad = true
+    0
+}
+
+priv fn Reader.signed(mut r: Reader, b: [u8]) -> i64 {
+    let n = r.number(b)
+    if n % 2 == 1 { -((n / 2).to_i64()) - 1 } else { (n / 2).to_i64() }
+}
+
+priv fn Reader.text(mut r: Reader, b: [u8]) -> str {
+    let n = r.number(b)
+    if r.bad || n > b.len() - r.at {
+        r.bad = true
+        return ""
+    }
+    let s = std.bytes.to_str(b[r.at..r.at + n]) catch { _ => "" }
+    r.at += n
+    s
+}
+
+pub struct Read {
+    pub names: Names
+    /// How many bytes from the start are good. Anything after them was torn off.
+    pub good: u64
+}
+
+/// Goes through a file and hands over each change in order, until the end or the first damage.
+pub fn read(file: [u8], each: (Entry, Known) -> ()) -> Read {
+    let names = Names.new()
+    let good: u64 = 0
+    while file.len() - good >= HEAD {
+        let len = std.bytes.load_u32_le(file, good).to_u64()
+        if len == 0 || len > MAX_BLOCK || len > file.len() - good - HEAD { break }
+        let b = file[good + HEAD..good + HEAD + len]
+        if std.hash.crc32(b) != std.bytes.load_u32_le(file, good + 4) { break }
+        let r = Reader { at: 1, bad: false }
+        let carried = b[0] == 1
+        let tick = r.signed(b)
+        while r.at < b.len() && !r.bad {
+            let head = r.number(b)
+            if head == IS_NAME {
+                let id = r.text(b)
+                let name = r.text(b)
+                let _ = names.add(id, name)
+                continue
+            }
+            let who = head / 8
+            tick += r.signed(b)
+            let value: core.Value = match head % 8 {
+                1 => .Switch(false)
+                2 => .Switch(true)
+                3 => .Number(r.signed(b).to_f64())
+                4 => .Number(r.signed(b).to_f64() / 10.0)
+                5 => .Number(r.signed(b).to_f64() / 100.0)
+                6 => .Text(r.text(b))
+                _ => .Unknown
+            }
+            if r.bad || who >= names.list.len() { break }
+            each(Entry { at_ms: tick * TICK_MS, who, value, carried }, names.list[who])
+        }
+        good += HEAD + len
+    }
+    Read { names: move names, good }
+}

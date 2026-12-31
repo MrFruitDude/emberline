@@ -115,7 +115,7 @@ priv fn agent_tools(things: Vec<Thing>, actions: Vec<Action>) -> Vec<mcp.Tool> f
     let code = r#""code":{"type":"string","description":"The script. Its return value is the answer"}"#
     let look = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{$code},\"required\":[\"code\"],\"additionalProperties\":false}")?
     // Only worth its words where something disruptive exists.
-    let extra = if actions.any({ a => a.effect == .Disruptive }) { r#","allow_disruptive":{"type":"boolean","description":"Only after the person agreed: allows actions that disturb people or can lose something"}"# } else { "" }
+    let extra = if actions.any({ a => a.effect == .Disruptive || a.shorts.any({ s => s.effect == .Some(.Disruptive) }) }) { r#","allow_disruptive":{"type":"boolean","description":"Only after the person agreed: allows actions that disturb people or can lose something"}"# } else { "" }
     let act = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{$code$extra},\"required\":[\"code\"],\"additionalProperties\":false}")?
     [
         mcp.Tool.new("run_script", about_run(things, actions), move act).with_annotations(hints("Control the home", false))

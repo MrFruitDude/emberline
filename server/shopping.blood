@@ -1,0 +1,166 @@
+/// One shopping list for the home. Every change is on the disk before it is confirmed, and open
+/// pages hear of it through `list.shopping`, which counts changes.
+namespace server
+
+@derive(std.Json, Eq, Show)
+pub struct ListItem { pub id: u64, pub name: str, pub done: bool }
+
+@derive(std.Json, Eq, Show)
+pub struct ShoppingList {
+    /// Grows with every change, also across restarts.
+    pub version: u64
+    pub items: Vec<ListItem>
+}
+
+/// What a page asks for. Exactly one kind of change: `add`, `clear_done`, or `id` with the rest.
+@derive(std.Json, Eq, Show)
+pub struct ListOrder {
+    pub add: Option<str> = .None
+    pub clear_done: Option<bool> = .None
+    pub id: Option<u64> = .None
+    pub done: Option<bool> = .None
+    pub name: Option<str> = .None
+    /// Moves the item in front of this one, or to the end when it is 0.
+    pub before: Option<u64> = .None
+    pub remove: Option<bool> = .None
+}
+
+/// An entry of Home Assistant's own list file.
+@derive(std.Json, Eq, Show)
+pub struct OldItem { pub name: str, pub complete: Option<bool> }
+
+@derive(Copy, Eq, Show)
+pub enum ListEnd {
+    Changed
+    /// It was already so.
+    Same
+    NotFound
+    BadOrder
+    NotSaved
+}
+
+priv const MOST_ITEMS: u64 = 500
+priv const MOST_NAME: u64 = 200
+
+priv fn clean(name: str) -> Option<str> {
+    let n = name.trim()
+    if n.is_empty() || n.len() > MOST_NAME { return .None }
+    for i in 0..n.len() { if n.byte(i) < ' ' { return .None } }
+    .Some(n)
+}
+
+priv fn ShoppingList.place(l: ShoppingList, id: u64) -> Option<u64> { l.items.find_index({ x => x.id == id }) }
+
+/// Something that is already on the list is not added twice. If it was ticked, it is wanted again.
+priv fn ShoppingList.add(mut l: ShoppingList, name: str, done: bool) -> ListEnd {
+    let .Some(n) = clean(name) else { return .BadOrder }
+    let low = std.text.ascii_lower_str(n)
+    if l.items.find_index({ x => std.text.ascii_lower_str(x.name) == low }) is .Some(i) {
+        if !l.items[i].done || done { return .Same }
+        let again = l.items[i].clone()
+        again.done = false
+        l.items.remove(i) ?? return .NotFound
+        l.items.push(again)
+        return .Changed
+    }
+    if l.items.len() >= MOST_ITEMS { return .BadOrder }
+    let top: u64 = 0
+    for x in l.items { top = std.num.max(top, x.id) }
+    l.items.push(ListItem { id: top + 1, name: n, done })
+    .Changed
+}
+
+pub fn ShoppingList.apply(mut l: ShoppingList, o: ListOrder) -> ListEnd {
+    if o.add is .Some(name) { return l.add(name, false) }
+    let before = l.items.clone()
+    if o.clear_done == .Some(true) {
+        l.items.retain { x => !x.done }
+    } else {
+        let .Some(id) = o.id else { return .BadOrder }
+        let .Some(i) = l.place(id) else { return .NotFound }
+        if o.remove == .Some(true) {
+            l.items.remove(i) ?? return .NotFound
+        } else if o.before is .Some(next) {
+            if next == id { return .Same }
+            if next != 0 && l.place(next).is_none() { return .NotFound }
+            let moved = l.items[i].clone()
+            l.items.remove(i) ?? return .NotFound
+            l.items.insert(if next == 0 { l.items.len() } else { l.place(next) ?? 0 }, moved) ?? return .NotFound
+        } else {
+            if o.done.is_none() && o.name.is_none() { return .BadOrder }
+            if o.name is .Some(name) {
+                let .Some(n) = clean(name) else { return .BadOrder }
+                l.items[i].name = n
+            }
+            if o.done is .Some(done) { l.items[i].done = done }
+        }
+    }
+    if l.items == before { .Same } else { .Changed }
+}
+
+/// Adds what is on Home Assistant's list and not on this one.
+pub fn ShoppingList.take_over(mut l: ShoppingList, old: Vec<OldItem>) -> ListEnd {
+    let before = l.items.clone()
+    for o in old { let _ = l.add(o.name, o.complete == .Some(true)) }
+    if l.items == before { .Same } else { .Changed }
+}
+
+pub shareable service Shopping {
+    fn list() -> ShoppingList
+    fn change(o: ListOrder) -> ListEnd
+    fn take_over(old: Vec<OldItem>) -> ListEnd
+}
+
+priv fn hold_list(list: ShoppingList) -> Shared<Mutex<ShoppingList>> { Shared.new_mutex(list.clone()) }
+
+/// Keeps the new list only once it is stored.
+priv fn store(mut held: ShoppingList, next: ShoppingList, end: ListEnd, dir: str) -> ListEnd needs { std.sys.Fs } {
+    if end != .Changed { return end }
+    let fresh = ShoppingList { version: held.version + 1, items: next.items.clone() }
+    if (try save_private_in(dir, "shopping.json", std.json.encode(fresh))).is_err() { return .NotSaved }
+    held = fresh
+    .Changed
+}
+
+pub layer Shopping.File(list: ShoppingList, dir: str): Shopping needs { std.sys.Fs } {
+    let held: Shared<Mutex<ShoppingList>> = hold_list(list)
+
+    fn list() -> ShoppingList { Shared.with_mutex(held, { h => h.clone() }) }
+    fn change(o: ListOrder) -> ListEnd {
+        Shared.with_mutex(held, { mut h =>
+            let next = h.clone()
+            let end = next.apply(o)
+            store(mut h, next, end, dir)
+        })
+    }
+    fn take_over(old: Vec<OldItem>) -> ListEnd {
+        Shared.with_mutex(held, { mut h =>
+            let next = h.clone()
+            let end = next.take_over(old)
+            store(mut h, next, end, dir)
+        })
+    }
+}
+
+pub fn load_shopping() -> ShoppingList needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let .Some(text) = load_private("shopping.json")? else { return ShoppingList { version: 0, items: [] } }
+    std.json.decode<ShoppingList>(text) catch { _ => fail BadConfig { why: "shopping.json is damaged" } }
+}
+
+/// Tells open pages which version of the list is current.
+pub fn announce_list() needs { State, Shopping, http.SseHub, std.sys.Clock } {
+    publish([core.Report { id: "list.shopping", name: .Some("Shopping list"), value: .Number(Shopping.list().version.to_f64()) }], unix_ms())
+}
+
+pub fn list_answer(end: ListEnd) -> http.Response needs { State, Shopping, http.SseHub, std.sys.Clock } {
+    match end {
+        .Changed => {
+            announce_list()
+            http.Response.json(200, Shopping.list())
+        }
+        .Same => http.Response.json(200, Shopping.list())
+        .NotFound => http.Response.text(404, "that is not on the list anymore\n")
+        .BadOrder => http.Response.text(400, "that is not a change to the list\n")
+        .NotSaved => http.Response.text(500, "the list could not be stored, so nothing was changed\n")
+    }
+}

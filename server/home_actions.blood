@@ -57,6 +57,14 @@ pub fn home_things() -> Vec<Thing> {
                 Field { name: "playing", from: "playing", kind: .Yes }
                 Field { name: "title", from: "title", kind: .Text }
                 Field { name: "artists", from: "artists", kind: .Text }
+                Field { name: "station", from: "station", kind: .Text, about: "The radio station, or empty" }
+                Field { name: "source", from: "source", kind: .Text, about: "track, station, recording, ambient, or spotify when started in the Spotify app" }
+                Field { name: "seconds", from: "length", about: "Its length, or 0 without an end" }
+                Field { name: "shuffle", from: "shuffle", kind: .Yes }
+                Field { name: "repeat", from: "repeat", kind: .Text, about: "off, all or one" }
+                Field { name: "crossfade", from: "crossfade", about: "Seconds" }
+                Field { name: "problem", from: "problem", kind: .Text, about: "Why it does not play, or empty" }
+                Field { name: "spotifyLibrary", from: "library_account", kind: .Text, about: "Whether Spotify can be searched: ready, or not" }
                 Field { name: "spotify", from: "account", kind: .Text, about: "Its sign-in: ready, none, waiting or failed. Only a person can sign in, on the page" }
             ]
         }
@@ -123,7 +131,7 @@ pub fn home_actions() -> Vec<Action> {
                 Arg { name: "chosen", also: "on", kind: .Yes, about: "whether it plays along" }
                 Arg { name: "volume", kind: .Whole, most: 100.0 }
             ]
-            shorts: [Short { name: "setVolume", arg: "volume" }, Short { name: "choose", fixed: r#"{"chosen":true}"# }, Short { name: "leaveOut", fixed: r#"{"chosen":false}"# }]
+            shorts: [Short { name: "setVolume", args: ["volume"] }, Short { name: "choose", fixed: r#"{"chosen":true}"# }, Short { name: "leaveOut", fixed: r#"{"chosen":false}"# }]
         }
         Action {
             name: "speakerGroups.set", about: "Changes which rooms are in a group, or lets exactly this group play", path: "/api/group/{name}", route: 17
@@ -131,7 +139,7 @@ pub fn home_actions() -> Vec<Action> {
                 Arg { name: "rooms", kind: .Texts, about: "names of rooms. An empty list removes the group" }
                 Arg { name: "choose", kind: .Yes, about: "true: from now on exactly these rooms play along" }
             ]
-            shorts: [Short { name: "choose", fixed: r#"{"choose":true}"# }, Short { name: "setRooms", arg: "rooms" }, Short { name: "remove", fixed: r#"{"rooms":[]}"# }]
+            shorts: [Short { name: "choose", fixed: r#"{"choose":true}"# }, Short { name: "setRooms", args: ["rooms"] }, Short { name: "remove", fixed: r#"{"rooms":[]}"# }]
         }
         Action {
             name: "home.addSpeakerGroup", about: "Makes a new named set of rooms"
