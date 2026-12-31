@@ -260,7 +260,8 @@ pub layer History.Files(dir: str): History needs { State, std.sys.Fs, std.sys.St
 
 /// Collects changes once a minute, and makes the daily backup, until the program stops. `main`
 /// writes the rest.
-pub fn keep_records(dir: str, backups: str) needs { State, History, http.SseHub, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+pub fn keep_records(dir: str, backups: str) needs { State, History, Shopping, http.SseHub, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    announce_list()
     let nightly = Nightly.new(dir, backups)
     while !std.tasks.scope_cancelled() {
         History.catch_up(unix_ms(), false)

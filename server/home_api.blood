@@ -8,6 +8,9 @@ pub const HOME_ROUTES: u32 = 40
 pub fn add_home_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/api/history/{id}", 40)?
     b.add(.Get, "/api/log", 41)?
+    b.add(.Get, "/api/list", 42)?
+    b.add(.Post, "/api/list", 43)?
+    b.add(.Post, "/api/list/import", 44)?
 }
 
 priv const HOUR_MS: i64 = 3_600_000
@@ -36,12 +39,23 @@ priv fn log_answer(q: str) -> http.Response needs { History, std.sys.Clock } fai
     http.Response.json(200, History.told(before, most.to_u64()))
 }
 
-pub fn home_answer(route: u32, mut req: http.Request) -> http.Response needs { History, std.sys.Clock } {
+pub fn home_answer(route: u32, mut req: http.Request) -> http.Response needs { State, History, Shopping, http.SseHub, std.sys.Clock } {
+    // Other websites cannot add this header, so they cannot make a visitor's browser change things.
+    if req.method() != .Get && req.header("x-emberline").is_none() { return http.Response.text(403, "missing X-Emberline header\n") }
     let q = std.bytes.to_str(req.query()) ?? ""
     let refused = http.Response.text(400, "that time range or number is not valid\n")
     match route {
         40 => history_answer(req.param(0) ?? "", q) catch { _ => refused }
         41 => log_answer(q) catch { _ => refused }
+        42 => http.Response.json(200, Shopping.list())
+        43 => {
+            let order = req.json<ListOrder>() catch { http.Answered { answer } => return answer }
+            list_answer(Shopping.change(order))
+        }
+        44 => {
+            let old = req.json<Vec<OldItem>>() catch { http.Answered { answer } => return answer }
+            list_answer(Shopping.take_over(old))
+        }
         _ => http.Response.empty(404)
     }
 }

@@ -33,7 +33,8 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
         let ring_dir = dir.clone()
         let past = std.path.join(dir, "history")
         let backups = backup_dir(dir)?
-        provide { Keyring.File(move ring, move ring_dir), Rooms.Memory(left_out), History.Files(past) } {
+        let wanted = load_shopping()?
+        provide { Keyring.File(move ring, move ring_dir), Rooms.Memory(left_out), History.Files(past), Shopping.File(wanted, dir) } {
         // Runs last, when nothing changes anymore.
         defer History.catch_up(unix_ms(), true)
         scope {

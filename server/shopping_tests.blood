@@ -1,0 +1,65 @@
+namespace server
+
+priv fn names(l: ShoppingList) -> Vec<str> { l.items.map { x => x.name.clone() } }
+
+test "the list is changed by page, kept on disk, and every page hears of it" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("list")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let zeros: [u8; 16] = [0; 16]
+        provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 4, items: [] }, dir), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes(zeros), http.SseHubConfig {}), SpotifyInbox.Queue, Rooms.Memory([]), Web("", "", "", access, page_files) } {
+            announce_list()
+            let page = http.TestServer.new()?
+            let _ = page.call(http.TestReq.get("/api/changes/1").host("localhost"))
+            assert page.call(http.TestReq.post("/api/list").host("localhost").body_text(r#"{"add":"Milk"}"#)).status == 403
+            let post = http.TestReq.post("/api/list").host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json")
+            for body in [r#"{"add":" Milk "}"#, r#"{"add":"Bread"}"#, r#"{"add":"Eggs"}"#] { assert page.call(post.clone().body_text(body)).status == 200 }
+            assert http.SseHub.drain_pending().len() == 3
+            // The same thing again changes nothing and wakes nobody.
+            assert page.call(post.clone().body_text(r#"{"add":"milk"}"#)).status == 200
+            assert http.SseHub.drain_pending().is_empty()
+            assert page.call(post.clone().body_text(r#"{"id":3,"before":1}"#)).status == 200
+            assert page.call(post.clone().body_text(r#"{"id":2,"done":true}"#)).status == 200
+            assert page.call(post.clone().body_text(r#"{"id":1,"name":"Oat milk"}"#)).status == 200
+            assert page.call(post.clone().body_text(r#"{"id":99,"done":true}"#)).status == 404
+            assert page.call(post.clone().body_text(r#"{"add":"  "}"#)).status == 400
+            assert page.call(post.clone().body_text("{}")).status == 400
+            let seen = std.json.decode<ShoppingList>(page.call(http.TestReq.get("/api/list").host("localhost")).body_text()?)?
+            assert names(seen) == ["Eggs", "Oat milk", "Bread"]
+            assert seen.items[2].done && seen.version == 10
+            assert std.json.decode<ShoppingList>(std.sys.Fs.read_text(std.path.join(dir, "shopping.json"))?)? == seen
+        }
+    }
+}
+
+test "what cannot be stored is not claimed" {
+    provide { std.sys.Host, Shopping.File(ShoppingList { version: 0, items: [] }, "/proc/nowhere") } {
+        assert Shopping.change(ListOrder { add: .Some("Milk") }) == .NotSaved
+        assert Shopping.list().items.is_empty()
+    }
+}
+
+test "ticked things can be wanted again, or cleared" {
+    let l = ShoppingList { version: 0, items: [] }
+    assert l.apply(ListOrder { add: .Some("Milk") }) == .Changed
+    assert l.apply(ListOrder { add: .Some("Bread") }) == .Changed
+    assert l.apply(ListOrder { id: .Some(1), done: .Some(true) }) == .Changed
+    assert l.apply(ListOrder { add: .Some("MILK") }) == .Changed
+    assert names(l) == ["Bread", "Milk"] && !l.items[1].done
+    assert l.apply(ListOrder { id: .Some(2), done: .Some(true) }) == .Changed
+    assert l.apply(ListOrder { clear_done: .Some(true) }) == .Changed
+    assert names(l) == ["Milk"]
+    assert l.apply(ListOrder { id: .Some(1), remove: .Some(true) }) == .Changed
+    assert l.items.is_empty()
+}
+
+test "Home Assistant's list comes over once" {
+    let old = std.json.decode<Vec<OldItem>>(r#"[{"name":"Tea","id":"0f","complete":false},{"name":"Rice","id":"1a","complete":true},{"name":"","id":"2b"}]"#)?
+    let l = ShoppingList { version: 0, items: [ListItem { id: 7, name: "tea", done: false }] }
+    assert l.take_over(old) == .Changed
+    assert names(l) == ["tea", "Rice"] && l.items[1].done && l.items[1].id == 8
+    assert l.take_over(old) == .Same
+}
