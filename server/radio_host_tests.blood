@@ -334,3 +334,109 @@ test "the radio is asked for and set through the page, and only where there is o
     }
     }
 }
+
+/// Songs of another service. The first `matched` of them have the song with the same number as their twin.
+priv fn put_foreign(count: u64, matched: u64) needs { Library } {
+    for i in 1..count + 1 {
+        let uri = "apple:track:$i"
+        let _ = Library.change([music.library.Record.of(music.library.Item { uri: uri.clone(), title: "Foreign $i", artists: "Nobody", seconds: 24, kept: true })])
+        if i <= matched { let _ = Library.change([match_record(uri, link.spotify.pretend.uri(i))]) } else if i % 2 == 0 { let _ = Library.change([music.library.Record { op: "match", uri, title: "missing" }]) }
+    }
+}
+
+test "songs of another service play as their twins, and those without one are skipped, clips or not" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 2, blend: true }), Errands.Queue, Forecast.Memory } {
+        let s = studio(24, 0)?
+        SpotifyInbox.set_takes_songs(true)
+        s.play(1_000)?
+        put_foreign(9, 3)
+        // Six in a row that cannot be played, between some that can.
+        assert Library.edit(.Replace { uris: ["apple:track:4", "apple:track:1", "apple:track:2", "apple:track:5", "apple:track:6", "apple:track:7", "apple:track:8", "apple:track:9", "apple:track:4", "apple:track:3"], first: 0 })
+        put_songs(10, 1, "last")
+        s.t.deck.obey(.Start)
+        s.until(6)?
+        assert s.story() == "1 2 * 3 10" || s.story() == "1 2 * 3 10 *"
+        assert s.silence < 48_000 * 2 / 5 && State.has_text("music.problem", "")
+        // The heard one is the one in the list, so its own count goes up.
+        assert Library.history(9).map { h => h.0.uri.clone() } == [link.spotify.pretend.uri(10), "apple:track:3", "apple:track:2", "apple:track:1"]
+        s.play(40_000)?
+        assert Programme.current() == 0 && s.t.deck.doing == .Nothing
+    }
+}
+
+test "the radio goes on past songs without a twin, and plays the others" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 2, blend: true }), Errands.Queue, Forecast.Memory } {
+        let s = studio(24, 0)?
+        SpotifyInbox.set_takes_songs(true)
+        s.play(1_000)?
+        put_foreign(5, 1)
+        let _ = Radio.tell(.Turn { station: "any", at: std.sys.Clock.now() })
+        s.play(5_000)?
+        assert s.log.len() == 1
+        let _ = Library.edit(.Next(["apple:track:2", "apple:track:3", "apple:track:1", "apple:track:4"]))
+        queue_changed()
+        s.until(8)?
+        let clips: u64 = 0
+        for t in s.log { if is_station(t) { clips += 1 } }
+        assert s.log.len() == 8 && s.story().contains(" 1") && clips >= 2 && s.silence < 48_000 * 2 / 5
+        assert Library.queue().station == "any" && State.has_text("music.problem", "")
+        // The host learns the twin, never the name it cannot play.
+        s.booth.hear(.Kept)
+        assert s.booth.host.memory.find(link.spotify.pretend.uri(1)).is_some() && s.booth.host.memory.find("apple:track:1").is_none() && s.booth.host.memory.find("apple:track:2").is_none()
+    }
+}
+
+test "an endless list goes on with clips in it, until a radio takes over" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 3, blend: true }), Errands.Queue, Forecast.Memory } {
+        let s = studio(12, 0)?
+        SpotifyInbox.set_takes_songs(true)
+        s.play(1_000)?
+        for i in 1..31u64 { let _ = Library.change([music.library.Record.of(music.library.Item { uri: link.spotify.pretend.uri(i), title: name_of(i), artists: "Nobody", seconds: 12, kept: true })]) }
+        assert Library.edit(.Endless { list: "endless-library", seed: 5 })
+        s.t.deck.obey(.Start)
+        s.until(27)?
+        assert s.log.len() >= 27 && Library.endless() == "endless-library" && s.silence < 48_000 * 2 / 5
+        let q = Library.queue()
+        assert q.rows.len() - q.now >= 8 && q.rows.len() < 110
+        let _ = Radio.tell(.Turn { station: "any", at: std.sys.Clock.now() })
+        let more = s.log.len() + 6
+        s.until(more)?
+        assert Library.endless().is_empty() && Library.queue().station == "any" && Programme.current() != 0
+    }
+}
+
+test "an episode goes on where somebody stopped, also behind a song, and remembers a pause and its end" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 0 }), Errands.Queue, Forecast.Memory } {
+        let s = studio(60, 0)?
+        SpotifyInbox.set_takes_songs(true)
+        s.play(1_000)?
+        let talk = link.spotify.pretend.talk(40)
+        let _ = Library.change([music.library.Record.of(music.library.Item { uri: talk.clone(), title: "Talk", artists: "The Show", seconds: 60 }), stop_record(talk, 20, false)])
+        put_songs(1, 1, "now")
+        let _ = Library.edit(.Add([talk.clone()]))
+        put_songs(2, 1, "last")
+        s.t.deck.obey(.Start)
+        s.play(62_000)?
+        assert State.has_text("music.artists", "The Show") && s.silence < 48_000 * 2 / 5
+        // It began at 20 seconds, not at its beginning.
+        let at = s.t.stage.place_ms()
+        assert at >= 20_000 && at < 24_000
+        let _ = MusicOrders.give(.Pause)
+        s.play(2_000)?
+        let stopped = Library.stop_in(talk)
+        assert !stopped.done && stopped.seconds.to_u64() >= at / 1000 && stopped.seconds.to_u64() <= at / 1000 + 2
+        let _ = MusicOrders.give(.Play)
+        s.play(20_000)?
+        // Someone skips to the next song and later comes back.
+        let _ = MusicOrders.give(.Next)
+        s.play(2_000)?
+        assert State.has_text("music.title", name_of(2)) && Library.stop_in(talk) != stopped
+        assert Library.edit(.Replace { uris: [talk.clone(), link.spotify.pretend.uri(2)], first: 0 })
+        let _ = Library.change([stop_record(talk, 25, false)])
+        let _ = MusicOrders.give(.Start)
+        s.play(2_000)?
+        assert s.t.stage.place_ms() >= 25_000 && s.t.stage.place_ms() < 28_000
+        s.play(38_000)?
+        assert State.has_text("music.title", name_of(2)) && Library.stop_in(talk) == music.library.Stop { seconds: 0, done: true }
+    }
+}

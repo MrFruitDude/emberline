@@ -319,7 +319,8 @@ priv fn Pretend.serve_api(mut p: Pretend, ask: link.web.Ask) -> (u16, str, Vec<u
     if path == "/extended-metadata/v0/extended-metadata" {
         let wanted: Vec<(str, bool)> = []
         for e in link.spotify.Message.read(ask.bytes)?.parts(2)? {
-            if e.part(2)?.number(1) != .Some(10) || !ask.path.contains("?product=0&country=CA&salt=") { fail .Garbled }
+            let kind: u64 = if e.text(1)?.starts_with("spotify:episode:") { 12 } else { 10 }
+            if e.part(2)?.number(1) != .Some(kind) || !ask.path.contains("?product=0&country=CA&salt=") { fail .Garbled }
             wanted.push((e.text(1)?, p.missing.contains(e.text(1)?)))
         }
         if wanted.is_empty() { fail .Garbled }
@@ -330,7 +331,7 @@ priv fn Pretend.serve_api(mut p: Pretend, ask: link.web.Ask) -> (u16, str, Vec<u
                 one.text(2, uri)
                 one.part(3, { mut any =>
                     any.text(1, "type.googleapis.com/spotify.metadata.Track")
-                    any.part(2, { mut t => fill_track(mut t, uri, empty, length_ms) })
+                    any.part(2, { mut t => if uri.starts_with("spotify:episode:") { fill_episode(mut t, uri, empty, length_ms) } else { fill_track(mut t, uri, empty, length_ms) } })
                 })
             }) }
         })
@@ -406,6 +407,21 @@ priv fn fill_track(mut t: link.spotify.Writer, uri: str, empty: bool, length_ms:
         }
     })
 }
+
+/// An episode has its files itself, and only small ones.
+priv fn fill_episode(mut t: link.spotify.Writer, uri: str, empty: bool, length_ms: u64) {
+    t.text(2, "Talk ${uri[33..uri.len()]}")
+    t.number(7, length_ms * 2)
+    t.part(71, { mut s => s.text(2, "The Show") })
+    if empty { return }
+    t.part(12, { mut f =>
+        f.bytes(1, file_of(uri))
+        f.number(2, 0)
+    })
+}
+
+/// The address of made-up episode number `n`.
+pub fn talk(n: u64) -> str { uri(n).replace(":track:", ":episode:") }
 
 // What the apps say.
 

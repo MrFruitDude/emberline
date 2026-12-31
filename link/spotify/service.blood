@@ -223,11 +223,15 @@ pub struct Song {
     pub popularity: u64 = 0
 }
 
-/// The 16 bytes behind `spotify:track:` and 22 letters and digits.
+/// Talk is asked for under another name, but its sound is locked and fetched like a song's.
+fn is_episode(uri: str) -> bool { uri.starts_with("spotify:episode:") }
+
+/// The 16 bytes behind `spotify:track:` or `spotify:episode:` and 22 letters and digits.
 pub fn song_id(uri: str) -> [u8; 16] fails { Problem } {
-    if !uri.starts_with("spotify:track:") || uri.len() != 36 { fail .BadInput }
+    let from: u64 = if is_episode(uri) { 16 } else { 14 }
+    if !(from == 16 || uri.starts_with("spotify:track:")) || uri.len() != from + 22 { fail .BadInput }
     let id: [u8; 16] = [0; 16]
-    for c in std.bytes.of_str(uri).view_of()[14..36] {
+    for c in std.bytes.of_str(uri).view_of()[from..from + 22] {
         let carry = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() + 36 } else { fail .BadInput }
         for i in 0..16u64 {
             let v = id[15 - i].to_u64() * 62 + carry
@@ -263,8 +267,8 @@ pub fn Pass.ask_songs(p: Pass, uris: Vec<str>, salt: u64) -> link.web.Ask {
     let w = Writer.new()
     for uri in uris { w.part(2, { mut e =>
         e.text(1, uri)
-        // The kind of answer: a whole track.
-        e.part(2, { mut q => q.number(1, 10) })
+        // The kind of answer: a whole track, or a whole episode.
+        e.part(2, { mut q => q.number(1, if is_episode(uri) { 12 } else { 10 }) })
     }) }
     p.ask("POST", "/extended-metadata/v0/extended-metadata${p.tail(salt)}", Writer.done(move w), "")
 }
@@ -298,6 +302,7 @@ priv fn song_of(data: Message, uri: str) -> Song fails { Problem } {
     let status = data.part(1)?.number(1) ?? 200
     if status != 200 && status != 0 { fail .Status(std.num.min(status, 999).to_u16()) }
     let track = data.part(3)?.part(2)?
+    if is_episode(uri) { return episode_of(track, id)? }
     let file = best_file(track)?
     if file.is_none() {
         for other in track.parts(13)? { if file.is_none() { file = best_file(other)? } }
@@ -309,16 +314,7 @@ priv fn song_of(data: Message, uri: str) -> Song fails { Problem } {
         if artists.is_empty() && a.bytes(1).len() == 16 { artist_id = short_id(a.bytes(1)) }
         artists.push(a.text(2)?)
     }
-    let picture = ""
-    let size: u64 = 0
-    for i in track.part(3)?.part(17)?.parts(1)? {
-        // The largest one, which is 640 points wide.
-        let w = (i.number(3) ?? 0) >> 1
-        if i.bytes(1).len() == 20 && (picture.is_empty() || w > size) {
-            picture = std.enc.hex_str(i.bytes(1))
-            size = w
-        }
-    }
+    let picture = largest_picture(track.part(3)?.part(17)?)?
     // Numbers that may be negative are sent zigzag: 2 means 1.
     let length_ms = (track.number(7) ?? 0) >> 1
     // Longer than a day is a mistake.
@@ -329,6 +325,32 @@ priv fn song_of(data: Message, uri: str) -> Song fails { Problem } {
         artist: if artists.is_empty() { "" } else { artists[0].clone() }, artist_id
         year: if year > 1_000 && year < 3_000 { year } else { 0 }, popularity: std.num.min((track.number(8) ?? 0) >> 1, 100)
     }
+}
+
+/// An episode, with the name of its show in place of the artists.
+priv fn episode_of(e: Message, id: [u8; 16]) -> Song fails { Problem } {
+    // Some are kept by whoever makes them, and Spotify has only their address.
+    let .Some(found) = best_file(e)? else { fail .NoFile }
+    let show = e.part(71)?
+    let maker = show.text(2)?
+    let picture = largest_picture(e.part(68)?)?
+    if picture.is_empty() { picture = largest_picture(show.part(69)?)? }
+    let length_ms = (e.number(7) ?? 0) >> 1
+    if length_ms > LONGEST_MS { fail .Garbled }
+    Song { id, title: e.text(2)?, artists: maker.clone(), length_ms, file: found.0, quality: found.1, picture, artist: maker }
+}
+
+priv fn largest_picture(group: Message) -> str fails { Problem } {
+    let picture = ""
+    let size: u64 = 0
+    for i in group.parts(1)? {
+        let w = (i.number(3) ?? 0) >> 1
+        if i.bytes(1).len() == 20 && (picture.is_empty() || w > size) {
+            picture = std.enc.hex_str(i.bytes(1))
+            size = w
+        }
+    }
+    picture
 }
 
 /// The address of a song's picture.

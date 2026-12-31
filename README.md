@@ -46,6 +46,12 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
 - **A radio of your own:** songs you like without an end, with clips of radio stations between them that fit
   the music. You bring the clips. Songs can blend on the beat without two voices at once. [How to set it
   up](server/radio.md).
+- **Songs from Apple Music:** Emberline finds the same recording in Spotify and plays that, first by the
+  recording's code and then by strict rules. A live version, a remix or a cover is never taken instead.
+- **Lists that make themselves:** recent, most played, random, favourites and mixes without an end.
+- **Lyrics, artists and podcasts:** lyrics with times come from [LRCLIB](https://lrclib.net), artists from
+  [MusicBrainz](https://musicbrainz.org) and Wikipedia, and podcasts from Spotify, with the place where you
+  stopped. Episodes have been looked up with a real account, and not been heard yet.
 - **Speaker timing by microphone:** rooms take turns with a soft sound, and a recording says how late
   each one is heard. Tested in made-up rooms only, not yet with real speakers.
 - **AI agents:** an assistant such as Claude can see and control all of this, [with short
@@ -187,8 +193,15 @@ adds the result when it next starts:
 
 ```sh
 blood build music.bring.main -o bring
-./bring copy-of-library.db ~/.config/emberline
+./bring copy-of-library.db ~/.config/emberline copy-of-cache.db
 ```
+
+The copy of `.cache/cache.db` may be left out. It holds the songs of Apple Music's playlists and where you
+stopped in podcasts. Emberline then looks for songs of Apple Music in Spotify, one every 15 seconds.
+
+Lyrics, artists and missing pictures are fetched when you look at them, and kept in `facts.cache` in the
+settings folder, at most 3 MB. The directories learn the name of the song or artist and your network
+address, but not who you are. `./sources_check` asks them from a terminal: build `server.sources_check.main`.
 
 ## How soon speakers play
 

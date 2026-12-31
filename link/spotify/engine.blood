@@ -1139,7 +1139,7 @@ priv fn Engine.read_lists(mut e: Engine) {
 // Songs.
 
 /// Keeps the beginning of a song that has played.
-priv fn Engine.park(mut e: Engine, move s: Slot) {
+fn Engine.park(mut e: Engine, move s: Slot) {
     if s.part is .Some(id) {
         let _ = e.asked.remove(id)
         e.out.push_back(.Drop(id))
@@ -1159,7 +1159,7 @@ priv fn Engine.parked_track(mut e: Engine, file: Vec<u8>) -> Option<Track> {
     found
 }
 
-priv fn Engine.new_slot(mut e: Engine, uri: str, uid: str, ms: u64, follows: bool) -> Slot {
+fn Engine.new_slot(mut e: Engine, uri: str, uid: str, ms: u64, follows: bool) -> Slot {
     e.serial += 1
     Slot { uri: uri.clone(), uid: uid.clone(), serial: e.serial, ms, follows, times: Times { asked: e.now } }
 }

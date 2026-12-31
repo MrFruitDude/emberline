@@ -1,0 +1,42 @@
+/// `episode_check FOLDER spotify:episode:ID ...` asks Spotify with a real login (`credentials.json` in
+/// FOLDER, which is only read) what these episodes are, and whether our own player can play them. It
+/// plays nothing. While it runs, "Emberline test" is in the Spotify app's list of speakers.
+namespace server.episode_check
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, link.spotify.Problem } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, link.spotify.Names.Queue } {
+        let args = std.os.args()
+        if args.len() < 2 { std.sys.Stdio.eprintln("usage: episode_check FOLDER spotify:episode:ID ..."); return 2 }
+        let uris = args.view_of()[1..args.len()].to_vec()
+        let login = link.spotify.Login.read(std.sys.Fs.read_text(std.path.join(args[0], "credentials.json"))?)?
+        let name = "Emberline test"
+        let speaker = link.spotify.Speaker { id: std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(name))), name }
+        let e = link.spotify.Engine.new(move login, [speaker], 0, 7)
+        let w = link.spotify.Wires.new(1, std.enc.hex_decode_vec(link.spotify.SPOTIFY_KEY) ?? [])?
+        defer link.spotify.Wires.release(move w)
+        let bell = w.bell()
+        defer std.sys.Waker.release(move bell)
+        scope {
+            let names = fork { link.spotify.look_up_names(bell) }
+            defer std.tasks.Task.cancel(move names)
+            let end = std.sys.Clock.now() + 20_000_000_000
+            let asked = false
+            while std.sys.Clock.now() < end {
+                e.tick(std.sys.Clock.now())
+                e.turn(std.sys.Clock.now(), server.unix_ms())
+                while e.news.pop_front() is .Some(n) {
+                    if n == .SignedIn { std.sys.Stdio.eprintln("signed in"); e.wish(uris, false); asked = true }
+                }
+                if asked && uris.all({ u => e.known(u).is_some() || e.is_missing(u) }) { break }
+                w.wait(mut e, std.num.min(e.wake_at(), std.sys.Clock.now() + 200_000_000))
+            }
+            for u in uris {
+                if e.known(u) is .Some(s) { std.sys.Stdio.eprintln("$u: \"${s.title}\" of \"${s.artists}\", ${s.length_ms / 1000} s, sound at ${s.quality} kbit/s, picture: ${!s.picture.is_empty()}") } else { std.sys.Stdio.eprintln("$u: ${if e.is_missing(u) { "no sound that our player knows" } else { "no answer" }}") }
+            }
+            e.goodbye()
+            let last = std.sys.Clock.now() + 1_500_000_000
+            while e.is_waiting() && std.sys.Clock.now() < last { w.wait(mut e, last) }
+        }
+        0
+    }
+}
