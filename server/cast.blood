@@ -87,7 +87,7 @@ pub fn keep_casts(list: Vec<CastSpeaker>)
     if list.is_empty() { return }
     for s in list {
         Rooms.mark_cast(s.name)
-        publish([room_switch(s.name, "chosen", Rooms.is_in(s.name))], unix_ms())
+        publish([room_switch(s.name, "chosen", Rooms.is_chosen(s.name))], unix_ms())
     }
     std.tasks.for_n_unordered(list.len(), std.num.min(list.len(), 16), { i => keep_cast(list[i]) })
 }

@@ -71,10 +71,12 @@ test "rooms are measured, corrected, measured again and put back, and no sound i
         scope {
             let job = fork { keep_tuning() }
             defer std.tasks.Task.cancel(move job)
+            // There is no "all rooms".
+            assert page.call(post("/api/tune").body_text("{}")).status == 400
             // Nobody asked for sound, so none is taken.
             assert page.call(post("/api/tune/recording/48000").body_bytes(Vec.filled(200_000, 1u8))).status == 409
-            assert page.call(post("/api/tune").body_text(r#"{"reference":"kitchen"}"#)).status == 202
-            assert page.call(post("/api/tune").body_text("{}")).status == 409
+            assert page.call(post("/api/tune").body_text(r#"{"rooms":["kitchen","hall","attic"],"reference":"kitchen"}"#)).status == 202
+            assert page.call(post("/api/tune").body_text(r#"{"rooms":["kitchen","hall"]}"#)).status == 409
             let first = house("")
             assert page.call(post("/api/tune/recording/48000").body_bytes(first)).status == 202
             let t = wait_until_over()
@@ -89,7 +91,7 @@ test "rooms are measured, corrected, measured again and put back, and no sound i
             assert page.call(post("/api/tune/apply")).status == 409
             assert std.f64.abs((Rooms.shift("Hall") - Rooms.shift("Attic")).to_f64() + 184_500.0) < 100.0
 
-            assert page.call(post("/api/tune").body_text(r#"{"reference":"kitchen"}"#)).status == 202
+            assert page.call(post("/api/tune").body_text(r#"{"rooms":["kitchen","hall","attic"],"reference":"kitchen"}"#)).status == 202
             assert page.call(post("/api/tune/recording/48000").body_bytes(house("Attic"))).status == 202
             let again = wait_until_over()
             assert again.stage == "done"
@@ -117,7 +119,7 @@ test "a measurement that is stopped, or that nobody records, leaves nothing behi
         scope {
             let job = fork { keep_tuning() }
             defer std.tasks.Task.cancel(move job)
-            assert Tuner.start(TuneOrder { rooms: .None, reference: .None })
+            assert Tuner.start(TuneOrder { rooms: .Some(["kitchen", "hall"]), reference: .None })
             while Tuner.view().stage != "playing" {}
             Tuner.stop()
             let t = wait_until_over()
@@ -130,7 +132,7 @@ test "a measurement that is stopped, or that nobody records, leaves nothing behi
             assert !Tuner.give_sound(Recording { rate: 48_000, pcm: [1, 2] })
 
             // Music that starts in between is left alone.
-            assert Tuner.start(TuneOrder { rooms: .None, reference: .None })
+            assert Tuner.start(TuneOrder { rooms: .Some(["kitchen", "hall"]), reference: .None })
             while Tuner.view().stage != "playing" || Programme.current() == 0 {}
             let run = Programme.begin(9)
             assert wait_until_over().why == "music" && Programme.current() == run
@@ -178,10 +180,10 @@ test "rooms that sleep are waited for, and one that never wakes is left out" {
         scope {
             let job = fork { keep_tuning() }
             defer std.tasks.Task.cancel(move job)
-            assert Tuner.start(TuneOrder { rooms: .None, reference: .None })
+            assert Tuner.start(TuneOrder { rooms: .Some(["kitchen", "hall"]), reference: .None })
             while !Rooms.music() {}
             assert wait_until_over().why == "asleep"
-            assert Tuner.start(TuneOrder { rooms: .None, reference: .None })
+            assert Tuner.start(TuneOrder { rooms: .Some(["kitchen", "hall"]), reference: .None })
             while !Rooms.music() {}
             publish([room_switch("Kitchen", "connected", true)], 1)
             let woke = steady_us()
@@ -190,6 +192,31 @@ test "rooms that sleep are waited for, and one that never wakes is left out" {
             assert steady_us() - woke > CLOCK_US - 500_000
             Tuner.stop()
             let _ = wait_until_over()
+        }
+    }
+    }
+}
+
+test "rooms that were not named are never woken or played on" {
+    let zero = std.perf.now_ns()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Clock = Hurry(zero), State.Memory, Programme.Memory, http.SseHub.None, Rooms.Memory([]), Tuner.Memory } {
+        for h in HOUSE { publish([room_switch(h.0, "chosen", true), room_switch(h.0, "connected", true)], 1) }
+        scope {
+            let job = fork { keep_tuning() }
+            defer std.tasks.Task.cancel(move job)
+            assert Tuner.start(TuneOrder { rooms: .Some(["kitchen", "hall"]), reference: .None })
+            let played = false
+            while is_busy(Tuner.view().stage) {
+                // Music first: a speaker acts when both are true.
+                let on = Rooms.music()
+                let attic = Rooms.is_in("Attic")
+                assert !(on && attic && Rooms.music())
+                if Programme.current() != 0 { played = true }
+                if Tuner.view().stage == "waiting" { Tuner.stop() }
+            }
+            assert played && !Rooms.music()
+            assert Rooms.is_in("Attic") && Rooms.is_chosen("Attic")
         }
     }
     }

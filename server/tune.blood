@@ -59,7 +59,8 @@ pub struct Tuning {
 
 @derive(std.Json, Eq, Show)
 pub struct TuneOrder {
-    /// The rooms to measure, by their short names. Without it, all that play along.
+    /// The rooms to measure, by their short names. Always named, because all others must stay as
+    /// they are: not even woken.
     pub rooms: Option<Vec<str>>
     /// The room that stays as it is.
     pub reference: Option<str>
@@ -204,11 +205,19 @@ priv fn rooms_to_tune(o: TuneOrder) -> Vec<(str, bool)> needs { State } {
         if !i.id.starts_with("room.") || !i.id.ends_with(".chosen") || i.on != .Some(true) { continue }
         let .Some(name) = i.name.clone() else { continue }
         let short = slug(name)
-        if o.rooms is .Some(only) { if !only.contains(short) { continue } }
+        if !(o.rooms ?? []).contains(short) { continue }
         let there = items.any({ x => x.id == "room.$short.connected" && x.on == .Some(true) })
         out.push((name, there))
     }
     out
+}
+
+priv fn is_music_on() -> bool needs { State } { State.snapshot().items.any({ i => i.id == "music.playing" && i.on == .Some(true) }) }
+
+/// Ends the hold on the rooms. The music goes off first, or the other rooms would be woken now.
+priv fn let_go() needs { State, Programme, Rooms } {
+    if Programme.current() == 0 && !is_music_on() { Rooms.set_music(false) }
+    Rooms.only(.None)
 }
 
 /// Runs one measurement from start to finish.
@@ -217,15 +226,19 @@ priv fn run_tuning(o: TuneOrder)
     let t = Tuning { stage: "waking", can_undo: Tuner.view().can_undo }
     if Programme.current() != 0 { return show_stage(failed(t, "music")) }
     show_stage(t)
-    Rooms.set_music(true)
-    defer { if Programme.current() == 0 { Rooms.set_music(false) } }
-    let began = steady_us()
     let rooms = rooms_to_tune(o)
+    if rooms.len() < 2 || rooms.len() > MOST_ROOMS { return show_stage(failed(t, "rooms")) }
+    // Before anything is woken.
+    Rooms.only(.Some(rooms.map { r => r.0.clone() }))
+    Rooms.set_music(true)
+    defer let_go()
+    let began = steady_us()
     let ready = began
     while (rooms.any({ r => !r.1 }) && steady_us() - began < WAKE_US) || steady_us() < ready {
         // One of them is still asleep, so whenever the last one comes, it needs its time.
         if steady_us() - began < WAKE_US && rooms.any({ r => !r.1 }) { ready = steady_us() + CLOCK_US }
         if Tuner.is_stopped() || std.tasks.scope_cancelled() { return show_stage(failed(t, "stopped")) }
+        if Programme.current() != 0 { return show_stage(failed(t, "music")) }
         std.sys.Clock.sleep(std.time.millis(250))
         rooms = rooms_to_tune(o)
     }
@@ -290,6 +303,7 @@ priv fn play_turns(mut t: Tuning, p: acoustic.Plan, names: Vec<str>, length: i64
         Programme.end()
     }
     Rooms.take_turns(Turns.none())
+    let_go()
     if !why.is_empty() {
         show_stage(failed(t, why))
         return false
@@ -389,7 +403,8 @@ pub fn answer_tuning(route: u32, mut req: http.Request, dir: str) -> http.Respon
     match route {
         21 => {
             let o = req.json<TuneOrder>() catch { http.Answered { answer } => return answer }
-            if State.snapshot().items.any({ i => i.id == "music.playing" && i.on == .Some(true) }) { return http.Response.text(409, "pause the music first\n") }
+            if (o.rooms ?? []).len() < 2 { return http.Response.text(400, "name at least two rooms\n") }
+            if is_music_on() { return http.Response.text(409, "pause the music first\n") }
             if !Tuner.start(move o) { return http.Response.text(409, "a measurement is already running\n") }
             http.Response.empty(202)
         }

@@ -20,7 +20,12 @@ pub shareable service Rooms {
     /// Whether anything is about to play. Google speakers are only woken while it is.
     fn set_music(on: bool)
     fn music() -> bool
+    /// Whether this room may be woken and played on now.
     fn is_in(name: str) -> bool
+    /// Whether someone wants this room to play along in general.
+    fn is_chosen(name: str) -> bool
+    /// For a measurement: leaves every other room completely alone. `None` ends it.
+    fn only(names: Option<Vec<str>>)
     fn choose(name: str, on: bool)
     /// The rooms that were switched off, for storing.
     fn left_out() -> Vec<str>
@@ -47,7 +52,7 @@ pub shareable service Rooms {
     fn is_hushed(name: str, run: u64, chunk: u64) -> bool
 }
 
-struct Plan { music: bool, rooms: Vec<Room>, delays: Vec<RoomDelay>, turns: Turns }
+struct Plan { music: bool, rooms: Vec<Room>, delays: Vec<RoomDelay>, turns: Turns, only: Option<Vec<str>> }
 
 priv fn Plan.room(mut p: Plan, name: str) -> u64 {
     for i in 0..p.rooms.len() { if p.rooms[i].name == name { return i } }
@@ -75,7 +80,7 @@ priv fn us(ms: f64) -> i64 { std.f64.round(ms * 1000.0).to_i64() }
 priv fn Plan.held_back(p: Plan) -> i64 { held_back(p.delays.map { d => us(d.ms) }) }
 
 priv fn new_plan(left_out: Vec<str>) -> Shared<Mutex<Plan>> {
-    let p = Plan { music: false, rooms: [], delays: [], turns: Turns.none() }
+    let p = Plan { music: false, rooms: [], delays: [], turns: Turns.none(), only: .None }
     for n in left_out {
         let i = p.room(n)
         p.rooms[i].left_out = true
@@ -88,7 +93,14 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
 
     fn set_music(on: bool) { Shared.with_mutex(plan, { mut p => p.music = on }) }
     fn music() -> bool { Shared.with_mutex(plan, { p => p.music }) }
-    fn is_in(name: str) -> bool { Shared.with_mutex(plan, { p => !p.rooms.any({ r => r.name == name && r.left_out }) }) }
+    fn is_in(name: str) -> bool {
+        Shared.with_mutex(plan, { p =>
+            let named = if p.only is .Some(list) { list.contains(name) } else { true }
+            named && !p.rooms.any({ r => r.name == name && r.left_out })
+        })
+    }
+    fn is_chosen(name: str) -> bool { Shared.with_mutex(plan, { p => !p.rooms.any({ r => r.name == name && r.left_out }) }) }
+    fn only(names: Option<Vec<str>>) { Shared.with_mutex(plan, { mut p => p.only = names.clone() }) }
     fn choose(name: str, on: bool) {
         Shared.with_mutex(plan, { mut p =>
             let i = p.room(name)
