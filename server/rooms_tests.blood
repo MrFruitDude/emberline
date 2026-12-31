@@ -40,6 +40,8 @@ test "a pause continues where the sound stopped" {
         let _ = Programme.begin(1_000)
         for n in 0..20u64 { Programme.add([n.to_u8()]) }
         // Five chunks and a half were heard.
+        // A speaker plays it.
+        assert Programme.chunk(0).is_some()
         Programme.pause(1_000 + 5 * CHUNK_US + CHUNK_US / 2)
         assert Programme.current() == 0
         assert Programme.resume(9_000_000) != 0

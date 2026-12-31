@@ -14,8 +14,8 @@ pub struct HeatOrder { pub device: u64, pub celsius: f64 }
 pub shareable service HeatOrders {
     /// Returns false when too many are already waiting.
     fn give(o: HeatOrder) -> bool
-    /// Waits up to a second for the next one.
-    fn take() -> Option<HeatOrder>
+    /// Waits up to `wait_ns` for the next one.
+    fn take(wait_ns: u64) -> Option<HeatOrder>
 }
 
 priv fn new_heat_queue() -> std.sync.Channel<HeatOrder> { std.sync.Channel.new(16) }
@@ -26,7 +26,7 @@ pub layer HeatOrders.Queue: HeatOrders {
     defer drop_heat_queue(move waiting)
 
     fn give(o: HeatOrder) -> bool { waiting.try_send(o).is_ok() }
-    fn take() -> Option<HeatOrder> { waiting.recv_timeout(1_000_000_000).ok() }
+    fn take(wait_ns: u64) -> Option<HeatOrder> { waiting.recv_timeout(wait_ns).ok() }
 }
 
 /// Ask for challenges and Hilo's weather this often. Challenges are announced a day ahead, and their
@@ -115,9 +115,10 @@ pub fn keep_hilo(saved: Option<link.hilo.Tokens>, dir: str)
             }
         }
         // Wait for the next reading, but act on an order at once.
-        for _ in 0..READ_EVERY_S {
+        let next_at = steady_us() + READ_EVERY_S.to_i64() * 1_000_000
+        while steady_us() < next_at {
             if std.tasks.scope_cancelled() { return }
-            let .Some(o) = HeatOrders.take() else { continue }
+            let .Some(o) = HeatOrders.take(std.num.max(next_at - steady_us(), 0).to_u64() * 1_000) else { continue }
             match (try a.set_target(o.device, o.celsius)) {
                 .Ok(_) => publish([core.Report { id: "hilo.${o.device}.target", name: .None, value: .Number(o.celsius) }], unix_ms())
                 .Err(e) => std.sys.Stdio.eprintln("Hilo refused a temperature: $e")

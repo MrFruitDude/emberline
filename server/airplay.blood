@@ -66,6 +66,10 @@ pub fn AirFeed.new(room: str) -> AirFeed { AirFeed { room: room.clone(), run: 0,
 
 /// Speakers need this long to take in the first sound.
 priv const LATE_US: i64 = 300_000
+/// The same with the time that it takes to convert and pack it.
+priv const AIR_NEED_US: i64 = LATE_US + 40_000
+/// How long a speaker is held after the music. It may be a soundbar that the TV wants back.
+priv const AIR_KEEP_US: i64 = KEEP_SHORT_US
 
 /// The next sound for a speaker that sends everything up to `until` now. `wanted` is the programme
 /// to play, or 0. `shift` is added to the time of every chunk, for a room that is heard early or
@@ -111,11 +115,21 @@ priv fn airplay_once(room: str, addr: std.sys.SocketAddr, plan: link.airplay.Pla
     needs { State, http.SseHub, Programme, CdRate, Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { link.airplay.Error } {
     let feed = AirFeed.new(room)
     let seen = seen_order
-    let last_wanted = std.sys.Clock.now()
+    let last_wanted = steady_us()
+    let rooms_ear = Slot.new()
+    let music_ear = Slot.new()
+    defer {
+        Rooms.leave(rooms_ear.get())
+        Programme.leave(music_ear.get())
+    }
+    let run: u64 = 0
     let lost: u64 = 0
     let sent: u64 = 0
     defer { if lost > 0 { std.sys.Stdio.eprintln("$room missed $lost packets and got $sent of them again") } }
-    link.airplay.run(addr, plan, { news =>
+    link.airplay.run(addr, plan, { bell =>
+        rooms_ear.put(Rooms.listen(.Waker(bell.share())))
+        music_ear.put(Programme.listen(.Waker(bell.share())))
+    }, { news =>
         match news {
             .Ready => {
                 was_ready = true
@@ -129,52 +143,101 @@ priv fn airplay_once(room: str, addr: std.sys.SocketAddr, plan: link.airplay.Pla
             }
             .Step(_) => {}
         }
-    }, { now =>
+    }, { ns =>
+        let now = (ns / 1000).to_i64()
         let wanted = Rooms.is_in(room)
         if wanted && Rooms.music() { last_wanted = now }
+        Programme.set_need(music_ear.get(), if wanted { HeadStart { us: AIR_NEED_US, shift: airplay_shift(room) } } else { HeadStart.none() })
         let o = Rooms.order(room, false)
-        if !wanted || now - last_wanted > LINGER_NS {
+        let left = last_wanted + AIR_KEEP_US - now
+        if !wanted || left <= 0 {
             link.airplay.Order.Stop
         } else if o.number != seen {
             seen = o.number
             link.airplay.Order.Volume(o.percent)
         } else {
-            link.airplay.Order.Nothing
+            link.airplay.Order.Later(left.to_u64() * 1_000)
         }
-    }, { until => feed.take(if Rooms.is_in(room) { Programme.current() } else { 0 }, airplay_shift(room), until) })?
+    }, { until =>
+        let wanted = if Rooms.is_in(room) { Programme.current() } else { 0 }
+        let shift = airplay_shift(room)
+        if wanted != run {
+            run = wanted
+            // Music that began while no speaker was awake begins again with the first one.
+            let now = steady_us()
+            if run != 0 {
+                let fresh = Programme.rewind(run, now, now + AIR_NEED_US - shift + SPARE_US)
+                if fresh != 0 { run = fresh }
+            }
+            // Until the first piece is there, each new one may be it.
+            Programme.want_sound(music_ear.get(), run != 0)
+        }
+        let next = feed.take(run, shift, until)
+        if next is .Piece { .. } { Programme.want_sound(music_ear.get(), false) }
+        next
+    })?
 }
 
 /// How long to wait before looking again for a speaker that is not there.
-priv const LOOK_AGAIN_NS: u64 = 30_000_000_000
+priv const LOOK_AGAIN_US: i64 = 30_000_000
+/// How long to believe that a speaker is still where it was found.
+priv const PLACE_US: i64 = 600_000_000
 
 /// Looks after one speaker until the program stops.
 priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
     needs { State, http.SseHub, Programme, CdRate, Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let who = if s.speaker.is_empty() { s.name.clone() } else { s.speaker.clone() }
+    let nap = Nap.new()
+    defer Nap.close(move nap)
+    let ear = Rooms.listen(nap.door())
+    defer Rooms.leave(ear)
     let failures: u64 = 0
-    let try_at: u64 = 0
+    let try_at: i64 = 0
     // Someone who sends other sound to the speaker keeps it until our music next starts.
     let taken = false
     let lost_it = false
     let worked: Option<link.airplay.Way> = way_named(s.way)
+    // Where it was found last, and when. Looking takes up to three seconds, so it is done as soon
+    // as music seems near. That does nothing to the speaker, which only answers a question.
+    let place: Option<link.airplay.Speaker> = .None
+    let found_at: i64 = 0
     while !std.tasks.scope_cancelled() {
-        std.sys.Clock.sleep(std.time.millis(500))
+        let now = steady_us()
         if !Rooms.music() || !Rooms.is_in(s.name) {
             taken = false
             lost_it = false
             failures = 0
             try_at = 0
+            let hoped = Rooms.expected() != 0 && now < Rooms.expected() + EXPECT_US && Rooms.is_in(s.name)
+            if hoped && s.addr.is_empty() && (found_at == 0 || now - found_at > PLACE_US) {
+                place = find_airplay(who)
+                found_at = steady_us()
+                continue
+            }
+            nap.take(LONG_NS)
             continue
         }
-        if taken || failures > 5 || std.sys.Clock.now() < try_at { continue }
+        if taken || failures > 5 {
+            nap.take(LONG_NS)
+            continue
+        }
+        if now < try_at {
+            nap.take((try_at - now).to_u64() * 1_000)
+            continue
+        }
         let addr = std.sys.SocketAddr.parse(s.addr) ?? std.sys.SocketAddr.unspecified(0)
         let ways: Vec<link.airplay.Way> = [.Classic, .Modern]
         let codec = link.airplay.Codec.Alac
         let precise = true
         let known: Option<link.airplay.Pairing> = .None
         if s.addr.is_empty() {
-            let .Some(found) = find_airplay(who) else {
-                try_at = std.sys.Clock.now() + LOOK_AGAIN_NS
+            // Whether somebody else plays on it now takes a fresh look.
+            if lost_it || place.is_none() || now - found_at > PLACE_US {
+                place = find_airplay(who)
+                found_at = steady_us()
+            }
+            let .Some(found) = place else {
+                try_at = steady_us() + LOOK_AGAIN_US
                 continue
             }
             if lost_it && found.is_busy() {
@@ -206,14 +269,17 @@ priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
             if ready || result.is_ok() || result == .Err(.Unreachable) { break }
         }
         if ready { publish([room_switch(s.name, "connected", false)], unix_ms()) }
+        let old = s.addr.is_empty() && steady_us() - found_at > 15_000_000
         match result {
             .Ok(_) => { failures = 0 }
+            // It may have moved. Look for it again before giving up on it.
+            .Err(.Unreachable) if !ready && old => { place = .None }
             .Err(e) => {
                 if ready { failures = 0 }
                 failures += 1
                 lost_it = ready
                 if failures == 1 { std.sys.Stdio.eprintln("${s.name}: ${trouble(e)}") }
-                try_at = std.sys.Clock.now() + failures * 3_000_000_000
+                try_at = steady_us() + failures.to_i64() * 3_000_000
             }
         }
     }

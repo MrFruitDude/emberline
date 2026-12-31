@@ -1,0 +1,91 @@
+/// What may be made ready before the music, and for how long. The rules, in order:
+///
+/// 1. A room that is switched off is left completely alone.
+/// 2. While music plays, the speaker is open.
+/// 3. After the music, a speaker without a screen stays open for half an hour. That costs nobody
+///    anything: it is silent, and whoever plays something else there simply takes over. A speaker
+///    with a screen, or one we are not sure about, goes back to its clock or pictures after two
+///    minutes. So does an older speaker, because it has to be sent silence all the time.
+/// 4. When somebody opens Emberline's page, looks for music or picks the group in the Spotify app,
+///    speakers are connected to, but nothing is opened on them. They show nothing and stay silent,
+///    and whatever somebody else plays there goes on. This ends after five minutes without music.
+/// 5. Opening before the music is only for speakers whose owner said that it makes no sound.
+///    Google's own help says: "When the speaker or display connects, it will play a chime." So a
+///    speaker that nobody has listened to counts as one that chimes. And it is only opened early
+///    while nobody else plays on it.
+///
+/// Every rule ends in letting go.
+namespace server
+
+/// A Google speaker, as far as these rules care.
+@derive(Copy, Eq, Show)
+pub struct Nature {
+    /// Older speakers play a stream that never ends.
+    pub streams: bool
+    /// `None` until we know.
+    pub screen: Option<bool>
+    /// Its owner has heard that opening the page makes no sound.
+    pub silent: bool
+}
+
+/// What happens on it and around it. Times are in microseconds.
+@derive(Copy, Eq, Show)
+pub struct Moment {
+    /// Its room is to play along, and music is on.
+    pub chosen: bool
+    pub music: bool
+    /// We have opened something on it.
+    pub open: bool
+    /// Somebody else plays on it. `None` until it has said so.
+    pub busy: Option<bool>
+    /// When our music last played on it, and when music last seemed near. 0 means never.
+    pub played: i64
+    pub expected: i64
+}
+
+/// How far a speaker should be.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Left
+    /// We are connected, and nobody can tell.
+    Near
+    Open
+}
+
+/// Until when things stay as they are, if nothing else happens. Times are in microseconds.
+@derive(Copy, Eq, Show)
+pub struct Outlook { pub stage: Stage, pub until: i64 }
+
+pub const KEEP_LONG_US: i64 = 1_800_000_000
+pub const KEEP_SHORT_US: i64 = 120_000_000
+pub const EXPECT_US: i64 = 300_000_000
+pub const NEVER: i64 = std.i64.MAX
+
+pub fn outlook(n: Nature, m: Moment, now: i64) -> Outlook {
+    if !m.chosen { return Outlook { stage: .Left, until: NEVER } }
+    if m.music { return Outlook { stage: .Open, until: NEVER } }
+    let hoped = if m.expected != 0 { m.expected + EXPECT_US } else { 0 }
+    if m.open {
+        let keep = if n.streams || n.screen != .Some(false) { KEEP_SHORT_US } else { KEEP_LONG_US }
+        // What was opened early was not played on yet, and then only the hope for music counts.
+        let until = std.num.max(if m.played != 0 { m.played + keep } else { 0 }, if n.silent { hoped } else { 0 })
+        return if now < until { Outlook { stage: .Open, until } } else { Outlook { stage: .Left, until: NEVER } }
+    }
+    if now >= hoped { return Outlook { stage: .Left, until: NEVER } }
+    Outlook { stage: if n.silent && !n.streams && m.busy == .Some(false) { .Open } else { .Near }, until: hoped }
+}
+
+/// Which of the Google speakers at these addresses have a screen, by what they announce.
+///
+/// The lowest bit of `ca` stands for pictures.
+pub fn has_screen(found: Vec<link.mdns.Service>, addr: str) -> Option<bool> {
+    for s in found {
+        if s.addr.ip().text() != addr { continue }
+        for f in s.facts {
+            if f.0 != "ca" { continue }
+            let can = std.num.parse_u64(f.1) catch { _ => return .None }
+            return .Some(can & 1 != 0)
+        }
+    }
+    .None
+}

@@ -85,13 +85,14 @@ test "a pause is heard at once, and playing goes on where the sound stopped" {
         d.obey(.Start)
         play_for(mut d, mut f, 11_200)
         let at = d.position_ms()
-        assert at > 9_800 && at < 10_300
+        // With no speaker ready, sound begins half a second after the press.
+        assert at > 10_500 && at < 11_000
         d.obey(.Pause)
         assert Programme.current() == 0 && !Rooms.music() && State.has_switch("music.playing", false)
         std.sys.Clock.Test.advance(std.time.seconds(60))
         assert d.position_ms() == at
         d.obey(.Play)
-        play_for(mut d, mut f, 1_300)
+        play_for(mut d, mut f, 600)
         let on = d.position_ms()
         assert on >= at && on < at + 300 && State.has_switch("music.playing", true) && f.jobs == 1
         // A very long pause lets the decoder go, and the item is started again at the same place.
@@ -190,5 +191,36 @@ test "songs go to Spotify's player, and the queue goes on behind them" {
         // The rain follows the song in the same programme.
         assert Programme.current() == run && Programme.end_at() > end && State.has_text("music.source", "ambient")
         assert Library.history(9).len() == 3
+    }
+}
+
+test "a station starts once enough of it is in hand, and that may be at once" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        shelve("radio:one", .Station)
+        assert Library.edit(.Replace { uris: ["radio:one"], first: 0 })
+        let d = Deck.new(0)
+        let f = FakeTap.new(100_000)
+        d.obey(.Start)
+        // It sends 93 ms at a time. No time passes in between.
+        let pieces: u64 = 0
+        while !d.begun && pieces < 100 {
+            f.work()
+            // The first one is preceded by a title.
+            if pieces == 0 { d.step() }
+            d.step()
+            pieces += 1
+            assert d.begun || Programme.current() == 0
+        }
+        // Two seconds in hand, and the half second until it is heard.
+        assert pieces >= 21 && pieces <= 23
+        assert Programme.end_at() - steady_us() >= LIVE_HAND_US && Programme.chunk(0).is_some()
+        // Nothing is left behind when it is stopped before that.
+        d.obey(.Start)
+        f.work()
+        d.step()
+        d.step()
+        assert !d.begun && !d.hand.is_empty()
+        d.obey(.Stop)
+        assert d.hand.is_empty() && Programme.current() == 0
     }
 }

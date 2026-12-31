@@ -1,0 +1,95 @@
+namespace server
+
+priv fn ms(list: Vec<i64>) -> Vec<HeadStart> { list.map { n => HeadStart { us: n * 1_000, shift: 0 } } }
+
+test "the quickest speaker waits 300 ms for the others and no longer" {
+    assert lead_for(ms([250])) == 290_000
+    assert lead_for(ms([250, 400])) == 440_000
+    assert lead_for(ms([250, 550])) == 590_000
+    // This one joins later instead.
+    assert lead_for(ms([250, 551])) == 290_000
+    assert lead_for(ms([6_000, 400, 250])) == 440_000
+    // Alone, a slow one is the quickest.
+    assert lead_for(ms([1_200])) == 1_240_000
+    assert lead_for([]) == NOBODY_US
+    assert lead_for(ms([5])) == LEAST_US && lead_for(ms([9_000])) == MOST_US
+}
+
+test "a room that plays early gets its head start, however long the others wait for it" {
+    let early = HeadStart { us: 250_000, shift: EARLIEST_US }
+    let plain = HeadStart { us: 250_000, shift: 0 }
+    assert lead_for([early, plain]) == 250_000 - EARLIEST_US + SPARE_US
+    // One that plays late needs no head start, but the others do.
+    let late = HeadStart { us: 250_000, shift: 200_000 }
+    assert lead_for([late, plain]) == 290_000
+    // Even the earliest room allowed, on a speaker everybody waits for, fits.
+    assert lead_for([HeadStart { us: 900_000, shift: EARLIEST_US }, HeadStart { us: 600_000, shift: 0 }]) < MOST_US
+    // Sound for it is too late that much sooner.
+    assert too_late_for([plain]) == TOO_LATE_US && too_late_for([early, plain]) == TOO_LATE_US - EARLIEST_US
+    // What starts now is never at once too late.
+    for list in [[plain, plain], [early, plain], [late, early]] { assert lead_for(list) + CHUNK_US > too_late_for(list) }
+}
+
+test "a speaker's need follows what it says and how good its network is" {
+    let s = link.speaker.Speaker { id: "", name: "", formats: [], capacity: 0, available: true, volume: .None, muted: false, can_set_volume: false, delay_ms: 20, lead_ms: 400, buffer_ms: 500, playing: .None }
+    assert need_of(s, false, 0) == 420_000
+    // Its output runs already.
+    assert need_of(s, true, 0) == 270_000
+    s.lead_ms = 100
+    assert need_of(s, true, 0) == 120_000 && need_of(s, true, 110_000) == 120_000
+    assert need_of(s, true, 200_000) == 210_000
+    let w = Way.new()
+    assert w.worst() == 0
+    w.took(90_000)
+    for _ in 0..TRIPS - 1 { w.took(5_000) }
+    assert w.worst() == 90_000
+    // One bad moment is forgotten after a while.
+    w.took(5_000)
+    assert w.worst() == 5_000
+}
+
+test "a live station starts at once when it sends a few seconds at once" {
+    assert !can_start_live(1_000_000, 290_000)
+    assert can_start_live(2_210_000, 290_000)
+}
+
+test "music that nobody could play yet begins again with the first speaker" {
+    provide { Programme.Memory } {
+        let run = Programme.begin_for(.Queue, 1_000_000)
+        // There is nothing to begin with yet.
+        assert Programme.rewind(run, 3_000_000, 3_290_000) == 0
+        for n in 0..200u64 { assert Programme.add_for(.Queue, [n.to_u8()]) }
+        // Before its time it needs no help.
+        assert Programme.rewind(run, 900_000, 1_100_000) == 0
+        let fresh = Programme.rewind(run, 3_000_000, 3_290_000)
+        assert fresh != 0 && fresh != run && Programme.current() == fresh
+        assert Programme.end_at() == 3_290_000 + 200 * CHUNK_US
+        let first = Programme.chunk(0) ?? fail std.NotFound {}
+        assert first.number == 0 && first.at == 3_290_000 && first.sound == [0]
+        // From now on somebody hears it, so nobody else may move it.
+        assert Programme.rewind(fresh, 9_000_000, 9_290_000) == 0
+
+        // The same after a pause: it goes on from where it stopped, and not from the start.
+        assert Programme.pause_for(.Queue, 3_290_000 + 10 * CHUNK_US)
+        assert Programme.resume_for(.Queue, 5_000_000)
+        let again = Programme.rewind(Programme.current(), 8_000_000, 8_290_000)
+        assert again != 0
+        let next = Programme.chunk(0) ?? fail std.NotFound {}
+        assert next.number == 10 && next.at == 8_290_000
+
+        // What has long been playing to nobody goes on in its own time.
+        let long = Programme.begin(1_000)
+        for _ in 0..KEPT + 1 { Programme.add([0]) }
+        assert Programme.rewind(long, 99_000_000, 99_290_000) == 0
+    }
+}
+
+test "a pause before anybody heard anything loses nothing" {
+    provide { Programme.Memory } {
+        let _ = Programme.begin(1_000_000)
+        for _ in 0..50u64 { Programme.add([1]) }
+        Programme.pause(1_500_000)
+        let _ = Programme.resume(9_000_000)
+        assert (Programme.chunk(0) ?? fail std.NotFound {}).number == 0
+    }
+}

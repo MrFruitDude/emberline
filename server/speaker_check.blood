@@ -45,7 +45,7 @@ priv fn make_sound(start: i64, total: u64, is_chime: bool) needs { server.Progra
 
 /// Waits for one speaker and plays to it until it leaves.
 priv fn serve_next(listener: std.os.Fd)
-    needs { server.Programme, server.Relays, server.Rooms, server.Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    needs { server.Programme, server.Relays, server.Rooms, server.Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let fd = std.sys.Net.accept(listener) catch { _ => return }
     defer { std.sys.Net.close(move fd) ?? () }
     let who = server.run_speaker(fd, "Emberline") catch {

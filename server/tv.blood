@@ -10,7 +10,8 @@ pub struct TvConfig { pub hook: str, pub displays: Vec<TvDisplay> }
 
 pub shareable service TvInbox {
     fn give(move m: tvhome.Message) -> bool
-    fn take() -> Option<tvhome.Message>
+    /// Waits up to `wait_ns` for the next one.
+    fn take(wait_ns: u64) -> Option<tvhome.Message>
 }
 
 priv fn new_tv_queue() -> std.sync.Channel<tvhome.Message> { std.sync.Channel.new(16) }
@@ -21,7 +22,7 @@ pub layer TvInbox.Queue: TvInbox {
     defer drop_tv_queue(move waiting)
 
     fn give(move m: tvhome.Message) -> bool { waiting.try_send(move m).is_ok() }
-    fn take() -> Option<tvhome.Message> { waiting.recv_timeout(1_000_000_000).ok() }
+    fn take(wait_ns: u64) -> Option<tvhome.Message> { waiting.recv_timeout(wait_ns).ok() }
 }
 
 pub fn load_tv() -> Option<TvConfig> needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
@@ -49,7 +50,8 @@ pub fn run_tv(config: Option<TvConfig>) needs { TvInbox, std.sys.Net, std.sys.Po
     let .Some(c) = config else { return }
     let displays = tvhome.Displays.new()
     while !std.tasks.scope_cancelled() {
-        if TvInbox.take() is .Some(m) {
+        // Only a clock that is on has to be looked after.
+        if TvInbox.take(if displays.is_on() { 60_000_000_000 } else { LONG_NS }) is .Some(m) {
             if displays.hear(m, unix_ms()) is .Some(a) { tell_displays(c, a) }
         }
         if displays.tick(unix_ms()) is .Some(a) { tell_displays(c, a) }

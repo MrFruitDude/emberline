@@ -281,6 +281,9 @@ pub fn serve_relay(fd: std.os.Fd, token: str)
     let raw = fd.borrow().raw_fd()
     let events: Vec<std.sys.PollEvent> = []
     std.sys.Poll.register(mut poller, raw, TOKEN, std.sys.Interest.of(.Readable))?
+    let bell = poller.waker(BELL)?
+    let ear = Programme.listen(.Waker(move bell))
+    defer Programme.leave(ear)
     let tx = std.bytes.Bytes.new()
     let ignored = std.bytes.Bytes.new()
     tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: $RELAY_KIND\r\nCache-Control: no-store\r\nAccept-Ranges: none\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
@@ -302,7 +305,7 @@ pub fn serve_relay(fd: std.os.Fd, token: str)
         if Relays.guide(token, turn).is_none() { return }
         events.clear()
         let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TOP_UP_NS))?
-        if !events.is_empty() {
+        if events.any({ e => e.token == TOKEN }) {
             ignored.clear()
             let got = std.sys.Net.recv_upto(fd, mut ignored, 4_096) catch {
                 std.sys.IoError { kind, .. } if kind is .WouldBlock => 1

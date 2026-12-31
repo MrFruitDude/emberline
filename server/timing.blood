@@ -8,8 +8,9 @@ namespace server
 @derive(std.Json, Eq, Show)
 pub struct RoomDelay { pub name: str, pub ms: f64 }
 
-/// The earliest a room may play. Music is ready 1.2 seconds before it is heard, and a speaker needs
-/// the rest of that to receive it.
+/// The earliest a room may play. The start of all sound is put off by as much as a room plays early
+/// (see `lead_for`), so this is also the most that one room can cost the others at a start. Beyond
+/// it, all rooms play later instead, which takes away from what is in hand for hiccups.
 pub const EARLIEST_US: i64 = -500_000
 /// Rooms further apart than this cannot be brought together: the sound is not kept long enough.
 pub const WIDEST_MS: f64 = 3_000.0
