@@ -107,6 +107,8 @@ priv fn Studio.story(s: Studio) -> str {
     std.text.join(words, " ")
 }
 
+priv fn Studio.has_heard(s: Studio, n: u64) -> bool { s.log.contains(name_of(n)) }
+
 /// Leaves everything that helps to understand it in a file, because a failed test shows little.
 priv fn Studio.tell(s: Studio, what: str) -> str needs { State, Programme, Library, std.sys.Fs, std.sys.Clock } {
     let _ = try std.sys.Fs.write("/tmp/emberline-radio-fuzz.txt", std.bytes.of_str("$what\n${s.state()}\n${std.text.join(s.trace, "\n")}\n"))
@@ -232,7 +234,8 @@ test "a stop wins over a radio that is still looking for its first song" {
 priv fn Studio.act(mut s: Studio, what: u64, dice: u64, mut added: Vec<u64>)
     needs { State, http.SseHub, Programme, Rooms, Library, Tap, MusicOrders, SpotifyInbox, Radio, Errands, std.sys.Clock } {
     let q = Library.queue()
-    let next = 1 + added.len()
+    // Apart from the songs that the app plays, so that nobody takes one for the other.
+    let next = 40 + added.len()
     match what {
         0 => { put_songs(next, 1, "next"); added.push(next) }
         1 => { put_songs(next, 1, "last"); added.push(next) }
@@ -271,12 +274,12 @@ test "fuzz: whatever somebody does, the music goes on and every added song is he
             if what == 5 {
                 // Somebody took it out again, so it need not come.
                 let left = Library.queue().rows.map { r => r.item.uri.clone() }
-                added = [n for n in added if !taken.contains(link.spotify.pretend.uri(n)) || left.contains(link.spotify.pretend.uri(n)) || s.story().contains(" $n")]
+                added = [n for n in added if !taken.contains(link.spotify.pretend.uri(n)) || left.contains(link.spotify.pretend.uri(n)) || s.has_heard(n)]
             }
             s.play(wait)?
             let q = Library.queue()
             let known = q.rows.map { r => r.item.uri.clone() }
-            for n in added { assert known.contains(link.spotify.pretend.uri(n)) || s.tell("lost $n after$history") == "" }
+            for n in added { assert known.contains(link.spotify.pretend.uri(n)) || s.has_heard(n) || s.tell("lost $n after$history") == "" }
             // What the page calls current is what is heard, unless a new one has only just been asked for, or
             // it was taken out when it had begun to mix.
             if wait > 1_000 && s.t.deck.doing == .Lending && Programme.current() != 0 && q.now < q.rows.len() && s.t.deck.heard is .Some(h) && q.rows.any({ r => r.id == h.id }) {

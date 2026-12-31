@@ -26,7 +26,7 @@ What a command changes arrives through `/api/changes`, like everything else.
 | `music.clip_every` | how many songs are between two clips. 0 for no clips |
 | `music.blend`, `music.level_songs`, `music.level_clips` | whether songs from Spotify blend into each other, are equally loud, and clips are as loud as the song before |
 | `music.queue`, `music.library` | a number that changes when the queue, or the library, a playlist or a podcast, has to be loaded again |
-| `music.facts` | a number that changes when lyrics, an artist, a picture or a podcast that was asked for is there |
+| `music.facts` | there from the start on, a number that changes when lyrics, an artist, a picture or a podcast that was asked for is there |
 | `music.to_match` | how many songs of another service still have to be looked for in Spotify. 0 or absent when all are done |
 | `music.found` | the number of the search that has just finished |
 | `music.account`, `music.sign_in` | the speaker's sign-in, as before |

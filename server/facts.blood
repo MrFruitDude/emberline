@@ -186,6 +186,8 @@ fn Directories.ask(d: Directories, address: str) -> Option<str>
 /// Finds answers until the program ends.
 pub fn run_facts(from: Directories)
     needs { State, http.SseHub, Library, Facts, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // The page only shows lyrics and podcasts where it finds this state.
+    tell_changed("facts")
     while !std.tasks.scope_cancelled() {
         let .Some(q) = Facts.take(86_400_000_000_000) else { continue }
         answer_question(q, from)
