@@ -93,7 +93,7 @@ priv struct ListWant { id: Option<u64>, name: Option<str>, uris: Option<Vec<str>
 priv const FIRST: u32 = 200
 
 /// `access` is the same as for `Web`.
-pub layer MusicPages(access: view Access, setup: view MusicSetup): http.Exchange needs { http.Exchange, State, http.SseHub, Library, Errands, MusicOrders, Rooms, std.sys.Fs, std.sys.Clock } {
+pub layer MusicPages(access: view Access, setup: view MusicSetup): http.Exchange needs { http.Exchange, State, http.SseHub, Library, Errands, MusicOrders, SpotifyInbox, Rooms, std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.Exchange.routes(mut b)?
         b.add(.Get, "/api/music/library", 200)?
@@ -144,7 +144,7 @@ priv fn query(req: http.Request, name: str) -> str {
 priv fn number(req: http.Request) -> u64 { std.num.parse_u64(req.param(0) ?? "") ?? 0 }
 
 priv fn music_answer(route: u32, mut req: http.Request, setup: MusicSetup) -> http.Response
-    needs { State, http.SseHub, Library, Errands, MusicOrders, std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+    needs { State, http.SseHub, Library, Errands, MusicOrders, SpotifyInbox, std.sys.Fs, std.sys.Clock } fails { http.Answered } {
     match route {
         200 => {
             let kind = query(req, "kind")
@@ -152,6 +152,7 @@ priv fn music_answer(route: u32, mut req: http.Request, setup: MusicSetup) -> ht
             if text.len() > MOST_WORDS { return refuse(400, "that is too long to search for") }
             let only = if kind.is_empty() { Option<music.library.Kind>.None } else { Option.Some(music.library.Kind.from_word(kind)) }
             let items = Library.search(text, only, query(req, "favourites") == "1", MOST_SHOWN)
+            seen(items)
             http.Response.json(200, ItemsAnswer { items: items.map { i => shown(i) }, folders: [], problem: "" })
         }
         201 => browse(query(req, "place"), query(req, "path"), setup)
@@ -161,13 +162,20 @@ priv fn music_answer(route: u32, mut req: http.Request, setup: MusicSetup) -> ht
             let (l, items) = move found
             // Its songs come when Spotify has answered. `music.library` then changes.
             if items.is_empty() && l.uri.starts_with("spotify:") { let _ = Errands.give(.OpenSpotifyList(l.id)) }
+            seen(items)
             http.Response.json(200, ListAnswer { id: l.id, name: l.name.clone(), favourite: l.favourite, spotify: !l.uri.is_empty(), items: items.map { i => shown(i) } })
         }
         204 => {
             let q = Library.queue()
+            let from = std.num.min(q.now, q.rows.len())
+            seen(q.rows.view_of()[from..std.num.min(from + 100, q.rows.len())].to_vec().map { r => r.item.clone() })
             http.Response.json(200, QueueAnswer { rows: q.rows.map { r => QueueRow { id: r.id, item: shown(r.item) } }, now: q.now, shuffled: q.shuffled, repeat: q.repeat.clone() })
         }
-        205 => http.Response.json(200, HistoryAnswer { plays: Library.history(200).map { h => PlayedRow { at: h.1, item: shown(h.0) } } })
+        205 => {
+            let plays = Library.history(200)
+            seen(plays.map { h => h.0.clone() })
+            http.Response.json(200, HistoryAnswer { plays: plays.map { h => PlayedRow { at: h.1, item: shown(h.0) } } })
+        }
         206 => {
             let .Some(a) = Errands.answered(number(req)) else { return refuse(404, "no such search, or not finished yet") }
             http.Response.json(200, ItemsAnswer { items: a.items.map { i => shown(i) }, folders: [], problem: a.problem.clone() })
@@ -191,6 +199,14 @@ priv fn music_answer(route: u32, mut req: http.Request, setup: MusicSetup) -> ht
         }
         _ => refuse(404, "no such page")
     }
+}
+
+/// Songs that the page shows now. Our Spotify player looks them up, so that they start sooner.
+priv fn seen(items: Vec<music.library.Item>) needs { SpotifyInbox } {
+    if !SpotifyInbox.takes_songs() { return }
+    let uris: Vec<str> = []
+    for i in items { if uris.len() < 100 && is_spotify_uri(i.uri, "track") { uris.push(i.uri.clone()) } }
+    if !uris.is_empty() { let _ = SpotifyInbox.give(SpotifyEvent { kind: "seen", uris }) }
 }
 
 priv fn busy() -> http.Response { refuse(503, "too many commands are waiting") }

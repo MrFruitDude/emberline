@@ -438,8 +438,7 @@ fn SpotifyAccount.run(mut a: SpotifyAccount, e: Errand, reach: link.stream.Reach
             match (try a.search(text)) {
                 .Ok(items) => {
                     // One of the first is often what the person wants to hear.
-                    let first = items.view_of()[0..std.num.min(items.len(), 3)].to_vec()
-                    if SpotifyInbox.takes_songs() { let _ = SpotifyInbox.give(SpotifyEvent { kind: "soon", uris: first.map { i => i.uri.clone() } }) }
+                    if SpotifyInbox.takes_songs() { let _ = SpotifyInbox.give(SpotifyEvent { kind: "soon", uris: items.map { i => i.uri.clone() } }) }
                     Errands.answer(Answer { id, items, problem: "" })
                 }
                 .Err(t) => Errands.answer(Answer { id, items: [], problem: spotify_words(t) })

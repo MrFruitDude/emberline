@@ -8,6 +8,9 @@
 /// `spotify_check FOLDER --start spotify:track:... spotify:track:...` starts these songs from here,
 /// one after another, and says how long each took to its first sound and where the time went.
 ///
+/// `spotify_check FOLDER --cost NAMES spotify:track:...` rests for a minute and plays this song for a
+/// minute, and says what each cost. NAMES is how many speakers it shows in the app.
+///
 /// It never prints a token, a key, an address of a file or who logs in.
 namespace server.spotify_check
 
@@ -31,6 +34,25 @@ priv fn memory() -> str needs { std.sys.Fs } {
     out
 }
 
+/// How long this program has worked so far, on all its threads, in microseconds.
+priv fn worked() -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0
+    for t in std.sys.Fs.list("/proc/self/task") catch { _ => return 0 } {
+        let text = std.sys.Fs.read_text("/proc/self/task/${t.name}/schedstat") catch { _ => continue }
+        sum += std.num.parse_u64(text.split(" ")[0]) ?? 0
+    }
+    sum / 1000
+}
+
+/// Lets a minute pass, and says what it cost.
+priv fn minute(what: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let before = worked()
+    std.sys.Clock.sleep(std.time.seconds(60))
+    let us = worked() - before
+    let of_core = us / 6_000
+    std.sys.Stdio.eprintln("a minute of $what: ${us / 1000} ms of work, ${of_core / 100}.${of_core / 10 % 10}${of_core % 10} % of a core, memory:${memory()}")
+}
+
 /// Says each change, until `until` on the steady clock.
 priv fn watch(began: i64, until: i64, mut last: str) needs { server.State, std.sys.Clock, std.sys.Stdio } {
     while server.steady_us() < until && !std.tasks.scope_cancelled() {
@@ -45,10 +67,13 @@ priv fn watch(began: i64, until: i64, mut last: str) needs { server.State, std.s
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig } {
-    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, server.State.Memory, http.SseHub.None, server.Programme.Memory, server.Rooms.Memory([]), server.Groups.Memory([]), server.Library.File(server.no_library()), server.MusicOrders.Queue, server.SpotifyInbox.Queue } {
-        let args = std.os.args()
+    let (args, more): (Vec<str>, Vec<server.Group>) = ([], [])
+    provide { std.sys.Host } { args = std.os.args() }
+    let costs = args.len() == 4 && args[1] == "--cost"
+    if costs { for i in 1..std.num.clamp(std.num.parse_u64(args[2]) ?? 1, 1, 8) { more.push(server.Group { name: "$NAME ${i + 1}", rooms: [], spotify: true }) } }
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, server.State.Memory, http.SseHub.None, server.Programme.Memory, server.Rooms.Memory([]), server.Groups.Memory(more), server.Library.File(server.no_library()), server.MusicOrders.Queue, server.SpotifyInbox.Queue } {
         if args.is_empty() {
-            std.sys.Stdio.eprintln("usage: spotify_check FOLDER [SECONDS] | FOLDER --start spotify:track:ID ...")
+            std.sys.Stdio.eprintln("usage: spotify_check FOLDER [SECONDS] | FOLDER --start spotify:track:ID ... | FOLDER --cost NAMES spotify:track:ID")
             return 2
         }
         let songs: Vec<str> = if args.len() > 2 && args[1] == "--start" { args.view_of()[2..args.len()].to_vec() } else { [] }
@@ -59,7 +84,16 @@ pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig } {
             let player = fork { server.keep_player(server.own_setup(NAME, args[0])) }
             defer std.tasks.Task.cancel(move player)
             defer { let _ = server.SpotifyInbox.give(server.SpotifyEvent { kind: "stop" }) }
-            if songs.is_empty() { watch(began, began + (seconds * 1_000_000).to_i64(), mut last) } else {
+            if costs {
+                while text_of("music.can_start_spotify") != "yes" && server.steady_us() < began + 20_000_000 { std.sys.Clock.sleep(std.time.millis(10)) }
+                if text_of("music.can_start_spotify") != "yes" { std.sys.Stdio.eprintln("not signed in"); return 1 }
+                std.sys.Clock.sleep(std.time.seconds(10))
+                minute("rest with ${more.len() + 1} in the list")
+                let _ = server.SpotifyInbox.give(server.SpotifyEvent { kind: "play", uris: [args[3].clone()] })
+                std.sys.Clock.sleep(std.time.seconds(10))
+                std.sys.Stdio.eprintln("playing: ${text_of("music.playing")}, problem: ${text_of("music.problem")}")
+                minute("playing")
+            } else if songs.is_empty() { watch(began, began + (seconds * 1_000_000).to_i64(), mut last) } else {
                 while text_of("music.can_start_spotify") != "yes" && server.steady_us() < began + 20_000_000 { std.sys.Clock.sleep(std.time.millis(10)) }
                 std.sys.Stdio.eprintln("signed in after ${(server.steady_us() - began) / 1000} ms")
                 std.sys.Clock.sleep(std.time.seconds(2))

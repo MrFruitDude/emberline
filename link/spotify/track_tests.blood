@@ -87,6 +87,93 @@ test "a damaged file is refused or skipped, wherever one goes in it" (seed: u64)
     }
 }
 
+/// Makes the checksums right again after pages were changed, as far as they can still be told apart.
+priv fn seal(mut v: Vec<u8>) {
+    let p = Pages.new()
+    let at: u64 = 0
+    while at + 27 <= v.len() {
+        let head = 27 + v[at + 26].to_u64()
+        if v[at] != 'O' || at + head > v.len() { at += 1; continue }
+        let len = head
+        for i in 27..head { len += v[at + i].to_u64() }
+        if at + len > v.len() { at += 1; continue }
+        let sum = p.sum(v.view_of()[at..at + len])
+        for i in 0..4u64 { v[at + 22 + i] = (sum >> (8 * i).to_u32() & 0xff).to_u8() }
+        at += len
+    }
+}
+
+priv fn split_pages(ogg: Vec<u8>) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at + 27 <= ogg.len() {
+        let len = 27 + ogg[at + 26].to_u64()
+        for i in 27..27 + ogg[at + 26].to_u64() { len += ogg[at + i].to_u64() }
+        all.push(ogg.view_of()[at..at + len].to_vec())
+        at += len
+    }
+    all
+}
+
+// The checksums stop most damage before the decoder sees it. Whoever makes a file on purpose makes
+// them right, so here they are.
+test "a file made to do harm does none, though all its checksums are right" (seed: u64) {
+    let pages = split_pages(pretend.stretch(std.enc.base64_decode_vec(std.bytes.of_str(pretend.SAMPLE), .Standard) ?? [], 4)?)
+    let key: [u8; 16] = [3; 16]
+    let s = seed * 15_485_863 + 77
+    let (heard, refused): (u64, u64) = (0, 0)
+    for _ in 0..40u64 {
+        let mine = pages.clone()
+        for _ in 0..1 + s % 4 {
+            s = step(s)
+            let i = (s >> 8) % mine.len()
+            match s % 8 {
+                0 => { let gone = mine.remove(i) catch { _ => [] }; if mine.is_empty() { mine.push(gone) } }
+                1 => { let twice = mine[i].clone(); mine.push(twice) }
+                2 => { let j = (s >> 30) % mine.len(); let x = mine[i].clone(); mine[i] = mine[j].clone(); mine[j] = x }
+                // What the page says of itself: its flags, its place in the song, how its packets lie.
+                3 | 4 => { let at = 5 + (s >> 20) % 24; if at < mine[i].len() { mine[i][at] = (s >> 40).to_u8() } }
+                // The headers, from which the decoder builds its tables.
+                5 => { let h = std.num.min(1, mine.len() - 1); let at = 27 + (s >> 20) % (mine[h].len() - 27); mine[h][at] = mine[h][at] ^ 1u8 << (s >> 50 & 7).to_u8() }
+                _ => { let at = 27 + (s >> 20) % (mine[i].len() - 27); mine[i][at] = (s >> 40).to_u8() }
+            }
+        }
+        let ogg: Vec<u8> = []
+        for p in mine { ogg.push_bytes(p) }
+        seal(mut ogg)
+        let file = Vec.filled(OWN_PAGE, 0u8)
+        file.push_bytes(ogg)
+        let lock = Unlock.new(key, SONG_START)
+        lock.apply(mut file)
+        let t = Track.new(Song { id: key, title: "", artists: "", length_ms: 4_000, file: [], quality: 320 })
+        t.open(key)
+        let pcm: Vec<f32> = []
+        let (frames, turns): (u64, u64) = (0, 0)
+        // It ends, or stays hungry, but never goes round in circles.
+        while turns < 3_000 {
+            turns += 1
+            s = step(s)
+            if s % 100 == 0 { t.go((s >> 8) % 5_000) }
+            if t.wants(true) is .Some(r) {
+                if t.size.is_none() { t.size = .Some(file.len()) }
+                // It comes in pieces of any size.
+                let to = std.num.min(std.num.min(r.1, r.0 + 1 + (s >> 20) % 9_000), file.len())
+                if r.0 < to { t.take(file.view_of()[r.0..to].to_vec()) }
+                if r.0 >= file.len() { break }
+            }
+            pcm.clear()
+            let made = try t.sound(mut pcm)
+            assert pcm.len() % 2 == 0 && pcm.len() < 20_000
+            for x in pcm { assert x >= -4.0f32 && x <= 4.0f32 }
+            frames += pcm.len() / 2
+            if made.is_err() { refused += 1; break }
+            if made == .Ok(.Over) { break }
+        }
+        if frames > 0 { heard += 1 }
+    }
+    assert heard > 5 && refused > 0
+}
+
 test "numbers that are far too large do no harm" {
     let most = std.u64.MAX
     let t = Track.new(Song { id: [0; 16], title: "", artists: "", length_ms: 6_000, file: [], quality: 320 })
