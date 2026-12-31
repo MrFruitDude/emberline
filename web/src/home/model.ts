@@ -414,10 +414,12 @@ export function spells(hours: Hour[]) {
 
 // ---- the one sentence at the top
 
-export function sentence(lit: Lamp[], playing: Speaker[]) {
+/** Music leads, also while no speaker has said yet that it plays. */
+export function sentence(lit: Lamp[], playing: Speaker[], music = false) {
   const parts: string[] = [];
   if (playing.length > 2) parts.push(`music in ${count(playing.length, 'room')}`);
   else if (playing.length) parts.push(`music in ${list(playing.map((s) => s.name))}`);
+  else if (music) parts.push('music playing');
   if (lit.length) parts.push(`${count(lit.length, 'light')} on`);
   return parts.length ? upper(list(parts)) : 'All quiet at home';
 }
@@ -444,6 +446,13 @@ export interface MusicItem {
 
 export type LibraryAccount = 'none' | 'signed_out' | 'waiting' | 'ready';
 export const libraryAccount = (h: View) => (text(h, 'music.library_account') ?? 'none') as LibraryAccount;
+
+/** Whether songs from Spotify start from this page. Being signed in to the library is not enough: it
+ * finds songs, but the player has to be able to start them too. */
+export const songStart = (h: View): LibraryAccount => {
+  const account = libraryAccount(h);
+  return account === 'ready' && flag(h, 'music.can_start_spotify') !== true ? 'none' : account;
+};
 
 /** Why an item cannot be started here, or `null` when it can. */
 export function blocked(uri: string, account: LibraryAccount): 'apple' | 'spotify' | null {

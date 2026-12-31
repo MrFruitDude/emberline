@@ -167,7 +167,9 @@ function SpeakerSheet({ speaker: s, song }: { speaker: m.Speaker; song: ReturnTy
         </>
       }
     >
-      {s.volume !== null && (
+      {s.volume === null ? (
+        s.chosen && <p className="pb-2 text-center text-[13px] text-muted-foreground">Volume shows once it plays</p>
+      ) : (
         <Measure label="Volume" value={s.volume}>
           <SegmentSlider label="Volume" value={s.volume} onChange={(v) => void act.setVolume(s.id, v)} />
         </Measure>

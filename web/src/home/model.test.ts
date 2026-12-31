@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Item, Value } from '@/lib/home';
-import { blocked, challenge, dayName, duration, ember, evenly, groups, heardFor, lamps, nowPlaying, power, ruleWords, spotifyLink, screenColour, sentence, speakerKind, speakers, spells, tuneResult, tuneWhy, val } from './model';
+import { blocked, challenge, dayName, duration, ember, evenly, groups, heardFor, lamps, nowPlaying, power, ruleWords, spotifyLink, screenColour, sentence, songStart, speakerKind, speakers, spells, tuneResult, tuneWhy, val } from './model';
 
 const home = (all: Record<string, [string, Value]>, asked: Record<string, Value> = {}) => ({
   items: new Map(Object.entries(all).map(([id, [name, value]]): [string, Item] => [id, { id, name, value }])),
@@ -38,6 +38,8 @@ test('the sentence names a few rooms and counts many', () => {
   const three = home({ ...Object.fromEntries(['Den', 'Loft', 'Hall'].map(room)), 'music.playing': ['', true] });
   expect(sentence([], speakers(three))).toBe('Music in three rooms');
   expect(sentence([], [])).toBe('All quiet at home');
+  const [lamp] = lamps(home({ 'hue.a.on': ['A', true] }));
+  expect(sentence([lamp], [], true)).toBe('Music playing and one light on');
 });
 
 test('the ember is out without a home, low at rest and bright with loud music', () => {
@@ -120,6 +122,9 @@ test('songs that cannot start here are known by their address', () => {
   expect(blocked('spotify:track:1', 'none')).toBe('spotify');
   expect(blocked('spotify:track:1', 'ready')).toBeNull();
   expect(blocked('stream:https://radio.example/a', 'none')).toBeNull();
+  const ready = { 'music.library_account': ['', 'ready'] } satisfies Record<string, [string, Value]>;
+  expect(songStart(home(ready))).toBe('none');
+  expect(songStart(home({ ...ready, 'music.can_start_spotify': ['', true] }))).toBe('ready');
   expect(spotifyLink('spotify:track:4abC')).toBe('https://open.spotify.com/track/4abC');
   expect(spotifyLink('apple:track:1')).toBeNull();
 });

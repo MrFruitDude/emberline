@@ -31,7 +31,7 @@ const day = 86400e3, at = (h, m) => { const d = new Date(); d.setHours(h, m, 0, 
 put("sun.up", "Sun is up", false); put("sun.rise", "Next sunrise", at(7, 33)); put("sun.set", "Next sunset", at(16, 18));
 [["Kitchen", true, 46], ["Den TV", true, 38], ["Office", false, 30], ["Bedroom display", true, 22], ["Soundbar", false, 40]].forEach(([name, on, volume]) => {
   const k = `room.${name.toLowerCase().replaceAll(" ", "-")}`;
-  put(`${k}.chosen`, name, on); put(`${k}.connected`, name, true); put(`${k}.volume`, name, volume);
+  put(`${k}.chosen`, name, on); put(`${k}.connected`, name, name !== "Soundbar"); put(`${k}.volume`, name, name === "Soundbar" ? null : volume);
 });
 put("music.account", "Spotify", mood === "signin" ? "none" : "ready"); put("music.sign_in", "Sign-in page", "");
 if (mood === "join") { put("join.nursery.waiting", "Nursery speaker", true); put("join.nursery.code", "Code", "4182"); }
@@ -75,7 +75,7 @@ let rowId = 0, look = 0, changes = 1;
 const looks = new Map();
 const rows = uris => uris.map(uri => ({ id: ++rowId, item: shelf.get(uri) }));
 queue.rows = rows(local === "ready" ? songs.filter(s => s.uri.startsWith("spotify")).slice(0, 9).map(s => s.uri) : [stations[0].uri, recordings[1].uri]);
-put("music.library_account", "Spotify library", local); put("music.library_sign_in", "Sign-in page", "");
+put("music.library_account", "Spotify library", "ready"); put("music.can_start_spotify", "Starts Spotify songs", local === "ready"); put("music.library_sign_in", "Sign-in page", "");
 put("music.queue", "Queue", 1); put("music.library", "Library", 1); put("music.found", "Search", 0);
 put("music.shuffle", "Shuffle", false); put("music.repeat", "Repeat", "off"); put("music.crossfade", "Crossfade", 0); put("music.problem", "Problem", "");
 function heard(playing) {

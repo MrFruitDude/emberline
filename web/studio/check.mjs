@@ -70,6 +70,11 @@ try {
   await p.tap("dialog [role=switch]");
   ok("a speaker can be left out", s.log.includes(`/api/room/kitchen {"on":false}`));
   await p.tap("dialog [aria-label=Close]");
+  await p.tap("#speaker-soundbar [role=switch]");
+  await p.tap("#speaker-soundbar button");
+  ok("an unknown volume is explained", (await text("dialog")).includes("Volume shows once it plays"));
+  await p.tap("dialog [role=switch]");
+  await p.tap("dialog [aria-label=Close]");
   await p.tap("#open-music");
   await p.tap("#tab-Rooms");
   ok("the mixer lists every room", (await p.run(`document.querySelectorAll("dialog [role=switch]").length`)) === 5);
