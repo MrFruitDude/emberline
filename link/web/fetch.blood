@@ -21,7 +21,7 @@ pub struct Ask {
 priv const MAX_ANSWER: u64 = 8_388_608
 
 /// The request as it is sent. `stay` asks the other side to keep the connection open.
-priv fn request_bytes(a: Ask, stay: bool) -> std.bytes.Bytes {
+pub fn request_bytes(a: Ask, stay: bool) -> std.bytes.Bytes {
     let kind = if a.kind.is_empty() { "" } else { "Content-Type: ${a.kind}\r\n" }
     let len = if a.bytes.is_empty() { a.body.len() } else { a.bytes.len() }
     let size = if a.method == "GET" { "" } else { "Content-Length: $len\r\n" }

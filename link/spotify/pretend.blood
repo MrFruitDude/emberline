@@ -1,5 +1,6 @@
-/// A make-believe Spotify for tests and rehearsals. It answers in the shapes a real one does, but
-/// its logins, tokens, keys and songs are made up. Emberline itself never uses it.
+/// A make-believe Spotify, with a make-believe network in front of it, for tests and rehearsals.
+/// It answers in the shapes a real one does, but its logins, tokens, keys and songs are made up.
+/// Emberline itself never uses it.
 namespace link.spotify.pretend
 
 /// Its own public key, and the private half, made for this file. They open nothing.
@@ -7,31 +8,112 @@ pub const PUBLIC: str = "c7c8b80744ce39becb54f44032d99869029763d72cf3b74f935d1a1
 priv const PRIVATE: str = "0efdb86965e2aa4c99c9ff25f8c02bd7e8078a1e06fe7c092eea9e899ec809aeff2ebbdb5569226e44b2d6f6c68c26ff3ff473ca1636d369b00352a1425ab878da61b45b981034a5b79bbd1d389df29400ea6b80247ae8f9c307739a0ea806dd89a1fe4287385b1a7ff7d2d2992bb4fe61ed8262de55b6776a1ffefdc53bf6bd64ac14790866fb31aca49af6d936ac2a1c73c79cec2dc9d6d4c7aecf63d382d2b0136122f2e1857b63f12fac5a617586c87782af9225b64ed482879c34f0334a862ee13746d5264a754e787db2d594cf97db575ebfd0572de033f62a546f5dc3dc0bf3f21c1a536d8936740be3f02af57eb0be4a4855187dae21617176656001"
 priv const SECRET: str = "the server's half of the key exchange"
 pub const LOGIN: str = "{\"username\":\"somebody\",\"auth_type\":1,\"auth_data\":\"bWFkZSB1cA==\"}"
-pub const URI: str = "spotify:track:4GNcXTGWmnZ3ySrqvol3o4"
-priv const SONG_KEY: [u8; 16] = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6]
-/// The number of its file.
-fn file() -> Vec<u8> { Vec.filled(20, 0xf1) }
 
 pub struct Pretend {
-    /// The song as it lies on the server, encrypted.
-    song: Vec<u8>
+    /// What every song sounds like.
+    ogg: Vec<u8>
     port: u16
     /// Requests for tokens so far. The first of each kind is answered with a puzzle.
     clients: u64
     logins: u64
-    pub ranges: u64
+    /// Songs whose key it keeps, and songs it does not have.
+    pub refuse: Vec<str>
+    pub missing: Vec<str>
+    /// Lists by address: their songs, and further lists that belong to them.
+    pub lists: Map<str, (Vec<str>, Vec<str>)>
+    /// Every web request so far, as method and path without the query.
+    pub log: Vec<str>
+    pub keys_asked: u64
+    /// The last state of each speaker, by its id.
+    pub states: Map<str, Vec<u8>>
+    /// Answers this status to the next requests whose log line contains the text.
+    pub fault: Option<(str, u16, u64)>
+    /// Seconds that a token is good for.
+    pub token_life: u64
+    pub token: u64
+    messages: u64
+    pub goes_on: bool
 }
 
-/// `ogg` is what the song decrypts to, after Spotify's own page. `port` is where `serve` listens.
+/// `ogg` is what the songs decrypt to, after Spotify's own page. `port` is where `serve` listens.
 pub fn Pretend.new(ogg: [u8], port: u16) -> Pretend {
-    let song: Vec<u8> = Vec.filled(link.spotify.OWN_PAGE, 0x55)
-    song.push_bytes(ogg)
-    let lock = link.spotify.Unlock.new(SONG_KEY, link.spotify.SONG_START)
-    lock.apply(mut song)
-    Pretend { song, port, clients: 0, logins: 0, ranges: 0 }
+    Pretend {
+        ogg: ogg.to_vec(), port, clients: 0, logins: 0, refuse: [], missing: [], lists: Map.new(), log: [], keys_asked: 0, states: Map.new(), fault: .None
+        token_life: 3_600, token: 0, messages: 0, goes_on: false
+    }
 }
+
+/// The address of made-up song number `n`.
+pub fn uri(n: u64) -> str {
+    let id: Vec<u8> = Vec.filled(16, 7)
+    id[15] = (n % 256).to_u8()
+    id[14] = (n / 256).to_u8()
+    link.spotify.song_uri(id)
+}
+
+priv fn file_of(uri: str) -> Vec<u8> { std.crypto.sha1(std.bytes.of_str(uri))[0..20].to_vec() }
+
+priv fn key_of(file: [u8]) -> [u8; 16] { std.crypto.md5(file) }
 
 priv fn hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+/// Makes a song of about so many seconds by repeating a short one, packet by packet.
+pub fn stretch(ogg: [u8], seconds: u64) -> Vec<u8> fails { link.spotify.Problem } {
+    let p = link.spotify.Pages.new()
+    p.rx.push_bytes(ogg)
+    let all: Vec<Vec<u8>> = []
+    while true {
+        match p.next()? {
+            .Hungry => break
+            .Here { from, to } => all.push(p.rx.view_of()[from..to].to_vec())
+            .Joined => all.push(p.whole.clone())
+        }
+    }
+    let d = korotkoff.vorbis.single(all[0], b"\x03vorbis", all[2]) catch { _ => fail .Garbled }
+    let out = std.bytes.Bytes.new()
+    write_page(p, mut out, [all[0].clone()], 0, 2, 0)
+    write_page(p, mut out, [all[1].clone(), all[2].clone()], 0, 0, 1)
+    let (frames, number, i) = (0u64, 2u64, 3u64)
+    let pcm: Vec<f32> = []
+    while frames < seconds * link.spotify.RATE {
+        let page: Vec<Vec<u8>> = []
+        let size: u64 = 0
+        while size < 4_000 && page.len() < 60 {
+            pcm.clear()
+            frames += d.feed(all[i], mut pcm)
+            size += all[i].len()
+            page.push(all[i].clone())
+            i = if i + 1 < all.len() { i + 1 } else { 3 }
+        }
+        write_page(p, mut out, page, frames, if frames < seconds * link.spotify.RATE { 0 } else { 4 }, number)
+        number += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_page(p: link.spotify.Pages, mut out: std.bytes.Bytes, packets: Vec<Vec<u8>>, granule: u64, flags: u8, number: u64) {
+    let lacing: Vec<u8> = []
+    for x in packets {
+        for _ in 0..x.len() / 255 { lacing.push(255) }
+        lacing.push((x.len() % 255).to_u8())
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("OggS")
+    b.push_byte(0)
+    b.push_byte(flags)
+    b.push_u64_le(granule)
+    b.push_u32_le(1)
+    b.push_u32_le(number.to_u32())
+    b.push_u32_le(0)
+    b.push_byte(lacing.len().to_u8())
+    b.push_bytes(lacing)
+    for x in packets { b.push_bytes(x) }
+    let sum = p.sum(b)
+    let v = b.view_of()
+    out.push_bytes(v[0..22])
+    out.push_u32_le(sum)
+    out.push_bytes(v[26..v.len()])
+}
 
 /// Answers the first message, and says what proof must come back.
 pub fn meet(hello: [u8]) -> (Vec<u8>, Vec<u8>, link.spotify.Cipher) fails { link.spotify.Problem } {
@@ -55,46 +137,52 @@ pub fn meet(hello: [u8]) -> (Vec<u8>, Vec<u8>, link.spotify.Cipher) fails { link
     (answer, d.proof, link.spotify.Cipher.new(d.from_server, d.from_client))
 }
 
-/// What the access point answers to one packet. With `refuse`, it keeps the key of the song.
-fn hear(p: link.spotify.Packet, refuse: bool) -> Vec<link.spotify.Packet> fails { link.spotify.Problem } {
+/// What the access point answers to one packet.
+pub fn Pretend.hear(mut t: Pretend, p: link.spotify.Packet) -> Vec<link.spotify.Packet> fails { link.spotify.Problem } {
     if p.kind == link.spotify.LOGIN {
         let c = link.spotify.Message.read(p.body)?.part(10)?
+        let w = link.spotify.Writer.new()
         if c.text(10)? != "somebody" || c.number(20) != .Some(1) || c.bytes(30) != b"made up".to_vec() {
-            let w = link.spotify.Writer.new()
             w.number(10, 12)
             return [link.spotify.Packet { kind: link.spotify.REFUSED, body: link.spotify.Writer.done(move w) }]
         }
-        let w = link.spotify.Writer.new()
         w.text(10, "somebody")
         w.number(30, 1)
         w.bytes(40, b"made up too")
+        let product = "<products><product><type>premium</type><autoplay>${if t.goes_on { "1" } else { "0" }}</autoplay></product></products>"
         return [
             link.spotify.Packet { kind: link.spotify.WELCOME, body: link.spotify.Writer.done(move w) }
             link.spotify.Packet { kind: link.spotify.PING, body: [0, 0, 0, 1] }
             link.spotify.Packet { kind: link.spotify.COUNTRY, body: b"CA".to_vec() }
-            link.spotify.Packet { kind: link.spotify.PRODUCT, body: b"<products><product><type>premium</type></product></products>".to_vec() }
+            link.spotify.Packet { kind: link.spotify.PRODUCT, body: std.bytes.of_str(product) }
         ]
     }
-    if p.kind != link.spotify.ASK_KEY || p.body.len() != 42 || p.body.view_of()[0..20] != file() { return [] }
-    let number = p.body.view_of()[36..40].to_vec()
+    if p.kind == link.spotify.PONG { return [link.spotify.Packet { kind: 0x4a, body: [0, 0, 0, 0] }] }
+    if p.kind != link.spotify.ASK_KEY || p.body.len() != 42 { return [] }
+    t.keys_asked += 1
+    let file = p.body.view_of()[0..20].to_vec()
+    let body = p.body.view_of()[36..40].to_vec()
     // An answer to some other question comes first.
     let stray: Vec<u8> = [0xff, 0xff, 0xff, 0xff]
-    let body = number.clone()
-    if refuse { body.push_bytes([0, 1]) } else { body.push_bytes(SONG_KEY) }
-    stray.push_bytes(SONG_KEY)
+    let key = key_of(file)
+    stray.push_bytes(key)
+    let no = false
+    for r in t.refuse { if file_of(r) == file { no = true } }
+    if no { body.push_bytes([0, 1]) } else { body.push_bytes(key) }
     [
         link.spotify.Packet { kind: link.spotify.KEY, body: stray }
-        link.spotify.Packet { kind: if refuse { link.spotify.NO_KEY } else { link.spotify.KEY }, body }
+        link.spotify.Packet { kind: if no { link.spotify.NO_KEY } else { link.spotify.KEY }, body }
     ]
 }
 
-/// Serves one visitor of the access point, until either side has had enough.
-pub fn serve(listener: std.os.Fd, refuse: bool) needs { std.sys.Net } {
+/// Serves one visitor of the access point over a real connection, until either side has had enough.
+pub fn serve(listener: std.os.Fd) needs { std.sys.Net } {
     // What went wrong shows at the visitor.
-    let _ = try { serve_one(listener, refuse)? } catch { _ => () }
+    let _ = try { serve_one(listener)? } catch { _ => () }
 }
 
-priv fn serve_one(listener: std.os.Fd, refuse: bool) needs { std.sys.Net } fails { link.spotify.Problem, std.sys.IoError } {
+priv fn serve_one(listener: std.os.Fd) needs { std.sys.Net } fails { link.spotify.Problem, std.sys.IoError } {
+    let there = Pretend.new([], 0)
     let fd = std.sys.Net.accept(listener)?
     defer std.sys.Net.close_quiet(move fd)
     let rx = std.bytes.Bytes.new()
@@ -113,23 +201,18 @@ priv fn serve_one(listener: std.os.Fd, refuse: bool) needs { std.sys.Net } fails
             cipher = .Some(c)
             continue
         }
-        let .Some(c) = cipher else { return }
-        if !want_seen(mut rx, mut proof)? { continue }
-        while c.open(mut rx)? is .Some(p) { for a in hear(p, refuse)? { std.sys.Net.send(fd, c.seal(a.kind, a.body))? } }
+        if proof.len() > 1 {
+            if rx.len() < 4 || rx.len() < rx.view_of()[3].to_u64() { continue }
+            let len = rx.view_of()[3].to_u64()
+            let m = link.spotify.Message.read(rx.view_of()[4..len])?
+            if m.part(10)?.part(10)?.bytes(10) != proof || !m.has(20) || !m.has(30) { fail link.spotify.Problem.Untrusted }
+            rx.consume(len)
+            proof = [1]
+        }
+        let .Some(c) = std.mem.take(mut cipher) else { return }
+        while c.open(mut rx)? is .Some(p) { for a in there.hear(p)? { std.sys.Net.send(fd, c.seal(a.kind, a.body))? } }
         cipher = .Some(c)
     }
-}
-
-/// Takes the visitor's proof out of what arrived, once. Fails if it is wrong.
-priv fn want_seen(mut rx: std.bytes.Bytes, mut proof: Vec<u8>) -> bool fails { link.spotify.Problem } {
-    if proof.len() == 1 { return true }
-    if rx.len() < 4 || rx.len() < rx.view_of()[3].to_u64() { return false }
-    let len = rx.view_of()[3].to_u64()
-    let m = link.spotify.Message.read(rx.view_of()[4..len])?
-    if m.part(10)?.part(10)?.bytes(10) != proof || !m.has(20) || !m.has(30) { fail .Untrusted }
-    rx.consume(len)
-    proof = [1]
-    true
 }
 
 /// Whether `found` solves a puzzle.
@@ -140,18 +223,26 @@ priv fn is_solved(found: [u8], prefix: [u8], zeros: u64) -> bool {
     found.len() == 16 && (d[18].to_u64() << 8 | d[19].to_u64()) % (1u64 << zeros.to_u32()) == 0
 }
 
-/// Answers a web request. Whatever is not as it should be gets status 400.
-pub fn Pretend.answer(mut p: Pretend, ask: link.web.Ask) -> Result<link.web.Answer, link.web.Error> {
+/// Answers a web request with a status, headers and a body. What is not as it should be gets 400.
+pub fn Pretend.answer(mut p: Pretend, ask: link.web.Ask) -> (u16, str, Vec<u8>) {
+    let query = ask.path.find("?") catch { _ => ask.path.len() }
+    let line = "${ask.method} ${ask.path[0..query]}"
+    p.log.push(line.clone())
+    if p.fault.clone() is .Some(f) && f.2 > 0 && "${ask.host} $line".contains(f.0) {
+        p.fault = .Some((f.0.clone(), f.1, f.2 - 1))
+        return (f.1, "Retry-After: 2\r\n", [])
+    }
     match (try p.reply(ask)) {
-        .Ok(a) => .Ok(a)
-        .Err(_) => .Ok(link.web.Answer { status: 400, body: [] })
+        .Ok(a) => a
+        .Err(_) => (400, "", [])
     }
 }
 
-priv fn Pretend.reply(mut p: Pretend, ask: link.web.Ask) -> link.web.Answer fails { link.spotify.Problem } {
+priv fn Pretend.reply(mut p: Pretend, ask: link.web.Ask) -> (u16, str, Vec<u8>) fails { link.spotify.Problem } {
     let w = link.spotify.Writer.new()
     if ask.host == "apresolve.spotify.com" {
-        return link.web.Answer { status: 200, body: std.bytes.of_str("{\"accesspoint\":[\"127.0.0.1:${p.port}\"],\"spclient\":[\"x.spotify.com:80\",\"near.spotify.com:443\"]}") }
+        let near = "near.spotify.com:443\"]"
+        return (200, "", std.bytes.of_str("{\"accesspoint\":[\"127.0.0.1:${p.port}\"],\"dealer\":[\"$near,\"spclient\":[\"x.spotify.com:80\",\"$near}"))
     }
     if ask.host == "clienttoken.spotify.com" {
         let m = link.spotify.Message.read(ask.bytes)?
@@ -170,8 +261,7 @@ priv fn Pretend.reply(mut p: Pretend, ask: link.web.Ask) -> link.web.Answer fail
             })
         } else {
             let a = m.part(3)?
-            let found = hex(a.part(2)?.part(4)?.text(1)?)
-            if a.text(1)? != "remember this" || !is_solved(found, [10, 11, 12], 9) { fail .Garbled }
+            if p.clients == 2 && (a.text(1)? != "remember this" || !is_solved(hex(a.part(2)?.part(4)?.text(1)?), [10, 11, 12], 9)) { fail .Garbled }
             w.number(1, 1)
             w.part(2, { mut g => g.text(1, "client-1") })
         }
@@ -187,48 +277,277 @@ priv fn Pretend.reply(mut p: Pretend, ask: link.web.Ask) -> link.web.Answer fail
             }) }) })
             w.bytes(5, b"where we were")
         } else {
-            if m.bytes(2) != b"where we were".to_vec() || !is_solved(m.part(3)?.part(1)?.part(1)?.bytes(1), [1, 2], 11) { fail .Garbled }
-            w.part(1, { mut ok => ok.text(2, "access-1") })
-        }
-    } else if ask.host == "near.spotify.com" {
-        if ask.headers != "Authorization: Bearer access-1\r\nclient-token: client-1\r\n" || !ask.path.contains("?product=0&country=CA&salt=") { fail .Garbled }
-        if ask.path.starts_with("/storage-resolve/files/audio/interactive/${std.enc.hex_str(file())}?") {
-            w.text(2, "https://dead.example/audio/f1?1_x")
-            w.text(2, "https://files.example/audio/f1?verify=1-x%3D")
-        } else {
-            let e = link.spotify.Message.read(ask.bytes)?.part(2)?
-            if e.text(1)? != URI || e.part(2)?.number(1) != .Some(10) { fail .Garbled }
-            w.part(2, { mut all =>
-                all.number(2, 10)
-                all.part(3, { mut one => one.part(3, { mut any =>
-                    any.text(1, "type.googleapis.com/spotify.metadata.Track")
-                    any.part(2, { mut t => fill_track(mut t) })
-                }) })
+            if p.logins == 2 && (m.bytes(2) != b"where we were".to_vec() || !is_solved(m.part(3)?.part(1)?.part(1)?.bytes(1), [1, 2], 11)) { fail .Garbled }
+            p.token += 1
+            w.part(1, { mut ok =>
+                ok.text(2, "access-${p.token}")
+                ok.number(4, p.token_life)
             })
         }
+    } else if ask.host == "near.spotify.com" {
+        if !ask.headers.starts_with("Authorization: Bearer access-${p.token}\r\nclient-token: client-1\r\n") { return (401, "", []) }
+        return p.serve_api(ask)?
     } else if ask.host == "files.example" {
-        p.ranges += 1
+        let u = ask.path.split("?")
+        let file = hex("${u[0][7..u[0].len()]}")
         let range = ask.headers.replace("Range: bytes=", "").replace("\r\n", "").split("-")
         let from = std.num.parse_u64(range[0]) ?? 0
-        let to = std.num.min((std.num.parse_u64(range[1]) ?? 0) + 1, p.song.len())
-        if from >= p.song.len() { return link.web.Answer { status: 416, body: [] } }
-        return link.web.Answer { status: 206, body: p.song.view_of()[from..to].to_vec() }
-    } else { return link.web.Answer { status: 403, body: [] } }
-    link.web.Answer { status: 200, body: link.spotify.Writer.done(move w) }
+        let size = p.ogg.len() + link.spotify.OWN_PAGE
+        let to = std.num.min((std.num.parse_u64(range[1]) ?? 0) + 1, size)
+        if from >= size { return (416, "Content-Range: bytes */$size\r\n", []) }
+        let part: Vec<u8> = Vec.with_capacity(to - from)
+        for i in from..std.num.min(to, link.spotify.OWN_PAGE) { let _ = i; part.push(0x55) }
+        let begin = std.num.max(from, link.spotify.OWN_PAGE) - link.spotify.OWN_PAGE
+        if to > link.spotify.OWN_PAGE { part.push_bytes(p.ogg.view_of()[begin..to - link.spotify.OWN_PAGE]) }
+        let lock = link.spotify.Unlock.new(key_of(file), link.spotify.SONG_START)
+        lock.go(from)
+        lock.apply(mut part)
+        return (206, "Content-Type: audio/ogg\r\nContent-Range: bytes $from-${to - 1}/$size\r\n", part)
+    } else { return (403, "", []) }
+    (200, "", link.spotify.Writer.done(move w))
+}
+
+priv fn Pretend.serve_api(mut p: Pretend, ask: link.web.Ask) -> (u16, str, Vec<u8>) fails { link.spotify.Problem } {
+    let w = link.spotify.Writer.new()
+    let path = ask.path.split("?")[0].clone()
+    if path.starts_with("/storage-resolve/files/audio/interactive/") {
+        let file = "${path[41..path.len()]}"
+        w.text(2, "https://files.example/audio/$file?verify=1-x%3D")
+        w.text(2, "https://files.example/audio/$file?1_x")
+        return (200, "", link.spotify.Writer.done(move w))
+    }
+    if path == "/extended-metadata/v0/extended-metadata" {
+        let e = link.spotify.Message.read(ask.bytes)?.part(2)?
+        let uri = e.text(1)?
+        if e.part(2)?.number(1) != .Some(10) || !ask.path.contains("?product=0&country=CA&salt=") { fail .Garbled }
+        let empty = p.missing.contains(uri)
+        let length_ms = p.length_ms()
+        w.part(2, { mut all =>
+            all.number(2, 10)
+            all.part(3, { mut one => one.part(3, { mut any =>
+                any.text(1, "type.googleapis.com/spotify.metadata.Track")
+                any.part(2, { mut t => fill_track(mut t, uri, empty, length_ms) })
+            }) })
+        })
+        return (200, "", link.spotify.Writer.done(move w))
+    }
+    if path.starts_with("/context-resolve/v1/spotify:") {
+        let uri = "${path[20..path.len()]}"
+        let (rows, more) = p.lists.get(uri) catch { _ => return (404, "", []) }
+        let pages = std.bytes.Bytes.new()
+        for i in 0..rows.len() {
+            if i > 0 { pages.push_str(",") }
+            pages.push_str("{\"uri\":\"${rows[i]}\",\"uid\":\"u${rows[i][33..36]}\",\"metadata\":{\"title\":\"x\"}}")
+        }
+        pages.push_str("]}")
+        for r in more { pages.push_str(",{\"page_url\":\"hm://artistplaycontext/v1/page/${std.text.join(r.split(":"), "/")}/km\"}") }
+        let all = pages.to_str() catch { _ => fail .Garbled }
+        return (200, "", std.bytes.of_str("{\"uri\":\"$uri\",\"metadata\":{\"context_description\":\"A list\"},\"pages\":[{\"tracks\":[$all]}"))
+    }
+    if path == "/context-resolve/v1/autoplay" {
+        return (200, "", std.bytes.of_str("{\"uri\":\"spotify:station:x\",\"pages\":[{\"tracks\":[{\"uri\":\"${uri(900)}\"},{\"uri\":\"${uri(901)}\"}]}]}"))
+    }
+    if path.starts_with("/connect-state/v1/devices/") {
+        let id = "${path[26..path.len()]}"
+        if ask.method == "DELETE" { let _ = p.states.remove(id); return (200, "", []) }
+        if !ask.headers.contains("X-Spotify-Connection-Id: connection-") { fail .Garbled }
+        if id.ends_with("/inactive") { return (204, "", []) }
+        p.states.insert(id.clone(), ask.bytes.clone())
+        w.text(2, if link.spotify.Message.read(ask.bytes)?.has(4) { id } else { "" })
+        return (200, "", link.spotify.Writer.done(move w))
+    }
+    (404, "", [])
+}
+
+/// The length of the songs, from the end of their last page.
+fn Pretend.length_ms(p: Pretend) -> u64 {
+    let v = p.ogg.view_of()
+    for k in 0..v.len() {
+        let i = v.len() - 1 - k
+        if i + 14 <= v.len() && v[i] == 'O' && v[i + 1] == 'g' && v[i + 2] == 'g' && v[i + 3] == 'S' { return std.bytes.load_u64_le(v, i + 6) * 1000 / link.spotify.RATE }
+    }
+    0
 }
 
 /// A song that has files only under another number.
-priv fn fill_track(mut t: link.spotify.Writer) {
-    t.text(2, "A Made-up Song")
+priv fn fill_track(mut t: link.spotify.Writer, uri: str, empty: bool, length_ms: u64) {
+    t.text(2, "Song ${uri[31..uri.len()]}")
+    t.part(3, { mut a => a.part(17, { mut g =>
+        for (id, width) in [(1u8, 64u64), (2, 640), (3, 300)] {
+            g.part(1, { mut i =>
+                i.bytes(1, [id; 20])
+                i.number(3, width * 2)
+            })
+        }
+    }) })
     t.part(4, { mut a => a.text(2, "Nobody") })
     t.part(4, { mut a => a.text(2, "Someone Else") })
-    t.number(7, 5_000)
+    t.number(7, length_ms * 2)
+    if empty { return }
+    let file = file_of(uri)
     t.part(13, { mut other =>
-        for (format, id) in [(0u64, 0xf3u8), (2, 0xf1), (4, 0xf2)] {
+        for (format, last) in [(0u64, 0xf3u8), (2, 0), (4, 0xf2)] {
             other.part(12, { mut f =>
-                f.bytes(1, [id; 20])
+                f.bytes(1, if last == 0 { file.clone() } else { Vec.filled(20, last) })
                 f.number(2, format)
             })
         }
     })
+}
+
+// What the apps say.
+
+/// A command of an app, as it comes from the dealer. `json` is what stands in `command`.
+pub fn Pretend.command(mut p: Pretend, json: str) -> str {
+    p.messages += 1
+    let body = "{\"message_id\":${p.messages},\"sent_by_device_id\":\"phone\",\"command\":$json}"
+    let packed = std.enc.base64_str(std.compress.gzip.compress(std.bytes.of_str(body)), .Standard)
+    "{\"type\":\"request\",\"message_ident\":\"hm://connect-state/v1/player/command\",\"key\":\"k${p.messages}\",\"headers\":{\"Transfer-Encoding\":\"gzip\"},\"payload\":{\"compressed\":\"$packed\"}}"
+}
+
+/// A message with binary content.
+pub fn message(uri: str, body: [u8]) -> str {
+    "{\"type\":\"message\",\"uri\":\"$uri\",\"headers\":{},\"payloads\":[\"${std.enc.base64_str(body, .Standard)}\"]}"
+}
+
+/// Says that this device plays now.
+pub fn active_is(device: str) -> str {
+    let w = link.spotify.Writer.new()
+    w.part(1, { mut c => c.text(2, device) })
+    message("hm://connect-state/v1/cluster", link.spotify.Writer.done(move w))
+}
+
+/// How long each answer of the network and of its servers takes.
+@derive(Copy)
+pub struct Delays {
+    /// There and back.
+    pub trip: u64 = 30_000_000
+    /// What a server spends before it answers: a song looked up, a file's place, a key, anything else.
+    pub song: u64 = 0
+    pub file: u64 = 0
+    pub key: u64 = 0
+    pub other: u64 = 0
+    /// Bytes in a second.
+    pub speed: u64 = 6_000_000
+}
+
+priv enum Event {
+    Answer { id: u64, status: u16, headers: str, body: Vec<u8>, done: bool }
+    Met
+    Packet { packet: link.spotify.Packet }
+    Said { seat: u64, text: str }
+}
+
+/// The network. It keeps connections open, and opening one takes two trips more.
+pub struct Net {
+    pub there: Pretend
+    pub delays: Delays
+    pub now: u64
+    coming: Vec<(u64, u64, Event)>
+    order: u64
+    /// Open connections: to whom, and until when each is busy.
+    lines: Vec<(str, u64)>
+    /// What it said to the apps.
+    pub replies: Vec<str>
+    pub cut: bool
+}
+
+pub fn Net.new(move there: Pretend, delays: Delays) -> Net { Net { there, delays, now: 1_000_000_000, coming: [], order: 0, lines: [], replies: [], cut: false } }
+
+priv fn Net.later(mut n: Net, at: u64, move e: Event) {
+    n.order += 1
+    n.coming.push((at, n.order, e))
+}
+
+/// When a request to this server gets there, given the connections that are open.
+priv fn Net.line(mut n: Net, host: str) -> u64 {
+    let here: u64 = 0
+    let best: Option<u64> = .None
+    for i in 0..n.lines.len() {
+        if n.lines[i].0 != host { continue }
+        here += 1
+        if best is .Some(b) && n.lines[b].1 <= n.lines[i].1 { continue }
+        best = .Some(i)
+    }
+    if best is .Some(b) && (n.lines[b].1 <= n.now || here >= 3) { return b }
+    n.lines.push((host.clone(), n.now + 2 * n.delays.trip))
+    n.lines.len() - 1
+}
+
+/// Sends what the engine has to say, and arranges the answers.
+pub fn Net.carry(mut n: Net, mut e: link.spotify.Engine) fails { link.spotify.Problem } {
+    let half = n.delays.trip / 2
+    while e.out.pop_front() is .Some(o) {
+        if n.cut { continue }
+        match o {
+            .Ask { id, ask, flows } => {
+                let l = n.line(ask.host)
+                let start = std.num.max(n.lines[l].1, n.now)
+                let think = if ask.path.contains("extended-metadata") { n.delays.song } else if ask.path.contains("storage-resolve") { n.delays.file } else { n.delays.other }
+                let (status, headers, body) = n.there.answer(ask)
+                let at = start + n.delays.trip + think
+                let sent: u64 = 0
+                // A new connection may send ten packets before it waits for a sign from us.
+                let round: u64 = if flows { 14_000 } else { std.num.max(body.len(), 1) }
+                while flows && sent + round < body.len() {
+                    n.later(at, .Answer { id, status, headers: headers.clone(), body: body.view_of()[sent..sent + round].to_vec(), done: false })
+                    sent += round
+                    at += round * 1_000_000_000 / n.delays.speed
+                }
+                n.later(at, .Answer { id, status, headers, body: body.view_of()[sent..body.len()].to_vec(), done: true })
+                n.lines[l].1 = at
+            }
+            .Drop(id) => n.coming.retain { c => !(c.2 is .Answer { id: x, .. } && x == id) }
+            .Warm(host) => { let _ = n.line(host) }
+            .Meet(_) => n.later(n.now + 2 * n.delays.trip, .Met)
+            .Tell { kind, body } => {
+                let think = if kind == link.spotify.ASK_KEY { n.delays.key } else { 0 }
+                for p in move n.there.hear(link.spotify.Packet { kind, body })? { n.later(n.now + n.delays.trip + think, .Packet(p)) }
+            }
+            .Dial { speaker, .. } => {
+                let hello = "{\"type\":\"message\",\"uri\":\"hm://pusher/v1/connections/x\",\"method\":\"PUT\",\"headers\":{\"Spotify-Connection-Id\":\"connection-$speaker\"}}"
+                n.later(n.now + 3 * n.delays.trip + half, .Said { seat: speaker, text: hello })
+            }
+            .Say { text, .. } => n.replies.push(text)
+        }
+    }
+}
+
+/// Something an app says to a speaker reaches it half a trip later.
+pub fn Net.app(mut n: Net, seat: u64, text: str) { n.later(n.now + n.delays.trip / 2, .Said { seat, text: text.clone() }) }
+
+/// Lets time pass until something happens, but no later than `until`. The time that the engine
+/// itself needs counts too. Returns false when `until` has come.
+pub fn Net.step(mut n: Net, mut e: link.spotify.Engine, until: u64) -> bool fails { link.spotify.Problem } {
+    let began = std.perf.now_ns()
+    e.turn(n.now, (n.now / 1_000_000).to_i64() + 1_700_000_000_000)
+    n.carry(mut e)?
+    n.now += std.perf.now_ns() - began
+    let first: Option<u64> = .None
+    for i in 0..n.coming.len() {
+        if first is .Some(f) && (n.coming[f].0, n.coming[f].1) <= (n.coming[i].0, n.coming[i].1) { continue }
+        first = .Some(i)
+    }
+    let next = if first is .Some(f) { n.coming[f].0 } else { std.u64.MAX }
+    if std.num.min(next, e.wake_at()) >= until { n.now = std.num.max(n.now, until); return false }
+    if e.wake_at() < next { n.now = std.num.max(n.now, e.wake_at()); return true }
+    let .Some(f) = first else { return true }
+    let ev = n.coming.remove(f) catch { _ => return true }
+    n.now = std.num.max(n.now, ev.0)
+    began = std.perf.now_ns()
+    match move ev.2 {
+        .Answer { id, status, headers, body, done } => e.answered(id, status, headers, body, done, .None)
+        .Met => e.point_met()
+        .Packet(p) => e.point_said(p)
+        .Said { seat, text } => e.dealer_said(seat, text)
+    }
+    n.now += std.perf.now_ns() - began
+    true
+}
+
+/// Runs until `done` says so, for at most `ns`. Returns whether it did.
+pub fn Net.until(mut n: Net, mut e: link.spotify.Engine, ns: u64, done: (link.spotify.Engine, Net) -> bool) -> bool fails { link.spotify.Problem } {
+    let end = n.now + ns
+    while !done(e, n) { if !n.step(mut e, end)? { return done(e, n) } }
+    true
 }

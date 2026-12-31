@@ -1,0 +1,388 @@
+/// What the Spotify apps say to a speaker, and what a speaker says about itself (Spotify Connect).
+namespace link.spotify
+
+/// A speaker in the app's list.
+@derive(Eq, Show)
+pub struct Speaker { pub id: str, pub name: str, pub is_group: bool = true }
+
+/// A new list to play, or the wish to take one over from another speaker.
+pub struct Wanted {
+    /// The list's address, or empty when only its songs are known.
+    uri: str = ""
+    rows: Vec<Row> = []
+    /// Which of its songs: by uid, by address, or by number.
+    uid: str = ""
+    song: str = ""
+    place: Option<u64> = .None
+    ms: u64 = 0
+    paused: bool = false
+    shuffled: bool = false
+    repeat_all: bool = false
+    repeat_one: bool = false
+    /// Songs someone had put in the queue.
+    queue: Vec<Row> = []
+    /// The song itself comes from the queue.
+    from_queue: bool = false
+    /// Where in the app it was started, handed back unread.
+    origin: Vec<(u64, str)> = []
+}
+
+pub enum Command {
+    Play { wanted: Wanted }
+    Pause
+    Resume
+    Seek { ms: u64 }
+    /// A song further on, or just the next one.
+    Next { uri: str, uid: str }
+    Back
+    Shuffle { on: bool }
+    Repeat { all: Option<bool>, one: Option<bool>, shuffle: Option<bool> }
+    Add { row: Row }
+    SetNext { rows: Vec<Row> }
+    /// The list that plays has changed.
+    Refresh { uri: str, rows: Vec<Row> }
+    Unknown
+}
+
+/// Who gave a command, for the answer that the apps wait for.
+pub struct Given { command: Command, number: u64, by: str }
+
+// JSON.
+
+
+
+fn word(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+
+priv fn flag(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_bool()
+}
+
+priv fn count(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    // Some apps write numbers as texts.
+    if x.as_str_view() is .Some(t) { return (try std.num.parse_u64(t)).ok() }
+    x.as_u64()
+}
+
+priv fn table(v: std.json.Value, key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(x) = v.get_view(key) else { return out }
+    if x is .Object { keys, values } {
+        for i in 0..std.num.min(keys.len(), 64) { if values[i].as_str() is .Some(t) { out.push((keys[i].clone(), t)) } }
+    }
+    out
+}
+
+/// A song in a list. Without an address there is nothing to play.
+priv fn row_of(v: std.json.Value) -> Option<Row> {
+    let uri = word(v, "uri")
+    if uri.is_empty() {
+        let gid = std.enc.base64_decode_vec(std.bytes.of_str(word(v, "gid")), .Standard) ?? []
+        if gid.len() != 16 { return .None }
+        uri = song_uri(gid)
+    }
+    if !is_plain(uri) || uri.contains("?") { return .None }
+    let notes = table(v, "metadata")
+    let queued = word(v, "provider") == "queue"
+    for n in notes { if n.0 == "is_queued" && n.1 == "true" { queued = true } }
+    .Some(Row { uri, uid: word(v, "uid"), source: if queued { .Queue } else if word(v, "provider") == "autoplay" { .More } else { .List }, notes })
+}
+
+priv fn rows_of(v: std.json.Value, key: str) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let .Some(list) = v.get_view(key) else { return out }
+    for i in 0..std.num.min(list.len(), MOST_ROWS) { if list.at_view(i) is .Some(t) && row_of(t) is .Some(r) { out.push(r) } }
+    out
+}
+
+/// What a list holds.
+/// `rest` are lists that belong to it and have to be asked for.
+pub struct List { rows: Vec<Row>, notes: Vec<(str, str)>, rest: Vec<str> }
+
+priv fn list_of(v: std.json.Value) -> List {
+    let out = List { rows: [], notes: table(v, "metadata"), rest: [] }
+    let .Some(pages) = v.get_view("pages") else { return out }
+    for i in 0..std.num.min(pages.len(), 500) {
+        let .Some(p) = pages.at_view(i) else { continue }
+        let rows = rows_of(p, "tracks")
+        if rows.is_empty() {
+            // `hm://artistplaycontext/v1/page/spotify/album/ID/km_artist` stands for an album.
+            let parts = word(p, "page_url").split("/")
+            for k in 0..parts.len() { if parts[k] == "spotify" && k + 2 < parts.len() { out.rest.push("spotify:${parts[k + 1]}:${parts[k + 2]}"); break } }
+        } else { out.rows.append_move(rows) }
+    }
+    out.rows.truncate(MOST_ROWS)
+    out
+}
+
+pub fn read_list(body: [u8]) -> List fails { Problem } { list_of(std.json.Value.parse_bytes(body) catch { _ => fail .Garbled }) }
+
+priv const ORIGIN: [str; 6] = ["feature_identifier", "feature_version", "view_uri", "external_referrer", "referrer_identifier", "device_identifier"]
+
+priv fn read_play(c: std.json.Value) -> Option<Wanted> {
+    let .Some(context) = c.get_view("context") else { return .None }
+    let w = Wanted { uri: word(context, "uri"), rows: list_of(context).rows }
+    if !is_list_uri(w.uri) { w.uri = "" }
+    if w.uri.is_empty() && w.rows.is_empty() { return .None }
+    if c.get_view("options") is .Some(o) {
+        if o.get_view("skip_to") is .Some(s) {
+            w.uid = word(s, "track_uid")
+            w.song = word(s, "track_uri")
+            w.place = count(s, "track_index")
+        }
+        w.ms = count(o, "seek_to") ?? 0
+        w.paused = flag(o, "initially_paused") ?? false
+        if o.get_view("player_options_override") is .Some(p) {
+            w.shuffled = flag(p, "shuffling_context") ?? false
+            w.repeat_all = flag(p, "repeating_context") ?? false
+            w.repeat_one = flag(p, "repeating_track") ?? false
+        }
+    }
+    if c.get_view("play_origin") is .Some(o) { for i in 0..6u64 { w.origin.push((i + 1, word(o, ORIGIN[i]))) } }
+    .Some(w)
+}
+
+priv fn read_command(c: std.json.Value, now_ms: i64) -> Command fails { Problem } {
+    match word(c, "endpoint") {
+        "play" => if read_play(c) is .Some(w) { .Play(w) } else { .Unknown }
+        "pause" => .Pause
+        "resume" => .Resume
+        // The place is in `value`, whatever `position` says.
+        "seek_to" => .Seek(count(c, "value") ?? count(c, "position") ?? 0)
+        "skip_next" => if c.get_view("track") is .Some(t) { .Next { uri: word(t, "uri"), uid: word(t, "uid") } } else { .Next { uri: "", uid: "" } }
+        "skip_prev" => .Back
+        "set_shuffling_context" => .Shuffle(flag(c, "value") ?? false)
+        "set_repeating_context" => .Repeat { all: flag(c, "value"), one: .None, shuffle: .None }
+        "set_repeating_track" => .Repeat { all: .None, one: flag(c, "value"), shuffle: .None }
+        "set_options" => .Repeat { all: flag(c, "repeating_context"), one: flag(c, "repeating_track"), shuffle: flag(c, "shuffling_context") }
+        "add_to_queue" => {
+            let .Some(t) = c.get_view("track") else { return .Unknown }
+            if row_of(t) is .Some(row) { .Add(row) } else { .Unknown }
+        }
+        "set_queue" => .SetNext(rows_of(c, "next_tracks"))
+        "update_context" => {
+            let .Some(x) = c.get_view("context") else { return .Unknown }
+            .Refresh { uri: word(x, "uri"), rows: list_of(x).rows }
+        }
+        "transfer" => {
+            let data = std.enc.base64_decode_vec(std.bytes.of_str(word(c, "data")), .Standard) catch { _ => fail .Garbled }
+            if data.is_empty() { return .Unknown }
+            .Play(read_transfer(data, now_ms)?)
+        }
+        _ => .Unknown
+    }
+}
+
+/// Reads the command in a request from the dealer.
+pub fn read_given(request: std.json.Value, now_ms: i64) -> Given fails { Problem } {
+    let .Some(payload) = request.get_view("payload") else { fail .Garbled }
+    let packed = std.enc.base64_decode_vec(std.bytes.of_str(word(payload, "compressed")), .Standard) catch { _ => fail .Garbled }
+    let v = std.json.Value.parse_bytes(unpacked(request, packed)?) catch { _ => fail .Garbled }
+    let .Some(c) = v.get_view("command") else { fail .Garbled }
+    Given { command: read_command(c, now_ms)?, number: count(v, "message_id") ?? 0, by: word(v, "sent_by_device_id") }
+}
+
+/// The content of a message from the dealer, or nothing.
+pub fn read_payload(message: std.json.Value) -> Vec<u8> fails { Problem } {
+    let .Some(list) = message.get_view("payloads") else { return [] }
+    let .Some(first) = list.at_view(0) else { return [] }
+    let .Some(text) = first.as_str_view() else { return [] }
+    unpacked(message, std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch { _ => fail .Garbled })?
+}
+
+/// What the dealer may unpack to: a list with thousands of songs.
+priv const MOST_UNPACKED: u64 = 16_777_216
+
+priv fn unpacked(v: std.json.Value, data: Vec<u8>) -> Vec<u8> fails { Problem } {
+    let how = if v.get_view("headers") is .Some(h) { word(h, "Transfer-Encoding") } else { "" }
+    if how != "gzip" { return data.clone() }
+    let out: Vec<u8> = []
+    let d = std.compress.gzip.Decoder.new()
+    let at: u64 = 0
+    while at < data.len() {
+        let (used, made) = d.push_bounded(data.view_of()[at..data.len()], 65_536, mut out) catch { _ => fail .Garbled }
+        at += used
+        if out.len() > MOST_UNPACKED { fail .Garbled }
+        if used == 0 && made == 0 { break }
+    }
+    while true {
+        let made = d.finish_bounded(65_536, mut out) catch { _ => fail .Garbled }
+        if made == 0 { break }
+        if out.len() > MOST_UNPACKED { fail .Garbled }
+    }
+    out
+}
+
+priv fn row_in(m: Message, source: From) -> Option<Row> fails { Problem } {
+    let uri = m.text(1)?
+    if uri.is_empty() {
+        let gid = m.bytes(3)
+        if gid.len() != 16 { return .None }
+        uri = song_uri(gid)
+    }
+    if !is_plain(uri) || uri.contains("?") { return .None }
+    .Some(Row { uri, uid: m.text(2)?, source, notes: m.pairs(4)? })
+}
+
+/// Reads what another speaker was playing (`TransferState`).
+pub fn read_transfer(data: [u8], now_ms: i64) -> Wanted fails { Problem } {
+    let m = Message.read(data)?
+    let options = m.part(1)?
+    let play = m.part(2)?
+    let session = m.part(3)?
+    let context = session.part(2)?
+    let queue = m.part(4)?
+    let w = Wanted {
+        uri: context.text(1)?, paused: play.number(4) == .Some(1), from_queue: queue.number(2) == .Some(1),
+        shuffled: options.number(1) == .Some(1), repeat_all: options.number(2) == .Some(1), repeat_one: options.number(3) == .Some(1),
+    }
+    if !is_list_uri(w.uri) { w.uri = "" }
+    for t in queue.parts(1)? { if row_in(t, .Queue)? is .Some(r) { w.queue.push(r) } }
+    let now = if w.from_queue && !w.queue.is_empty() { (try w.queue.remove(0)).ok() } else { row_in(play.part(5)?, .List)? }
+    if now is .Some(r) {
+        w.song = r.uri.clone()
+        w.uid = r.uid.clone()
+    }
+    if w.from_queue { w.uid = session.text(3)? }
+    for p in context.parts(5)? { for t in p.parts(4)? { if row_in(t, .List)? is .Some(r) { w.rows.push(r) } } }
+    // It went on playing on its way to us.
+    let since = now_ms - (play.number(1) ?? 0).to_i64()
+    w.ms = play.number(2) ?? 0
+    if !w.paused && w.ms > 0 && since > 0 && since < 60_000 { w.ms += since.to_u64() }
+    let origin = session.part(1)?
+    for i in 1..7u64 { w.origin.push((i, origin.text(i)?)) }
+    if w.song.is_empty() && w.uri.is_empty() && w.rows.is_empty() { fail .Garbled }
+    w
+}
+
+/// Who plays now, as Spotify sees it.
+pub struct Cluster { active: str, session: str, transfer: Vec<u8> }
+
+pub fn read_cluster(m: Message) -> Cluster fails { Problem } { Cluster { active: m.text(2)?, session: m.part(3)?.text(23)?, transfer: m.bytes(5) } }
+
+// What we say.
+
+/// Why the state is sent.
+@derive(Copy, Eq, Show)
+pub enum Reason { NewDevice, Changed, Volume }
+
+/// What the app shows about a speaker.
+pub struct Shown {
+    active: bool = false
+    /// When it became active.
+    since_ms: i64 = 0
+    song: Option<Song> = .None
+    playing: bool = false
+    paused: bool = false
+    loading: bool = false
+    /// The place in the song, and when it was there.
+    ms: u64 = 0
+    at_ms: i64 = 0
+    /// Of 65,535.
+    volume: u64 = 0
+    session: str = ""
+    /// Changes with each song.
+    playback: str = ""
+    origin: Vec<(u64, str)> = []
+    number: u64 = 0
+    by: str = ""
+    /// The order belongs to our own queue, so the app may not change it.
+    ours: bool = false
+}
+
+priv fn write_row(mut w: Writer, r: Row, list: str) {
+    w.word(1, r.uri)
+    w.word(2, r.uid)
+    let has_list = false
+    for n in r.notes {
+        w.pair(3, n.0, n.1)
+        if n.0 == "context_uri" { has_list = true }
+    }
+    if !has_list && !list.is_empty() && !is_mark(r) {
+        w.pair(3, "context_uri", list)
+        w.pair(3, "entity_uri", list)
+    }
+    if r.source == .Queue { w.pair(3, "is_queued", "true") }
+    if r.source == .More { w.pair(3, "autoplay.is_autoplay", "true") }
+    w.word(6, r.source.word())
+}
+
+priv fn write_limits(mut w: Writer, s: Shown, first: bool) {
+    if s.playing { w.text(2, "not_paused") } else if s.paused { w.text(1, "not_playing") }
+    if first { for f in [4u64, 6] { w.text(f, "no previous tracks") } }
+    if s.ours { for f in [8u64, 9, 10, 11, 24] { w.text(f, "queue_elsewhere") } }
+}
+
+/// Everything about a speaker, for the apps (`PutStateRequest`).
+pub fn write_state(d: Speaker, s: Shown, rows: Rows, reason: Reason, now_ms: i64) -> Vec<u8> {
+    let w = Writer.new()
+    w.part(2, { mut device =>
+        device.part(1, { mut i =>
+            i.flag(1, true)
+            i.some(2, s.volume)
+            i.text(3, d.name)
+            i.part(4, { mut c =>
+                for f in [2u64, 5, 7] { c.flag(f, true) }
+                c.number(8, 64)
+                for kind in ["audio/episode", "audio/track"] { c.text(9, kind) }
+                for f in [10u64, 15, 16, 19, 20, 22, 23, 25] { c.flag(f, true) }
+                // The best of the lossy ones.
+                c.number(30, 4)
+            })
+            i.text(6, "0.8.0")
+            i.number(7, 4)
+            i.text(9, "3.2.6")
+            i.text(10, d.id)
+            i.text(13, CLIENT)
+            i.flag(25, d.is_group)
+        })
+        device.part(2, { mut p =>
+            p.some(1, s.at_ms.to_u64())
+            p.word(2, rows.uri)
+            p.word(3, rows.url)
+            p.part(4, { mut _ => () })
+            p.part(5, { mut o => for x in s.origin { o.word(x.0, x.1) } })
+            if rows.place() is .Some(n) { p.part(6, { mut i => i.some(2, n) }) }
+            if rows.now is .Some(r) { p.part(7, { mut t => write_row(mut t, r, rows.uri) }) }
+            p.word(8, s.playback)
+            p.fraction(9, if s.playing { 1.0 } else { 0.0 })
+            p.some(10, s.ms)
+            if s.song is .Some(x) { p.some(11, x.length_ms) }
+            // The apps grey out their buttons unless a paused song also counts as playing and loading.
+            p.flag(12, s.playing || s.paused)
+            p.flag(13, s.paused)
+            p.flag(14, s.paused || s.loading)
+            p.flag(15, !s.active)
+            p.part(16, { mut o =>
+                o.flag(1, rows.shuffled)
+                o.flag(2, rows.repeat_all)
+                o.flag(3, rows.repeat_one)
+            })
+            let past = rows.past()
+            p.part(17, { mut l => write_limits(mut l, s, past.is_empty()) })
+            p.part(18, { mut _ => () })
+            for r in past { p.part(19, { mut t => write_row(mut t, r, rows.uri) }) }
+            let sum: u64 = 7
+            for r in rows.coming() {
+                p.part(20, { mut t => write_row(mut t, r, rows.uri) })
+                for b in std.bytes.of_str(r.uri) { sum = (sum * 31 + b.to_u64()) % 1_000_000_007 }
+            }
+            for n in rows.notes { p.pair(21, n.0, n.1) }
+            p.word(23, s.session)
+            // Changes when the order does. Otherwise some apps do not look at it.
+            p.text(24, "$sum")
+        })
+    })
+    w.number(3, 2)
+    w.flag(4, s.active)
+    w.number(5, match reason { .NewDevice => 3, .Changed => 4, .Volume => 5 })
+    w.word(7, s.by)
+    w.some(8, s.number)
+    if s.active { w.some(9, s.since_ms.to_u64()) }
+    w.some(12, now_ms.to_u64())
+    Writer.done(move w)
+}

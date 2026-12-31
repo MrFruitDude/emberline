@@ -1,0 +1,250 @@
+/// One song on its way: which bytes it needs next, and the sound that comes out of them.
+///
+/// The bytes stay encrypted until they are here, and pass through memory only. The decoding is
+/// done by the package `korotkoff` (MIT, see `LICENSE-korotkoff`).
+namespace link.spotify
+
+/// Spotify puts a page of its own in front of each Ogg file. A decoder must not see it.
+pub const OWN_PAGE: u64 = 0xa7
+/// The first bytes are kept as long as the song, so that it can begin again at once. They hold
+/// the headers and more than a second of sound.
+const OPENING: u64 = 49_152
+/// Later, 3 to 6 seconds at a time.
+const RANGE: u64 = 131_072
+/// Songs come at this rate, whatever their quality.
+pub const RATE: u64 = 44_100
+
+/// A search for a place inside the song: between which bytes it lies, and which frames those are.
+priv struct Hunt { low: u64, high: u64, low_frame: u64, high_frame: u64, tries: u64 }
+
+/// What decoding gave.
+@derive(Copy, Eq, Show)
+pub enum Made {
+    /// This many frames were added.
+    Sound { frames: u64 }
+    /// More bytes have to arrive first.
+    Hungry
+    Over
+}
+
+pub struct Track {
+    pub song: Song
+    priv unlock: Unlock
+    priv has_key: bool
+    /// Bytes that came before the key did.
+    priv sealed: Vec<u8>
+    priv pages: Pages
+    /// The first packets, until there are three.
+    priv headers: Vec<Vec<u8>>
+    priv decoder: Option<korotkoff.vorbis.Decoder>
+    /// The decrypted beginning, from after Spotify's own page.
+    priv opening: Vec<u8>
+    /// The next byte of the file to ask for, and the first one that is not wanted yet.
+    priv next: u64
+    priv asked_to: u64
+    pub size: Option<u64>
+    priv hunt: Option<Hunt>
+    /// The next frame to come out. Unknown for a moment after a jump.
+    priv at: Option<u64>
+    /// Sound before this frame is dropped.
+    priv from: u64
+    priv over: bool
+    pub jumps: u64
+    priv scratch: Vec<f32>
+}
+
+pub fn Track.new(song: Song) -> Track {
+    Track {
+        song: song.clone(), unlock: Unlock.new([0; 16], SONG_START), has_key: false, sealed: [], pages: Pages.new(), headers: [], decoder: .None, opening: [], next: 0, asked_to: 0
+        size: .None, hunt: .None, at: .Some(0), from: 0, over: false, jumps: 0, scratch: []
+    }
+}
+
+/// The bytes to ask for now, from the first to before the last, if any. `eager` is for a song that
+/// plays: another one only gets its opening.
+pub fn Track.wants(t: Track, eager: bool) -> Option<(u64, u64)> {
+    if t.next < t.asked_to || t.over { return .None }
+    let end = t.size ?? std.u64.MAX
+    if t.next >= end { return .None }
+    if t.next == 0 { return .Some((0, OPENING)) }
+    if !eager || !t.has_key || t.pages.waiting() > RANGE { return .None }
+    .Some((t.next, std.num.min(t.next + RANGE, end)))
+}
+
+pub fn Track.asked(mut t: Track, to: u64) { t.asked_to = to }
+
+/// Nothing more comes of what was asked last. It may be asked again.
+pub fn Track.cut_off(mut t: Track) { t.asked_to = t.next }
+
+/// Gives it the key, if it has none yet.
+pub fn Track.open(mut t: Track, key: [u8; 16]) {
+    if t.has_key { return }
+    t.unlock = Unlock.new(key, SONG_START)
+    t.has_key = true
+    t.next = 0
+    t.take(std.mem.take(mut t.sealed))
+}
+
+pub fn Track.is_open(t: Track) -> bool { t.has_key }
+
+/// Takes in the next bytes of the file, still encrypted.
+pub fn Track.take(mut t: Track, move bytes: Vec<u8>) {
+    if !t.has_key {
+        t.next += bytes.len()
+        t.sealed.append_move(bytes)
+        return
+    }
+    t.unlock.apply(mut bytes)
+    let skip = if t.next < OWN_PAGE { std.num.min(OWN_PAGE - t.next, bytes.len()) } else { 0 }
+    let plain = bytes.view_of()[skip..bytes.len()]
+    if t.next + skip == OWN_PAGE + t.opening.len() && t.opening.len() < OPENING { t.opening.push_bytes(plain) }
+    t.next += bytes.len()
+    t.pages.rx.push_bytes(plain)
+}
+
+/// Where the next sound belongs, in milliseconds.
+pub fn Track.place_ms(t: Track) -> u64 { std.num.max(t.at ?? t.from, t.from) * 1000 / RATE }
+
+/// Goes to another place. If `jumps` changes, bytes still on their way are of no use anymore.
+pub fn Track.go(mut t: Track, ms: u64) {
+    t.over = false
+    t.from = ms * RATE / 1000
+    // The search begins once the headers and the size of the file are here.
+    if t.decoder.is_none() || t.size.is_none() { return }
+    if t.from > RATE / 2 { t.search(); return }
+    // From the start, the opening is there already.
+    let end = OWN_PAGE + t.opening.len()
+    let still_coming = t.next == end
+    t.hunt = .None
+    t.pages.jump(false)
+    t.pages.rx.push_bytes(t.opening)
+    // The headers come again and are skipped.
+    t.headers.clear()
+    t.at = .Some(0)
+    t.quiet()
+    if still_coming { return }
+    t.next = end
+    t.asked_to = end
+    t.unlock.go(end)
+    t.jumps += 1
+}
+
+priv fn Track.search(mut t: Track) {
+    let end = std.num.max(t.song.length_ms * RATE / 1000, t.from + 1)
+    t.hunt = .Some(Hunt { low: OWN_PAGE, high: t.size ?? OWN_PAGE + 1, low_frame: 0, high_frame: end, tries: 0 })
+    t.aim()
+}
+
+/// The next packet does not follow the last.
+priv fn Track.quiet(mut t: Track) {
+    if std.mem.take(mut t.decoder) is .Some(d) {
+        d.cut()
+        t.decoder = .Some(d)
+    }
+}
+
+/// Guesses where the wanted frame lies, and has the bytes asked for from a little before it.
+priv fn Track.aim(mut t: Track) {
+    let .Some(h) = t.hunt else { return }
+    let span = std.num.max(h.high_frame - h.low_frame, 1)
+    let guess = h.low + (h.high - h.low) * std.num.min(t.from - std.num.min(t.from, h.low_frame), span) / span
+    // A page and half a second, so that the guess is rarely too late. More each time that it was.
+    let second = (h.high - h.low) * RATE / span
+    let back = (5_000 + second / 2) << std.num.min(h.tries, 4).to_u32()
+    t.next = std.num.max(h.low, guess - std.num.min(guess, back))
+    t.asked_to = t.next
+    t.unlock.go(t.next)
+    t.pages.jump(t.next > OWN_PAGE)
+    t.at = if t.next > OWN_PAGE { .None } else { .Some(0) }
+    t.jumps += 1
+    t.quiet()
+}
+
+/// Looks at the first page after a jump. Returns false if it was a bad guess, and the search goes on.
+priv fn Track.landed(mut t: Track) -> bool fails { Problem } {
+    let .Some(h) = t.hunt else { return true }
+    let .Some(g) = t.pages.granule else { return true }
+    // The page's own packets end at `g`, so sound is only known from there on.
+    let bad = g > t.from || t.from - g > 3 * RATE
+    if bad && h.tries < 6 && t.next > OWN_PAGE {
+        let begin = t.next - t.pages.rx.len()
+        let n = h.clone()
+        n.tries += 1
+        if g > t.from { n.high = std.num.max(begin, n.low + 1); n.high_frame = std.num.max(g, n.low_frame + 1) } else {
+            n.low = begin
+            n.low_frame = g
+        }
+        t.hunt = .Some(n)
+        t.aim()
+        return false
+    }
+    t.hunt = .None
+    // Better a moment too late than nothing.
+    if g > t.from { t.from = g }
+    true
+}
+
+/// Decodes a little and adds it to `pcm`: 32-bit floats, for two channels in turn. Returns
+/// `Hungry` after a jump as well, when `wants` has something new to ask for.
+pub fn Track.sound(mut t: Track, mut pcm: Vec<f32>) -> Made fails { Problem } {
+    while !t.over {
+        if t.hunt.is_some() {
+            if !t.pages.turn()? { return .Hungry }
+            if !t.landed()? { return .Hungry }
+        }
+        let found = t.pages.next()?
+        if found == .Hungry {
+            // The file is complete, though it did not say that the song ends.
+            if t.size is .Some(s) && t.next >= s { t.over = true; break }
+            return .Hungry
+        }
+        // A song that starts again shows its headers again.
+        if t.headers.len() < 3 {
+            t.headers.push(match found { .Here { from, to } => t.pages.rx.view_of()[from..to].to_vec(), _ => t.pages.whole.clone() })
+            if t.headers.len() == 3 && t.decoder.is_none() {
+                t.decoder = .Some(new_decoder(t.headers)?)
+                if t.from > RATE / 2 && t.size.is_some() { t.search() }
+            }
+            continue
+        }
+        let .Some(d) = std.mem.take(mut t.decoder) else { fail .Garbled }
+        let begin = pcm.len()
+        let mono = d.info.format.channels == 1
+        t.scratch.clear()
+        let raw = match found { .Here { from, to } => t.pages.rx.view_of()[from..to], _ => t.pages.whole.view_of() }
+        let count = if mono { d.feed(raw, mut t.scratch) } else { d.feed(raw, mut pcm) }
+        let bad = d.bad
+        t.decoder = .Some(d)
+        // A few damaged packets are only heard as a click.
+        if bad > 100 { fail .Garbled }
+        for s in t.scratch {
+            pcm.push(s)
+            pcm.push(s)
+        }
+        let ends = if t.pages.page_done { t.pages.granule } else { Option<u64>.None }
+        let start = t.at
+        if start is .Some(a) { t.at = .Some(a + count) }
+        if t.pages.page_done && t.pages.ends_song { t.over = true }
+        if ends is .Some(g) {
+            if start is .Some(a) {
+                // The song ends inside this block.
+                if t.over && g >= a && g < a + count { count = g - a; pcm.truncate(begin + count * 2) }
+            } else { t.at = .Some(g) }
+        }
+        let drop = if start is .Some(a) { std.num.min(t.from - std.num.min(t.from, a), count) } else { count }
+        if drop == count { pcm.truncate(begin); continue }
+        if drop > 0 {
+            for i in begin..pcm.len() - drop * 2 { pcm[i] = pcm[i + drop * 2] }
+            pcm.truncate(pcm.len() - drop * 2)
+        }
+        return .Sound(count - drop)
+    }
+    .Over
+}
+
+priv fn new_decoder(h: Vec<Vec<u8>>) -> korotkoff.vorbis.Decoder fails { Problem } {
+    // Only what Spotify has: up to two channels at its usual rate.
+    if h[0].len() < 30 || h[0][11] == 0 || h[0][11] > 2 || std.bytes.load_u32_le(h[0], 12).to_u64() != RATE { fail .Garbled }
+    // The titles in the file are not needed, so they are not even read.
+    korotkoff.vorbis.single(h[0], b"\x03vorbis", h[2]) catch { _ => fail .Garbled }
+}

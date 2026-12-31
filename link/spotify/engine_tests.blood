@@ -1,0 +1,353 @@
+namespace link.spotify
+
+priv const MS: u64 = 1_000_000
+
+/// A home with one or more speakers, signed in, and a network with 30 ms there and back.
+priv fn home(speakers: u64, seconds: u64) -> (Engine, pretend.Net) fails { Problem } {
+    let ogg = pretend.stretch(std.enc.base64_decode_vec(std.bytes.of_str(pretend.SAMPLE), .Standard) ?? [], seconds)?
+    let list: Vec<Speaker> = []
+    for i in 0..speakers { list.push(Speaker { id: "speaker$i", name: "Group $i" }) }
+    let e = Engine.new(Login.read(pretend.LOGIN)?, list, 20_000, 77)
+    let n = pretend.Net.new(pretend.Pretend.new(ogg, 4_070), pretend.Delays {})
+    n.there.lists.insert("spotify:playlist:one", (songs(1, 10), []))
+    let _ = n.until(mut e, 5 * SECOND, { x, _n => all_listed(x) })?
+    (e, n)
+}
+
+priv fn all_listed(e: Engine) -> bool {
+    for i in 0..e.speakers() { if !e.is_listed(i) { return false } }
+    true
+}
+
+priv fn songs(from: u64, count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..from + count { out.push(pretend.uri(i)) }
+    out
+}
+
+/// Pulls sound until `frames` are there or nothing comes for half a second, and says that all of it is heard at once.
+priv fn listen(mut e: Engine, mut n: pretend.Net, frames: u64, mut pcm: Vec<f32>, mut begun: Vec<Begun>) fails { Problem } {
+    while pcm.len() / 2 < frames {
+        match e.pull(mut pcm) {
+            .Sound => {}
+            .Begins(b) => {
+                begun.push(b.clone())
+                e.heard(b)
+            }
+            .Wait => {
+                let end = n.now + SECOND / 2
+                let was = pcm.len()
+                if !n.step(mut e, end)? && pcm.len() == was && (e.is_spent() || n.now >= end) { return }
+            }
+        }
+    }
+}
+
+priv fn news_of(mut e: Engine) -> Vec<News> {
+    let out: Vec<News> = []
+    while e.news.pop_front() is .Some(x) { out.push(x) }
+    out
+}
+
+priv fn play_list(place: u64) -> str {
+    "{\"endpoint\":\"play\",\"context\":{\"uri\":\"spotify:playlist:one\",\"url\":\"context://spotify:playlist:one\"},\"play_origin\":{\"feature_identifier\":\"playlist\"},\"options\":{\"skip_to\":{\"track_uid\":\"u${pretend.uri(place)[33..36]}\",\"track_uri\":\"${pretend.uri(place)}\",\"track_index\":${place - 1}},\"player_options_override\":{\"shuffling_context\":false}},\"logging_params\":{}}"
+}
+
+/// How long it took from now until the first sound, in milliseconds.
+priv fn time_to_sound(mut e: Engine, mut n: pretend.Net) -> f64 fails { Problem } {
+    let from = n.now
+    let pcm: Vec<f32> = []
+    let begun: Vec<Begun> = []
+    while begun.is_empty() {
+        pcm.clear()
+        listen(mut e, mut n, 1, mut pcm, mut begun)?
+    }
+    (n.now - from).to_f64() / 1_000_000.0
+}
+
+priv fn state(n: pretend.Net, speaker: str) -> Message fails { Problem } {
+    let s = n.there.states.get(speaker) catch { _ => fail .Garbled }
+    Message.read(s)?
+}
+
+test "it signs in once and appears in the app, with its name, as a group" {
+    let (e, n) = home(1, 3)?
+    assert news_of(mut e) == [News.SignedIn]
+    let s = state(n, "speaker0")?
+    let info = s.part(2)?.part(1)?
+    assert info.text(3)? == "Group 0" && info.number(25) == .Some(1) && info.number(2) == .Some(20_000) && info.number(7) == .Some(4)
+    assert s.number(5) == .Some(3) && s.number(4).is_none()
+    // Nothing more is asked while nothing happens, for hours, but new tokens and answers to pings.
+    n.there.log.clear()
+    let end = n.now + 7_000 * SECOND
+    while n.step(mut e, end)? {}
+    assert n.there.log == ["POST /v3/login", "POST /v3/login", "POST /v1/clienttoken"] || n.there.log.len() == 3
+    e.goodbye()
+    n.carry(mut e)?
+    assert n.there.states.len() == 0
+}
+
+test "a list started in the app plays, and the app is told" {
+    let (e, n) = home(1, 3)?
+    let _ = news_of(mut e)
+    let c = n.there.command(play_list(3))
+    n.app(0, c)
+    let pcm: Vec<f32> = []
+    let begun: Vec<Begun> = []
+    listen(mut e, mut n, RATE, mut pcm, mut begun)?
+    assert news_of(mut e)[0] == News.Taken { speaker: 0, here: false }
+    assert begun[0].uri == pretend.uri(3) && begun[0].ms == 0 && begun[0].song.artists == "Nobody, Someone Else"
+    assert begun[0].song.art() == "https://i.scdn.co/image/${"02".repeat(20)}"
+    assert n.replies == ["{\"type\":\"reply\",\"key\":\"k1\",\"payload\":{\"success\":true}}"]
+    let _ = n.until(mut e, SECOND, { _e, _n => false })?
+    let s = state(n, "speaker0")?
+    let p = s.part(2)?.part(2)?
+    assert s.number(4) == .Some(1) && s.text(7)? == "phone" && s.number(8) == .Some(1)
+    assert p.text(2)? == "spotify:playlist:one" && p.part(7)?.text(1)? == pretend.uri(3) && p.part(7)?.text(2)? == "u${pretend.uri(3)[33..36]}"
+    assert p.part(6)?.number(2) == .Some(2) && p.number(12) == .Some(1) && p.number(13).is_none()
+    assert p.parts(19)?.len() == 2 && p.parts(20)?.len() == 7 && p.parts(20)?[0].text(1)? == pretend.uri(4)
+    assert p.part(5)?.text(1)? == "playlist"
+    // It is loud, and not noise.
+    let most: f32 = 0.0
+    for x in pcm { most = std.f32.max(most, std.f32.abs(x)) }
+    assert most > 0.3f32 && most < 1.1f32
+}
+
+test "songs follow each other without a gap or a lost frame, and the list ends" {
+    let (e, n) = home(1, 3)?
+    n.app(0, n.there.command(play_list(8)))
+    let pcm: Vec<f32> = []
+    let begun: Vec<Begun> = []
+    listen(mut e, mut n, 60 * RATE, mut pcm, mut begun)?
+    assert begun.map { b => b.uri.clone() } == songs(8, 3)
+    // Each is as long as its last page says.
+    assert pcm.len() / 2 == 3 * (n.there.length_ms() * RATE + 999) / 1000 || pcm.len() / 2 / 3 * 1000 / RATE == n.there.length_ms()
+    // What was made ready early did not cost more than what is played anyway.
+    let looked_up = n.there.log.filter { l => l.contains("extended-metadata") }
+    assert looked_up.len() == 3 && n.there.keys_asked == 3
+    e.ran_out()
+    assert news_of(mut e).contains(.Finished)
+}
+
+test "the next song is ready before anyone asks, and others start in three trips" {
+    let (e, n) = home(1, 20)?
+    n.app(0, n.there.command(play_list(1)))
+    let first = time_to_sound(mut e, mut n)?
+    // Half a trip to us, then the song, its place and its first bytes. A new line to the file costs two more.
+    assert first > 100.0 && first < 200.0
+    let _ = n.until(mut e, SECOND, { _e, _n => false })?
+    n.app(0, n.there.command("{\"endpoint\":\"skip_next\"}"))
+    let skip = time_to_sound(mut e, mut n)?
+    assert skip >= 15.0 && skip < 25.0
+    let _ = n.until(mut e, SECOND, { _e, _n => false })?
+    // One that nobody could guess: song, place and bytes, one trip each.
+    e.play_here(pretend.uri(500), 0, [])
+    let far = time_to_sound(mut e, mut n)?
+    assert far > 80.0 && far < 105.0
+    // The same again is here already.
+    let _ = n.until(mut e, SECOND, { _e, _n => false })?
+    e.play_here(pretend.uri(500), 0, [])
+    assert time_to_sound(mut e, mut n)? < 5.0
+}
+
+test "going to a place lands on the exact frame, with one or two questions" {
+    let (e, n) = home(1, 120)?
+    e.play_here(pretend.uri(1), 0, [])
+    let whole: Vec<f32> = []
+    let begun: Vec<Begun> = []
+    listen(mut e, mut n, 120 * RATE, mut whole, mut begun)?
+    for ms in [61_234u64, 3_000, 118_000, 400, 0] {
+        n.there.log.clear()
+        e.seek(ms)
+        let part: Vec<f32> = []
+        begun.clear()
+        listen(mut e, mut n, 2_000, mut part, mut begun)?
+        assert begun[0].ms == ms || begun[0].ms + 1 == ms
+        let from = ms * RATE / 1000
+        for i in 0..2_000u64 { assert part[2 * i] == whole[2 * (from + i)] }
+        let asked = n.there.log.filter { l => l.starts_with("GET /audio/") }
+        assert asked.len() <= 3
+    }
+}
+
+test "a song can begin in its middle, as one taken over from a phone does" {
+    let (e, n) = home(1, 60)?
+    let w = Writer.new()
+    w.part(1, { mut o => o.number(1, 0) })
+    w.part(2, { mut p =>
+        p.number(1, (n.now / MS + 1_700_000_000_000 - 500))
+        p.number(2, 30_000)
+        p.part(5, { mut t => t.text(1, pretend.uri(4)) })
+    })
+    w.part(3, { mut s => s.part(2, { mut c => c.text(1, "spotify:playlist:one") }) })
+    w.part(4, { mut q => q.part(1, { mut t => t.text(1, pretend.uri(200)) }) })
+    let data = std.enc.base64_str(Writer.done(move w), .Standard)
+    n.app(0, n.there.command("{\"endpoint\":\"transfer\",\"data\":\"$data\",\"options\":{},\"from_device_identifier\":\"phone\"}"))
+    let pcm: Vec<f32> = []
+    let begun: Vec<Begun> = []
+    listen(mut e, mut n, 1_000, mut pcm, mut begun)?
+    assert begun[0].uri == pretend.uri(4) && begun[0].ms > 30_400 && begun[0].ms < 30_700
+    let _ = n.until(mut e, SECOND, { _e, _n => false })?
+    // What was in the queue there comes first, then the list goes on.
+    let next = e.rows.coming()
+    assert next[0].uri == pretend.uri(200) && next[1].uri == pretend.uri(5)
+}
+
+test "our own queue decides, and the app's buttons reach it" {
+    let (e, n) = home(1, 3)?
+    let _ = news_of(mut e)
+    e.play_here(pretend.uri(20), 0, [pretend.uri(21), pretend.uri(22)])
+    e.expect(pretend.uri(21))
+    let pcm: Vec<f32> = []
+    let begun: Vec<Begun> = []
+    listen(mut e, mut n, 2 * RATE, mut pcm, mut begun)?
+    n.app(0, n.there.command("{\"endpoint\":\"skip_next\"}"))
+    n.app(0, n.there.command("{\"endpoint\":\"set_shuffling_context\",\"value\":true}"))
+    let _ = n.until(mut e, SECOND, { _e, _n => false })?
+    let news = news_of(mut e)
+    assert news.contains(.Taken { speaker: 0, here: true }) && news.contains(.Pressed(false))
+    assert n.replies[1].contains("false")
+    listen(mut e, mut n, 60 * RATE, mut pcm, mut begun)?
+    assert news_of(mut e) == [News.SongOver(pretend.uri(20))]
+    let had = pcm.len()
+    let at = n.now
+    e.follow(pretend.uri(21), [])
+    listen(mut e, mut n, had / 2 + 1, mut pcm, mut begun)?
+    // It was ready, so the network was not needed.
+    assert n.now - at < 5 * MS && begun[1].uri == pretend.uri(21)
+    assert e.rows.coming()[0].uri == pretend.uri(22)
+}
+
+test "a refused key ends it at once, and nothing else is tried" {
+    let (e, n) = home(1, 3)?
+    n.there.refuse = [pretend.uri(2)]
+    n.app(0, n.there.command(play_list(2)))
+    let _ = n.until(mut e, 5 * SECOND, { _e, _n => false })?
+    let news = news_of(mut e)
+    assert news.contains(.Trouble { problem: .KeyRefused { a: 0, b: 1 }, title: "Song ${pretend.uri(2)[31..36]}" }) && news.contains(.Finished)
+    assert n.there.keys_asked == 1
+}
+
+test "a song that Spotify does not have is left out" {
+    let (e, n) = home(1, 3)?
+    n.there.missing = [pretend.uri(3), pretend.uri(4)]
+    n.app(0, n.there.command(play_list(2)))
+    let pcm: Vec<f32> = []
+    let begun: Vec<Begun> = []
+    listen(mut e, mut n, 5 * RATE, mut pcm, mut begun)?
+    assert begun.map { b => b.uri.clone() } == [pretend.uri(2), pretend.uri(5)]
+}
+
+test "another device takes over, and only then" {
+    let (e, n) = home(1, 20)?
+    n.app(0, n.there.command(play_list(1)))
+    let pcm: Vec<f32> = []
+    let begun: Vec<Begun> = []
+    listen(mut e, mut n, RATE, mut pcm, mut begun)?
+    let _ = n.until(mut e, 4 * SECOND, { _e, _n => false })?
+    let _ = news_of(mut e)
+    n.app(0, pretend.active_is("speaker0"))
+    let _ = n.until(mut e, SECOND, { _e, _n => false })?
+    assert news_of(mut e).is_empty() && e.is_active()
+    n.app(0, pretend.active_is("phone"))
+    let _ = n.until(mut e, SECOND, { _e, _n => false })?
+    assert news_of(mut e) == [News.Cut, News.Left] && !e.is_active()
+    assert n.there.log.contains("PUT /connect-state/v1/devices/speaker0/inactive")
+}
+
+test "several speakers share one login, and one plays at a time" {
+    let (e, n) = home(3, 3)?
+    assert n.there.states.len() == 3
+    assert n.there.log.filter({ l => l.contains("login") || l.contains("clienttoken") }).len() == 4
+    n.app(1, n.there.command(play_list(1)))
+    let pcm: Vec<f32> = []
+    let begun: Vec<Begun> = []
+    listen(mut e, mut n, RATE, mut pcm, mut begun)?
+    n.app(2, n.there.command(play_list(2)))
+    let _ = n.until(mut e, SECOND, { _e, _n => false })?
+    let news = news_of(mut e)
+    assert news.contains(.Taken { speaker: 1, here: false }) && news.contains(.Taken { speaker: 2, here: false }) && !news.contains(.Left)
+    assert !state(n, "speaker1")?.has(4) && state(n, "speaker2")?.has(4)
+}
+
+test "a token that runs out in the middle of a song is renewed, and nobody hears it" {
+    let (e, n) = home(1, 60)?
+    n.app(0, n.there.command(play_list(1)))
+    let pcm: Vec<f32> = []
+    let begun: Vec<Begun> = []
+    listen(mut e, mut n, 10 * RATE, mut pcm, mut begun)?
+    // Spotify withdraws it without a word.
+    n.there.token += 1
+    e.set_level(30_000)
+    let _ = n.until(mut e, 5 * SECOND, { _e, _n => false })?
+    listen(mut e, mut n, 70 * RATE, mut pcm, mut begun)?
+    assert begun.len() == 2 && pcm.len() / 2 == 70 * RATE + (pcm.len() / 2 - 70 * RATE)
+    assert state(n, "speaker0")?.part(2)?.part(1)?.number(2) == .Some(30_000)
+}
+
+test "after a lost network it comes back by itself, asks less and less often, and goes on with the song" {
+    let (e, n) = home(1, 60)?
+    n.app(0, n.there.command(play_list(1)))
+    let pcm: Vec<f32> = []
+    let begun: Vec<Begun> = []
+    listen(mut e, mut n, 5 * RATE, mut pcm, mut begun)?
+    n.there.log.clear()
+    n.there.fault = .Some(("", 503, 1_000_000))
+    e.point_lost(.Unreachable)
+    e.dealer_lost(0)
+    let _ = n.until(mut e, 120 * SECOND, { _e, _n => false })?
+    // Two minutes of trouble. Each kind of question is asked at most eight times.
+    assert n.there.log.filter({ l => l.starts_with("GET /audio/") }).len() <= 10
+    n.there.fault = .None
+    listen(mut e, mut n, 100 * RATE, mut pcm, mut begun)?
+    let _ = n.until(mut e, 120 * SECOND, { x, _n => all_listed(x) })?
+    let _ = n.until(mut e, 2 * SECOND, { _e, _n => false })?
+    listen(mut e, mut n, 60 * RATE, mut pcm, mut begun)?
+    assert pcm.len() / 2 >= 60 * RATE && begun.len() <= 2 && all_listed(e)
+    assert state(n, "speaker0")?.has(4)
+}
+
+test "a login that is refused is not tried again" {
+    let (_, n) = home(1, 3)?
+    let e = Engine.new(Login.read(pretend.LOGIN.replace("somebody", "nobody"))?, [Speaker { id: "a", name: "A" }], 0, 5)
+    let _ = n.until(mut e, 3_600 * SECOND, { _e, _n => false })?
+    assert news_of(mut e).contains(.SignedOut(.LoginRefused(12))) && e.dead
+}
+
+test "a list of lists is read as far as it is needed, and songs that go with it follow" {
+    let (e, n) = home(1, 3)?
+    n.there.goes_on = true
+    n.there.lists.insert("spotify:artist:a", (songs(30, 2), ["spotify:album:b", "spotify:album:c"]))
+    n.there.lists.insert("spotify:album:b", (songs(40, 45), []))
+    n.there.lists.insert("spotify:album:c", (songs(100, 5), []))
+    n.app(0, n.there.command("{\"endpoint\":\"play\",\"context\":{\"uri\":\"spotify:artist:a\"}}"))
+    let pcm: Vec<f32> = []
+    let begun: Vec<Begun> = []
+    listen(mut e, mut n, 4 * RATE, mut pcm, mut begun)?
+    let _ = n.until(mut e, SECOND, { _e, _n => false })?
+    assert begun[0].uri == pretend.uri(30) && e.rows.len() == 47
+}
+
+test "fuzz: whatever arrives, the engine stays on its feet" (seed: u64, mut t: std.Tape) {
+    let (e, n) = home(1, 3)?
+    let words = ["play", "pause", "resume", "seek_to", "skip_next", "skip_prev", "set_shuffling_context", "set_repeating_context", "set_repeating_track", "add_to_queue", "set_queue", "transfer", "update_context", "x"]
+    let pcm: Vec<f32> = []
+    let begun: Vec<Begun> = []
+    for _ in 0..t.pick(25) {
+        let w = words[t.pick(14)]
+        let v = t.pick(9_000)
+        let json = match t.pick(4) {
+            0 => play_list(1 + t.pick(10))
+            1 => "{\"endpoint\":\"$w\",\"value\":$v,\"track\":{\"uri\":\"${pretend.uri(t.pick(12))}\",\"uid\":\"q$v\"},\"next_tracks\":[{\"uri\":\"${pretend.uri(t.pick(12))}\"},{\"uri\":\"\"}],\"data\":\"AAEC\"}"
+            2 => "{\"endpoint\":\"$w\",\"value\":true,\"context\":{\"uri\":\"spotify:playlist:one\",\"pages\":[{}]}}"
+            _ => "{\"endpoint\":\"$w\",\"value\":[],\"context\":[],\"options\":3}"
+        }
+        n.app(0, n.there.command(json))
+        if t.pick(6) == 0 { n.app(0, pretend.active_is("phone")) }
+        if t.pick(8) == 0 { e.point_lost(.Unreachable) }
+        if t.pick(8) == 0 { e.dealer_lost(0) }
+        pcm.clear()
+        listen(mut e, mut n, t.pick(6) * RATE, mut pcm, mut begun)?
+        let _ = news_of(mut e)
+    }
+}

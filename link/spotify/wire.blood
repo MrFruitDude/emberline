@@ -139,3 +139,29 @@ pub fn Message.texts(m: Message, field: u64) -> Vec<str> fails { Problem } {
     for f in m.fields { if f.number == field { all.push(std.text.from_utf8(f.body) catch { _ => fail .Garbled }) } }
     all
 }
+
+// What the web services leave out when it is empty, as newer messages do.
+
+pub fn Writer.some(mut w: Writer, field: u64, value: u64) { if value != 0 { w.number(field, value) } }
+pub fn Writer.flag(mut w: Writer, field: u64, on: bool) { if on { w.number(field, 1) } }
+pub fn Writer.word(mut w: Writer, field: u64, value: str) { if !value.is_empty() { w.text(field, value) } }
+
+pub fn Writer.fraction(mut w: Writer, field: u64, value: f64) {
+    if value == 0.0 { return }
+    w.varint(field << 3 | 1)
+    w.out.push_u64_le(value.to_bits())
+}
+
+/// One entry of a table of texts.
+pub fn Writer.pair(mut w: Writer, field: u64, name: str, value: str) {
+    w.part(field, { mut e =>
+        e.word(1, name)
+        e.word(2, value)
+    })
+}
+
+pub fn Message.pairs(m: Message, field: u64) -> Vec<(str, str)> fails { Problem } {
+    let all: Vec<(str, str)> = []
+    for e in m.parts(field)? { all.push((e.text(1)?, e.text(2)?)) }
+    all
+}

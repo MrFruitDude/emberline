@@ -12,6 +12,7 @@ const KEY: u8 = 0x0d
 const NO_KEY: u8 = 0x0e
 const COUNTRY: u8 = 0x1b
 const PRODUCT: u8 = 0x50
+const PONG: u8 = 0x49
 const LOGIN: u8 = 0xab
 const WELCOME: u8 = 0xac
 const REFUSED: u8 = 0xad
@@ -152,151 +153,10 @@ fn Welcome.read(body: [u8]) -> Welcome fails { Problem } {
 
 /// What the access point tells about the account.
 @derive(Eq, Show)
-pub struct Account { pub country: str, pub premium: bool }
-
-priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
-priv const PATIENCE_NS: u64 = 10_000_000_000
-
-/// An open connection to an access point. It is good for a minute: whoever keeps it longer has to
-/// answer each `PING` 60 seconds after it came.
-pub linear struct Access { priv fd: std.os.Fd, priv poller: std.sys.Poller, priv rx: std.bytes.Bytes, priv cipher: Cipher, priv asked: u32 }
-
-priv fn wait(mut p: std.sys.Poller, fd: i32, writing: bool, deadline: u64) needs { std.sys.Poll, std.sys.Clock } fails { Problem } {
-    let flag = if writing { std.sys.InterestFlag.Writable } else { std.sys.InterestFlag.Readable }
-    std.sys.Poll.modify(mut p, fd, TOKEN, std.sys.Interest.of(flag)) catch { _ => fail .Unreachable }
-    let events: Vec<std.sys.PollEvent> = []
-    while true {
-        if std.tasks.scope_cancelled() { fail .Stopped }
-        let now = std.sys.Clock.now()
-        if now >= deadline { fail .Unreachable }
-        let ready = std.sys.Poll.wait(mut p, mut events, .Some(std.num.min(deadline - now, 1_000_000_000))) catch { _ => fail .Unreachable }
-        if ready > 0 { return }
-    }
+pub struct Account {
+    pub country: str
+    pub premium: bool
+    /// The person lets Spotify go on with songs that fit, once a list is over.
+    pub goes_on: bool
 }
 
-priv fn send(fd: std.os.Fd, mut p: std.sys.Poller, move bytes: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
-    let deadline = std.sys.Clock.now() + PATIENCE_NS
-    let tx = std.bytes.Bytes.new()
-    tx.push_bytes(bytes)
-    let at: u64 = 0
-    while at < tx.len() {
-        at += std.sys.Net.send_from(fd, tx, at) catch {
-            std.sys.IoError { kind, .. } if kind is .WouldBlock => {
-                wait(mut p, fd.borrow().raw_fd(), true, deadline)?
-                0
-            }
-            _ => fail .Unreachable
-        }
-    }
-}
-
-/// Waits for more and appends it to `rx`.
-priv fn receive(fd: std.os.Fd, mut p: std.sys.Poller, mut rx: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
-    wait(mut p, fd.borrow().raw_fd(), false, deadline)?
-    let got = std.sys.Net.recv_upto(fd, mut rx, 8192) catch {
-        std.sys.IoError { kind, .. } if kind is .WouldBlock => return
-        _ => fail .Unreachable
-    }
-    if got == 0 { fail .Unreachable }
-}
-
-/// Connects, exchanges keys and checks that the other side holds the key `spotify`.
-pub fn Access.open(addr: std.sys.SocketAddr, spotify: [u8]) -> Access
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Problem } {
-    let hello = Hello.new(std.sys.Random.bytes(95) catch { _ => fail .Stopped }, std.sys.Random.bytes(16) catch { _ => fail .Stopped })?
-    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { _ => fail .Unreachable }
-    errdefer { std.sys.Net.close(move fd) ?? () }
-    std.sys.Net.set_nonblocking(fd, true) catch { _ => fail .Unreachable }
-    let poller = std.sys.Poll.open() catch { _ => fail .Unreachable }
-    errdefer { std.sys.Poll.close(mut poller) ?? () }
-    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), TOKEN, std.sys.Interest.of(.Readable)) catch { _ => fail .Unreachable }
-
-    send(fd, mut poller, hello.bytes.clone())?
-    let rx = std.bytes.Bytes.new()
-    let deadline = std.sys.Clock.now() + PATIENCE_NS
-    let len: u64 = 4
-    while rx.len() < len {
-        receive(fd, mut poller, mut rx, deadline)?
-        if rx.len() >= 4 {
-            let v = rx.view_of()
-            len = v[0].to_u64() << 24 | v[1].to_u64() << 16 | v[2].to_u64() << 8 | v[3].to_u64()
-            if len < 4 || len > 65_536 { fail .Garbled }
-        }
-    }
-    let (proof, cipher) = hello.finish(rx.view_of()[0..len], spotify)?
-    rx.consume(len)
-    send(fd, mut poller, proof)?
-    Access { fd: move fd, poller: move poller, rx: move rx, cipher, asked: 0 }
-}
-
-pub fn Access.close(move a: Access) needs { std.sys.Net, std.sys.Poll } {
-    let Access { fd, poller, .. } = move a
-    std.sys.Poll.close(mut poller) ?? ()
-    std.sys.Net.close(move fd) ?? ()
-}
-
-priv fn Access.say(mut a: Access, kind: u8, body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
-    let sealed = a.cipher.seal(kind, body)
-    send(a.fd, mut a.poller, sealed)?
-}
-
-/// The next packet of one of these kinds. Others are of no use here and are dropped.
-priv fn Access.hear(mut a: Access, kinds: [u8], deadline: u64) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
-    while true {
-        while a.cipher.open(mut a.rx)? is .Some(p) {
-            for k in kinds { if p.kind == k { return p } }
-        }
-        receive(a.fd, mut a.poller, mut a.rx, deadline)?
-    }
-    fail .Unreachable
-}
-
-pub fn Access.log_in(mut a: Access, login: Login, device: str) -> Welcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
-    a.say(LOGIN, login.message(device))?
-    let p = a.hear([WELCOME, REFUSED], std.sys.Clock.now() + PATIENCE_NS)?
-    if p.kind == REFUSED { fail .LoginRefused(Message.read(p.body)?.number(10) ?? 0) }
-    Welcome.read(p.body)?
-}
-
-/// Waits until the access point has told about the account, which it does without being asked.
-pub fn Access.account(mut a: Access) -> Account needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
-    let country: Option<str> = .None
-    let premium: Option<bool> = .None
-    let deadline = std.sys.Clock.now() + PATIENCE_NS
-    while true {
-        if country is .Some(c) && premium is .Some(p) { return Account { country: c.clone(), premium: p } }
-        let p = a.hear([COUNTRY, PRODUCT], deadline)?
-        let text = std.text.from_utf8(p.body) catch { _ => fail .Garbled }
-        if p.kind == PRODUCT { premium = .Some(text.contains("<type>premium</type>")) } else {
-            // It goes into web addresses.
-            for b in p.body { if b < 'A' || b > 'Z' { fail .Garbled } }
-            country = .Some(text)
-        }
-    }
-    fail .Unreachable
-}
-
-/// Asks for the key of one file of one song.
-pub fn Access.key(mut a: Access, song: [u8; 16], file: Vec<u8>) -> [u8; 16] needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
-    let number = a.asked
-    a.asked += 1
-    let w = std.bytes.Bytes.new()
-    w.push_bytes(file)
-    w.push_bytes(song)
-    w.push_u32_be(number)
-    w.push_u16_be(0)
-    a.say(ASK_KEY, w)?
-    let deadline = std.sys.Clock.now() + PATIENCE_NS
-    while true {
-        let p = a.hear([KEY, NO_KEY], deadline)?
-        let b = p.body.view_of()
-        if b.len() < 6 { fail .Garbled }
-        if (b[0].to_u32() << 24 | b[1].to_u32() << 16 | b[2].to_u32() << 8 | b[3].to_u32()) != number { continue }
-        if p.kind == NO_KEY { fail .KeyRefused { a: b[4], b: b[5] } }
-        if b.len() != 20 { fail .Garbled }
-        let key: [u8; 16] = [0; 16]
-        for i in 0..16u64 { key[i] = b[4 + i] }
-        return key
-    }
-    fail .Unreachable
-}

@@ -1,0 +1,153 @@
+/// Takes the packets of a song out of its Ogg pages (RFC 3533) while they are still arriving.
+namespace link.spotify
+
+/// Where the next packet is.
+@derive(Copy, Eq, Show)
+enum Found {
+    /// More has to arrive first.
+    Hungry
+    /// In `rx`, between these places.
+    Here { from: u64, to: u64 }
+    /// It was spread over pages, and is in `whole`.
+    Joined
+}
+
+struct Pages {
+    rx: std.bytes.Bytes
+    table: [u32; 256]
+    /// The page being read: whether there is one, its length, the next piece's number and place.
+    open: bool
+    len: u64
+    piece: u64
+    at: u64
+    /// How many frames of the song there are up to the end of this page, if the page says so.
+    granule: Option<u64>
+    /// The number of its last piece that ends a packet, or 255.
+    last_end: u64
+    ends_song: bool
+    /// The beginning of a packet that goes on in the next page.
+    part: Vec<u8>
+    in_part: bool
+    whole: Vec<u8>
+    /// The page begins with the rest of a packet that we never saw the beginning of.
+    lost: bool
+    /// After a jump, everything before the first page is thrown away.
+    seeking: bool
+    /// The packet given out last was the last to end on its page.
+    page_done: bool
+}
+
+fn Pages.new() -> Pages {
+    let t: [u32; 256] = [0; 256]
+    for i in 0..256u32 {
+        let r = i << 24
+        for _ in 0..8u64 { r = if r & 0x80000000 != 0 { r << 1 ^ 0x04c11db7 } else { r << 1 } }
+        t[i.to_u64()] = r
+    }
+    Pages {
+        rx: std.bytes.Bytes.new(), table: t, open: false, len: 0, piece: 0, at: 0, granule: .None, last_end: 255, ends_song: false
+        part: [], in_part: false, whole: [], lost: false, seeking: false, page_done: false
+    }
+}
+
+/// Forgets everything. The next bytes come from somewhere in the middle, or from the start.
+fn Pages.jump(mut p: Pages, to_middle: bool) {
+    p.rx.clear()
+    p.open = false
+    p.part.clear()
+    p.in_part = false
+    p.seeking = to_middle
+    p.page_done = false
+    p.ends_song = false
+    p.granule = .None
+}
+
+/// The whole pieces of sound that wait here, in bytes.
+fn Pages.waiting(p: Pages) -> u64 { p.rx.len() - (if p.open { p.at } else { 0 }) }
+
+fn Pages.sum(p: Pages, page: [u8]) -> u32 {
+    let r: u32 = 0
+    for i in 0..page.len() {
+        // The sum itself counts as zero.
+        let b = if i >= 22 && i < 26 { 0u8 } else { page[i] }
+        r = r << 8 ^ p.table[(r >> 24 ^ b.to_u32()).to_u64()]
+    }
+    r
+}
+
+/// Begins to read the next page. Returns false until all of it has arrived.
+fn Pages.turn(mut p: Pages) -> bool fails { Problem } {
+    while !p.open {
+        let v = p.rx.view_of()
+        if v.len() < 27 { return false }
+        let good = v[0] == 'O' && v[1] == 'g' && v[2] == 'g' && v[3] == 'S' && v[4] == 0
+        let head = 27 + v[26].to_u64()
+        if good && v.len() < head { return false }
+        let len = head
+        let last_end: u64 = 255
+        if good { for i in 27..head {
+            len += v[i].to_u64()
+            if v[i] < 255 { last_end = i - 27 }
+        } }
+        if good && v.len() < len { return false }
+        if !good || p.sum(v[0..len]) != std.bytes.load_u32_le(v, 22) {
+            if !p.seeking { fail .Garbled }
+            p.rx.consume(1)
+            continue
+        }
+        let granule = std.bytes.load_u64_le(v, 6)
+        let goes_on = v[5] & 1 == 1
+        p.ends_song = v[5] & 4 != 0
+        p.granule = if granule == std.u64.MAX { .None } else { .Some(granule) }
+        p.lost = goes_on && !p.in_part
+        if !goes_on {
+            p.part.clear()
+            p.in_part = false
+        }
+        p.seeking = false
+        p.open = true
+        p.len = len
+        p.last_end = last_end
+        p.piece = 0
+        p.at = head
+    }
+    true
+}
+
+/// The next packet. What it says about `rx` holds until the next call.
+fn Pages.next(mut p: Pages) -> Found fails { Problem } {
+    p.page_done = false
+    while p.turn()? {
+        let v = p.rx.view_of()
+        let count = v[26].to_u64()
+        let from = p.at
+        while p.piece < count {
+            let size = v[27 + p.piece].to_u64()
+            p.at += size
+            p.piece += 1
+            if size == 255 { continue }
+            p.page_done = p.piece - 1 == p.last_end
+            if p.lost {
+                p.lost = false
+                from = p.at
+                // It still counts as the end of what the page speaks of.
+                continue
+            }
+            if !p.in_part { return .Here { from, to: p.at } }
+            p.part.push_bytes(v[from..p.at])
+            p.whole = std.mem.replace(mut p.part, std.mem.take(mut p.whole))
+            p.part.clear()
+            p.in_part = false
+            return .Joined
+        }
+        if p.at > from && !p.lost {
+            p.part.push_bytes(v[from..p.at])
+            p.in_part = true
+            // No packet is ever so large.
+            if p.part.len() > 1_048_576 { fail .Garbled }
+        }
+        p.rx.consume(p.len)
+        p.open = false
+    }
+    .Hungry
+}

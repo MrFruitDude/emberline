@@ -124,58 +124,6 @@ test "librespot's login file is read, and others are not" {
     }
 }
 
-/// The whole way to a song, with the make-believe Spotify at the other end.
-priv fn whole_way(login: str, ogg: [u8], refuse: bool, trusted: str) -> (Song, Vec<u8>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Problem } {
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { _ => fail .Unreachable }
-    defer std.sys.Net.close_quiet(move listener)
-    let port = std.sys.Net.local_port(listener) catch { _ => fail .Unreachable }
-    let there = pretend.Pretend.new(ogg, port)
-    scope {
-        let server = fork { pretend.serve(listener, refuse) }
-        defer std.tasks.Task.cancel(move server)
-        let where = places({ a => there.answer(a) })?
-        let a = Access.open(std.sys.SocketAddr.parse(where.accesspoint[0]) catch { _ => fail .Garbled }, hex(trusted))?
-        defer Access.close(move a)
-        let who = a.log_in(Login.read(login)?, "device")?
-        let account = a.account()?
-        assert account == Account { country: "CA", premium: true }
-        let client = client_token("device", { q => there.answer(q) })?
-        let pass = Pass.get(who, account, "device", client, where.service(), { q => there.answer(q) })?
-        let song = pass.song(pretend.URI, 5, { q => there.answer(q) })?
-        let key = a.key(song.id, song.file)?
-        let from = pass.find(song.file, 6, { q => there.answer(q) })?
-        let got: Vec<u8> = []
-        let _ = fetch_song(from, key, { q => there.answer(q) }, { part =>
-            got.push_bytes(part)
-            true
-        })?
-        (song, got)
-    }
-}
-
-test "a song is found, unlocked and fetched whole, whatever its length" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        // Shorter than a range, exactly one, exactly two, and in between.
-        for len in [10u64, 65_536 - OWN_PAGE, 65_536 + 262_144 - OWN_PAGE, 700_001] {
-            let ogg: Vec<u8> = Vec.with_capacity(len)
-            for i in 0..len { ogg.push((i * 7 % 251).to_u8()) }
-            let (song, got) = whole_way(pretend.LOGIN, ogg, false, pretend.PUBLIC)?
-            assert song.title == "A Made-up Song" && song.artists == "Nobody, Someone Else" && song.length_ms == 2_500 && song.quality == 320
-            assert got == ogg
-        }
-    }
-}
-
-test "refusals arrive with Spotify's own numbers" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        assert (try whole_way(pretend.LOGIN, [1], true, pretend.PUBLIC)).err() == .Some(.KeyRefused { a: 0, b: 1 })
-        assert (try whole_way(pretend.LOGIN.replace("somebody", "nobody"), [1], false, pretend.PUBLIC)).err() == .Some(.LoginRefused(12))
-        // Someone in the middle cannot sign with Spotify's key.
-        assert (try whole_way(pretend.LOGIN, [1], false, SPOTIFY_KEY)).err() == .Some(.Untrusted)
-    }
-}
-
 test "a puzzle too hard to be meant is not tried" {
     assert (try solve([], [1], 40)) == .Err(.Garbled)
 }

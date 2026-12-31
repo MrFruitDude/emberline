@@ -1,0 +1,737 @@
+/// The connections behind the engine: HTTPS to the web services and the files, the line to an
+/// access point, and a line to the apps for each speaker. One task drives them all and never waits
+/// for one alone, so a slow answer holds up nothing else.
+namespace link.spotify
+
+/// Looks up names of servers elsewhere, as that can take seconds without a network.
+pub shareable service Names {
+    fn want(host: str)
+    fn next(wait_ns: u64) -> Option<str>
+    fn found(host: str, addresses: Vec<str>)
+    fn take() -> Option<(str, Vec<str>)>
+}
+
+priv fn new_wants() -> std.sync.Channel<str> { std.sync.Channel.new(32) }
+priv fn drop_wants(move q: std.sync.Channel<str>) { std.sync.Channel.release(move q) }
+priv fn new_finds() -> std.sync.Channel<(str, Vec<str>)> { std.sync.Channel.new(32) }
+priv fn drop_finds(move q: std.sync.Channel<(str, Vec<str>)>) { std.sync.Channel.release(move q) }
+
+pub layer Names.Queue: Names {
+    let wants: std.sync.Channel<str> = new_wants()
+    defer drop_wants(move wants)
+    let finds: std.sync.Channel<(str, Vec<str>)> = new_finds()
+    defer drop_finds(move finds)
+
+    fn want(host: str) { let _ = wants.try_send(host.clone()) }
+    fn next(wait_ns: u64) -> Option<str> { wants.recv_timeout(wait_ns).ok() }
+    fn found(host: str, addresses: Vec<str>) { let _ = finds.try_send((host.clone(), addresses.clone())) }
+    fn take() -> Option<(str, Vec<str>)> { finds.try_recv().ok() }
+}
+
+/// Answers `Names` until the program ends, and rings `bell` each time.
+pub fn look_up_names(bell: std.sys.Waker) needs { Names, std.sys.Dns } {
+    while !std.tasks.scope_cancelled() {
+        let .Some(host) = Names.next(3_600_000_000_000) else { continue }
+        if host.is_empty() { continue }
+        Names.found(host, std.sys.Dns.resolve(host) ?? [])
+        bell.wake()
+    }
+}
+
+/// How long to wait for a connection, for the first word of an answer, and between two of its pieces.
+priv const DIAL_NS: u64 = 6 * SECOND
+priv const REPLY_NS: u64 = 10 * SECOND
+priv const PIECE_NS: u64 = 12 * SECOND
+/// A connection that rested longer has probably been closed by the other side.
+priv const REST_NS: u64 = 170 * SECOND
+/// How long an address is used before its name is looked up again.
+priv const NAME_NS: u64 = 1_800 * SECOND
+/// Web connections at once. Two for files, so that a jump in a song need not wait for the last bytes.
+priv const PLACES: u64 = 7
+priv const MOST_BODY: u64 = 16_777_216
+
+priv struct Job {
+    id: u64
+    ask: link.web.Ask
+    flows: bool
+    /// It was sent on a connection that had rested, and may have come too late.
+    may_repeat: bool
+    since: u64
+    status: u16 = 0
+    headers: str = ""
+    framing: Option<http.BodyFraming> = .None
+    chunks: http.ChunkedDecoder
+    taken: u64 = 0
+    body: std.bytes.Bytes
+}
+
+/// Something with a socket: closed, being opened, or open.
+priv linear enum Socket {
+    Closed
+    Dialing { fd: std.os.Fd }
+    Shaking { conn: link.tls.Conn }
+    Ready { conn: link.tls.Conn }
+    /// Without TLS: the access point has its own.
+    Bare { fd: std.os.Fd }
+}
+
+priv linear struct Line {
+    host: str
+    socket: Socket
+    token: u64
+    /// Bytes to send, and bytes received.
+    tx: std.bytes.Bytes
+    rx: std.bytes.Bytes
+    since: u64
+    /// Waits for the socket to become writable.
+    writing: bool
+    job: Option<Job>
+    fresh: bool
+}
+
+priv fn Line.new(token: u64) -> Line {
+    Line { host: "", socket: .Closed, token, tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new(), since: 0, writing: false, job: .None, fresh: true }
+}
+
+priv fn Line.is_closed(l: Line) -> bool { l.socket is .Closed }
+
+priv fn Line.raw(l: Line) -> i32 {
+    match l.socket {
+        .Closed => -1
+        .Dialing(fd) | .Bare(fd) => fd.borrow().raw_fd()
+        .Shaking(conn) | .Ready(conn) => conn.raw_fd()
+    }
+}
+
+/// Closes whatever this is.
+priv fn shut(move s: Socket) needs { link.tls.Native, std.sys.Net } {
+    match move s {
+        .Closed => {}
+        .Dialing(fd) | .Bare(fd) => std.sys.Net.close(move fd) ?? ()
+        .Shaking(conn) | .Ready(conn) => link.tls.Conn.close(move conn)
+    }
+}
+
+priv fn Line.put(mut l: Line, move s: Socket) needs { link.tls.Native, std.sys.Net } { shut(std.mem.replace(mut l.socket, move s)) }
+
+priv fn Line.close(mut l: Line, mut p: std.sys.Poller) needs { link.tls.Native, std.sys.Net, std.sys.Poll } {
+    if !l.is_closed() { std.sys.Poll.deregister(mut p, l.raw()) ?? () }
+    l.put(.Closed)
+    l.tx.clear()
+    l.rx.clear()
+}
+
+priv fn Line.release(move l: Line, mut p: std.sys.Poller) needs { link.tls.Native, std.sys.Net, std.sys.Poll } {
+    l.close(mut p)
+    let Line { socket, .. } = move l
+    shut(move socket)
+}
+
+priv fn Line.dial(mut l: Line, mut p: std.sys.Poller, addr: std.sys.SocketAddr, now: u64) needs { link.tls.Native, std.sys.Net, std.sys.Poll } fails { Problem } {
+    l.close(mut p)
+    l.since = now
+    l.fresh = true
+    l.writing = true
+    let begun = std.sys.Net.connect_start(addr) catch { _ => fail .Unreachable }
+    let fd = match move begun {
+        .Connected(fd) => fd
+        .InProgress(fd) => fd
+    }
+    let raw = fd.borrow().raw_fd()
+    l.put(.Dialing(move fd))
+    std.sys.Poll.register(mut p, raw, std.sys.Token { raw: l.token }, std.sys.Interest.of(.Writable)) catch { _ => fail .Unreachable }
+}
+
+/// Waits for what the last step asked for.
+priv fn Line.expect(mut l: Line, mut p: std.sys.Poller, writing: bool) needs { std.sys.Poll } fails { Problem } {
+    if writing == l.writing { return }
+    l.writing = writing
+    let to = if writing { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.modify(mut p, l.raw(), std.sys.Token { raw: l.token }, to) catch { _ => fail .Unreachable }
+}
+
+/// Goes on with opening it. Returns whether it is open.
+priv fn Line.opened(mut l: Line, mut p: std.sys.Poller, secure: bool) -> bool needs { link.tls.Native, std.sys.Net, std.sys.Poll } fails { Problem } {
+    if l.socket is .Dialing(fd) {
+        std.sys.Net.connect_finish(fd) catch { _ => fail .Unreachable }
+        let next = match move std.mem.replace(mut l.socket, .Closed) {
+            .Dialing(x) => if secure { Socket.Shaking(link.tls.Conn.start(move x, .Cloud(l.host.clone())) catch { _ => fail .Untrusted }) } else { Socket.Bare(move x) }
+            other => other
+        }
+        l.put(move next)
+    }
+    if l.socket is .Shaking(conn) {
+        let step = conn.handshake() catch { e => fail (if e == .Untrusted { Problem.Untrusted } else { Problem.Unreachable }) }
+        match step {
+            .Done(_) => {}
+            .Closed => fail .Unreachable
+            _ => { l.expect(mut p, step == .WantWrite)?; return false }
+        }
+        let next = match move std.mem.replace(mut l.socket, .Closed) {
+            .Shaking(x) => Socket.Ready(move x)
+            other => other
+        }
+        l.put(move next)
+    }
+    !l.is_closed()
+}
+
+/// Sends what waits, as far as it goes.
+priv fn Line.flush(mut l: Line, mut p: std.sys.Poller) needs { link.tls.Native, std.sys.Net, std.sys.Poll } fails { Problem } {
+    let stuck = false
+    while l.tx.len() > 0 && !stuck {
+        let sent: u64 = 0
+        match l.socket {
+            .Ready(conn) => match conn.write(l.tx.view_of()) catch { _ => fail .Unreachable } {
+                .Done(n) => { sent = n }
+                .Closed => fail .Unreachable
+                _ => { stuck = true }
+            }
+            .Bare(fd) => {
+                sent = std.sys.Net.send_from(fd, l.tx, 0) catch {
+                    std.sys.IoError { kind, .. } if kind is .WouldBlock => {
+                        stuck = true
+                        0
+                    }
+                    _ => fail .Unreachable
+                }
+            }
+            _ => return
+        }
+        l.tx.consume(sent)
+    }
+    l.expect(mut p, stuck)?
+}
+
+/// Reads what has arrived. Returns false when the other side has closed.
+priv fn Line.fill(mut l: Line, mut room: Vec<u8>) -> bool needs { link.tls.Native, std.sys.Net } fails { Problem } {
+    // Enough for one round, so that a fast file does not keep all else waiting.
+    for _ in 0..16u64 {
+        match l.socket {
+            .Ready(conn) => match conn.read(mut room.slice_mut(0, room.len())) catch { _ => fail .Unreachable } {
+                .Done(n) => l.rx.push_bytes(room.view_of()[0..n])
+                .Closed => return false
+                _ => return true
+            }
+            .Bare(fd) => {
+                let n = std.sys.Net.recv_upto(fd, mut l.rx, room.len()) catch {
+                    std.sys.IoError { kind, .. } if kind is .WouldBlock => return true
+                    _ => fail .Unreachable
+                }
+                if n == 0 { return false }
+            }
+            _ => return true
+        }
+    }
+    true
+}
+
+/// What TLS holds already would not wake us.
+priv fn Line.has_more(l: Line) -> bool needs { link.tls.Native } { if l.socket is .Ready(conn) { conn.pending() > 0 } else { false } }
+
+/// The line to the access point, and what has been said on it.
+priv struct Meeting { hello: Option<Hello>, cipher: Option<Cipher>, place: str, port: u16 }
+
+/// A speaker's line to the apps.
+priv struct Talk { ws: Option<http.WsClient>, path: str, pinged: u64, ponged: bool }
+
+pub linear struct Wires {
+    priv poller: std.sys.Poller
+    priv bell: std.sys.Waker
+    priv lines: Vec<Line>
+    priv waiting: std.VecDeque<Job>
+    priv point: Line
+    priv meeting: Meeting
+    priv dealers: Vec<Line>
+    priv talks: Vec<Talk>
+    priv names: Map<str, (Vec<std.sys.SocketAddr>, u64)>
+    priv looking: Set<str>
+    priv spotify: Vec<u8>
+    priv room: Vec<u8>
+    /// Connections opened so far, for measuring.
+    pub opened: u64
+}
+
+priv const BELL: u64 = 1
+priv const POINT: u64 = 2
+priv const WEB: u64 = 100
+priv const DEALER: u64 = 200
+
+/// `spotify` is the public key an access point must hold.
+pub fn Wires.new(speakers: u64, spotify: [u8]) -> Wires needs { std.sys.Poll } fails { Problem } {
+    let poller = std.sys.Poll.open() catch { _ => fail .Unreachable }
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    let bell = poller.waker(std.sys.Token { raw: BELL }) catch { _ => fail .Unreachable }
+    let lines: Vec<Line> = Vec.new_linear()
+    for i in 0..PLACES { lines.push_linear(Line.new(WEB + i)) }
+    let dealers: Vec<Line> = Vec.new_linear()
+    let talks: Vec<Talk> = []
+    for i in 0..speakers {
+        dealers.push_linear(Line.new(DEALER + i))
+        talks.push(Talk { ws: .None, path: "", pinged: 0, ponged: true })
+    }
+    Wires {
+        poller: move poller, bell: move bell, lines: move lines, waiting: std.VecDeque.new(), point: Line.new(POINT)
+        meeting: Meeting { hello: .None, cipher: .None, place: "", port: 0 }, dealers: move dealers, talks, names: Map.new(), looking: Set.new()
+        spotify: spotify.to_vec(), room: Vec.filled(16_384, 0), opened: 0
+    }
+}
+
+pub fn Wires.release(move w: Wires) needs { link.tls.Native, std.sys.Net, std.sys.Poll } {
+    let Wires { poller, bell, lines, point, dealers, .. } = move w
+    Vec.drain_with(move lines) { move l => l.release(mut poller) }
+    Vec.drain_with(move dealers) { move l => l.release(mut poller) }
+    point.release(mut poller)
+    std.sys.Waker.release(move bell)
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// Rings this to have `wait` return early.
+pub fn Wires.bell(w: Wires) -> std.sys.Waker { w.bell.share() }
+
+/// The addresses of a server, if they are known. Otherwise they are looked up, and this is asked again.
+priv fn Wires.address(mut w: Wires, host: str, port: u16, now: u64) -> Option<std.sys.SocketAddr> needs { Names } {
+    if (try std.sys.SocketAddr.parse("$host:$port")) is .Ok(a) { return .Some(a) }
+    let known: Option<std.sys.SocketAddr> = .None
+    let old = true
+    if w.names.get_view(host) is .Some(n) {
+        if !n.0.is_empty() { known = .Some(n.0[0].with_port(port)) }
+        old = now > n.1 + NAME_NS
+    }
+    if old && !w.looking.contains(host) {
+        let _ = w.looking.insert(host.clone())
+        Names.want(host)
+    }
+    known
+}
+
+/// This address did not work. The next time, another one is tried.
+priv fn Wires.bad_address(mut w: Wires, host: str) {
+    if w.names.remove(host) is .Some(n) {
+        let rest = n.0.view_of()[std.num.min(1, n.0.len())..n.0.len()].to_vec()
+        if !rest.is_empty() { w.names.insert(host.clone(), (rest, n.1)) }
+    }
+}
+
+/// Carries out what the engine wants.
+priv fn Wires.take_orders(mut w: Wires, mut e: Engine, now: u64) needs { link.tls.Native, Names, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    while e.out.pop_front() is .Some(o) {
+        match o {
+            .Ask { id, ask, flows } => w.waiting.push_back(Job { id, ask, flows, may_repeat: false, since: now, chunks: http.ChunkedDecoder.new(), body: std.bytes.Bytes.new() })
+            .Drop(id) => w.drop_job(id)
+            .Warm(host) => w.warm(host, now)
+            .Meet(place) => {
+                w.point.close(mut w.poller)
+                let (host, port) = split_place(place) catch { _ => ("", 0u16) }
+                w.meeting = Meeting { hello: .None, cipher: .None, place: host, port }
+                w.point.since = now
+            }
+            .Tell { kind, body } => {
+                if std.mem.take(mut w.meeting.cipher) is .Some(c) {
+                    let sealed = c.seal(kind, body)
+                    w.point.tx.push_bytes(sealed)
+                    w.meeting.cipher = .Some(c)
+                }
+                if (try w.point.flush(mut w.poller)).is_err() { w.point.close(mut w.poller); e.point_lost(.Unreachable) }
+            }
+            .Dial { speaker, host, path } => {
+                w.dealers[speaker].close(mut w.poller)
+                w.dealers[speaker].host = host
+                w.dealers[speaker].since = now
+                w.talks[speaker] = Talk { ws: .None, path, pinged: now, ponged: true }
+            }
+            .Say { speaker, text } => {
+                if std.mem.take(mut w.talks[speaker].ws) is .Some(c) {
+                    let _ = try c.send_text(text, fresh_mask())
+                    w.talks[speaker].ws = .Some(c)
+                }
+            }
+        }
+    }
+}
+
+priv fn fresh_mask() -> [u8; 4] needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(4) ?? [1, 2, 3, 4]
+    [b[0], b[1], b[2], b[3]]
+}
+
+priv fn Wires.drop_job(mut w: Wires, id: u64) needs { link.tls.Native, std.sys.Net, std.sys.Poll } {
+    for i in 0..w.lines.len() {
+        if w.lines[i].job is .Some(j) && j.id == id {
+            w.lines[i].job = .None
+            // The rest of the answer would come first. A new connection is faster.
+            w.lines[i].close(mut w.poller)
+        }
+    }
+    let kept: std.VecDeque<Job> = std.VecDeque.new()
+    while w.waiting.pop_front() is .Some(j) { if j.id != id { kept.push_back(j) } }
+    w.waiting = kept
+}
+
+/// Opens a connection to this server unless there is one.
+priv fn Wires.warm(mut w: Wires, host: str, now: u64) needs { link.tls.Native, Names, std.sys.Net, std.sys.Poll } {
+    for i in 0..w.lines.len() { if w.lines[i].host == host && !w.lines[i].is_closed() { return } }
+    let _ = w.open_line(host, now)
+}
+
+/// A place for a new connection: an unused one, or the one that has rested longest.
+priv fn Wires.open_line(mut w: Wires, host: str, now: u64) -> Option<u64> needs { link.tls.Native, Names, std.sys.Net, std.sys.Poll } {
+    let .Some(addr) = w.address(host, 443, now) else { return .None }
+    let best: Option<u64> = .None
+    for i in 0..w.lines.len() {
+        if w.lines[i].job.is_some() { continue }
+        if w.lines[i].is_closed() { best = .Some(i); break }
+        if best is .Some(b) && w.lines[b].since <= w.lines[i].since { continue }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return .None }
+    w.lines[i].host = host.clone()
+    if (try w.lines[i].dial(mut w.poller, addr, now)).is_err() {
+        w.lines[i].close(mut w.poller)
+        w.bad_address(host)
+        return .None
+    }
+    w.opened += 1
+    best
+}
+
+/// Gives waiting requests to connections.
+priv fn Wires.assign(mut w: Wires, now: u64) needs { link.tls.Native, Names, std.sys.Net, std.sys.Poll } {
+    let kept: std.VecDeque<Job> = std.VecDeque.new()
+    while w.waiting.pop_front() is .Some(j) {
+        let here: u64 = 0
+        let free: Option<u64> = .None
+        for i in 0..w.lines.len() {
+            if w.lines[i].host != j.ask.host || w.lines[i].is_closed() { continue }
+            here += 1
+            if w.lines[i].job.is_some() { continue }
+            // An open one is better than one that is still being opened.
+            if free is .Some(f) && w.lines[f].socket is .Ready(_) { continue }
+            free = .Some(i)
+        }
+        if free.is_none() && here < 3 { free = w.open_line(j.ask.host, now) }
+        let .Some(i) = free else { kept.push_back(j); continue }
+        let job = j
+        job.may_repeat = !w.lines[i].fresh
+        let bytes = link.web.request_bytes(job.ask, true)
+        w.lines[i].tx.push_bytes(bytes)
+        w.lines[i].rx.clear()
+        w.lines[i].since = now
+        w.lines[i].job = .Some(job)
+        if (try w.lines[i].flush(mut w.poller)).is_err() { w.lines[i].since = 0 }
+    }
+    w.waiting = kept
+}
+
+/// Waits until something happens or `until` comes, and lets the engine know. The caller calls
+/// `Engine.turn` before each call.
+pub fn Wires.wait(mut w: Wires, mut e: Engine, until: u64)
+    needs { link.tls.Native, Names, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    w.take_orders(mut e, now)
+    w.dial_late(mut e, now)
+    w.assign(now)
+    w.flush_talks(mut e)
+    let deadline = std.num.min(until, w.due(now))
+    if e.out.len() > 0 { deadline = now }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut w.poller, mut events, .Some(deadline - std.num.min(deadline, now))) ?? 0
+    now = std.sys.Clock.now()
+    while Names.take() is .Some(n) {
+        let _ = w.looking.remove(n.0)
+        let all = std.sys.SocketAddr.from_dns(n.1, 443) ?? []
+        // IPv4 first: more homes have it working.
+        let sorted = all.filter { a => a.is_v4() }
+        for a in all { if !a.is_v4() { sorted.push(a) } }
+        if !sorted.is_empty() { w.names.insert(n.0.clone(), (sorted, now)) }
+    }
+    for ev in events {
+        let t = ev.token.raw
+        if t == POINT { w.serve_point(mut e) } else if t >= DEALER && t < DEALER + w.dealers.len() { w.serve_dealer(t - DEALER, mut e, now) } else if t >= WEB && t < WEB + PLACES { w.serve_line(t - WEB, mut e, now) }
+    }
+    w.check_time(mut e, now)
+}
+
+/// When something has taken too long, or a ping is due.
+priv fn Wires.due(w: Wires, now: u64) -> u64 needs { link.tls.Native } {
+    let at = now + 3_600 * SECOND
+    for i in 0..w.lines.len() {
+        if w.lines[i].is_closed() { continue }
+        if w.lines[i].has_more() { return now }
+        at = std.num.min(at, w.lines[i].since + w.lines[i].patience())
+    }
+    for j in 0..w.waiting.len() { if w.waiting.get(j) is .Some(x) { at = std.num.min(at, x.since + REPLY_NS) } }
+    if w.meeting.cipher.is_none() && !w.meeting.place.is_empty() { at = std.num.min(at, w.point.since + DIAL_NS) }
+    for i in 0..w.dealers.len() {
+        if w.dealers[i].is_closed() { continue }
+        if w.dealers[i].has_more() { return now }
+        at = std.num.min(at, if w.talks[i].ponged { w.talks[i].pinged + 30 * SECOND } else { w.talks[i].pinged + 5 * SECOND })
+    }
+    at
+}
+
+priv fn Line.patience(l: Line) -> u64 {
+    if !(l.socket is .Ready(_)) { return DIAL_NS }
+    let .Some(j) = l.job else { return REST_NS }
+    if j.framing.is_some() { PIECE_NS } else { REPLY_NS }
+}
+
+priv fn Wires.check_time(mut w: Wires, mut e: Engine, now: u64) needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for i in 0..w.lines.len() {
+        if w.lines[i].is_closed() || now < w.lines[i].since + w.lines[i].patience() { continue }
+        let resting = w.lines[i].job.is_none()
+        if !resting && !(w.lines[i].socket is .Ready(_)) { let host = w.lines[i].host.clone(); w.bad_address(host) }
+        w.line_lost(i, mut e, .Unreachable, false)
+    }
+    let kept: std.VecDeque<Job> = std.VecDeque.new()
+    while w.waiting.pop_front() is .Some(j) {
+        if now < j.since + REPLY_NS { kept.push_back(j) } else { e.answered(j.id, 0, "", [], true, .Some(.Unreachable)) }
+    }
+    w.waiting = kept
+    if w.meeting.cipher.is_none() && !w.meeting.place.is_empty() && now >= w.point.since + DIAL_NS { w.lose_point(mut e, .Unreachable) }
+    for i in 0..w.dealers.len() {
+        if w.dealers[i].host.is_empty() || (w.dealers[i].is_closed() && now < w.dealers[i].since + DIAL_NS) { continue }
+        let limit = if w.talks[i].ponged { w.talks[i].pinged + 30 * SECOND } else { w.talks[i].pinged + 5 * SECOND }
+        if now < limit && !w.dealers[i].is_closed() { continue }
+        if !w.talks[i].ponged || w.dealers[i].is_closed() || w.talks[i].ws.is_none() { w.lose_dealer(i, mut e); continue }
+        w.talks[i].pinged = now
+        w.talks[i].ponged = false
+        if std.mem.take(mut w.talks[i].ws) is .Some(c) {
+            let _ = try c.send_ping([], fresh_mask())
+            w.talks[i].ws = .Some(c)
+        }
+    }
+}
+
+/// Dials the lines whose address was not known yet.
+priv fn Wires.dial_late(mut w: Wires, mut e: Engine, now: u64) needs { link.tls.Native, Names, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !w.meeting.place.is_empty() && w.point.is_closed() && w.meeting.cipher.is_none() {
+        let (host, port) = (w.meeting.place.clone(), w.meeting.port)
+        if w.address(host, port, now) is .Some(a) {
+            let since = w.point.since
+            if (try w.point.dial(mut w.poller, a, now)).is_err() { w.bad_address(host); w.lose_point(mut e, .Unreachable) }
+            w.point.since = since
+        }
+    }
+    for i in 0..w.dealers.len() {
+        if w.dealers[i].host.is_empty() || !w.dealers[i].is_closed() { continue }
+        let host = w.dealers[i].host.clone()
+        if w.address(host, 443, now) is .Some(a) {
+            if (try w.dealers[i].dial(mut w.poller, a, now)).is_err() { w.bad_address(host); w.lose_dealer(i, mut e) }
+        }
+    }
+}
+
+// The access point.
+
+priv fn Wires.lose_point(mut w: Wires, mut e: Engine, why: Problem) needs { link.tls.Native, std.sys.Net, std.sys.Poll } {
+    if w.meeting.cipher.is_none() && why == .Unreachable { let host = w.meeting.place.clone(); w.bad_address(host) }
+    w.point.close(mut w.poller)
+    w.meeting = Meeting { hello: .None, cipher: .None, place: "", port: 0 }
+    e.point_lost(why)
+}
+
+priv fn Wires.serve_point(mut w: Wires, mut e: Engine) needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match (try w.step_point(mut e)) {
+        .Ok(true) => {}
+        .Ok(false) => w.lose_point(mut e, .Unreachable)
+        .Err(p) => w.lose_point(mut e, p)
+    }
+}
+
+priv fn Wires.step_point(mut w: Wires, mut e: Engine) -> bool needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Problem } {
+    if w.point.is_closed() { return true }
+    if w.point.socket is .Dialing(_) {
+        if !w.point.opened(mut w.poller, false)? { return true }
+        let hello = Hello.new(std.sys.Random.bytes(95) catch { _ => fail .Stopped }, std.sys.Random.bytes(16) catch { _ => fail .Stopped })?
+        w.point.tx.push_bytes(hello.bytes)
+        w.meeting.hello = .Some(hello)
+    }
+    w.point.flush(mut w.poller)?
+    let open = w.point.fill(mut w.room)?
+    if std.mem.take(mut w.meeting.hello) is .Some(h) {
+        let v = w.point.rx.view_of()
+        if v.len() < 4 { w.meeting.hello = .Some(h); return open }
+        let len = std.bytes.load_u32_be(v, 0).to_u64()
+        if len < 4 || len > 65_536 { fail .Garbled }
+        if v.len() < len { w.meeting.hello = .Some(h); return open }
+        let (proof, cipher) = h.finish(v[0..len], w.spotify)?
+        w.point.rx.consume(len)
+        w.point.tx.push_bytes(proof)
+        w.meeting.cipher = .Some(cipher)
+        w.point.flush(mut w.poller)?
+        e.point_met()
+    }
+    if std.mem.take(mut w.meeting.cipher) is .Some(c) {
+        while c.open(mut w.point.rx)? is .Some(p) { e.point_said(p) }
+        w.meeting.cipher = .Some(c)
+    }
+    open
+}
+
+// The lines to the apps.
+
+priv fn Wires.lose_dealer(mut w: Wires, i: u64, mut e: Engine) needs { link.tls.Native, std.sys.Net, std.sys.Poll } {
+    w.dealers[i].close(mut w.poller)
+    w.dealers[i].host = ""
+    w.talks[i].ws = .None
+    e.dealer_lost(i)
+}
+
+priv fn Wires.flush_talks(mut w: Wires, mut e: Engine) needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for i in 0..w.dealers.len() {
+        if std.mem.take(mut w.talks[i].ws) is .Some(c) {
+            if c.has_pending_reply() { let _ = c.encode_next_reply(fresh_mask()) }
+            if c.has_tx() {
+                let n = c.tx_view().len()
+                w.dealers[i].tx.push_bytes(c.tx_view())
+                c.consume_tx(n)
+            }
+            w.talks[i].ws = .Some(c)
+        }
+        if w.dealers[i].tx.len() > 0 && (try w.dealers[i].flush(mut w.poller)).is_err() { w.lose_dealer(i, mut e) }
+    }
+}
+
+priv fn Wires.serve_dealer(mut w: Wires, i: u64, mut e: Engine, now: u64) needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if (try w.step_dealer(i, mut e, now)) != .Ok(true) { w.lose_dealer(i, mut e) }
+}
+
+priv fn Wires.step_dealer(mut w: Wires, i: u64, mut e: Engine, now: u64) -> bool needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Problem } {
+    if w.dealers[i].is_closed() { return true }
+    if !(w.dealers[i].socket is .Ready(_)) {
+        if !w.dealers[i].opened(mut w.poller, true)? { return true }
+        let r = std.sys.Random.bytes(16) catch { _ => fail .Stopped }
+        let nonce: [u8; 16] = [0; 16]
+        for k in 0..16u64 { nonce[k] = r[k] }
+        // A list of thousands of songs may come in one message.
+        let limits = http.WsClientConfig { max_frame_bytes: MOST_BODY, max_message_bytes: MOST_BODY }
+        w.talks[i].ws = .Some(http.WsClient.connect(w.dealers[i].host, w.talks[i].path, nonce, [], .None, limits) catch { _ => fail .Garbled })
+        w.talks[i].path = ""
+        w.talks[i].pinged = now
+        w.talks[i].ponged = true
+    }
+    let open = w.dealers[i].fill(mut w.room)?
+    let events: Vec<http.WsEvent> = []
+    let bad = false
+    if std.mem.take(mut w.talks[i].ws) is .Some(c) {
+        bad = (try c.receive(w.dealers[i].rx, mut events)).is_err()
+        w.dealers[i].rx.clear()
+        w.talks[i].ws = .Some(c)
+    }
+    for ev in events {
+        match ev {
+            .Message(.Text(t)) => e.dealer_said(i, t)
+            .Pong(_) => { w.talks[i].ponged = true }
+            .Closed(_) => return false
+            _ => {}
+        }
+    }
+    open && !bad
+}
+
+// Web requests.
+
+priv fn Wires.line_lost(mut w: Wires, i: u64, mut e: Engine, why: Problem, closed: bool) needs { link.tls.Native, std.sys.Net, std.sys.Poll } {
+    let job = std.mem.take(mut w.lines[i].job)
+    w.lines[i].close(mut w.poller)
+    let .Some(j) = job else { return }
+    // It had rested, and was closed just as the request was on its way. Nobody has seen the request.
+    if closed && j.may_repeat && j.status == 0 {
+        let again = j
+        again.may_repeat = false
+        w.waiting.push_front(again)
+        return
+    }
+    e.answered(j.id, j.status, j.headers, [], true, .Some(why))
+}
+
+priv fn Wires.serve_line(mut w: Wires, i: u64, mut e: Engine, now: u64) needs { link.tls.Native, std.sys.Net, std.sys.Poll } {
+    if w.lines[i].is_closed() { return }
+    let end = try w.step_line(i, mut e, now)
+    match end {
+        .Ok(true) => {}
+        .Ok(false) => w.line_lost(i, mut e, .Unreachable, true)
+        .Err(p) => w.line_lost(i, mut e, p, p == .Unreachable)
+    }
+}
+
+/// Returns false when the connection is of no more use.
+priv fn Wires.step_line(mut w: Wires, i: u64, mut e: Engine, now: u64) -> bool needs { link.tls.Native, std.sys.Net, std.sys.Poll } fails { Problem } {
+    if !(w.lines[i].socket is .Ready(_)) {
+        if !w.lines[i].opened(mut w.poller, true)? { return true }
+        w.lines[i].since = now
+    }
+    w.lines[i].flush(mut w.poller)?
+    let open = w.lines[i].fill(mut w.room)?
+    let .Some(j) = std.mem.take(mut w.lines[i].job) else {
+        // Whatever comes unasked would be taken for the next answer.
+        return open && w.lines[i].rx.is_empty()
+    }
+    let job = j
+    if w.lines[i].rx.len() > 0 { w.lines[i].since = now }
+    let end = try job.read(mut w.lines[i].rx, open)
+    let status = job.status
+    let headers = job.headers.clone()
+    match end {
+        .Err(p) => { w.lines[i].job = .Some(job); fail p }
+        .Ok(.None) => {
+            if job.flows && job.body.len() > 0 {
+                let part = job.body.view_of().to_vec()
+                job.body.clear()
+                let id = job.id
+                w.lines[i].job = .Some(job)
+                e.answered(id, status, headers, part, false, .None)
+            } else { w.lines[i].job = .Some(job) }
+            open
+        }
+        .Ok(.Some(stays)) => {
+            w.lines[i].fresh = false
+            let id = job.id
+            let Job { body, .. } = job
+            e.answered(id, status, headers, std.bytes.Bytes.into_vec(move body), true, .None)
+            stays && open && w.lines[i].rx.is_empty()
+        }
+    }
+}
+
+/// Reads on in an answer. Returns whether the connection may be used again, once it is complete.
+priv fn Job.read(mut j: Job, mut rx: std.bytes.Bytes, open: bool) -> Option<bool> fails { Problem } {
+    if j.framing.is_none() {
+        let seen: u64 = 0
+        if (try http.scan_head(rx.view_of(), mut seen)).is_err() {
+            if rx.len() > 65_536 { fail .Garbled }
+            return .None
+        }
+        let h = http.parse_reply_head(rx.view_of(), false) catch { _ => fail .Garbled }
+        rx.consume(h.body_start)
+        j.status = h.status
+        j.headers = h.headers.clone()
+        j.framing = .Some(h.framing)
+        if h.minor == 0 { j.headers = "${j.headers}\r\nconnection: close" }
+    }
+    let .Some(f) = j.framing else { fail .Garbled }
+    let done = match f {
+        .Empty => true
+        .Chunked => {
+            let used = j.chunks.feed_bounded(rx.view_of(), mut j.body, MOST_BODY) catch { _ => fail .Garbled }
+            rx.consume(used)
+            j.chunks.is_done()
+        }
+        .Sized(len) => {
+            let n = std.num.min(len - j.taken, rx.len())
+            j.body.push_bytes(rx.view_of()[0..n])
+            rx.consume(n)
+            j.taken += n
+            j.taken == len
+        }
+        .UntilClose => {
+            j.body.push_bytes(rx.view_of())
+            rx.clear()
+            !open
+        }
+    }
+    if j.body.len() > MOST_BODY { fail .Garbled }
+    if !done { return .None }
+    .Some(f != .UntilClose && !std.text.ascii_lower_str(header(j.headers, "connection")).contains("close"))
+}

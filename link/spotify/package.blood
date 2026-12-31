@@ -16,5 +16,6 @@ Package {
         Dep { name: "link.web", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "link.tls", allow_ffi: true, caps: [.Net] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "korotkoff", source: .Git { url: "https://github.com/sithtoast/korotkoff.git", rev: "74a31bdc8fef8cc3ad9e19e5a5a8922b964d40f8" } }
     ]
 }
