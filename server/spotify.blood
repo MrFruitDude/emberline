@@ -316,8 +316,14 @@ priv fn run_spotify(cmd: std.sys.RawCommand)
         while SpotifyInbox.take(patience) is .Some(e) {
             if on_event(mut p, e) {
                 // What is still in the pipe belongs to the song that was left.
-                raw.clear()
-                let _ = try child.read_within(mut raw, 0)
+                // The limit keeps a fast writer from holding us here.
+                let dropped: u64 = 0
+                while dropped < 262_144 {
+                    raw.clear()
+                    let n = child.read_within(mut raw, 0) catch { _ => break }
+                    if n == 0 { break }
+                    dropped += n
+                }
                 raw.clear()
             }
             if p.mode != .Paused { break }
