@@ -1,4 +1,4 @@
-/// Carries a conversation with one Google speaker over its secure connection.
+/// Carries a conversation with one Google speaker, or a group of them, over its secure connection.
 namespace link.cast
 
 @derive(Copy, Eq, Show)
@@ -6,20 +6,34 @@ pub enum Order {
     Nothing
     /// From 0 to 100.
     Volume { percent: u64 }
+    /// Silence a stream at once, or let it be heard again.
+    Mute { on: bool }
+    /// Ask how much of a stream has been heard. The answer is `News.Position`.
+    Ask
     /// Close the player page and end.
     Stop
+}
+
+/// What a speaker is asked to play.
+pub enum Sound {
+    /// The page that keeps time by itself connects to `server` and calls itself `name`.
+    Page { server: str, name: str }
+    /// Google's own receiver plays this address, which never ends. `kind` is its media type.
+    Stream { url: str, kind: str, title: str }
 }
 
 pub const PORT: u16 = 8009
 priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
 priv const CONNECT_NS: u64 = 10_000_000_000
 /// How long the player page may take to open.
-priv const OPEN_NS: u64 = 40_000_000_000
+priv const OPEN_NS: u64 = 30_000_000_000
 priv const PING_NS: u64 = 5_000_000_000
 /// A speaker that has said nothing for this long is gone.
 priv const SILENT_NS: u64 = 20_000_000_000
 /// How often to look for an order while nothing arrives.
 priv const ORDER_NS: u64 = 250_000_000
+/// The same for a stream, where a pause must be heard at once.
+priv const STREAM_ORDER_NS: u64 = 100_000_000
 
 priv fn wait(mut p: std.sys.Poller, fd: i32, writing: bool, ns: u64) needs { std.sys.Poll } fails { Error } {
     let flag = if writing { std.sys.InterestFlag.Writable } else { std.sys.InterestFlag.Readable }
@@ -37,12 +51,12 @@ pub fn our_address(speaker: str) -> Option<str> needs { std.sys.Net } {
     .None
 }
 
-/// Opens the player page on a speaker, has it play from `server`, and stays connected until
-/// `next_order` says to stop, the speaker leaves, or the program ends.
+/// Has a speaker play `sound`, and stays connected until `next_order` says to stop, the speaker
+/// leaves, or the program ends. Fails `Refused` when the speaker cannot play this kind of sound.
 ///
-/// `on_news` hears of each pairing token before the speaker is sent to `server`, so it can be
+/// `on_news` hears of each pairing token before the speaker is sent to its server, so it can be
 /// stored in time. `next_order` is given the steady time.
-pub fn run(addr: std.sys.SocketAddr, server: str, name: str, on_news: (News) -> (), next_order: (u64) -> Order)
+pub fn run(addr: std.sys.SocketAddr, sound: Sound, on_news: (News) -> (), next_order: (u64) -> Order)
     needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { _ => fail .Unreachable }
     std.sys.Net.set_nonblocking(fd, true) ?? ()
@@ -62,7 +76,12 @@ pub fn run(addr: std.sys.SocketAddr, server: str, name: str, on_news: (News) -> 
         wait(mut poller, raw, step == .WantWrite, ORDER_NS)?
     }
 
-    let t = Talk.new()
+    let t = match sound {
+        .Page { .. } => Talk.new()
+        .Stream { .. } => Talk.for_stream()
+    }
+    let patience = if sound is .Stream { .. } { STREAM_ORDER_NS } else { ORDER_NS }
+    let started = false
     let tx = std.bytes.Bytes.new()
     let rx = std.bytes.Bytes.new()
     let chunk: Vec<u8> = Vec.filled(4096, 0)
@@ -108,11 +127,19 @@ pub fn run(addr: std.sys.SocketAddr, server: str, name: str, on_news: (News) -> 
             for n in news {
                 on_news(n)
                 if n == .Ended { return }
-                if n is .Token(_) { for p in t.play(server, name) { tx.push_bytes(p.encode()) } }
+                let next: Vec<Message> = match sound {
+                    .Page { server, name } => if n is .Token(_) { t.play(server, name) } else { [] }
+                    .Stream { url, kind, title } => if n == .Opened { t.load(url, kind, title) } else { [] }
+                }
+                if n is .Token(_) || n == .Playing { started = true }
+                for p in next { tx.push_bytes(p.encode()) }
             }
         }
         let now = std.sys.Clock.now()
-        if now - heard > SILENT_NS || (!t.is_open() && now - began > OPEN_NS) { fail .Unreachable }
+        if now - heard > SILENT_NS { fail .Unreachable }
+        // An old speaker opens the page but cannot run it, so the page never introduces itself.
+        // A speaker that cannot play a stream may say nothing either.
+        if !started && now - began > OPEN_NS { fail .Refused }
         if now - pinged > PING_NS {
             pinged = now
             tx.push_bytes(t.ping().encode())
@@ -121,6 +148,8 @@ pub fn run(addr: std.sys.SocketAddr, server: str, name: str, on_news: (News) -> 
         match order {
             .Nothing => {}
             .Volume(percent) => tx.push_bytes(t.set_volume(percent).encode())
+            .Mute(on) => tx.push_bytes(t.mute(on).encode())
+            .Ask => { for m in t.ask_position(now) { tx.push_bytes(m.encode()) } }
             .Stop => {
                 leaving = true
                 for m in t.stop() { tx.push_bytes(m.encode()) }
@@ -128,6 +157,6 @@ pub fn run(addr: std.sys.SocketAddr, server: str, name: str, on_news: (News) -> 
             }
         }
         if tx.len() > 0 && !stuck { continue }
-        wait(mut poller, raw, blocked_writing, ORDER_NS)?
+        wait(mut poller, raw, blocked_writing, patience)?
     }
 }

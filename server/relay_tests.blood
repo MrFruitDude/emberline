@@ -1,0 +1,61 @@
+namespace server
+
+const TOKEN_A: str = "0123456789abcdef0123456789abcdef"
+
+test "only a plain request for a whole token asks for a stream" {
+    assert relay_token("GET /room/$TOKEN_A HTTP/1.1\r\nHost: x\r\nRange: bytes=0-\r\n\r\n") == .Some(TOKEN_A)
+    for bad in ["GET /room/ HTTP/1.1\r\n\r\n", "POST /room/$TOKEN_A HTTP/1.1\r\n\r\n", "GET /room/${TOKEN_A}0 HTTP/1.1\r\n\r\n", "GET /sendspin HTTP/1.1\r\n\r\n", "GET /room/", ""] {
+        assert relay_token(bad).is_none()
+    }
+    assert relay_url("192.0.2.1", 8929, TOKEN_A) == "http://192.0.2.1:8929/room/$TOKEN_A"
+}
+
+test "the WAV header has its 44 bytes and no end" {
+    let h = wav_start()
+    assert h.len() == 44 && h[40] == 255 && h[43] == 255 && h[22] == 2 && h[34] == 16
+}
+
+/// Fetches from the serving side of a listener on this machine, and returns the first bytes.
+fn fetch(listener: std.os.Fd, token: str, want: u64) -> std.bytes.Bytes needs { Programme, Relays, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let port = std.sys.Net.local_port(listener)?
+    let caller = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer { std.sys.Net.close(move caller) ?? () }
+    let ours = std.sys.Net.accept_nonblocking(listener)?
+    defer { std.sys.Net.close(move ours) ?? () }
+    let got = std.bytes.Bytes.new()
+    scope {
+        let serving = fork { let _ = try serve_relay(ours, token) }
+        defer std.tasks.Task.cancel(move serving)
+        while got.len() < want { if std.sys.Net.recv_upto(caller, mut got, 65_536)? == 0 { break } }
+    }
+    got
+}
+
+test "a stream is served to its own speaker while its session lasts, and to no one else" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Programme.Memory, Relays.Memory } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        assert fetch(listener, TOKEN_A, 12)?.to_str()?.starts_with("HTTP/1.1 404")
+        // Someone else on the network learned the address.
+        Relays.open(TOKEN_A, "192.0.2.7")
+        assert fetch(listener, TOKEN_A, 12)?.to_str()?.starts_with("HTTP/1.1 404")
+        Relays.close(TOKEN_A)
+        Relays.open(TOKEN_A, "127.0.0.1")
+        let got = fetch(listener, TOKEN_A, 300_000)?
+        assert std.bytes.to_str(got.view_of()[0..15])? == "HTTP/1.1 200 OK"
+        // A second fetch takes over from the first.
+        assert Relays.guide(TOKEN_A, 1).is_some()
+        let _ = fetch(listener, TOKEN_A, 100)?
+        assert Relays.guide(TOKEN_A, 1).is_none() && Relays.guide(TOKEN_A, 2).is_some()
+        Relays.close(TOKEN_A)
+        assert fetch(listener, TOKEN_A, 12)?.to_str()?.starts_with("HTTP/1.1 404")
+    }
+}
+
+test "cast.json says which kind a speaker is, and old files still work" {
+    let list = read_casts("{\"speakers\":[{\"name\":\"A\",\"addr\":\"192.0.2.1\"},{\"name\":\"B\",\"addr\":\"192.0.2.2\",\"port\":32100,\"kind\":\"stream\",\"late_ms\":-12.5}]}")?
+    assert list[0].kind == "" && list[0].port == 8009 && heard_late_us(list[0]) == 0.0
+    assert list[1].kind == "stream" && list[1].port == 32100 && heard_late_us(list[1]) == -12_500.0
+    assert (try read_casts("{\"speakers\":[{\"name\":\"A\",\"addr\":\"192.0.2.1\",\"kind\":\"box\"}]}")).is_err()
+    assert (try read_casts("{\"speakers\":[{\"name\":\"A\",\"addr\":\"192.0.2.1\",\"late_ms\":1e9}]}")).is_err()
+}

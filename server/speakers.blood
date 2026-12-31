@@ -145,14 +145,14 @@ priv const SILENT_US: i64 = 40_000_000
 
 /// Runs one speaker's connection until it ends. The caller closes the socket.
 pub fn run_speaker(fd: std.os.Fd, name: str) -> str
-    needs { Programme, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { link.speaker.Ended, std.sys.IoError } {
     run_speaker_with(fd, name, { _ => () })?
 }
 
 /// The same, and calls `on_news` once the speaker can play and whenever its volume changes.
 pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker) -> ()) -> str
-    needs { Programme, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { link.speaker.Ended, std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
     let poller = std.sys.Poll.open()?
@@ -189,7 +189,12 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
             let seen: u64 = 0
             if (try http.scan_head(rx.view_of(), mut seen)) is .Ok(end) {
                 let head = std.bytes.to_str(rx.view_of()[0..end]) catch { _ => fail link.speaker.Ended.Broken }
-                let .Some(reply) = upgrade(head) else { fail link.speaker.Ended.Unsupported }
+                let .Some(reply) = upgrade(head) else {
+                    // Older Google speakers fetch their sound as a plain stream.
+                    let token = relay_token(head) ?? fail link.speaker.Ended.Unsupported
+                    serve_relay(fd, token)?
+                    return ""
+                }
                 rx.consume(end)
                 tx.push_str(reply)
                 joined = true

@@ -2,6 +2,8 @@
 Package {
     name: "server"
     entry: "server.main"
+    // Only to ask who connected. See `Relays.claim`.
+    ffi: Ffi {}
     deps: [
         Dep { name: "core", caps: [] }
         Dep { name: "tvhome", caps: [] }

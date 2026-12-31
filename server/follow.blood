@@ -1,0 +1,345 @@
+/// Keeps a speaker that knows nothing of our clock in time with the others.
+///
+/// Such a speaker plays an endless stream, seconds after it was sent, and only says how much of it
+/// has been heard. `Hearing` turns those reports into a line: when is each moment of the stream
+/// heard? `Feed` then puts every moment of the programme at the place in the stream that is heard
+/// when the programme is due. The stream never stops: a pause is silence in it.
+namespace server
+
+/// Stereo samples a second, and in one chunk.
+pub const FRAMES_A_SECOND: f64 = 48_000.0
+pub const CHUNK_FRAMES: u64 = 960
+priv const US_A_FRAME: f64 = 1_000_000.0 / 48_000.0
+
+/// When a stream is heard. Times are microseconds on the steady clock.
+@derive(Copy, Eq, Show)
+pub struct Line {
+    /// When the start of the stream was heard, or would have been at the present pace.
+    pub zero: f64
+    /// How much longer the speaker's clock takes for a second than ours, as a fraction.
+    pub slower: f64
+    /// Enough reports agree to play sound by it. Before that, it only tells how much is buffered.
+    pub sure: bool
+}
+
+/// When moment `at_us` of the stream is heard.
+pub fn Line.when(l: Line, at_us: f64) -> f64 { l.zero + at_us * (1.0 + l.slower) }
+
+@derive(Copy)
+priv struct Report { at: f64, zero: f64, weight: f64 }
+
+pub struct Hearing {
+    priv reports: Vec<Report>
+    pub line: Option<Line>
+    /// Reports in a row that do not fit the line.
+    priv odd: Vec<Report>
+    /// Since the line was last begun.
+    priv count: u64
+}
+
+/// The reports that count. At one in four seconds they span six minutes.
+priv const REMEMBERED: u64 = 90
+/// Reports needed before sound is played by them.
+priv const ENOUGH: u64 = 8
+/// Reports jump about by this much, in microseconds, even on a perfect network.
+priv const JUMPY: f64 = 10_000.0
+/// A report this far off means the speaker stopped for a moment. Fewer than three may be chance.
+priv const ODD: f64 = 70_000.0
+/// Clocks of such devices differ by about this much. Keeps early lines from tilting wildly.
+priv const USUAL_DRIFT: f64 = 0.00004
+/// An answer that took longer than this says too little about when it was true.
+priv const SLOW_ANSWER: f64 = 400_000.0
+
+pub fn Hearing.new() -> Hearing { Hearing { reports: [], line: .None, odd: [], count: 0 } }
+
+/// The speaker ran out of sound, so everything it plays from now on is later than before.
+pub fn Hearing.restart(mut h: Hearing) {
+    h.reports = []
+    h.odd = []
+    h.line = .None
+    h.count = 0
+}
+
+/// Takes one report: at a moment between `asked` and `answered`, `at_us` of the stream had been
+/// heard. Returns whether the speaker turned out to have stopped, so that the line starts again.
+pub fn Hearing.heard(mut h: Hearing, asked: f64, answered: f64, at_us: f64) -> bool {
+    let trip = answered - asked
+    if at_us <= 0.0 || trip < 0.0 || trip > SLOW_ANSWER { return false }
+    // The truth lies anywhere in the round trip, so a slow answer counts for less.
+    let blur = trip / 2.0
+    let r = Report { at: at_us, zero: (asked + answered) / 2.0 - at_us, weight: 1.0 / (JUMPY * JUMPY + blur * blur) }
+    let stopped = false
+    if h.line is .Some(l) {
+        let off = r.zero - (l.zero + l.slower * at_us)
+        if std.f64.abs(off) > ODD + blur && h.count >= ENOUGH {
+            h.odd.push(r)
+            if h.odd.len() < 3 { return false }
+            let kept = std.mem.take(mut h.odd)
+            h.restart()
+            for o in kept { h.reports.push(o) }
+            h.count = h.reports.len()
+            stopped = true
+        } else {
+            h.odd = []
+        }
+    }
+    if !stopped {
+        if h.reports.len() < REMEMBERED { h.reports.push(r) } else { h.reports[h.count % REMEMBERED] = r }
+        h.count += 1
+    }
+    h.fit()
+    stopped
+}
+
+/// How long to wait before asking again: often at first, or when something seems wrong.
+pub fn Hearing.ask_again_us(h: Hearing) -> i64 {
+    if h.count < ENOUGH + 4 || h.odd.len() > 0 { 200_000 } else if h.count < 30 { 1_000_000 } else { 4_000_000 }
+}
+
+/// Draws the straight line that fits the reports best. Reports far from the last line count less,
+/// so one late answer does not bend it.
+priv fn Hearing.fit(mut h: Hearing) {
+    let slope = 0.0
+    let base = middle(h.reports)
+    let centre = 0.0
+    if h.line is .Some(l) { if h.count > ENOUGH {
+        slope = l.slower
+        base = l.zero
+    } }
+    for _ in 0..3u64 {
+        let weights: f64 = 0.0
+        let sum_at: f64 = 0.0
+        let sum_zero: f64 = 0.0
+        let trust: Vec<f64> = []
+        for r in h.reports {
+            let off = (r.zero - (base + slope * r.at)) / (2.0 * JUMPY)
+            let w = r.weight / (1.0 + off * off)
+            trust.push(w)
+            weights += w
+            sum_at += w * r.at
+            // Small numbers keep their precision.
+            sum_zero += w * (r.zero - base)
+        }
+        centre = sum_at / weights
+        let mean = sum_zero / weights
+        let across: f64 = 0.0
+        let spread: f64 = 1.0 / (USUAL_DRIFT * USUAL_DRIFT)
+        for i in 0..h.reports.len() {
+            let r = h.reports[i]
+            across += trust[i] * (r.at - centre) * (r.zero - base - mean)
+            spread += trust[i] * (r.at - centre) * (r.at - centre)
+        }
+        slope = across / spread
+        base = base + mean - slope * centre
+    }
+    h.line = .Some(Line { zero: base, slower: slope, sure: h.count >= ENOUGH && h.jumpiness() < 2.0 * ODD })
+}
+
+priv fn middle(reports: Vec<Report>) -> f64 {
+    let all = reports.map { r => r.zero }
+    std.sort.sort_by_key(mut all, { z => z.to_i64() })
+    all[all.len() / 2]
+}
+
+/// How far the reports lie from the line, in microseconds: the size of the middle half.
+pub fn Hearing.jumpiness(h: Hearing) -> f64 {
+    if h.reports.is_empty() { return 0.0 }
+    let l = h.line ?? Line { zero: middle(h.reports), slower: 0.0, sure: false }
+    let off = h.reports.map { r => std.f64.abs(r.zero - l.zero - l.slower * r.at).to_i64() }
+    std.sort.sort_by_key(mut off, { o => o })
+    off[off.len() / 2].to_f64()
+}
+
+/// Writes the stream for one speaker, 20 ms at a time.
+pub struct Feed {
+    /// Stereo samples in the stream so far.
+    pub made: u64
+    /// Where the last sound in the stream ends. After it comes silence.
+    pub loud: u64
+    /// Up to here lies sound that nobody should hear any more, because the music was paused,
+    /// skipped or lost its time. The speaker is muted until it has passed.
+    pub stale: u64
+    /// The programme in the stream, or 0 while it is silent.
+    pub run: u64
+    /// Whether the next sample to use is known: sample `frame` of chunk `chunk`, due at `chunk_at`.
+    priv placed: bool
+    priv chunk: u64
+    priv chunk_at: i64
+    priv frame: u64
+    priv before: Pair
+    priv faded: u64
+    priv sliding: bool
+    /// How far off time the newest sample was before correcting, in microseconds.
+    pub off_us: f64
+    /// Samples inserted or dropped so far.
+    pub slid: u64
+    /// How often sound was placed afresh.
+    pub places: u64
+}
+
+@derive(Copy)
+priv struct Pair { l: f64, r: f64 }
+
+priv const SILENT: Pair = Pair { l: 0.0, r: 0.0 }
+/// Off by more than this, sound is placed afresh, behind the mute. Up to this it slides.
+priv const FAR_FRAMES: f64 = 2_400.0
+/// Slides start at half a millisecond and stop when nothing is left.
+priv const NOTICE_FRAMES: f64 = 24.0
+/// At most this many samples are inserted or dropped in 20 ms: 0.2%, which no one hears.
+priv const MOST_FRAMES: i64 = 2
+/// Sound that begins in the middle of a song fades in over 5 ms, so that it does not click.
+priv const FADE_FRAMES: u64 = 240
+
+pub fn Feed.new() -> Feed {
+    Feed { made: 0, loud: 0, stale: 0, run: 0, placed: false, chunk: 0, chunk_at: 0, frame: 0, before: SILENT, faded: FADE_FRAMES, sliding: false, off_us: 0.0, slid: 0, places: 0 }
+}
+
+pub fn frames_us(frames: u64) -> f64 { frames.to_f64() * US_A_FRAME }
+
+priv fn read_pair(b: [u8], frame: u64) -> Pair {
+    let at = frame * 4
+    let l = b[at].to_i64() | b[at + 1].to_i64() << 8
+    let r = b[at + 2].to_i64() | b[at + 3].to_i64() << 8
+    Pair { l: (if l > 32_767 { l - 65_536 } else { l }).to_f64(), r: (if r > 32_767 { r - 65_536 } else { r }).to_f64() }
+}
+
+priv fn put(mut out: std.bytes.Bytes, v: f64) {
+    let n = std.num.clamp((if v < 0.0 { v - 0.5 } else { v + 0.5 }).to_i64(), -32_768, 32_767)
+    out.push_u16_le((if n < 0 { n + 65_536 } else { n }).to_u16())
+}
+
+/// The value `t` of the way from `b` to `c`, on a smooth curve through all four.
+priv fn between(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
+    b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+}
+
+priv fn Feed.lose_place(mut f: Feed) {
+    f.placed = false
+    f.sliding = false
+    f.stale = f.loud
+}
+
+/// Twenty milliseconds of silence. The stream's clock goes on.
+priv fn Feed.silence(mut f: Feed) -> Vec<u8> {
+    f.made += CHUNK_FRAMES
+    Vec.filled(CHUNK_BYTES, 0)
+}
+
+/// The next 20 ms of the stream, or `None` if the programme is not ready that far. With `hurry`
+/// the speaker cannot wait, so silence fills the gap. `late_us` is how much later than it reports
+/// the speaker is really heard.
+pub fn Feed.next(mut f: Feed, line: Option<Line>, late_us: f64, hurry: bool) -> Option<Vec<u8>> needs { Programme } {
+    let run = Programme.current()
+    if run != f.run {
+        f.lose_place()
+        f.run = run
+    }
+    let l = line ?? Line { zero: 0.0, slower: 0.0, sure: false }
+    if !l.sure {
+        if f.placed { f.lose_place() }
+        return .Some(f.silence())
+    }
+    if run == 0 { return .Some(f.silence()) }
+    let heard = l.when(frames_us(f.made)) + late_us
+    let slide: i64 = 0
+    let gap: u64 = 0
+    if f.placed {
+        f.off_us = heard - (f.chunk_at.to_f64() + frames_us(f.frame))
+        let off = f.off_us / US_A_FRAME
+        if std.f64.abs(off) > FAR_FRAMES {
+            f.lose_place()
+        } else {
+            if std.f64.abs(off) >= NOTICE_FRAMES { f.sliding = true }
+            if std.f64.abs(off) < 1.0 { f.sliding = false }
+            if f.sliding { slide = std.num.clamp(off.to_i64(), -MOST_FRAMES, MOST_FRAMES) }
+        }
+    }
+    if !f.placed {
+        let .Some(first) = Programme.chunk(0) else { return if hurry { .Some(f.silence()) } else { .None } }
+        let into = (heard - first.at.to_f64()) / US_A_FRAME + 0.5
+        f.chunk = first.number
+        f.chunk_at = first.at
+        f.frame = 0
+        if into < 0.0 {
+            // The programme starts later than this. Leave the right silence before it.
+            if -into >= CHUNK_FRAMES.to_f64() { return .Some(f.silence()) }
+            gap = (-into).to_u64()
+        } else {
+            let frames = into.to_u64()
+            f.chunk += frames / CHUNK_FRAMES
+            f.chunk_at += (frames / CHUNK_FRAMES).to_i64() * CHUNK_US
+            f.frame = frames % CHUNK_FRAMES
+        }
+    }
+    let use_frames = ((CHUNK_FRAMES - gap).to_i64() + slide).to_u64()
+    // The curve looks two samples ahead.
+    let ahead: u64 = if slide == 0 { 0 } else { 2 }
+    let got = f.read(use_frames + ahead)
+    if got.len() < use_frames + ahead {
+        // The programme ends here, or its next part is still on its way.
+        if !hurry { return .None }
+        f.placed = false
+        f.sliding = false
+        return .Some(f.silence())
+    }
+    if !f.placed {
+        f.placed = true
+        f.places += 1
+        f.before = got[0]
+        f.faded = if f.frame == 0 && f.chunk == 0 { FADE_FRAMES } else { 0 }
+        f.off_us = 0.0
+    }
+    let out = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    for _ in 0..gap { out.push_u32_le(0) }
+    let n = CHUNK_FRAMES - gap
+    for i in 0..n {
+        let v = if slide == 0 {
+            got[i]
+        } else {
+            let x = i * use_frames
+            let k = x / n
+            let t = (x % n).to_f64() / n.to_f64()
+            let a = if k == 0 { f.before } else { got[k - 1] }
+            Pair { l: between(a.l, got[k].l, got[k + 1].l, got[k + 2].l, t), r: between(a.r, got[k].r, got[k + 1].r, got[k + 2].r, t) }
+        }
+        let loudness = 1.0
+        if f.faded < FADE_FRAMES {
+            loudness = f.faded.to_f64() / FADE_FRAMES.to_f64()
+            f.faded += 1
+        }
+        put(mut out, v.l * loudness)
+        put(mut out, v.r * loudness)
+    }
+    f.before = got[use_frames - 1]
+    f.slid += std.num.max(slide, -slide).to_u64()
+    f.frame += use_frames
+    while f.frame >= CHUNK_FRAMES {
+        f.frame -= CHUNK_FRAMES
+        f.chunk += 1
+        f.chunk_at += CHUNK_US
+    }
+    f.made += CHUNK_FRAMES
+    f.loud = f.made
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Up to `want` samples of the programme from the present place on, fewer if it has no more.
+priv fn Feed.read(f: Feed, want: u64) -> Vec<Pair> needs { Programme } {
+    let out: Vec<Pair> = Vec.with_capacity(want)
+    let number = f.chunk
+    let at = f.chunk_at
+    let frame = f.frame
+    while out.len() < want {
+        let .Some(c) = Programme.chunk(number) else { return out }
+        // Another programme has just begun, or this chunk is already gone.
+        if c.number != number || c.at != at { return out }
+        while frame < CHUNK_FRAMES && out.len() < want {
+            out.push(read_pair(c.sound, frame))
+            frame += 1
+        }
+        frame = 0
+        number += 1
+        at += CHUNK_US
+    }
+    out
+}

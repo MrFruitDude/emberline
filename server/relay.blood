@@ -1,0 +1,296 @@
+/// Serves the endless stream that a speaker without a shared clock plays, on the home network.
+///
+/// The address holds a random token that is made for one session and forgotten with it. That is
+/// not enough by itself, because a speaker tells anyone at home who asks what it is playing. So
+/// only the speaker's own address may fetch the stream, and a new fetch ends the one before.
+///
+/// The sound is plain 16-bit WAV. Google's receiver starts once it holds six seconds of sound or
+/// 256 KiB, whichever comes first, and pauses when a third of that is left. Uncompressed sound
+/// reaches 256 KiB after 1.2 seconds. FLAC takes 2 to 6 seconds, and MP3 and Opus take all six.
+/// WAV also needs no encoder, and has no frames that could blur what "position" means.
+namespace server
+
+pub const RELAY_KIND: str = "audio/wav"
+priv const RELAY_PATH: str = "/room/"
+
+/// What the connection that carries the sound needs to know.
+@derive(Copy, Eq, Show)
+pub struct Guide { pub line: Option<Line>, pub late_us: f64, pub stalls: u64 }
+
+/// How a session went.
+@derive(Copy, Eq, Show)
+pub struct Account { pub line: Option<Line>, pub jumpy_us: f64, pub off_us: f64, pub worst_us: f64, pub slid: u64, pub places: u64, pub stalls: u64 }
+
+struct Relay {
+    token: str
+    /// The speaker's address, as four numbers with dots.
+    peer: str
+    hearing: Hearing
+    late_us: f64
+    /// Counts fetches. Only the latest one gets sound.
+    turn: u64
+    asked: i64
+    stalls: u64
+    loud: u64
+    stale: u64
+    run: u64
+    places: u64
+    slid: u64
+    off_us: f64
+    worst_us: f64
+}
+
+pub shareable service Relays {
+    /// Lets the speaker at `peer` fetch the stream under `token`, until `close`.
+    fn open(token: str, peer: str)
+    fn close(token: str)
+    /// Starts a fetch. `None` if the token or the caller is wrong.
+    fn claim(token: str, caller: std.os.Fd) -> Option<u64>
+    /// `None` once this fetch is over.
+    fn guide(token: str, turn: u64) -> Option<Guide>
+    fn wrote(token: str, f: Feed)
+    /// How much later than it reports the speaker is really heard, in microseconds.
+    fn set_late(token: str, late_us: f64)
+    /// Whether to ask for the position now.
+    fn ask(token: str, now: i64) -> bool
+    /// The speaker's answer. See `Hearing.heard`.
+    fn heard(token: str, asked: i64, answered: i64, at_us: f64)
+    /// The speaker ran out of sound.
+    fn stalled(token: str)
+    /// Whether what is heard now should not be. `playing` is the present programme.
+    fn quiet(token: str, now: i64, playing: u64) -> bool
+    fn account(token: str) -> Option<Account>
+}
+
+/// The mute comes off this long after the unwanted sound has passed.
+priv const MARGIN_US: f64 = 60_000.0
+
+fn Relay.quiet(r: Relay, now: i64, playing: u64) -> bool {
+    if r.loud == 0 { return false }
+    // The stream has not caught up with a pause or a skip yet.
+    if r.run != 0 && r.run != playing { return true }
+    if r.stale == 0 { return false }
+    let l = r.hearing.line ?? return true
+    if !l.sure { return true }
+    now.to_f64() < l.when(frames_us(r.stale)) + std.num.max(r.late_us, 0.0) + MARGIN_US
+}
+
+fn Relay.stall(mut r: Relay) {
+    r.stalls += 1
+    r.stale = r.loud
+}
+
+priv fn find_relay(all: Vec<Relay>, token: str) -> Option<u64> {
+    for i in 0..all.len() {
+        if std.crypto.ct_eq(std.bytes.of_str(all[i].token), std.bytes.of_str(token)) { return .Some(i) }
+    }
+    .None
+}
+
+pub layer Relays.Memory: Relays needs { std.os.Libc } {
+    let relays: Shared<Mutex<Vec<Relay>>> = Shared.new_mutex([])
+
+    fn open(token: str, peer: str) {
+        Shared.with_mutex(relays, { mut all =>
+            all.push(Relay { token: token.clone(), peer: peer.clone(), hearing: Hearing.new(), late_us: 0.0, turn: 0, asked: 0, stalls: 0, loud: 0, stale: 0, run: 0, places: 0, slid: 0, off_us: 0.0, worst_us: 0.0 })
+        })
+    }
+    fn close(token: str) {
+        Shared.with_mutex(relays, { mut all => if find_relay(all, token) is .Some(i) { let _ = try all.remove(i) } })
+    }
+    fn claim(token: str, caller: std.os.Fd) -> Option<u64> {
+        let bits = std.os.peer_addr(caller) catch { _ => return .None }
+        let from = std.sys.Ipv4Addr.from_bits(bits).text()
+        Shared.with_mutex(relays, { mut all =>
+            let i = find_relay(all, token) ?? return Option<u64>.None
+            if all[i].peer != from { return .None }
+            all[i].turn += 1
+            all[i].hearing.restart()
+            all[i].loud = 0
+            all[i].stale = 0
+            all[i].run = 0
+            .Some(all[i].turn)
+        })
+    }
+    fn guide(token: str, turn: u64) -> Option<Guide> {
+        Shared.with_mutex(relays, { all =>
+            let i = find_relay(all, token) ?? return Option<Guide>.None
+            if all[i].turn != turn { return .None }
+            .Some(Guide { line: all[i].hearing.line, late_us: all[i].late_us, stalls: all[i].stalls })
+        })
+    }
+    fn wrote(token: str, f: Feed) {
+        Shared.with_mutex(relays, { mut all =>
+            if find_relay(all, token) is .Some(i) {
+                all[i].loud = f.loud
+                all[i].stale = std.num.max(f.stale, all[i].stale)
+                all[i].run = f.run
+                all[i].places = f.places
+                all[i].slid = f.slid
+                all[i].off_us = f.off_us
+                all[i].worst_us = std.f64.max(all[i].worst_us, std.f64.abs(f.off_us))
+            }
+        })
+    }
+    fn set_late(token: str, late_us: f64) {
+        Shared.with_mutex(relays, { mut all => if find_relay(all, token) is .Some(i) { all[i].late_us = late_us } })
+    }
+    fn ask(token: str, now: i64) -> bool {
+        Shared.with_mutex(relays, { mut all =>
+            let i = find_relay(all, token) ?? return false
+            if now - all[i].asked < all[i].hearing.ask_again_us() { return false }
+            all[i].asked = now
+            true
+        })
+    }
+    fn heard(token: str, asked: i64, answered: i64, at_us: f64) {
+        Shared.with_mutex(relays, { mut all =>
+            if find_relay(all, token) is .Some(i) { if all[i].hearing.heard(asked.to_f64(), answered.to_f64(), at_us) { all[i].stall() } }
+        })
+    }
+    fn stalled(token: str) {
+        Shared.with_mutex(relays, { mut all =>
+            if find_relay(all, token) is .Some(i) { if all[i].hearing.line.is_some() {
+                all[i].hearing.restart()
+                all[i].stall()
+            } }
+        })
+    }
+    fn quiet(token: str, now: i64, playing: u64) -> bool {
+        Shared.with_mutex(relays, { all =>
+            let i = find_relay(all, token) ?? return false
+            all[i].quiet(now, playing)
+        })
+    }
+    fn account(token: str) -> Option<Account> {
+        Shared.with_mutex(relays, { all =>
+            let i = find_relay(all, token) ?? return Option<Account>.None
+            let r = all[i]
+            .Some(Account { line: r.hearing.line, jumpy_us: r.hearing.jumpiness(), off_us: r.off_us, worst_us: r.worst_us, slid: r.slid, places: r.places, stalls: r.stalls })
+        })
+    }
+}
+
+/// How far ahead of the ear the stream is written. More survives a longer network hiccup, but is
+/// also what this room misses after a skip, because it cannot be taken back.
+priv const SILENT_LEAD_US: f64 = 1_000_000.0
+priv const SOUND_LEAD_US: f64 = 2_000_000.0
+/// With this little left, the stream goes on without waiting for the programme.
+priv const LAST_LEAD_US: f64 = 700_000.0
+/// Added each time a speaker ran dry, up to four times.
+priv const STALL_LEAD_US: f64 = 500_000.0
+/// Before the speaker starts, it gets this much at once, and then more until it does.
+priv const FIRST_US: f64 = 2_000_000.0
+priv const MOST_FIRST_US: f64 = 14_000_000.0
+
+/// Decides when the next 20 ms must be written.
+pub struct Pace {
+    /// How much was in the stream when the speaker last had to gather sound, and when that was.
+    priv from: f64
+    priv since: f64
+    priv moving: bool
+}
+
+pub fn Pace.new(now: f64) -> Pace { Pace { from: 0.0, since: now, moving: false } }
+
+@derive(Copy, Eq, Show)
+pub enum Need { Nothing, Sound, Hurry }
+
+pub fn Pace.need(mut p: Pace, g: Guide, f: Feed, now: f64) -> Need {
+    let made = frames_us(f.made)
+    let .Some(l) = g.line else {
+        if p.moving {
+            p.moving = false
+            p.from = made
+            p.since = now
+        }
+        let more = std.f64.min(FIRST_US + 4.0 * (now - p.since), MOST_FIRST_US)
+        return if made - p.from < more { .Hurry } else { .Nothing }
+    }
+    p.moving = true
+    let extra = std.num.min(g.stalls, 4).to_f64() * STALL_LEAD_US
+    let lead = l.when(made) - now
+    if lead < LAST_LEAD_US + extra {
+        .Hurry
+    } else if lead < extra + if f.run == 0 { SILENT_LEAD_US } else { SOUND_LEAD_US } {
+        .Sound
+    } else {
+        .Nothing
+    }
+}
+
+/// The start of a WAV file that never ends.
+pub fn wav_start() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(0xFFFF_FFFF)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(2)
+    b.push_u32_le(48_000)
+    b.push_u32_le(192_000)
+    b.push_u16_le(4)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(0xFFFF_FFFF)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The token in a request for a stream, or `None` if it asks for something else.
+pub fn relay_token(head: str) -> Option<str> {
+    let line = head.split("\r\n")[0]
+    let start = "GET $RELAY_PATH"
+    if !line.starts_with(start) || !(line.ends_with(" HTTP/1.1") || line.ends_with(" HTTP/1.0")) { return .None }
+    let token: str = "${line[start.len()..line.len() - 9]}"
+    if token.len() != 32 { return .None }
+    .Some(token)
+}
+
+pub fn relay_url(us: str, port: u16, token: str) -> str { "http://$us:$port$RELAY_PATH$token" }
+
+/// How often the stream is topped up.
+priv const TOP_UP_NS: u64 = 100_000_000
+
+/// Sends the stream until the speaker hangs up or its session ends. The caller closes the socket.
+pub fn serve_relay(fd: std.os.Fd, token: str)
+    needs { Programme, Relays, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(turn) = Relays.claim(token, fd) else {
+        std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))?
+        return
+    }
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let raw = fd.borrow().raw_fd()
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.register(mut poller, raw, TOKEN, std.sys.Interest.of(.Readable))?
+    let tx = std.bytes.Bytes.new()
+    let ignored = std.bytes.Bytes.new()
+    tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: $RELAY_KIND\r\nCache-Control: no-store\r\nAccept-Ranges: none\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+    tx.push_bytes(wav_start())
+    let f = Feed.new()
+    let p = Pace.new(steady_us().to_f64())
+    while !std.tasks.scope_cancelled() {
+        flush(fd, mut tx)?
+        while tx.len() == 0 {
+            let .Some(g) = Relays.guide(token, turn) else { return }
+            let need = p.need(g, f, steady_us().to_f64())
+            if need == .Nothing { break }
+            let .Some(sound) = f.next(g.line, g.late_us, need == .Hurry) else { break }
+            tx.push_bytes(sound)
+            Relays.wrote(token, f)
+            flush(fd, mut tx)?
+        }
+        if Relays.guide(token, turn).is_none() { return }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TOP_UP_NS))?
+        if !events.is_empty() {
+            ignored.clear()
+            let got = std.sys.Net.recv_upto(fd, mut ignored, 4_096) catch {
+                std.sys.IoError { kind, .. } if kind is .WouldBlock => 1
+                e => fail e
+            }
+            if got == 0 { return }
+        }
+    }
+}
