@@ -111,7 +111,7 @@ export function LampSheet({ home, lamp }: { home: Home; lamp: m.Lamp }) {
       )}
       {!room && (
         <div className="mt-7 border-t border-border pt-5">
-          <Past title={lamp.level === null ? 'When it was on' : 'Brightness'} series={{ id: `hue.${lamp.id}.on`, level: `hue.${lamp.id}.brightness` }} say={(n) => (n === 0 ? 'Off' : lamp.level === null && n === 100 ? 'On' : `${Math.round(n)}%`)} floor={0} />
+          <Past title={lamp.level === null ? 'When it was on' : 'Brightness'} series={{ id: `hue.${lamp.id}.on`, level: `hue.${lamp.id}.brightness` }} say={(n) => (n === 0 ? 'Off' : lamp.level === null && n === 100 ? 'On' : `${Math.round(n)}%`)} floor={0} most={(n) => (n === 0 ? 'Off all the time' : lamp.level === null ? 'It was on' : `At most ${Math.round(n)}%`)} />
         </div>
       )}
     </SheetFrame>

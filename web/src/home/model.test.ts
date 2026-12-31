@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Item, Value } from '@/lib/home';
-import { blocked, byDay, canPlayList, challenge, dayName, duration, ember, groups, heardFor, hueOf, inOrder, lamps, nowPlaying, pastedList, power, scenes, spotifyLink, screenColour, sensors, sensorState, sentence, songsHidden, songStart, speakerKind, speakers, spells, tuneResult, tuneWhy, val, xyOf } from './model';
+import { blocked, byDay, canPlayList, challenge, dayInside, dayName, duration, ember, groups, heardFor, hueOf, inOrder, lamps, nowPlaying, pastedList, power, scenes, spotifyLink, screenColour, sensors, sensorState, sentence, songsHidden, songStart, speakerKind, speakers, spells, tuneResult, tuneWhy, val, xyOf } from './model';
 
 const home = (all: Record<string, [string, Value]>, asked: Record<string, Value> = {}) => ({
   items: new Map(Object.entries(all).map(([id, [name, value]]): [string, Item] => [id, { id, name, value }])),
@@ -102,6 +102,8 @@ test('days have the names people use', () => {
   expect(dayName(+new Date(2027, 0, 5, 1), now)).toBe('Today');
   expect(dayName(+new Date(2027, 0, 4, 23), now)).toBe('Yesterday');
   expect(dayName(+new Date(2027, 0, 6, 1), now)).toBe('Tomorrow');
+  expect(dayInside(+new Date(2027, 0, 6, 1), now)).toBe('tomorrow');
+  expect(dayInside(+new Date(2027, 0, 1, 1), now)).toBe('Friday, January 1');
 });
 
 test('songs that cannot start here are known by their address', () => {

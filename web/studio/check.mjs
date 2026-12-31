@@ -389,6 +389,7 @@ try {
   const idle = await p.run(`new Promise(done => { let frames = 0, timers = 0; const raf = requestAnimationFrame, st = setTimeout, si = setInterval; window.requestAnimationFrame = f => { frames++; return raf(f); }; window.setTimeout = (...a) => { timers++; return st(...a); }; window.setInterval = (...a) => { timers++; return si(...a); }; st(() => done([frames, timers, document.getAnimations().length]), 3000); })`);
   ok("an idle page asks for no frames, timers or animations", idle.every(n => n === 0), idle.join());
   await p.tap("#sensor-hallway-sensor button");
+  ok("its movement is told in words", (await text("dialog")).includes("Movement was seen"));
   ok("a sensor shows its readings together", (await text("dialog")).includes("No movement, 19.4\u00B0, battery 81%") && (await p.run(`document.querySelectorAll("dialog [role=slider]").length`)) === 2);
   await p.tap("dialog [aria-label=Close]");
   // Its live connection is the one thing an open page keeps.
