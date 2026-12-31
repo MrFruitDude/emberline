@@ -53,3 +53,11 @@ test "speakers that keep correcting their own clocks are placed at their average
     assert t.heard == t.asked && t.imagined == 0
     for e in errors { assert e < 3.0 }
 }
+
+test "in quiet rooms a silent speaker is not imagined, whichever it is" {
+    let t = Tally {}
+    let errors: Vec<f64> = []
+    for n in 0..5u64 { one_room(Setting {}, n * 7 + 1, mut t, mut errors)? }
+    assert t.imagined == 0 && t.heard == t.asked
+    for e in errors { assert e < 0.5 }
+}

@@ -76,7 +76,7 @@ pub fn one_tune(s: TuneSetting, music: Vec<f32>, seed: u64, mut tally: Tally, mu
         tally.heard += 1
         let off = 0.0f64
         if s.speakers == 1 {
-            off = at - ((before + placed[v].delay + length / 2.0) * (1.0 + drift) - length / 2.0)
+            off = at - if s.at_once { (before + placed[v].delay + length / 2.0) * (1.0 + drift) - length / 2.0 } else { before + placed[v].delay + length / 2.0 - length / 2.0 / (1.0 + drift) }
         } else {
             let .Some(b) = base else {
                 base = .Some((at, placed[v].delay))

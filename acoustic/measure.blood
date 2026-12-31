@@ -6,6 +6,9 @@ pub const TURN_SECONDS: f64 = 0.8
 /// Every speaker sounds this often: a slammed door may spoil one, and the clock needs two.
 pub const ROUNDS: u64 = 3
 
+/// Voices from this number on are never played.
+priv const UNPLAYED: u64 = 1_000
+
 /// Which turn belongs to which speaker. Turn `n` starts `n * TURN_SECONDS` into the programme.
 pub struct Plan {
     /// For each speaker, its turns.
@@ -49,7 +52,11 @@ pub fn measure(h: Hearing, p: Plan) -> Measured {
     let middle = p.length.to_f64() * TURN_SECONDS / 2.0
     let rough: Vec<Rough> = []
     // One trace at a time, because each is as long as the recording.
-    for v in 0..p.turns.len() { rough.push(Rough.find([h.trace(signal_shape(v))], p.part(v), middle, [])) }
+    for v in 0..p.turns.len() {
+        let r = Rough.find([h.trace(signal_shape(v))], p.part(v), middle, [])
+        if !r.is_plain() { r.compare(Rough.find([h.trace(signal_shape(v + UNPLAYED))], p.part(v), middle, [])) }
+        rough.push(r)
+    }
     let (speakers, drift) = place_all(rough)
     Measured { speakers, drift_ppm: drift * 1.0e6, clipped: h.clipped }
 }

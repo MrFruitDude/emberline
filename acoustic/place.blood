@@ -49,7 +49,7 @@ priv const STANDS_OUT: f64 = 8.0
 
 priv fn order(a: f32, b: f32) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
 
-/// What chance alone gives in this trace.
+/// What chance alone gives in this trace, on average.
 fn chance(trace: Vec<f32>) -> f64 {
     let some: Vec<f32> = []
     let i: u64 = 0
@@ -59,8 +59,14 @@ fn chance(trace: Vec<f32>) -> f64 {
     }
     if some.is_empty() { return 1.0 }
     some.sort_by({ (a: f32, b: f32) -> std.Ordering => order(a, b) })
-    // Chance matches follow an exponential law, whose mean is its median over ln 2.
-    some[some.len() / 2].to_f64() / 0.6931471805599453 + 1.0e-12
+    // Chance matches follow an exponential law, so each of these points gives its mean. They
+    // disagree when a recording is partly quiet: chance matches better where other sounds are, and
+    // that is where it must not fool us. Real matches are too short to reach these points.
+    let mean = 0.0f64
+    for q in [(0.5f64, 0.693f64), (0.9, 2.303), (0.97, 3.507)] {
+        mean = std.f64.max(mean, some[(some.len().to_f64() * q.0).to_u64()].to_f64() / q.1)
+    }
+    mean + 1.0e-12
 }
 
 /// The best few moments of a trace, at least 10 ms apart.
@@ -150,6 +156,13 @@ pub fn Rough.find(traces: [Vec<f32>], part: Part, middle: f64, like: Vec<f64>) -
     best
 }
 
+/// Whether the find is so plain that no control is needed.
+pub fn Rough.is_plain(r: Rough) -> bool { r.evidence() > 150.0 }
+
+/// Holds a find against the same search for a sound that nobody played. If that fits nearly as
+/// well, the find is worth nothing.
+pub fn Rough.compare(mut r: Rough, control: Rough) { r.rival = std.f64.max(r.rival, control.score) }
+
 /// How far clock speed can have moved a speaker's sounds from where they were expected, in seconds.
 priv fn reach_of(part: Part, middle: f64) -> f64 {
     let far = 0.0f64
@@ -192,7 +205,7 @@ pub fn place_all(all: [Rough]) -> (Vec<Option<Heard>>, f64) {
         if !all[i].is_clear() { continue }
         steady = steady && (if out[i] is .Some(h) { h.times == all[i].cuts.len() } else { false })
     }
-    if steady { return (out, drift) }
+    if steady { return (by_our_clock(out, drift), drift) }
     drift = loose_drift(all)
     for i in 0..all.len() {
         let together = all[i].place(drift)
@@ -204,7 +217,14 @@ pub fn place_all(all: [Rough]) -> (Vec<Option<Heard>>, f64) {
         }
         out[i] = if more { apart } else { together }
     }
-    (out, drift)
+    (by_our_clock(out, drift), drift)
+}
+
+/// Speakers may be seconds apart, and the microphone's clock measured that a little wrong too.
+priv fn by_our_clock(list: Vec<Option<Heard>>, drift: f64) -> Vec<Option<Heard>> {
+    let out = list.clone()
+    for i in 0..out.len() { if list[i] is .Some(h) { out[i] = .Some(Heard { at: h.at / (1.0 + drift), ..h }) } }
+    out
 }
 
 /// The first arrival of one sound by itself, if it is strong enough for that.

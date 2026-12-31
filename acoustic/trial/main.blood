@@ -1,7 +1,8 @@
 /// `trial signal TRIALS`   compares two kinds of test sound in made-up rooms.
 /// `trial rooms TRIALS`    measures how far off the results are, one disturbance at a time.
 /// `trial music TRIALS [FILE...]` does the same with music: made up, or raw 48 kHz 16-bit mono.
-/// `trial cost ROOMS`      analyses one full-length recording and says how long that took.
+/// `trial make ROOMS FILE` writes one full-length recording.
+/// `trial cost ROOMS FILE` analyses it as the server does, and says what that took.
 namespace acoustic.trial
 
 @derive(Copy, Eq, Show)
@@ -76,8 +77,11 @@ pub fn one_room(s: Setting, seed: u64, mut tally: Tally, mut errors: Vec<f64>) f
         let x: Vec<f32> = Vec.filled((length * RATE).to_u64(), 0.0)
         let mine = if s.kind == .Rush { acoustic.signal(v) } else { sweep(48_000) }
         for t in p.turns[v] {
-            let from = t.to_f64() * acoustic.TURN_SECONDS * RATE + bell(mut d) * s.wobble_ms * 48.0
-            for i in 0..mine.len() { if from + i.to_f64() >= 0.0 && from.to_i64().to_u64() + i < x.len() { x[from.to_u64() + i] = mine[i] } }
+            let from = std.f64.round(t.to_f64() * acoustic.TURN_SECONDS * RATE + bell(mut d) * s.wobble_ms * 48.0)
+            for i in 0..mine.len() {
+                let to = from.to_i64() + i.to_i64()
+                if to >= 0 && to < x.len().to_i64() { x[to.to_u64()] = mine[i] }
+            }
         }
         dry.push(move x)
         let gain = if v == silent { 0.0 } else { std.f64.pow(10.0, d.roll() * s.quiet_db / 20.0) }
@@ -150,24 +154,27 @@ priv fn load_mono(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.Io
     [std.bytes.load_i16_le(raw, i * 2).to_f32() / 32_768.0 for i in 0..raw.len() / 2]
 }
 
-/// The analysis exactly as the server does it. The room is made first and not counted.
-priv fn cost(rooms: u64) needs { std.sys.Stdio } fails { acoustic.Unusable } {
+priv fn make(rooms: u64, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let p = acoustic.plan(rooms)
     let d = acoustic.Dice.new(1)
-    let x = hiss(p.length.to_f64() * acoustic.TURN_SECONDS + 5.0, mut d)
+    let x = hiss(p.length.to_f64() * acoustic.TURN_SECONDS + 6.0, mut d)
     for v in 0..rooms {
         let s = acoustic.signal(v)
         for t in p.turns[v] { for i in 0..s.len() { x[(t.to_f64() * acoustic.TURN_SECONDS * RATE).to_u64() + 96_000 + i] = s[i] } }
     }
-    let pcm = record(x, Mic {})
+    std.sys.Fs.write(path, record(x, Mic {}))?
+}
+
+priv fn cost(rooms: u64, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, acoustic.Unusable } {
+    let pcm = std.sys.Fs.read(path)?
     let began = std.perf.now_ns()
-    let h = acoustic.Hearing.new(pcm, 48_000)?
-    let ready = std.perf.now_ns()
-    let m = acoustic.measure(h, p)
-    let done = std.perf.now_ns()
+    let m = acoustic.measure(acoustic.Hearing.new(pcm, 48_000)?, acoustic.plan(rooms))
+    let took = (std.perf.now_ns() - began) / 1_000_000
     let found: u64 = 0
     for s in m.speakers { if s.is_some() { found += 1 } }
-    std.sys.Stdio.eprintln("$rooms rooms, ${pcm.len()} bytes: ${(ready - began) / 1_000_000} ms to take in, ${(done - ready) / 1_000_000} ms to find $found")
+    let peak = ""
+    for l in std.sys.Fs.read_text("/proc/self/status")?.lines() { if l.starts_with("VmHWM") { peak = l.clone() } }
+    std.sys.Stdio.eprintln("$rooms rooms, ${pcm.len()} bytes: $took ms, found $found, whole program $peak")
 }
 
 pub fn main() -> u8 fails { std.Malformed, std.Overflow, std.sys.IoError, acoustic.Unusable } {
@@ -177,7 +184,7 @@ pub fn main() -> u8 fails { std.Malformed, std.Overflow, std.sys.IoError, acoust
         let trials = std.num.parse_u64(args[1])?
         match args[0] {
             "signal" => {
-                for db in [0.0f64, 10.0, 15.0, 20.0, 25.0] {
+                for db in [0.0f64, 15.0, 20.0] {
                     for kind in [Kind.Rush, .Sweep] {
                         report("$kind, all within 50 ms, hiss $db dB above", Setting { kind, noise_db: db, late: 0.05 }, trials)?
                     }
@@ -207,7 +214,8 @@ pub fn main() -> u8 fails { std.Malformed, std.Overflow, std.sys.IoError, acoust
                 for f in args.view_of()[2..args.len()] { files.push(load_mono(f)?) }
                 all_tunes(trials, files)?
             }
-            "cost" => cost(trials)?
+            "make" if args.len() == 3 => make(trials, args[2])?
+            "cost" if args.len() == 3 => cost(trials, args[2])?
             _ => return 2
         }
         0
