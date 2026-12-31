@@ -259,6 +259,7 @@ priv fn Deck.go_on(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Li
         if Programme.resume_for(.Queue, steady_us() + Programme.lead()) {
             d.doing = .Playing
             Rooms.set_music(true)
+            queue_leads()
             d.tell_playing(true)
             return
         }
@@ -343,6 +344,7 @@ priv fn Deck.start_current(mut d: Deck, from_ms: u64) needs { State, http.SseHub
     d.failures = 0
     d.left_at = .None
     d.heard = .None
+    queue_leads()
     tell_problem("")
     Rooms.set_music(true)
     d.start_row(row, from_ms)
@@ -567,6 +569,7 @@ fn Deck.news(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library,
                     now_text("art", "Picture", i.art)
                     core.Report { id: "music.length", name: .Some("Length"), value: .Number(seconds.to_f64()) }
                 ], unix_ms())
+                publish(about_heard(i, i.kind == .Recording), unix_ms())
                 d.tell_playing(true)
                 queue_changed()
             }
@@ -612,6 +615,9 @@ fn tell_settings(crossfade_ms: u64) needs { State, http.SseHub, Library, std.sys
     publish([
         core.Report { id: "music.shuffle", name: .Some("Shuffle"), value: .Switch(q.shuffled) }
         now_text("repeat", "Repeat", q.repeat)
+        // Said from the start on, so that everybody can tell "nobody yet" from an older Emberline.
+        now_text("led_by", "Chosen in", "")
+        now_text("list", "List", "")
         core.Report { id: "music.crossfade", name: .Some("Crossfade"), value: .Number(crossfade_ms.to_f64() / 1000.0) }
     ], unix_ms())
 }

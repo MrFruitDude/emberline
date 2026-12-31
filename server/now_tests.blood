@@ -1,0 +1,110 @@
+namespace server
+
+/// Does what a press on the page or a display does, and gives the status of the answer.
+priv fn press(route: u32, body: str) -> u16 needs { State, http.SseHub, Library, Radio, Errands, MusicOrders, SpotifyInbox, std.sys.Fs, std.sys.Clock } {
+    change_music(route, std.json.Value.parse(body) ?? .Null, MusicSetup {}).status
+}
+
+priv fn number_now(id: str) -> f64 needs { State } {
+    for i in State.snapshot().items { if i.id == id { return i.number ?? -1.0 } }
+    -1.0
+}
+
+/// What the app was last told: whether it shuffles, repeats all and repeats one, and the place in the song.
+priv fn told_to_app(t: Theatre) -> (bool, bool, bool, u64) { (t.engine.rows.shuffled, t.engine.rows.repeat_all, t.engine.rows.repeat_one, t.engine.shown.ms) }
+
+test "all about a song from the Spotify app is told, and everything works for it from here" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 0 }), Errands.Queue } {
+        let t = theatre(60)?
+        SpotifyInbox.set_takes_songs(true)
+        t.play(1_000)?
+        t.net.app(0, t.net.there.command(from_app(2)))
+        t.play(3_000)?
+        let two = link.spotify.pretend.uri(2)
+        assert State.has_text("music.uri", two) && State.has_text("music.album", "Record ${two[31..36]}") && State.has_text("music.led_by", "spotify")
+        assert State.has_switch("music.can_seek", true) && State.has_switch("music.favourite", false) && State.has_text("music.list", "A list")
+        assert Library.queue().rows.is_empty()
+        // What comes next, with names, though nobody asked for each of them.
+        let .Some(a) = app_answer() else { fail std.NotFound {} }
+        assert a.now is .Some(i) && i.title == name_of(2)
+        assert a.rows.len() == 5 && a.rows[0].item.uri == link.spotify.pretend.uri(3) && a.rows[0].item.title == name_of(3) && a.rows[4].item.uri == link.spotify.pretend.uri(7)
+        assert a.rows.all { r => r.item.art.starts_with("https://") && r.item.seconds == 60 && !r.item.artists.is_empty() }
+        // The heart, for a song that our library does not have.
+        assert press(214, "{\"uri\":\"$two\",\"on\":true}") == 202 && State.has_switch("music.favourite", true)
+        assert Library.find(two) is .Some(i) && i.favourite && i.kept && i.title == name_of(2)
+        assert press(214, "{\"uri\":\"$two\",\"on\":false}") == 202 && State.has_switch("music.favourite", false)
+        // Going to a place, playing and paused. The app hears of it.
+        assert press(213, r#"{"op":"seek","seconds":40}"#) == 202
+        t.play(2_000)?
+        assert t.stage.place_ms() > 40_500 && t.stage.place_ms() < 42_500 && told_to_app(t).3 >= 40_000
+        assert press(213, r#"{"op":"pause"}"#) == 202
+        t.play(500)?
+        assert press(213, r#"{"op":"seek","seconds":10}"#) == 202
+        t.play(500)?
+        assert number_now("music.position") == 10.0 && Programme.current() == 0 && State.has_switch("music.playing", false)
+        assert press(213, r#"{"op":"play"}"#) == 202
+        t.play(2_000)?
+        assert t.stage.place_ms() > 10_500 && t.stage.place_ms() < 12_500 && State.has_switch("music.playing", true)
+        // Shuffle and repeat, from here and in the app.
+        assert press(212, r#"{"op":"repeat","how":"all"}"#) == 202 && press(212, r#"{"op":"shuffle","on":true}"#) == 202 && press(212, r#"{"op":"repeat","how":"twice"}"#) == 400
+        t.play(200)?
+        assert told_to_app(t).0 && told_to_app(t).1 && !told_to_app(t).2 && State.has_switch("music.shuffle", true) && State.has_text("music.repeat", "all")
+        assert !Library.queue().shuffled && Library.queue().repeat == "off"
+        t.net.app(0, t.net.there.command(r#"{"endpoint":"set_shuffling_context","value":false}"#))
+        t.net.app(0, t.net.there.command(r#"{"endpoint":"set_repeating_context","value":false}"#))
+        t.net.app(0, t.net.there.command(r#"{"endpoint":"set_repeating_track","value":true}"#))
+        t.play(500)?
+        assert State.has_switch("music.shuffle", false) && State.has_text("music.repeat", "one")
+        assert press(212, r#"{"op":"repeat","how":"off"}"#) == 202
+        t.play(200)?
+        // To one of the next songs, and on from there.
+        let .Some(b) = app_answer() else { fail std.NotFound {} }
+        assert press(212, "{\"op\":\"go\",\"key\":\"${b.rows[2].key}\"}") == 202
+        t.play(2_000)?
+        assert State.has_text("music.title", name_of(5)) && State.has_text("music.uri", link.spotify.pretend.uri(5)) && t.engine.rows.place() == .Some(4)
+        assert press(212, "{\"op\":\"go\",\"key\":\"${b.rows[2].key}\"}") == 409 && press(212, r#"{"op":"go","key":"x"}"#) == 409
+        assert press(213, r#"{"op":"next"}"#) == 202
+        t.play(1_000)?
+        assert State.has_text("music.title", name_of(6))
+        assert press(213, r#"{"op":"previous"}"#) == 202
+        t.play(2_000)?
+        assert State.has_text("music.title", name_of(5))
+        // Another device takes over, and then nobody leads.
+        t.net.app(0, link.spotify.pretend.active_is("phone"))
+        t.play(500)?
+        assert State.has_text("music.led_by", "") && app_answer().is_none()
+    }
+}
+
+test "our queue and the app take turns at leading, and each has its own order" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 0 }), Errands.Queue } {
+        let t = theatre(60)?
+        SpotifyInbox.set_takes_songs(true)
+        tell_settings(0)
+        assert State.has_text("music.led_by", "")
+        t.play(1_000)?
+        let (a, b) = (link.spotify.pretend.uri(20), link.spotify.pretend.uri(21))
+        for u in [a.clone(), b.clone()] { let _ = Library.change([music.library.Record.of(music.library.Item { uri: u.clone(), title: "Ours", album: "Our album", seconds: 60, favourite: u == b })]) }
+        let _ = Library.edit(.Replace { uris: [a.clone(), b.clone()], first: 0 })
+        assert press(212, r#"{"op":"repeat","how":"all"}"#) == 202
+        t.deck.obey(.Start)
+        t.play(2_000)?
+        assert State.has_text("music.led_by", "queue") && State.has_text("music.uri", a) && State.has_text("music.album", "Our album") && State.has_switch("music.favourite", false) && State.has_text("music.repeat", "all")
+        assert app_answer().is_none() && press(212, r#"{"op":"go","key":"u x"}"#) == 409
+        assert press(213, r#"{"op":"seek","seconds":30}"#) == 202
+        t.play(1_500)?
+        assert t.stage.place_ms() > 30_000 && Library.queue().now == 0
+        assert press(213, r#"{"op":"next"}"#) == 202
+        t.play(1_500)?
+        assert State.has_text("music.uri", b) && State.has_switch("music.favourite", true)
+        // The app takes over.
+        t.net.app(0, t.net.there.command(from_app(1)))
+        t.play(2_000)?
+        assert State.has_text("music.led_by", "spotify") && State.has_text("music.repeat", "off") && State.has_text("music.uri", link.spotify.pretend.uri(1)) && app_answer().is_some()
+        assert Library.queue().rows.len() == 2 && Library.queue().repeat == "all"
+        // And we do.
+        t.deck.obey(.Start)
+        t.play(2_000)?
+        assert State.has_text("music.led_by", "queue") && State.has_text("music.repeat", "all") && State.has_text("music.list", "") && app_answer().is_none()
+    }
+}

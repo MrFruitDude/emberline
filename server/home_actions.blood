@@ -70,6 +70,12 @@ pub fn home_things() -> Vec<Thing> {
                 Field { name: "source", from: "source", kind: .Text, about: "track, station, recording, ambient, spotify for songs from Spotify's player, or clip for the words of a radio station between two songs" }
                 Field { name: "radio", from: "radio", kind: .Text, about: "The home's own radio that is on: any, a station's id, or empty" }
                 Field { name: "onAir", from: "on_air", kind: .Text, about: "The station whose clip was heard last" }
+                Field { name: "album", from: "album", kind: .Text }
+                Field { name: "uri", from: "uri", kind: .Text, about: "Its name for setFavourite and others, or empty" }
+                Field { name: "favourite", from: "favourite", kind: .Yes }
+                Field { name: "canSeek", from: "can_seek", kind: .Yes }
+                Field { name: "chosenIn", from: "led_by", kind: .Text, about: "queue for our own, spotify for the Spotify app, or empty" }
+                Field { name: "list", from: "list", kind: .Text, about: "The playlist or album that the Spotify app plays, if it says one" }
                 Field { name: "seconds", from: "length", about: "Its length, or 0 without an end" }
                 Field { name: "shuffle", from: "shuffle", kind: .Yes }
                 Field { name: "repeat", from: "repeat", kind: .Text, about: "off, all or one" }

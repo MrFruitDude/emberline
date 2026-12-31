@@ -1,0 +1,92 @@
+/// What the page and the displays get to know about the music that is heard, whoever plays it.
+namespace server
+
+/// What an item is and what can be done with it. Goes with its title. `can_seek` says whether it has places
+/// to go to.
+pub fn about_heard(i: music.library.Item, can_seek: bool) -> Vec<core.Report> needs { Library } {
+    let known = if i.uri.is_empty() { Option<music.library.Item>.None } else { Library.find(i.uri) }
+    [
+        now_text("uri", "Address", i.uri)
+        now_text("album", "Album", if i.album.is_empty() && known is .Some(k) { k.album.clone() } else { i.album.clone() })
+        heart(if known is .Some(k) { k.favourite } else { false })
+        core.Report { id: "music.can_seek", name: .Some("Can go to a place"), value: .Switch(can_seek) }
+    ]
+}
+
+priv fn heart(on: bool) -> core.Report { core.Report { id: "music.favourite", name: .Some("Favourite"), value: .Switch(on) } }
+
+/// Somebody changed a favourite, which may be what is heard.
+pub fn tell_heart() needs { State, http.SseHub, Library, std.sys.Clock } {
+    let uri = text_now("music.uri")
+    if uri.is_empty() { return }
+    publish([heart(if Library.find(uri) is .Some(i) { i.favourite } else { false })], unix_ms())
+}
+
+/// The text of a state, or empty.
+pub fn text_now(id: str) -> str needs { State } {
+    for i in State.snapshot().items { if i.id == id { return (i.text ?? "").clone() } }
+    ""
+}
+
+/// Our own queue plays from now on, so its order is the one that counts.
+pub fn queue_leads() needs { State, http.SseHub, Library, std.sys.Clock } {
+    let q = Library.queue()
+    publish([
+        now_text("led_by", "Chosen in", "queue")
+        now_text("list", "List", "")
+        core.Report { id: "music.shuffle", name: .Some("Shuffle"), value: .Switch(q.shuffled) }
+        now_text("repeat", "Repeat", q.repeat)
+    ], unix_ms())
+}
+
+/// The same for the Spotify app.
+pub fn app_leads(l: AppList) needs { State, http.SseHub, std.sys.Clock } {
+    publish([
+        now_text("led_by", "Chosen in", "spotify")
+        now_text("list", "List", l.list)
+        core.Report { id: "music.shuffle", name: .Some("Shuffle"), value: .Switch(l.shuffled) }
+        now_text("repeat", "Repeat", l.repeat)
+    ], unix_ms())
+}
+
+/// The app's order, while it is the one that counts.
+pub fn leading_list() -> Option<AppList> needs { State, SpotifyInbox } { if State.has_text("music.led_by", "spotify") { SpotifyInbox.app_list() } else { .None } }
+
+/// An item that only the app plays or has coming.
+pub fn item_in_app(uri: str) -> Option<music.library.Item> needs { SpotifyInbox } {
+    let .Some(l) = SpotifyInbox.app_list() else { return .None }
+    if l.now is .Some(i) && i.uri == uri { return .Some(i) }
+    for r in l.rows { if r.1.uri == uri && !r.1.title.is_empty() { return .Some(r.1.clone()) } }
+    .None
+}
+
+/// More than anybody looks at.
+priv const MOST_COMING: u64 = 40
+
+/// A song of Spotify's in our own form.
+pub fn item_of_song(uri: str, s: link.spotify.Song) -> music.library.Item {
+    music.library.Item {
+        uri: uri.clone(), title: link.stream.clean_text(std.bytes.of_str(s.title), 300), artists: link.stream.clean_text(std.bytes.of_str(s.artists), 300)
+        album: link.stream.clean_text(std.bytes.of_str(s.album), 300), seconds: std.num.min(s.length_ms / 1000, 86_400).to_u32(), art: safe_picture(s.art())
+    }
+}
+
+/// The app's order as the player knows it, or `None` when our queue leads it or nothing does.
+fn list_of_app(e: link.spotify.Engine) -> Option<AppList> {
+    if !e.is_active() || e.is_ours() { return .None }
+    let .Some(now) = e.rows.now.clone() else { return .None }
+    let l = AppList { list: link.stream.clean_text(std.bytes.of_str(e.list_name()), 300), uri: e.rows.uri.clone(), shuffled: e.rows.shuffled }
+    l.repeat = if e.rows.repeat_one { "one" } else if e.rows.repeat_all { "all" } else { "off" }
+    l.now = .Some(item_of_row(e, now))
+    for r in e.rows.coming() {
+        if l.rows.len() == MOST_COMING { break }
+        // The apps draw lines between two rounds, which are no songs.
+        if (try link.spotify.song_id(r.uri)).is_err() { continue }
+        l.rows.push(("${r.uid} ${r.uri}", item_of_row(e, r)))
+    }
+    .Some(l)
+}
+
+priv fn item_of_row(e: link.spotify.Engine, r: link.spotify.Row) -> music.library.Item {
+    if e.known(r.uri) is .Some(s) { item_of_song(r.uri, s) } else { music.library.Item { uri: r.uri.clone() } }
+}

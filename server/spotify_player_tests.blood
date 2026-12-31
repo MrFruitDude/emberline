@@ -23,7 +23,8 @@ fn Theatre.play(mut t: Theatre, ms: u64)
         std.sys.Clock.Test.advance(std.time.nanos(late))
         while MusicOrders.take(0) is .Some(o) { t.deck.obey(o) }
         while SpotifyInbox.take(0) is .Some(v) { t.stage.obey(mut t.engine, v) }
-        t.engine.turn(t.net.now, (t.net.now / 1_000_000).to_i64())
+        // The same clock on the wall as in the make-believe network.
+        t.engine.turn(t.net.now, (t.net.now / 1_000_000).to_i64() + 1_700_000_000_000)
         for _ in 0..4u64 {
             while t.engine.news.pop_front() is .Some(n) { t.stage.on_news(mut t.engine, n) }
             t.wake = t.stage.play(mut t.engine)

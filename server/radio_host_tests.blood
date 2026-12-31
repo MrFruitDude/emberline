@@ -157,6 +157,8 @@ test "clips also come between songs that the Spotify app plays" {
         s.t.net.app(0, s.t.net.there.command("{\"endpoint\":\"add_to_queue\",\"track\":{\"uri\":\"${link.spotify.pretend.uri(30)}\",\"provider\":\"queue\"}}"))
         s.until(9)?
         assert s.story() == "1 2 * 3 4 * 5 30 *" && State.has_text("music.source", "clip") && s.t.engine.shown.ms <= 25_000
+        // It has no name, no heart and no places, and the app still leads.
+        assert State.has_text("music.uri", "") && State.has_switch("music.can_seek", false) && State.has_switch("music.favourite", false) && State.has_text("music.led_by", "spotify")
         // The app's button for the next song works while a clip is heard.
         s.t.net.app(0, s.t.net.there.command("{\"endpoint\":\"skip_next\"}"))
         s.play(1_000)?
