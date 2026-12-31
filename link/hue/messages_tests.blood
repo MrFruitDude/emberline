@@ -86,7 +86,7 @@ test "a scene says its room and its colours, and a group its lamps" {
 test "scenes of the older interface are found, and ids lead from one to the other" {
     // The ids look like real ones.
     let newer = r#"{"data":[
-      {"id":"bd3b1913-060e-47a4-a6cb-000000000001","id_v1":"/scenes/Ab3dEfGh1jK","type":"scene","metadata":{"name":"Engagement"},"group":{"rid":"r1","rtype":"zone"},"status":{"active":"inactive"}},
+      {"id":"44444444-aaaa-4bbb-8ccc-000000000001","id_v1":"/scenes/Ab3dEfGh1jK","type":"scene","metadata":{"name":"Engagement"},"group":{"rid":"r1","rtype":"zone"},"status":{"active":"inactive"}},
       {"id":"r1","id_v1":"/groups/83","type":"zone","metadata":{"name":"Home"}}]}"#
     let older = r#"{"Ab3dEfGh1jK":{"name":"Engagement","type":"GroupScene","group":"83","recycle":false},
       "q-Zx9_LmN2pQrSt":{"name":"GA Wakeup","type":"LightScene","lights":["4","7"],"recycle":false},
@@ -97,13 +97,13 @@ test "scenes of the older interface are found, and ids lead from one to the othe
     let home = core.Home.new(16)
     let _ = home.apply(read_all(std.bytes.of_str(newer))?, 1)
     let _ = home.apply(read_older_scenes(std.bytes.of_str(older), links)?, 1)
-    assert held_by(home, "hue.bd3b1913-060e-47a4-a6cb-000000000001.old_id") == .Text("Ab3dEfGh1jK")
+    assert held_by(home, "hue.44444444-aaaa-4bbb-8ccc-000000000001.old_id") == .Text("Ab3dEfGh1jK")
     assert home.get("hue.v1-q-Zx9_LmN2pQrSt.scene") is .Some(wake) && wake.name == "GA Wakeup"
     assert home.get("hue.v1-q-Zx9_LmN2pQrSt.scene_room").is_none() && held_by(home, "hue.v1-roomScene0001.scene_room") == .Text("Home")
     for gone in ["v1-Ab3dEfGh1jK", "v1-throwaway00001", "v1-bad id"] { assert home.get("hue.$gone.scene").is_none() }
 
     let (kind, rid, _) = Command.Scene("v1-q-Zx9_LmN2pQrSt").message()?
     assert kind == "scene" && older_scene_body(rid) == .Some(r#"{"scene":"q-Zx9_LmN2pQrSt"}"#)
-    assert older_scene_body("bd3b1913-060e-47a4-a6cb-000000000001").is_none() && older_scene_body("v1-").is_none()
+    assert older_scene_body("44444444-aaaa-4bbb-8ccc-000000000001").is_none() && older_scene_body("v1-").is_none()
     assert older_refused(b"[{\"error\":{\"type\":7,\"address\":\"/groups/0/action/scene\"}}]") && !older_refused(b"[{\"success\":{\"/groups/0/action/scene\":\"q-Zx9_LmN2pQrSt\"}}]")
 }
