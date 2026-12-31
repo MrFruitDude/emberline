@@ -1,0 +1,10 @@
+/// `music.bring`: brings a Music Assistant library over, once. It is a program of its own, so that
+/// Emberline itself does not carry a reader for SQLite files.
+Package {
+    name: "music.bring"
+    entry: "music.bring.main"
+    deps: [
+        Dep { name: "music.library", caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}
