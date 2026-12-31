@@ -7,7 +7,7 @@ pub struct Limits {
     /// Small pieces of work, such as reading a variable.
     pub steps: u64 = 2_000_000
     /// Bytes of texts, lists and objects, counted and never given back.
-    pub memory: u64 = 8_388_608
+    pub memory: u64 = 4_194_304
     /// Milliseconds of work, and of work and waiting together.
     pub work_ms: u64 = 2_000
     pub total_ms: u64 = 50_000
@@ -76,7 +76,7 @@ struct Run {
 }
 
 /// Calls inside calls, and values inside values. Each takes stack, of which a task has 8 MiB.
-const DEEPEST_RUN: u64 = 400
+const DEEPEST_RUN: u64 = 300
 const MOST_SCOPES: u64 = 60_000
 
 fn Run.trouble(r: Run, why: str) -> Halt { Halt { line: r.line, why: why.clone(), value: .None, is_final: false } }

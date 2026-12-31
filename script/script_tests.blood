@@ -226,6 +226,8 @@ test "a long result is cut, and a printed line is kept" {
         let e = run("console.log('hello', {a: 1}); return Array.from({length: 9000}, (_, i) => i)", Limits { result: 100 })
         assert e.is_cut && (e.result ?? "").len() <= 100 && (e.result ?? "").starts_with("[0,1,2,")
         assert e.printed == ["hello {\"a\":1}"]
+        let text = run("return 'é'.repeat(9000)", Limits { result: 100 })
+        assert text.is_cut && (text.result ?? "").len() > 95 && (text.result ?? "").len() <= 100
         let many = run("for (let i = 0; i < 9999; i++) console.log('line')", Limits { printed: 50 })
         assert many.printed.len() == 11 && many.printed[10] == "..."
     }

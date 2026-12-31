@@ -71,13 +71,13 @@ pub fn home_things() -> Vec<Thing> {
             ]
         }
         Thing {
-            name: "sun", about: "Daylight. Times are ISO texts for new Date(...)", prefix: "sun.", words: "sunset sunrise dark day night"
+            name: "sun", about: "Daylight. Times are local, as texts for new Date(...)", prefix: "sun.", words: "sunset sunrise dark day night"
             fields: [
                 Field { name: "up", from: "up", kind: .Yes }
-                Field { name: "dawn", from: "dawn", kind: .Text, about: "The next one, as all of these" }
-                Field { name: "rise", from: "rise", kind: .Text }
-                Field { name: "set", from: "set", kind: .Text }
-                Field { name: "dusk", from: "dusk", kind: .Text }
+                Field { name: "dawn", from: "dawn", kind: .Text, look: .Time, about: "The next one, as all of these" }
+                Field { name: "rise", from: "rise", kind: .Text, look: .Time }
+                Field { name: "set", from: "set", kind: .Text, look: .Time }
+                Field { name: "dusk", from: "dusk", kind: .Text, look: .Time }
             ]
         }
     ]
@@ -89,7 +89,7 @@ priv fn light_args() -> Vec<Arg> {
         Arg { name: "on", kind: .Yes }
         Arg { name: "percent", kind: .Number, least: 1.0, most: 100.0, about: "brightness. Does not switch it on by itself" }
         Arg { name: "kelvin", kind: .Number, least: 2000.0, most: 6535.0, about: "white tone, low is warm" }
-        Arg { name: "color", kind: .Text, most: 7.0, about: "#rrggbb" }
+        Arg { name: "color", kind: .Text, most: 40.0, form: "\"#rrggbb\"", about: "such as #ff4500 for deep orange" }
         Arg { name: "mirek", kind: .Whole, least: 153.0, most: 500.0, is_plain: false }
         Arg { name: "x", kind: .Number, most: 1.0, needs: "y", is_plain: false }
         Arg { name: "y", kind: .Number, most: 1.0, needs: "x", is_plain: false }
@@ -145,7 +145,7 @@ pub fn home_actions() -> Vec<Action> {
             args: [Arg { name: "percent", kind: .Whole, most: 100.0, required: true }], words: "loud quiet everywhere all speakers"
         }
         Action {
-            name: "weather.forecast", about: "The coming hours", effect: .Read, words: "rain tomorrow later"
+            name: "weather.forecast", about: "The coming hours, in local time", effect: .Read, words: "rain tomorrow later"
             args: [Arg { name: "hours", kind: .Whole, least: 1.0, most: 72.0, about: "how many, 24 when left out" }]
             gives: "{time: string, temperature: number, rain: number, wind: number, sky: string}[]"
         }
@@ -198,7 +198,7 @@ priv fn want_of(args: std.json.Value) -> link.hue.Want fails { WrongArgs } {
     if number_of(args, "mirek") is .Some(m) { w.mirek = .Some(m.to_u64()) }
     if number_of(args, "kelvin") is .Some(k) { w.mirek = .Some(mirek_of(k)) }
     if args.get_view("color") is .Some(c) {
-        let .Some(xy) = xy_of(c.as_str() ?? "") else { fail WrongArgs { why: "color must look like #ff8800, and black is not a colour a lamp can show" } }
+        let .Some(xy) = xy_of(c.as_str() ?? "") else { fail WrongArgs { why: "color must be written as #rrggbb, for example #ff4500 for deep orange. A lamp cannot show black" } }
         w.x = .Some(xy.0)
         w.y = .Some(xy.1)
     }
@@ -270,7 +270,7 @@ pub fn perform_home(name: str, target: str, args: std.json.Value, dir: str) -> D
             // The hour that has begun still counts.
             let from = std.time.format_rfc3339(std.time.Timestamp { ns: (unix_ms() - 3_600_000) * 1_000_000 })
             let out: Vec<ShownHour> = []
-            for h in Forecast.get() { if out.len() < most && std.text.cmp(h.time, from) is .Greater { out.push(ShownHour { time: h.time.clone(), temperature: h.temperature, rain: h.rain, wind: h.wind, sky: h.symbol.clone() }) } }
+            for h in Forecast.get() { if out.len() < most && std.text.cmp(h.time, from) is .Greater { out.push(ShownHour { time: local_time(h.time), temperature: h.temperature, rain: h.rain, wind: h.wind, sky: h.symbol.clone() }) } }
             Done { status: 200, data: std.json.encode(out) }
         }
         _ => Done.refused(404, "there is no action \"$name\"")

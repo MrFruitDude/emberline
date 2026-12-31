@@ -103,7 +103,7 @@ priv fn plain(i: Item) -> script.Plain {
 
 priv fn Visit.item(v: Visit, t: Thing, id: str, from: str) -> Option<Item> { v.items.get_cloned(if t.one.is_empty() { "${t.prefix}$from" } else { "${t.prefix}$id.$from" }) }
 
-priv fn Visit.field(v: Visit, t: Thing, id: str, f: Field) -> script.Plain {
+priv fn Visit.field(v: Visit, t: Thing, id: str, f: Field) -> script.Plain needs { std.sys.Clock } {
     let .Some(i) = v.item(t, id, f.from) else { return .Undefined }
     let p = plain(i)
     match f.look {
@@ -116,6 +116,7 @@ priv fn Visit.field(v: Visit, t: Thing, id: str, f: Field) -> script.Plain {
             let .Some(other) = v.item(t, id, "color_y") else { return .Null }
             .Text(hex_of(i.number ?? x, other.number ?? 0.33))
         }
+        .Time => if p is .Text(s) { .Text(local_time(s)) } else { p }
         .Names => {
             let .Text(s) = p else { return p }
             if s.is_empty() { return .List { items: [] } }
@@ -142,7 +143,7 @@ priv fn Visit.find(v: Visit, area: str, word: str) -> Option<(u64, Option<u64>)>
     .None
 }
 
-priv fn Visit.read(v: Visit, of: script.Ref, name: str) -> script.Found {
+priv fn Visit.read(v: Visit, of: script.Ref, name: str) -> script.Found needs { std.sys.Clock } {
     if of.kind == 0 {
         if v.areas.find_index({ a => a == name }) is .Some(i) {
             let kind = (i + 1).to_u32()
@@ -201,6 +202,11 @@ priv fn Visit.verbs(v: Visit, of: script.Ref) -> Vec<str> {
 priv fn Visit.pick(v: Visit, i: u64, args: Vec<script.Plain>) -> Result<script.Plain, str> {
     let t = v.things[i]
     let wanted = if args.len() == 1 { if args[0] is .Text(s) { s.trim() } else { "" } } else { "" }
+    if args.is_empty() {
+        // With only one, there is nothing to choose.
+        let all = v.list(t)
+        if all.len() == 1 { return .Ok(.Thing(script.Ref { kind: (i + 1).to_u32(), id: all[0].0.clone() })) }
+    }
     if wanted.is_empty() { return .Err("${t.one} needs a name, as in: home.${t.one}(\"...\")") }
     let low = std.text.lower(wanted)
     let near: Vec<(str, str)> = []
@@ -383,6 +389,17 @@ pub layer script.Outside.Home(visit: view Shared<Mutex<Visit>>, began_ns: u64): 
     fn now_ms() -> i64 { unix_ms() }
     fn offset_ms(at_ms: i64) -> i64 { zone_offset_ms(at_ms) }
     fn spent_ms() -> u64 { (std.sys.Clock.now() - began_ns) / 1_000_000 }
+}
+
+/// A moment such as `2026-12-31T09:00:00Z` on the clock on the wall: `2026-12-31T04:00:00-05:00`.
+pub fn local_time(utc: str) -> str needs { std.sys.Clock } {
+    let t = std.time.parse_rfc3339(utc) catch { _ => return utc.clone() }
+    let offset = zone_offset_ms(t.ns / 1_000_000)
+    let d = std.time.utc(std.time.Timestamp { ns: t.ns + offset * 1_000_000 })
+    let minutes = (if offset < 0 { -offset } else { offset }) / 60_000
+    let hours = minutes / 60
+    let rest = minutes % 60
+    "${std.time.format_date(d.date)}T${std.time.format_time(d.time)}${if offset < 0 { "-" } else { "+" }}${if hours < 10 { "0" } else { "" }}$hours:${if rest < 10 { "0" } else { "" }}$rest"
 }
 
 /// How far local time is ahead of UTC at a moment, in milliseconds.

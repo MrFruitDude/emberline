@@ -14,10 +14,18 @@ priv fn Action.shown(a: Action) -> Vec<u64> {
 /// Whether the arguments are given in order. Otherwise they go into one object.
 priv fn Action.in_order(a: Action) -> bool { a.args.len() == 1 || (!a.args.is_empty() && a.args.len() <= 2 && a.args.all({ x => x.required })) }
 
-/// `set({on, percent})`, with nothing but names.
+/// `percent: 1-100`, or only the name where that says enough.
+priv fn Arg.brief(x: Arg) -> str {
+    if !x.form.is_empty() { return "${x.name}: ${x.form}" }
+    if x.kind == .Number || x.kind == .Whole { return "${x.name}: ${script.number_text(x.least)}-${script.number_text(x.most)}" }
+    if x.kind == .Texts { return "${x.name}: [...]" }
+    x.name.clone()
+}
+
+/// `set({on, percent: 1-100})`, and the shorter names.
 priv fn Action.brief(a: Action) -> str {
     let names: Vec<str> = []
-    for i in a.shown() { names.push(a.args[i].name.clone()) }
+    for i in a.shown() { names.push(a.args[i].brief()) }
     let inner = std.text.join(names, ", ")
     if !a.in_order() && !names.is_empty() { inner = "{$inner}" }
     let calls: Vec<str> = ["${verb_of(a.name)}($inner)"]
@@ -29,6 +37,7 @@ priv fn Arg.told(x: Arg) -> str {
     let parts: Vec<str> = []
     if x.kind == .Number || x.kind == .Whole { parts.push("${script.number_text(x.least)} to ${script.number_text(x.most)}") }
     if !x.words.is_empty() { parts.push(std.text.join(x.words.map { w => "\"$w\"" }, " | ")) }
+    if !x.form.is_empty() { parts.push(x.form.clone()) }
     if !x.about.is_empty() { parts.push(x.about.clone()) }
     if parts.is_empty() { "" } else { " /* ${std.text.join(parts, ", ")} */" }
 }

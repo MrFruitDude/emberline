@@ -26,6 +26,8 @@ pub struct Arg {
     pub least: f64 = 0.0
     pub most: f64 = 200.0
     pub about: str = ""
+    /// How to write it, when the name does not say so: `"#rrggbb"`. Numbers show their range.
+    pub form: str = ""
     pub required: bool = false
     /// Another argument that must come with this one.
     pub needs: str = ""
@@ -84,6 +86,8 @@ pub enum Look {
     Colour
     /// Names, stored as one text.
     Names
+    /// A moment, stored in UTC and shown in local time.
+    Time
 }
 
 pub struct Field {

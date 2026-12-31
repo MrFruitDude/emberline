@@ -60,6 +60,8 @@ test "a script controls everything a person can" {
         assert ask("home.speakerGroup('evening').remove(); return home.speakerGroups.map(g => g.name)", .Act).starts_with(r#"["All speakers"]"#)
         assert ask("home.speakerGroup('all speakers').remove()", .Act).contains("always has every speaker")
         assert ask("home.speakerGroup('all speakers').choose(); return home.rooms.every(r => r.chosen)", .Act).starts_with("true")
+        assert ask("return home.meter().watts", .Act) == "900"
+        assert ask("home.light().turnOn()", .Act).contains("light needs a name")
         assert ask("return [home.sun, home.meters]", .Act) == r#"[{},[{"name":"Meter","watts":900}]]"#
     }
     }
@@ -98,7 +100,7 @@ test "mistakes with the home are explained" {
         assert ask("home.light('desk').set({percnt: 5})", .Act).starts_with("Line 1: set: \"percnt\" is not known here. Did you mean \"percent\"?")
         assert ask("home.light('desk').set(20)", .Act).starts_with("Line 1: set: give an object, such as {on: ...}")
         assert ask("home.light('desk').set({})", .Act).starts_with("Line 1: set: nothing to change")
-        assert ask("home.light('desk').set({color: 'blue'})", .Act).contains("color must look like #ff8800")
+        assert ask("home.light('desk').set({color: 'blue'})", .Act).contains("color must be written as #rrggbb")
         assert ask("home.light('desk').turnOn(5)", .Act).contains("turnOn: this takes nothing")
         assert ask("home.room('kitchen').setVolume()", .Act).contains("volume is missing")
         assert ask("home.room('kitchen').setVolume(20.5)", .Act).contains("volume must be a whole number from 0 to 100")
@@ -189,6 +191,14 @@ test "each action is carried out, and each argument belongs to something" {
             }
         }
         assert Actions.perform("lights.explode", "x", empty).status == 404
+    }
+}
+
+test "times are shown on the clock on the wall" {
+    provide { std.sys.Clock.Live } {
+        let t = local_time("2026-07-01T12:00:00Z")
+        assert t.len() == 25 && std.time.parse_rfc3339(t)?.ns == std.time.parse_rfc3339("2026-07-01T12:00:00Z")?.ns
+        assert local_time("nonsense") == "nonsense"
     }
 }
 

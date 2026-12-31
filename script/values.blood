@@ -386,10 +386,13 @@ fn to_plain(mut r: Run, v: Value) -> Plain needs { Outside } fails { Halt } {
 
 struct Paper { out: std.bytes.Bytes, limit: u64, full: bool }
 
-/// Adds text unless the page is full. Then everything after it is left out too.
+/// Adds text until the page is full. Everything after that is left out.
 fn Paper.put(mut p: Paper, s: str) {
-    if p.full || p.out.len() + s.len() > p.limit {
+    if p.full { return }
+    let room = p.limit - p.out.len()
+    if s.len() > room {
         p.full = true
+        p.out.push_str(s[0..s.floor_char_boundary(room)])
         return
     }
     p.out.push_str(s)
