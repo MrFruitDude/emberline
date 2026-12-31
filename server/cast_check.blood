@@ -56,7 +56,7 @@ priv fn watch(addr: str, began: i64, until: i64) needs { server.Relays, std.sys.
 /// Plays to `casts` until `until`. With `percent`, first sets every speaker to that volume, and
 /// at the end back to what it was.
 priv fn perform(casts: Vec<server.CastSpeaker>, port: u16, seconds: i64, percent: Option<u64>)
-    needs { server.State, http.SseHub, server.Programme, server.Relays, server.Rooms, server.Groups, server.Keyring, link.noise.Curve, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { server.State, http.SseHub, server.Programme, server.Relays, server.Rooms, server.Groups, server.Keyring, link.noise.Curve, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     let local = percent.is_none()
     let listener = std.sys.Net.listen(if local { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.unspecified(port) }, .{})?
     defer { std.sys.Net.close(move listener) ?? () }

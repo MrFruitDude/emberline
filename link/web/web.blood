@@ -19,8 +19,8 @@ priv const REPLY_MS: u64 = 10_000
 priv const MAX_HEAD: u64 = 65_536
 /// The most decoded bytes held at once. Callers limit what they keep.
 priv const MAX_WAITING: u64 = 8_388_608
-/// How often a waiting link checks whether the program is stopping.
-priv const STOP_CHECK_NS: u64 = 2_000_000_000
+/// How often a waiting link checks whether the program is stopping. Stopping also ends the wait.
+priv const STOP_CHECK_NS: u64 = 60_000_000_000
 priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
 
 priv fn from_tls(e: link.tls.Error) -> Error {

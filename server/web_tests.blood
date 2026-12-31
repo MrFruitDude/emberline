@@ -58,7 +58,7 @@ test "a thermostat only takes a safe temperature" {
         let post = http.TestReq.post("/api/hilo/target/7").host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json")
         assert page.call(post.clone().body_text(r#"{"celsius":45}"#)).status == 400
         assert page.call(post.body_text(r#"{"celsius":19.5}"#)).status == 202
-        assert HeatOrders.take() == .Some(HeatOrder { device: 7, celsius: 19.5 })
+        assert HeatOrders.take(0) == .Some(HeatOrder { device: 7, celsius: 19.5 })
     }
 }
 
@@ -70,10 +70,10 @@ test "only the launcher's own address is heard, and strangers cannot tell" {
         let start = r#"{"event":"start"}"#
         let wrong = page.call(http.TestReq.post("/api/webhook/guess").host("localhost").header("Content-Type", "application/json").body_text(start))
         assert wrong.status == 200
-        assert TvInbox.take().is_none()
+        assert TvInbox.take(0).is_none()
         let right = page.call(http.TestReq.post("/api/webhook/secret-name").host("localhost").header("Content-Type", "application/json").body_text(start))
         assert right.status == 200
-        let .Some(m) = TvInbox.take() else { assert false; return }
+        let .Some(m) = TvInbox.take(0) else { assert false; return }
         assert m.event == .Some("start")
     }
 }

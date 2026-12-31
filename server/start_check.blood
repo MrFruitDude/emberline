@@ -1,0 +1,301 @@
+/// Measures how soon every kind of speaker is heard, and how well they stay together.
+///
+/// `start_check pretend ROUNDS` plays to five make-believe speakers on this machine: a fast one, a
+/// Google speaker, one of our own on a slow wireless network, an AirPlay speaker and an older
+/// Google speaker. Each round starts, changes the volume, skips, pauses and goes on. No sound is
+/// made. `start_check steady MINUTES` plays without a break and counts dropouts.
+///
+/// `start_check orders COUNT` changes the volume that often while music plays.
+///
+/// `start_check guests PORT SECONDS` lets the first and third of them visit an Emberline at PORT, to
+/// see what it costs to have speakers that do nothing.
+///
+/// `start_check real PORT ROUNDS silent|PERCENT SPEAKER...` measures real speakers, which fetch the
+/// sound from PORT on this machine. A SPEAKER is `page=ADDRESS` or `stream=ADDRESS` for a newer or an
+/// older Google speaker, `air=NAME` for AirPlay, or `joins=HOW_MANY` for speakers that connect by
+/// themselves. With `silent` only zeros are sent, and Google speakers are turned down to 0 before
+/// anything is opened on them. With PERCENT they play two soft notes.
+namespace server.start_check
+
+priv const NAMES: [str; 5] = ["Fast", "Google", "Portal", "AirPlay", "Older"]
+priv const EVERYONE: u64 = 5
+/// How long to wait for a speaker before it counts as missing.
+priv const PATIENCE_US: i64 = 12_000_000
+
+priv fn kinds() -> Vec<server.pretend.Kind> {
+    [
+        server.pretend.Kind { name: NAMES[0], lead_ms: 150, buffer_ms: 150, least_us: 200, most_us: 2_000, open_us: 50_000, output_us: 20_000, slower: 10.0 }
+        // What the page states, and what was measured on the way to such speakers.
+        server.pretend.Kind { name: NAMES[1], lead_ms: 250, buffer_ms: 250, least_us: 1_000, most_us: 12_000, open_us: 100_000, output_us: 60_000, slower: 40.0 }
+        server.pretend.Kind { name: NAMES[2], lead_ms: 400, buffer_ms: 500, least_us: 1_000, most_us: 54_000, open_us: 200_000, output_us: 100_000, slower: -25.0 }
+        server.pretend.Kind { name: NAMES[3], lead_ms: 0, buffer_ms: 0, least_us: 1_000, most_us: 12_000, open_us: 0, output_us: 200_000, slower: 0.0 }
+    ]
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// Times of one action on one speaker, in milliseconds.
+priv struct Tally { list: Vec<(str, u64, f64)>, offs: Vec<(u64, f64)>, missing: u64, dropouts: u64, lost_ms: f64, differ: u64 }
+
+priv fn Tally.row(t: Tally, what: str, who: u64) -> str {
+    let all: Vec<i64> = []
+    for x in t.list { if x.0 == what && x.1 == who { all.push((x.2 * 10.0).to_i64()) } }
+    if all.is_empty() { return "-" }
+    all.sort()
+    "${all[all.len() / 2].to_f64() / 10.0} / ${all[all.len() - 1].to_f64() / 10.0} (${all.len()})"
+}
+
+/// Waits until `count` speakers did `what` after `from`, and notes how long that took.
+priv fn await_all(mut t: Tally, name: str, from: u64, press: i64, is_it: (server.pretend.What) -> bool) -> i64
+    needs { server.pretend.Stage, std.sys.Clock } {
+    let seen: Vec<bool> = Vec.filled(EVERYONE, false)
+    let last = press
+    let read = from
+    while server.steady_us() - press < PATIENCE_US {
+        for m in server.pretend.Stage.since(read) {
+            read += 1
+            if !is_it(m.what) || seen[m.who] || m.at < press { continue }
+            seen[m.who] = true
+            last = std.num.max(last, m.at)
+            t.list.push((name.clone(), m.who, (m.at - press).to_f64() / 1_000.0))
+            if m.what == .Heard { t.offs.push((m.who, m.off.to_f64() / 1_000.0)) }
+        }
+        if !seen.any({ s => !s }) { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    for i in 0..EVERYONE { if !seen[i] {
+        t.missing += 1
+        t.list.push(("missing $name", i, 0.0))
+    } }
+    // What was promised for later must really be heard first.
+    let left = last - server.steady_us()
+    if left > 0 { std.sys.Clock.sleep(std.time.nanos(left.to_u64() * 1_000)) }
+    last
+}
+
+priv fn count_trouble(mut t: Tally, from: u64) needs { server.pretend.Stage, std.sys.Stdio } {
+    for m in server.pretend.Stage.since(from) {
+        match m.what {
+            .Dropout(us) => {
+                t.dropouts += 1
+                t.lost_ms += us.to_f64() / 1_000.0
+                if t.dropouts <= 20 { say("  ${NAMES[m.who]} dropped out for ${us.to_f64() / 1_000.0} ms") }
+            }
+            .Differs => t.differ += 1
+            _ => {}
+        }
+    }
+}
+
+priv fn queue_up() needs { server.Library } {
+    let _ = server.Library.change([music.library.Record.of(music.library.Item { uri: "ambient:rain", kind: .Ambient, title: "Rain" }), music.library.Record.of(music.library.Item { uri: "ambient:brown", kind: .Ambient, title: "Brown" })])
+    let uris: Vec<str> = []
+    for i in 0..40u64 { uris.push(if i % 2 == 0 { "ambient:rain" } else { "ambient:brown" }) }
+    let _ = server.Library.edit(.Replace { uris, first: 0 })
+}
+
+priv fn rounds(count: u64)
+    needs { server.pretend.Stage, server.Library, server.Rooms, server.MusicOrders, std.sys.Clock, std.sys.Stdio } {
+    let t = Tally { list: [], offs: [], missing: 0, dropouts: 0, lost_ms: 0.0, differ: 0 }
+    let dice = server.pretend.Dice.new(5)
+    let begun = server.pretend.Stage.count()
+    for n in 0..count + 1 {
+        queue_up()
+        // The first start finds the Google speakers asleep.
+        let start = if n == 0 { "cold start" } else { "start" }
+        let from = server.pretend.Stage.count()
+        let press = server.steady_us()
+        let _ = server.MusicOrders.give(.Start)
+        let _ = await_all(mut t, start, from, press, { w => w == .Heard })
+        std.sys.Clock.sleep(std.time.millis(300 + (dice.roll() * 400.0).to_i64()))
+
+        let percent = 20 + n % 50
+        from = server.pretend.Stage.count()
+        press = server.steady_us()
+        for i in 0..EVERYONE { server.Rooms.set_volume(NAMES[i], percent) }
+        // The older one is not asked, because `fake_receiver` keeps no volume.
+        server.pretend.Stage.say(server.pretend.Moment { who: 4, what: .Volume(percent), at: press, off: 0 })
+        let _ = await_all(mut t, "volume", from, press, { w => w == .Volume(percent) })
+        std.sys.Clock.sleep(std.time.millis(100 + (dice.roll() * 300.0).to_i64()))
+
+        from = server.pretend.Stage.count()
+        press = server.steady_us()
+        let _ = server.MusicOrders.give(.Next)
+        let _ = await_all(mut t, "skip", from, press, { w => w == .Heard })
+        std.sys.Clock.sleep(std.time.millis(300 + (dice.roll() * 400.0).to_i64()))
+
+        from = server.pretend.Stage.count()
+        press = server.steady_us()
+        let _ = server.MusicOrders.give(.Pause)
+        let _ = await_all(mut t, "pause", from, press, { w => w == .Silent })
+        std.sys.Clock.sleep(std.time.millis(300 + (dice.roll() * 400.0).to_i64()))
+
+        from = server.pretend.Stage.count()
+        press = server.steady_us()
+        let _ = server.MusicOrders.give(.Play)
+        let _ = await_all(mut t, "resume", from, press, { w => w == .Heard })
+        std.sys.Clock.sleep(std.time.millis(300 + (dice.roll() * 400.0).to_i64()))
+        let _ = server.MusicOrders.give(.Stop)
+        std.sys.Clock.sleep(std.time.millis(400))
+        if n % 10 == 0 { say("round $n of $count, ${t.missing} missing so far") }
+    }
+    count_trouble(mut t, begun)
+    say("milliseconds from the press, median / worst (how many)")
+    for what in ["cold start", "start", "skip", "resume", "pause", "volume"] {
+        for i in 0..EVERYONE {
+            if what == "volume" && i == 4 { continue }
+            say("RESULT\t$what\t${NAMES[i]}\t${t.row(what, i)}\tmissing ${t.list.filter({ x => x.0 == "missing $what" && x.1 == i }).len()}")
+        }
+    }
+    for i in 0..EVERYONE {
+        let sizes: Vec<i64> = []
+        for o in t.offs { if o.0 == i { sizes.push((std.f64.abs(o.1) * 1_000.0).to_i64()) } }
+        if sizes.is_empty() { continue }
+        sizes.sort()
+        say("RESULT\tms out of time\t${NAMES[i]}\t${sizes[sizes.len() / 2].to_f64() / 1_000.0} / ${sizes[sizes.len() - 1].to_f64() / 1_000.0} (${sizes.len()})")
+    }
+    say("RESULT\tdropouts ${t.dropouts}, ${t.lost_ms} ms in all, ${t.differ} pieces differed, ${t.missing} missing")
+}
+
+/// Changes the volume again and again while music plays, to find an order that was slept through.
+priv fn orders(count: u64) needs { server.pretend.Stage, server.Library, server.Rooms, server.MusicOrders, std.sys.Clock, std.sys.Stdio } {
+    let t = Tally { list: [], offs: [], missing: 0, dropouts: 0, lost_ms: 0.0, differ: 0 }
+    queue_up()
+    let press = server.steady_us()
+    let _ = server.MusicOrders.give(.Start)
+    let _ = await_all(mut t, "start", 0, press, { w => w == .Heard })
+    let dice = server.pretend.Dice.new(9)
+    for n in 0..count {
+        std.sys.Clock.sleep(std.time.nanos((20_000_000.0 + dice.roll() * 60_000_000.0).to_u64()))
+        let percent = 20 + n % 50
+        let from = server.pretend.Stage.count()
+        press = server.steady_us()
+        for i in 0..EVERYONE { server.Rooms.set_volume(NAMES[i], percent) }
+        server.pretend.Stage.say(server.pretend.Moment { who: 4, what: .Volume(percent), at: press, off: 0 })
+        let _ = await_all(mut t, "volume", from, press, { w => w == .Volume(percent) })
+    }
+    count_trouble(mut t, 0)
+    for i in 0..EVERYONE - 1 {
+        let all: Vec<i64> = []
+        for x in t.list { if x.0 == "volume" && x.1 == i { all.push((x.2 * 10.0).to_i64()) } }
+        all.sort()
+        let slow = all.filter({ v => v > 2_000 }).len()
+        say("RESULT\tvolume\t${NAMES[i]}\t${t.row("volume", i)}\t99 of 100 within ${all[all.len() * 99 / 100].to_f64() / 10.0}, $slow over 200 ms")
+    }
+    say("RESULT\tdropouts ${t.dropouts}, ${t.missing} missing")
+}
+
+priv fn steady(minutes: u64) needs { server.pretend.Stage, server.Library, server.MusicOrders, std.sys.Clock, std.sys.Stdio } {
+    let t = Tally { list: [], offs: [], missing: 0, dropouts: 0, lost_ms: 0.0, differ: 0 }
+    queue_up()
+    let press = server.steady_us()
+    let _ = server.MusicOrders.give(.Start)
+    let _ = await_all(mut t, "start", 0, press, { w => w == .Heard })
+    let from = server.pretend.Stage.count()
+    std.sys.Clock.sleep(std.time.seconds((minutes * 60).to_i64()))
+    count_trouble(mut t, from)
+    let stops: u64 = 0
+    for m in server.pretend.Stage.since(from) { if m.what == .Silent { stops += 1 } }
+    say("RESULT\t$minutes minutes: ${t.dropouts} dropouts, ${t.lost_ms} ms in all, $stops stops, ${t.differ} pieces differed, ${t.missing} missing")
+}
+
+/// Plays one make-believe speaker until the program ends.
+priv fn act(dir: str, i: u64, k: Vec<server.pretend.Kind>, sound: u16, casts: (u16, u16), air: std.os.Fd)
+    needs { server.pretend.Stage, server.Programme, link.noise.Curve, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    while !std.tasks.scope_cancelled() {
+        match i {
+            0 | 2 => { server.pretend.play(i, k[i], sound, false) catch { _ => {} } }
+            1 => {
+                let n = server.pretend_page.serve(dir, 1, k[1], casts.0, sound) catch { _ => 0u64 }
+                say("The Google page was opened $n times")
+            }
+            3 => { server.pretend_air.serve(3, k[3], air) catch { _ => {} } }
+            4 => server.pretend_old.serve(dir, 4, casts.1)
+            _ => { if server.pretend.Stage.page(1).is_some() { server.pretend.play(1, k[1], sound, true) catch { _ => {} } } }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.Overflow, server.BadConfig } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.tls.Native, link.noise.Curve, server.State.Memory, server.Programme.Memory, server.CdRate.Memory, server.Relays.Memory, server.Rooms.Memory([]), server.Groups.Memory([]), http.SseHub.Memory(http.SseHubConfig {}), link.airplay.PreciseClock.Memory, server.Library.File(server.no_library()), server.Tap.Worker, server.MusicOrders.Queue, server.SpotifyInbox.Queue, server.Errands.Queue, server.pretend.Stage.Memory } {
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == "guests" {
+            let port = std.num.parse_u64(args[1])?.to_u16()
+            let seconds = std.num.parse_u64(args[2])?.to_i64()
+            scope {
+                let visit = fork { std.tasks.for_n_unordered(2, 2, { i => server.pretend.play(i * 2, kinds()[i * 2], port, false) catch { _ => {} } }) }
+                std.sys.Clock.sleep(std.time.seconds(seconds))
+                std.tasks.Task.cancel(move visit)
+            }
+            return 0
+        }
+        if args.len() >= 5 && args[0] == "real" {
+            let percent: Option<u64> = if args[3] == "silent" { .None } else { .Some(std.num.min(std.num.parse_u64(args[3])?, 30)) }
+            let t = server.start_real.Trial { guests: [], joining: 0, rounds: std.num.clamp(std.num.parse_u64(args[2])?, 1, 500), percent }
+            for a in args.view_of()[4..args.len()] {
+                let eq = a.find("=") catch { _ => return 2 }
+                let value: str = "${a[eq + 1..a.len()]}"
+                match a[0..eq] {
+                    "page" => t.guests.push(.Page(value))
+                    "stream" => t.guests.push(.Stream(value))
+                    "air" => t.guests.push(.Air(value))
+                    "joins" => { t.joining = std.num.parse_u64(value)? }
+                    _ => return 2
+                }
+            }
+            let where = server.config_dir()?
+            let ring = server.open_keys(where)?
+            provide { server.Keyring.File(move ring, move where) } { server.start_real.perform(t, std.num.parse_u64(args[1])?.to_u16())? }
+            return 0
+        }
+        if args.len() != 2 || (args[0] != "pretend" && args[0] != "steady" && args[0] != "orders") {
+            say("usage: start_check pretend ROUNDS | steady MINUTES | orders COUNT | guests PORT SECONDS | real PORT ROUNDS silent|PERCENT SPEAKER...")
+            return 2
+        }
+        let many = std.num.parse_u64(args[1])?
+        let dir = std.r#test.TempDir.with_prefix("emberline-start")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        let certs = dir.path()
+        server.fake_receiver.make_certificate(certs)?
+        let keys = server.open_keys(path)?
+        provide { server.Keyring.File(move keys, move path) } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let air = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+            defer { std.sys.Net.close(move air) ?? () }
+            let sound = std.sys.Net.local_port(listener)?
+            let ports = (free_port()?, free_port()?)
+            let casts: Vec<server.CastSpeaker> = [
+                server.CastSpeaker { name: NAMES[1], addr: "127.0.0.1", port: ports.0.to_u64(), kind: "page" }
+                server.CastSpeaker { name: NAMES[4], addr: "127.0.0.1", port: ports.1.to_u64(), kind: "stream" }
+            ]
+            let airs: Vec<server.AirplaySpeaker> = [server.AirplaySpeaker { name: NAMES[3], addr: "127.0.0.1:${std.sys.Net.local_port(air)?}", way: "classic" }]
+            let sources = server.Sources { me: std.sys.Process.self_path()?, folder: "", loops: "", reach: .Internet }
+            scope {
+                let a = fork { server.serve_speakers(listener) }
+                defer std.tasks.Task.cancel(move a)
+                let b = fork { server.keep_casts_on(casts, sound) }
+                defer std.tasks.Task.cancel(move b)
+                let c = fork { server.keep_airplay(airs, []) }
+                defer std.tasks.Task.cancel(move c)
+                let d = fork { server.run_tap(sources) }
+                defer std.tasks.Task.cancel(move d)
+                let e = fork { server.keep_music(0) }
+                defer std.tasks.Task.cancel(move e)
+                let f = fork { std.tasks.for_n_unordered(6, 6, { i => act(certs, i, kinds(), sound, ports, air) }) }
+                defer std.tasks.Task.cancel(move f)
+                std.sys.Clock.sleep(std.time.seconds(3))
+                if args[0] == "steady" { steady(many) } else if args[0] == "orders" { orders(many) } else { rounds(many) }
+            }
+        }
+        0
+    }
+}

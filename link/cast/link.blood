@@ -4,6 +4,10 @@ namespace link.cast
 @derive(Copy, Eq, Show)
 pub enum Order {
     Nothing
+    /// Nothing now, and look again after this long, if nothing else happens before.
+    Later { ns: u64 }
+    /// Open what the sound needs. Until then the speaker shows and does nothing.
+    Open
     /// From 0 to 100.
     Volume { percent: u64 }
     /// Silence a stream at once, or let it be heard again.
@@ -30,10 +34,7 @@ priv const OPEN_NS: u64 = 30_000_000_000
 priv const PING_NS: u64 = 5_000_000_000
 /// A speaker that has said nothing for this long is gone.
 priv const SILENT_NS: u64 = 20_000_000_000
-/// How often to look for an order while nothing arrives.
-priv const ORDER_NS: u64 = 250_000_000
-/// The same for a stream, where a pause must be heard at once.
-priv const STREAM_ORDER_NS: u64 = 100_000_000
+priv const BELL: std.sys.Token = std.sys.Token { raw: 2 }
 
 priv fn wait(mut p: std.sys.Poller, fd: i32, writing: bool, ns: u64) needs { std.sys.Poll } fails { Error } {
     let flag = if writing { std.sys.InterestFlag.Writable } else { std.sys.InterestFlag.Readable }
@@ -55,8 +56,9 @@ pub fn our_address(speaker: str) -> Option<str> needs { std.sys.Net } {
 /// leaves, or the program ends. Fails `Refused` when the speaker cannot play this kind of sound.
 ///
 /// `on_news` hears of each pairing token before the speaker is sent to its server, so it can be
-/// stored in time. `next_order` is given the steady time.
-pub fn run(addr: std.sys.SocketAddr, sound: Sound, on_news: (News) -> (), next_order: (u64) -> Order)
+/// stored in time. `next_order` is given the steady time. It is asked when something arrives, when
+/// it said so, and when somebody uses the waker that `on_start` is given.
+pub fn run(addr: std.sys.SocketAddr, sound: Sound, on_start: (std.sys.Waker) -> (), on_news: (News) -> (), next_order: (u64) -> Order)
     needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { _ => fail .Unreachable }
     std.sys.Net.set_nonblocking(fd, true) ?? ()
@@ -68,19 +70,23 @@ pub fn run(addr: std.sys.SocketAddr, sound: Sound, on_news: (News) -> (), next_o
     let poller = std.sys.Poll.open() catch { _ => fail .Unreachable }
     defer { std.sys.Poll.close(mut poller) ?? () }
     std.sys.Poll.register(mut poller, raw, TOKEN, std.sys.Interest.of(.Readable)) catch { _ => fail .Unreachable }
+    let bell = poller.waker(BELL) catch { _ => fail .Unreachable }
+    defer std.sys.Waker.release(move bell)
+    on_start(bell)
     let began = std.sys.Clock.now()
     while true {
         let step = conn.handshake() catch { _ => fail .Unreachable }
         if step is .Done(_) { break }
         if step == .Closed || std.sys.Clock.now() - began > CONNECT_NS || std.tasks.scope_cancelled() { fail .Unreachable }
-        wait(mut poller, raw, step == .WantWrite, ORDER_NS)?
+        wait(mut poller, raw, step == .WantWrite, CONNECT_NS)?
     }
 
     let t = match sound {
         .Page { .. } => Talk.new()
         .Stream { .. } => Talk.for_stream()
     }
-    let patience = if sound is .Stream { .. } { STREAM_ORDER_NS } else { ORDER_NS }
+    t.hold()
+    let opened_at: u64 = 0
     let started = false
     let tx = std.bytes.Bytes.new()
     let rx = std.bytes.Bytes.new()
@@ -139,14 +145,21 @@ pub fn run(addr: std.sys.SocketAddr, sound: Sound, on_news: (News) -> (), next_o
         if now - heard > SILENT_NS { fail .Unreachable }
         // An old speaker opens the page but cannot run it, so the page never introduces itself.
         // A speaker that cannot play a stream may say nothing either.
-        if !started && now - began > OPEN_NS { fail .Refused }
+        if !started && opened_at != 0 && now - opened_at > OPEN_NS { fail .Refused }
         if now - pinged > PING_NS {
             pinged = now
             tx.push_bytes(t.ping().encode())
         }
         let order = if std.tasks.scope_cancelled() { Order.Stop } else { next_order(now) }
+        let patience = pinged + PING_NS - now
         match order {
             .Nothing => {}
+            .Later(ns) => { patience = std.num.min(patience, ns) }
+            .Open => {
+                opened_at = now
+                for m in t.go_ahead() { tx.push_bytes(m.encode()) }
+                continue
+            }
             .Volume(percent) => tx.push_bytes(t.set_volume(percent).encode())
             .Mute(on) => tx.push_bytes(t.mute(on).encode())
             .Ask => { for m in t.ask_position(now) { tx.push_bytes(m.encode()) } }

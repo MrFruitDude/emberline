@@ -16,6 +16,24 @@ pub struct Room {
     pub by_cast: bool
 }
 
+/// What a speaker gave away about itself, for whoever measures.
+@derive(Copy, Eq, Show)
+pub enum Sign {
+    /// It has the first sound of a programme, this long before that is due.
+    Arrived { spare_us: i64 }
+    /// It says that it plays now.
+    Plays
+    /// It says how far it is from the shared time.
+    Off { us: i64 }
+}
+
+/// `at` is when we heard of it.
+@derive(Eq, Show)
+pub struct RoomSign { pub name: str, pub sign: Sign, pub at: i64 }
+
+/// As many are kept as a few rounds with a full house give.
+priv const SIGNS: u64 = 256
+
 pub shareable service Rooms {
     /// Whether anything is about to play. Google speakers are only woken while it is.
     fn set_music(on: bool)
@@ -54,9 +72,19 @@ pub shareable service Rooms {
     fn take_turns(move t: Turns)
     /// Whether this room must send silence instead of this chunk.
     fn is_hushed(name: str, run: u64, chunk: u64) -> bool
+    /// Somebody may want music soon, at `now` in microseconds. See `early.blood`.
+    fn expect(now: i64)
+    /// When that was last, or 0.
+    fn expected() -> i64
+    fn note(name: str, sign: Sign, at: i64)
+    /// What was noted since `at`, as far as it is still here.
+    fn signs(since: i64) -> Vec<RoomSign>
+    /// Calls `c` whenever any of this changes, until `leave`. Returns its number.
+    fn listen(move c: Caller) -> u64
+    fn leave(id: u64)
 }
 
-struct Plan { music: bool, rooms: Vec<Room>, delays: Vec<RoomDelay>, turns: Turns, only: Option<Vec<str>> }
+struct Plan { music: bool, rooms: Vec<Room>, delays: Vec<RoomDelay>, turns: Turns, only: Option<Vec<str>>, expected: i64, signs: std.VecDeque<RoomSign> }
 
 priv fn Plan.room(mut p: Plan, name: str) -> u64 {
     for i in 0..p.rooms.len() { if p.rooms[i].name == name { return i } }
@@ -84,7 +112,7 @@ priv fn us(ms: f64) -> i64 { std.f64.round(ms * 1000.0).to_i64() }
 priv fn Plan.held_back(p: Plan) -> i64 { held_back(p.delays.map { d => us(d.ms) }) }
 
 priv fn new_plan(left_out: Vec<str>) -> Shared<Mutex<Plan>> {
-    let p = Plan { music: false, rooms: [], delays: [], turns: Turns.none(), only: .None }
+    let p = Plan { music: false, rooms: [], delays: [], turns: Turns.none(), only: .None, expected: 0, signs: std.VecDeque.new() }
     for n in left_out {
         let i = p.room(n)
         p.rooms[i].left_out = true
@@ -94,8 +122,13 @@ priv fn new_plan(left_out: Vec<str>) -> Shared<Mutex<Plan>> {
 
 pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
     let plan: Shared<Mutex<Plan>> = new_plan(left_out)
+    let ears: Shared<Mutex<Ears>> = new_ears()
+    defer close_ears(move ears)
 
-    fn set_music(on: bool) { Shared.with_mutex(plan, { mut p => p.music = on }) }
+    fn set_music(on: bool) {
+        Shared.with_mutex(plan, { mut p => p.music = on })
+        ring(ears, false)
+    }
     fn music() -> bool { Shared.with_mutex(plan, { p => p.music }) }
     fn is_in(name: str) -> bool {
         Shared.with_mutex(plan, { p =>
@@ -104,12 +137,16 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
         })
     }
     fn is_chosen(name: str) -> bool { Shared.with_mutex(plan, { p => !p.rooms.any({ r => r.name == name && r.left_out }) }) }
-    fn only(names: Option<Vec<str>>) { Shared.with_mutex(plan, { mut p => p.only = names.clone() }) }
+    fn only(names: Option<Vec<str>>) {
+        Shared.with_mutex(plan, { mut p => p.only = names.clone() })
+        ring(ears, false)
+    }
     fn choose(name: str, on: bool) {
         Shared.with_mutex(plan, { mut p =>
             let i = p.room(name)
             p.rooms[i].left_out = !on
         })
+        ring(ears, false)
     }
     fn known() -> Vec<str> { Shared.with_mutex(plan, { p => p.rooms.map { r => r.name.clone() } }) }
     fn left_out() -> Vec<str> {
@@ -138,9 +175,10 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
             let i = p.room(name)
             p.ask(i, percent)
         })
+        ring(ears, false)
     }
     fn set_all(percent: u64) -> Vec<(str, u64)> {
-        Shared.with_mutex(plan, { mut p =>
+        let all = Shared.with_mutex(plan, { mut p =>
             let out: Vec<(str, u64)> = []
             let top = p.loudest() ?? 0
             for i in 0..p.rooms.len() {
@@ -151,6 +189,8 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
             }
             out
         })
+        ring(ears, false)
+        all
     }
     fn volume(name: str) -> Option<u64> {
         Shared.with_mutex(plan, { p =>
@@ -166,7 +206,10 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
         })
     }
     fn delays() -> Vec<RoomDelay> { Shared.with_mutex(plan, { p => p.delays.clone() }) }
-    fn set_delays(list: Vec<RoomDelay>) { Shared.with_mutex(plan, { mut p => p.delays = list.clone() }) }
+    fn set_delays(list: Vec<RoomDelay>) {
+        Shared.with_mutex(plan, { mut p => p.delays = list.clone() })
+        ring(ears, false)
+    }
     fn shift(name: str) -> i64 {
         Shared.with_mutex(plan, { p =>
             let own: i64 = 0
@@ -178,8 +221,29 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
     fn take_turns(move t: Turns) {
         let fresh = move t
         Shared.with_mutex(plan, { mut p => std.mem.swap(mut p.turns, mut fresh) })
+        ring(ears, false)
     }
     fn is_hushed(name: str, run: u64, chunk: u64) -> bool { Shared.with_mutex(plan, { p => p.turns.hushes(name, run, chunk) }) }
+    fn expect(now: i64) {
+        Shared.with_mutex(plan, { mut p => p.expected = now })
+        ring(ears, false)
+    }
+    fn expected() -> i64 { Shared.with_mutex(plan, { p => p.expected }) }
+    fn note(name: str, sign: Sign, at: i64) {
+        Shared.with_mutex(plan, { mut p =>
+            if p.signs.len() >= SIGNS { let _ = p.signs.pop_front() }
+            p.signs.push_back(RoomSign { name: name.clone(), sign, at })
+        })
+    }
+    fn signs(since: i64) -> Vec<RoomSign> {
+        Shared.with_mutex(plan, { p =>
+            let out: Vec<RoomSign> = []
+            for i in 0..p.signs.len() { if p.signs.get(i) is .Some(n) && n.at >= since { out.push(RoomSign { name: n.name.clone(), sign: n.sign, at: n.at }) } }
+            out
+        })
+    }
+    fn listen(move c: Caller) -> u64 { hear_from(ears, move c) }
+    fn leave(id: u64) { Shared.with_mutex(ears, { mut e => e.remove(id) }) }
 }
 
 /// A name as part of an address: lower case, with dashes for everything unusual.

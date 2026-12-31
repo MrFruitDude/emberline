@@ -76,8 +76,10 @@ priv const FORGET: u64 = 26_460_000
 priv const MOST_FAILURES: u64 = 5
 /// After so long a pause, the decoder is let go. Playing on then starts it anew.
 priv const LONG_PAUSE_NS: u64 = 600_000_000_000
-/// A live station needs more time in hand than a file, as nothing can be fetched ahead.
-priv const LIVE_START_US: i64 = 2_500_000
+/// How long to wait for sound before orders are looked at again, or the other way round.
+priv const SOON_NS: u64 = 20_000_000
+/// With this much sound in hand, a live station's next piece is not urgent.
+priv const EASY_US: i64 = 1_000_000
 
 struct Deck {
     doing: Doing
@@ -92,6 +94,10 @@ struct Deck {
     level: Level
     /// Decoded sound that is not on its way yet.
     waiting: std.VecDeque<Vec<u8>>
+    /// Finished chunks of a live station that has not started, until they are enough to start.
+    hand: Vec<Vec<u8>>
+    /// The programme's number when the page was last told since when it plays.
+    told: u64
     /// The first sound of this row is on its way.
     started: bool
     /// The tap has nothing more for this row.
@@ -122,7 +128,7 @@ struct Deck {
 pub fn Deck.new(crossfade_ms: u64) -> Deck {
     Deck {
         doing: .Nothing, smooth: Smoother.new(), blend: music.mix.Blender.new(crossfade_ms), crossfade_ms, job: 0, row: .None, from_ms: 0,
-        seconds: 0, level: Level.new(0.0), waiting: std.VecDeque.new(), started: false, ended: false, over: false, begun: false, made: 1_000,
+        seconds: 0, level: Level.new(0.0), waiting: std.VecDeque.new(), hand: [], told: 0, started: false, ended: false, over: false, begun: false, made: 1_000,
         marks: std.VecDeque.new(), failures: 0, heard: .None, heard_from: 0, heard_ms: 0, left_at: .None, lent: [], early: .None, paused_ms: 0,
     }
 }
@@ -209,7 +215,7 @@ priv fn Deck.go_on(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Li
     // Spotify may have left on its own, and then it has to be asked again.
     if d.doing == .Playing || (d.doing == .Lending && Programme.holder() == .Spotify) { return }
     if d.doing == .Paused {
-        if Programme.resume_for(.Queue, steady_us() + START_US) {
+        if Programme.resume_for(.Queue, steady_us() + Programme.lead()) {
             d.doing = .Playing
             Rooms.set_music(true)
             d.tell_playing(true)
@@ -262,6 +268,7 @@ priv fn Deck.drop_sound(mut d: Deck) needs { Programme, Tap } {
     d.job = 0
     d.row = .None
     d.waiting = std.VecDeque.new()
+    d.hand = []
     d.marks = std.VecDeque.new()
     d.begun = false
     d.over = false
@@ -325,6 +332,8 @@ fn Deck.step(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library,
     }
     d.news()
     if d.doing != .Playing { return }
+    // It began again when the first speaker was ready, so it plays since later than the page thinks.
+    if d.begun && d.heard.is_some() && Programme.current() != d.told { d.tell_playing(true) }
     let ahead = if d.begun { Programme.end_at() - steady_us() } else { 0 }
     if d.over || ahead > AHEAD_US {
         // Fill up once a second, or be back when there is something to say.
@@ -339,8 +348,12 @@ fn Deck.step(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library,
         if d.waiting.pop_front() is .Some(pcm) { d.play(pcm); return }
     }
     if d.ended { d.go_to_next(); return }
-    // Orders are looked at in between, so this must not wait for long.
-    let .Some(piece) = Tap.take(d.job, 100_000_000) else { return }
+    let next = Tap.take(d.job, if d.begun { 0 } else { SOON_NS })
+    let .Some(piece) = next else {
+        // Nothing more is decoded yet. An order ends this wait, and the first sound the one above.
+        if d.begun { if MusicOrders.take(if ahead > EASY_US { 200_000_000 } else { SOON_NS }) is .Some(o) { d.obey(o) } }
+        return
+    }
     match piece {
         .Sound(pcm) => {
             let live = if d.row is .Some(r) { is_live(r) } else { false }
@@ -354,7 +367,7 @@ fn Deck.step(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library,
             // A recording's own title is better known from the library.
             let station = if d.row is .Some(r) { r.item.kind == .Station } else { false }
             if station && !d.started { d.early = .Some((artists, title)) } else if station {
-                d.marks.push_back(Mark { chunk: d.made, news: .Title { artists, title } })
+                d.marks.push_back(Mark { chunk: d.made + d.hand.len(), news: .Title { artists, title } })
             }
         }
         .Length(ms) => { d.seconds = ms / 1000 }
@@ -456,12 +469,16 @@ priv fn Deck.send(mut d: Deck, sound: [f32]) needs { Programme, std.sys.Clock } 
     while d.smooth.take() is .Some(chunk) {
         let now = steady_us()
         // Late sound cannot be played in time, so after a gap everyone starts afresh together.
-        if !d.begun || (Programme.holder() == .Queue && Programme.end_at() < now + 200_000) {
+        if !d.begun || (Programme.holder() == .Queue && Programme.end_at() < now + Programme.too_late()) {
+            let lead = Programme.lead()
             let live = if d.row is .Some(r) { r.item.kind == .Station } else { false }
-            let _ = Programme.begin_for(.Queue, now + (if live { LIVE_START_US } else { START_US }))
+            d.hand.push(move chunk)
+            if live && !can_start_live(d.hand.len().to_i64() * CHUNK_US, lead) { continue }
+            let _ = Programme.begin_for(.Queue, now + lead)
             d.begun = true
-        }
-        if Programme.add_for(.Queue, move chunk) { d.made += 1 }
+        } else { d.hand.push(move chunk) }
+        let ready = std.mem.take(mut d.hand)
+        for c in move ready { if Programme.add_for(.Queue, move c) { d.made += 1 } }
     }
 }
 
@@ -523,8 +540,9 @@ fn now_text(what: str, name: str, value: str) -> core.Report {
     core.Report { id: "music.$what", name: .Some(name.clone()), value: .Text(value.clone()) }
 }
 
-priv fn Deck.tell_playing(d: Deck, on: bool) needs { State, http.SseHub, Programme, std.sys.Clock } {
+priv fn Deck.tell_playing(mut d: Deck, on: bool) needs { State, http.SseHub, Programme, std.sys.Clock } {
     let now = unix_ms()
+    d.told = Programme.current()
     let list: Vec<core.Report> = [core.Report { id: "music.playing", name: .Some("Music"), value: .Switch(on) }]
     // The page counts from here, so nobody has to send the time every second.
     if on { list.push(core.Report { id: "music.started_ms", name: .Some("Started"), value: .Number((now - d.position_ms().to_i64()).to_f64()) }) }

@@ -93,7 +93,7 @@ priv struct ListWant { id: Option<u64>, name: Option<str>, uris: Option<Vec<str>
 priv const FIRST: u32 = 200
 
 /// `access` is the same as for `Web`.
-pub layer MusicPages(access: view Access, setup: view MusicSetup): http.Exchange needs { http.Exchange, State, http.SseHub, Library, Errands, MusicOrders, std.sys.Fs, std.sys.Clock } {
+pub layer MusicPages(access: view Access, setup: view MusicSetup): http.Exchange needs { http.Exchange, State, http.SseHub, Library, Errands, MusicOrders, Rooms, std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.Exchange.routes(mut b)?
         b.add(.Get, "/api/music/library", 200)?
@@ -120,6 +120,8 @@ pub layer MusicPages(access: view Access, setup: view MusicSetup): http.Exchange
         }
         // As in `Web`: other websites cannot add this header.
         if meta.route_id >= 210 && req.header("x-emberline").is_none() { return .Reply(http.Response.text(403, "missing X-Emberline header\n")) }
+        // Whoever looks around in the music may soon want to hear some.
+        Rooms.expect(steady_us())
         let answer = music_answer(meta.route_id, mut req, setup) catch { http.Answered { answer } => answer }
         .Reply(answer.with_header("Cache-Control", "no-store"))
     }

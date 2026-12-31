@@ -1,0 +1,92 @@
+/// The control side of a make-believe Google speaker that can run the player page. The page itself
+/// is `server.pretend.play`. `openssl s_server` does the TLS, as in `fake_receiver`.
+namespace server.pretend_page
+
+priv const RECEIVER: str = "urn:x-cast:com.google.cast.receiver"
+priv const PAGE: str = "urn:x-cast:sendspin"
+/// Opening the page takes about this long on a real speaker.
+pub const LAUNCH_US: i64 = 2_500_000
+
+struct Desk { who: u64, open: bool, launch_at: i64, volume: f64, out: std.bytes.Bytes, port: u16, dice: server.pretend.Dice, lines: std.VecDeque<(i64, Vec<u8>)>, launches: u64 }
+
+priv fn Desk.say(mut d: Desk, from: str, topic: str, body: str) {
+    let m = link.cast.Message { from: from.clone(), to: "sender-emberline", topic: topic.clone(), body: body.clone() }
+    d.out.push_bytes(m.encode())
+}
+
+priv fn Desk.tell_apps(mut d: Desk, id: u64) {
+    let apps = if d.open { "[{\"appId\":\"938CBF87\",\"sessionId\":\"s1\",\"transportId\":\"p1\",\"namespaces\":[{\"name\":\"$PAGE\"}]}]" } else { "[]" }
+    d.say("receiver-0", RECEIVER, "{\"type\":\"RECEIVER_STATUS\",\"requestId\":$id,\"status\":{\"applications\":$apps,\"volume\":{\"level\":${d.volume},\"muted\":false}}}")
+}
+
+priv fn Desk.hear(mut d: Desk, m: link.cast.Message, now: i64) needs { server.pretend.Stage, link.noise.Curve } fails { std.json.Bad, link.noise.Broken } {
+    let c = std.json.Cursor.new(std.bytes.of_str(m.body))
+    let kind = c.field("type")?.as_str()?
+    let id: u64 = 0
+    if c.opt_field("requestId")? is .Some(n) { id = n.as_u64()? }
+    match kind {
+        "PING" => d.say("receiver-0", m.topic, "{\"type\":\"PONG\"}")
+        "LAUNCH" => {
+            d.launch_at = now + LAUNCH_US
+            d.launches += 1
+        }
+        "GET_STATUS" => d.tell_apps(id)
+        "SET_VOLUME" => {
+            if c.field("volume")?.opt_field("level")? is .Some(v) {
+                d.volume = v.as_f64()?
+                server.pretend.Stage.say(server.pretend.Moment { who: d.who, what: .Volume((d.volume * 100.0 + 0.5).to_u64()), at: now, off: 0 })
+            }
+            d.tell_apps(id)
+        }
+        "STOP" => {
+            d.open = false
+            server.pretend.Stage.close_page(d.who)
+            d.tell_apps(id)
+        }
+        "identify" => d.say("p1", PAGE, "{\"type\":\"identity\",\"pairingToken\":\"${server.pretend.token(d.who)?}\"}")
+        "config" => server.pretend.Stage.send_page(d.who, d.port)
+        _ => {}
+    }
+}
+
+/// Answers on `port` until the program ends. The page fetches its sound from `sound_port`. Returns
+/// how often the page was opened, which on a real speaker is how often it chimed.
+pub fn serve(dir: str, who: u64, k: server.pretend.Kind, port: u16, sound_port: u16) -> u64
+    needs { server.pretend.Stage, link.noise.Curve, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, link.cast.Error, link.noise.Broken } {
+    let child = server.fake_receiver.open_tls(dir, port)?
+    defer std.sys.IoChild.abort(move child)
+    let d = Desk { who, open: false, launch_at: 0, volume: 0.3, out: std.bytes.Bytes.new(), port: sound_port, dice: server.pretend.Dice.new(who + 31), lines: std.VecDeque.new(), launches: 0 }
+    let rx = std.bytes.Bytes.new()
+    let raw = std.bytes.Bytes.new()
+    while !std.tasks.scope_cancelled() {
+        let now = server.steady_us()
+        if d.launch_at != 0 && now > d.launch_at {
+            d.launch_at = 0
+            d.open = true
+            d.tell_apps(0)
+        }
+        while d.lines.front() is .Some(f) && f.0 <= now {
+            let got = d.lines.pop_front() ?? (0, [])
+            rx.push_bytes(got.1)
+            while link.cast.decode(rx.view_of())? is .Some(found) {
+                let (m, used) = found
+                rx.consume(used)
+                d.hear(m, now)?
+            }
+        }
+        if d.out.len() > 0 {
+            child.write_all(d.out.view_of())?
+            d.out.clear()
+        }
+        // One connection after another. A new one starts with nothing half read.
+        let nap = if d.lines.front() is .Some(f) { std.num.clamp(f.0 - now, 0, 20_000) } else { 20_000 }
+        raw.clear()
+        let got = child.read_stdout_within(mut raw, nap.to_u64() * 1_000) catch {
+            std.sys.IoError { kind, .. } if kind is .TimedOut => 1
+            e => fail e
+        }
+        if got == 0 { break }
+        if raw.len() > 0 { d.lines.push_back((server.steady_us() + k.trip(mut d.dice), raw.view_of().to_vec())) }
+    }
+    d.launches
+}

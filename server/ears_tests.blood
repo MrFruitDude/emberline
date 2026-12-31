@@ -1,0 +1,88 @@
+namespace server
+
+test "a call before the wait is not lost, and several count as one" {
+    provide { std.sys.Clock.Live, Rooms.Memory([]) } {
+        let nap = Nap.new()
+        defer Nap.close(move nap)
+        let id = Rooms.listen(nap.door())
+        Rooms.set_music(true)
+        Rooms.choose("Hall", false)
+        let from = std.sys.Clock.now()
+        nap.take(5_000_000_000)
+        assert std.sys.Clock.now() - from < 1_000_000_000
+        // Both calls were one. This wait runs its course.
+        nap.take(20_000_000)
+        assert std.sys.Clock.now() - from >= 20_000_000
+        Rooms.leave(id)
+        Rooms.set_music(false)
+        from = std.sys.Clock.now()
+        nap.take(20_000_000)
+        assert std.sys.Clock.now() - from >= 20_000_000
+    }
+}
+
+priv fn all_saw(seen: Vec<std.sync.Atomic<u64>>, run: u64) -> bool {
+    for i in 0..seen.len() { if seen[i].load(.SeqCst) != run { return false } }
+    true
+}
+
+priv fn is_called(n: Nap) -> bool needs { std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    n.take(20_000_000)
+    std.sys.Clock.now() - from < 20_000_000
+}
+
+test "only those who ask for sound are called for each piece of it" {
+    provide { std.sys.Clock.Live, Programme.Memory } {
+        let nap = Nap.new()
+        defer Nap.close(move nap)
+        let id = Programme.listen(nap.door())
+        defer Programme.leave(id)
+        let _ = Programme.begin(0)
+        nap.take(0)
+        Programme.add([1])
+        assert !is_called(nap)
+        Programme.want_sound(id, true)
+        Programme.add([1])
+        assert is_called(nap)
+        Programme.want_sound(id, false)
+        Programme.end()
+        assert is_called(nap)
+    }
+}
+
+priv fn follow_runs(seen: Vec<std.sync.Atomic<u64>>, i: u64) needs { Programme } {
+    let nap = Nap.new()
+    defer Nap.close(move nap)
+    let id = Programme.listen(nap.door())
+    defer Programme.leave(id)
+    let last: u64 = 0
+    while last < 200 {
+        let now = Programme.current()
+        if now == last { nap.take(5_000_000_000) }
+        last = now
+        seen[i].store(now, .SeqCst)
+    }
+}
+
+test "thirty waiting tasks are all woken, every time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Programme.Memory } {
+        let slowest = std.sync.Atomic.new(0u64)
+        let seen: Vec<std.sync.Atomic<u64>> = []
+        for _ in 0..30u64 { seen.push(std.sync.Atomic.new(0u64)) }
+        std.tasks.for_n_unordered(31, 31, { i =>
+            if i < 30 { follow_runs(seen, i) } else {
+                for run in 1..201u64 {
+                    let _ = Programme.begin(0)
+                    let from = std.sys.Clock.now()
+                    while !all_saw(seen, run) {
+                        if std.sys.Clock.now() - from > 4_000_000_000 { break }
+                        std.sys.Clock.sleep(std.time.nanos(50_000))
+                    }
+                    slowest.store(std.num.max(slowest.load(.SeqCst), std.sys.Clock.now() - from), .SeqCst)
+                }
+            }
+        })
+        assert slowest.load(.SeqCst) < 1_000_000_000
+    }
+}

@@ -1,0 +1,144 @@
+/// Wakes everybody who waits for a change, so that nobody has to look again and again.
+///
+/// Whoever waits leaves a caller behind, and `ring` calls them all. There are two kinds. A task
+/// that also waits for a socket leaves its poller's waker. A task that only waits has a `Nap`.
+///
+/// No change can be missed: a call that comes while nobody waits is kept until the next wait,
+/// which then ends at once. So change first and then ring, and after a wait always look at how
+/// things are. Many rings before the next look count as one.
+namespace server
+
+/// How to call one waiting task.
+pub linear enum Caller {
+    Waker { waker: std.sys.Waker }
+    Door { door: std.sync.Sink<bool> }
+}
+
+priv fn Caller.again(c: Caller) -> Caller {
+    match c {
+        .Waker(w) => .Waker(w.share())
+        .Door(d) => .Door(d.share())
+    }
+}
+
+priv fn Caller.release(move c: Caller) {
+    match move c {
+        .Waker(w) => std.sys.Waker.release(move w)
+        .Door(d) => std.sync.Sink.release(move d)
+    }
+}
+
+priv fn Caller.call(c: Caller) {
+    match c {
+        .Waker(w) => w.wake()
+        .Door(d) => { let _ = d.try_send(true) }
+    }
+}
+
+priv linear struct Ear {
+    id: u64
+    caller: Caller
+    /// Also wants to hear of each new piece of sound.
+    sound: bool
+    /// What it needs to play now, if it is a speaker.
+    need: HeadStart
+}
+
+pub linear struct Ears { priv list: Vec<Ear>, priv last: u64 }
+
+pub fn Ears.new() -> Ears { Ears { list: [], last: 0 } }
+
+pub fn Ears.add(mut e: Ears, move c: Caller) -> u64 {
+    e.last += 1
+    e.list.push(Ear { id: e.last, caller: move c, sound: false, need: HeadStart.none() })
+    e.last
+}
+
+pub fn Ears.remove(mut e: Ears, id: u64) {
+    for i in 0..e.list.len() {
+        if e.list[i].id != id { continue }
+        let gone = e.list.swap_remove(i) catch { _ => return }
+        let Ear { caller, .. } = move gone
+        Caller.release(move caller)
+        return
+    }
+}
+
+pub fn Ears.want_sound(mut e: Ears, id: u64, on: bool) {
+    for i in 0..e.list.len() { if e.list[i].id == id { e.list[i].sound = on } }
+}
+
+pub fn Ears.set_need(mut e: Ears, id: u64, n: HeadStart) {
+    for i in 0..e.list.len() { if e.list[i].id == id { e.list[i].need = n } }
+}
+
+/// What the speakers that can play now need.
+pub fn Ears.needs(e: Ears) -> Vec<HeadStart> {
+    let out: Vec<HeadStart> = []
+    for i in 0..e.list.len() { if e.list[i].need.us > 0 { out.push(e.list[i].need) } }
+    out
+}
+
+pub fn Ears.close(move e: Ears) {
+    let Ears { list, .. } = move e
+    for ear in move list {
+        let Ear { caller, .. } = move ear
+        Caller.release(move caller)
+    }
+}
+
+pub fn new_ears() -> Shared<Mutex<Ears>> { Shared.new_mutex(Ears.new()) }
+pub fn close_ears(move e: Shared<Mutex<Ears>>) { Shared.release_with(move e, { move m => Ears.close(std.sync.Mutex.into_inner(move m)) }) }
+
+/// Adds a caller. Returns the number to take it away with.
+pub fn hear_from(ears: Shared<Mutex<Ears>>, move c: Caller) -> u64 {
+    let id = Shared.with_mutex(ears, { mut e => e.add(c.again()) })
+    Caller.release(move c)
+    id
+}
+
+/// Calls everybody, or with `sound` only those who want to hear of new sound.
+pub fn ring(ears: Shared<Mutex<Ears>>, sound: bool) {
+    // Called outside the lock, so that whoever wakes does not run into it.
+    let list = Shared.with_mutex(ears, { e =>
+        let out: Vec<Caller> = Vec.new_linear<Caller>()
+        for i in 0..e.list.len() { if !sound || e.list[i].sound { out.push_linear(e.list[i].caller.again()) } }
+        move out
+    })
+    for c in move list {
+        c.call()
+        Caller.release(move c)
+    }
+}
+
+/// A place to wait in for a task that has nothing else to wait for.
+pub linear struct Nap {
+    priv line: std.sync.Channel<bool>
+    /// The line closes with its last door, and a closed line ends every wait. So keep one here.
+    priv door: std.sync.Sink<bool>
+}
+
+pub fn Nap.new() -> Nap {
+    let line: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    let door = line.sink()
+    Nap { line: move line, door: move door }
+}
+pub fn Nap.door(n: Nap) -> Caller { .Door(n.door.share()) }
+
+/// Waits for a call, for `ns` at most, or until the program ends.
+pub fn Nap.take(n: Nap, ns: u64) { let _ = n.line.recv_timeout(ns) }
+
+pub fn Nap.close(move n: Nap) {
+    let Nap { line, door } = move n
+    std.sync.Sink.release(move door)
+    std.sync.Channel.release(move line)
+}
+
+/// For waits that only a call ends.
+pub const LONG_NS: u64 = 3_600_000_000_000
+
+/// Something that several callbacks of one task read and write.
+pub struct Slot { priv value: std.sync.Atomic<u64> }
+pub fn Slot.new() -> Slot { Slot { value: std.sync.Atomic.new(0u64) } }
+pub fn Slot.get(s: Slot) -> u64 { s.value.load(.Relaxed) }
+pub fn Slot.put(s: Slot, v: u64) { s.value.store(v, .Relaxed) }

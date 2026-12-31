@@ -139,8 +139,6 @@ pub fn Smoother.take(mut s: Smoother) -> Option<Vec<u8>> {
     .Some(out)
 }
 
-/// From the first sound to when it is heard. Speakers need time to receive it.
-priv const START_US: i64 = 1_200_000
 /// How far ahead the sound is prepared, which is how long a network hiccup may last.
 priv const AHEAD_US: i64 = 4_000_000
 priv const SECOND_NS: u64 = 1_000_000_000
@@ -186,7 +184,7 @@ priv fn on_event(mut p: Player, e: SpotifyEvent) -> bool needs { State, http.Sse
             Rooms.set_music(true)
             if p.mode == .Paused {
                 // If someone else played in the meantime, the sound starts afresh when it arrives.
-                p.mode = if Programme.resume_for(.Spotify, steady_us() + START_US) { .Playing } else { .Quiet }
+                p.mode = if Programme.resume_for(.Spotify, steady_us() + Programme.lead()) { .Playing } else { .Quiet }
             }
             publish([core.Report { id: "music.playing", name: .Some("Music"), value: .Switch(true) }], unix_ms())
         }
@@ -250,8 +248,8 @@ priv fn play(mut p: Player) needs { State, http.SseHub, Programme, std.sys.Clock
         if p.mode == .Playing && !ours { return }
         // Late sound cannot be played in time, so after a gap everyone starts afresh together. While
         // quiet, the programme is only ours when the queue passed it on, to follow what is in it.
-        if !ours || Programme.current() == 0 || Programme.end_at() < now + 200_000 {
-            let _ = Programme.begin_for(.Spotify, now + START_US)
+        if !ours || Programme.current() == 0 || Programme.end_at() < now + Programme.too_late() {
+            let _ = Programme.begin_for(.Spotify, now + Programme.lead())
         }
         if p.mode == .Quiet {
             p.mode = .Playing
@@ -370,8 +368,10 @@ priv fn run_spotify(cmd: std.sys.RawCommand)
         // librespot takes no orders from us, so ending it is the way to stop it. The app then shows
         // that it stopped, and Emberline is back in its list a moment later.
         if (p.mode == .Playing || p.held) && Programme.holder() != .Spotify { return true }
-        // While paused, librespot waits for us to read again, so events are all there is.
-        let patience = if p.mode == .Paused { SECOND_NS } else { 0 }
+        // With enough sound in hand, or while paused, librespot waits for us to read again. Then
+        // events are all there is.
+        let full = p.mode == .Playing && Programme.end_at() - steady_us() > AHEAD_US
+        let patience = if p.mode == .Paused { SECOND_NS } else if full { 100_000_000 } else { 0 }
         while SpotifyInbox.take(patience) is .Some(e) {
             if e.kind == "end_of_track" { ending = .Some(e.clone()) }
             if e.kind == "track_changed" {
@@ -392,15 +392,8 @@ priv fn run_spotify(cmd: std.sys.RawCommand)
             }
             if p.mode != .Paused { break }
         }
-        if p.mode == .Paused { continue }
-        if p.mode == .Playing {
-            let ahead = Programme.end_at() - steady_us()
-            if ahead > AHEAD_US {
-                std.sys.Clock.sleep(std.time.millis(100))
-                continue
-            }
-            if ahead < 0 { silence(mut p) }
-        }
+        if p.mode == .Paused || full { continue }
+        if p.mode == .Playing && Programme.end_at() < steady_us() { silence(mut p) }
         let got = child.read_within(mut raw, if p.mode == .Quiet { SECOND_NS } else { 100_000_000 }) catch {
             std.sys.IoError { kind, .. } if kind is .TimedOut => {
                 if std.mem.replace(mut ending, .None) is .Some(e) { let _ = MusicOrders.give(.Spotify { kind: e.kind.clone(), track: e.track.clone() }) }

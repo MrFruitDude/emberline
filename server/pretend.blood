@@ -1,0 +1,445 @@
+/// Make-believe speakers on this machine, to measure how soon and how well each kind is heard.
+///
+/// They speak the real protocols over real sockets. What a home adds is made up: the time each
+/// message takes through the air, clocks that run a little wrong, and outputs that need a moment.
+/// They make no sound. Instead they work out from what arrived, and when, what would be heard.
+namespace server.pretend
+
+/// What one kind of speaker is like. Times are in microseconds.
+@derive(Eq, Show)
+pub struct Kind {
+    pub name: str
+    /// What it says it needs.
+    pub lead_ms: u64
+    pub buffer_ms: u64
+    /// How long a message takes to reach it. Most take little more than the least.
+    pub least_us: i64
+    pub most_us: i64
+    /// From the start of a stream until its output runs.
+    pub open_us: i64
+    /// Sound must be handed to the output this long before it is heard.
+    pub output_us: i64
+    /// How much too slow its clock is, in millionths.
+    pub slower: f64
+}
+
+/// Something a listener next to a speaker would notice.
+@derive(Copy, Eq, Show)
+pub enum What {
+    Joined
+    /// Sound begins.
+    Heard
+    /// Sound ends.
+    Silent
+    Volume { percent: u64 }
+    /// A gap, or sound that came too late, for this many microseconds.
+    Dropout { us: i64 }
+    /// Others play something else at this moment.
+    Differs
+}
+
+/// `off` is how much too late the sound is heard, in microseconds.
+@derive(Copy, Eq, Show)
+pub struct Moment { pub who: u64, pub what: What, pub at: i64, pub off: i64 }
+
+pub shareable service Stage {
+    fn say(m: Moment)
+    fn since(number: u64) -> Vec<Moment>
+    fn count() -> u64
+    /// Whether everybody who plays something at this moment plays the same.
+    fn agree(at: i64, print: u64) -> bool
+    /// Where a Google speaker was told to fetch its sound, and with what key.
+    fn send_page(who: u64, port: u16)
+    fn page(who: u64) -> Option<u16>
+    fn close_page(who: u64)
+}
+
+struct Notes { all: Vec<Moment>, pages: Vec<(u64, u16)>, prints: Map<i64, u64>, order: std.VecDeque<i64> }
+
+pub layer Stage.Memory: Stage {
+    let notes: Shared<Mutex<Notes>> = Shared.new_mutex(Notes { all: [], pages: [], prints: Map.new(), order: std.VecDeque.new() })
+
+    fn say(m: Moment) { Shared.with_mutex(notes, { mut n => n.all.push(m) }) }
+    fn since(number: u64) -> Vec<Moment> {
+        Shared.with_mutex(notes, { n =>
+            let out: Vec<Moment> = []
+            for i in number..std.num.max(n.all.len(), number) { out.push(n.all[i]) }
+            out
+        })
+    }
+    fn count() -> u64 { Shared.with_mutex(notes, { n => n.all.len() }) }
+    fn agree(at: i64, print: u64) -> bool {
+        Shared.with_mutex(notes, { mut n =>
+            if n.prints.lookup(at) is .Some(p) { return p == print }
+            if n.order.len() > 1_000 { if n.order.pop_front() is .Some(old) { let _ = n.prints.remove(old) } }
+            n.order.push_back(at)
+            n.prints.insert(at, print)
+            true
+        })
+    }
+    fn send_page(who: u64, port: u16) { Shared.with_mutex(notes, { mut n => n.pages.push((who, port)) }) }
+    fn page(who: u64) -> Option<u16> {
+        Shared.with_mutex(notes, { n =>
+            for p in n.pages { if p.0 == who { return .Some(p.1) } }
+            Option<u16>.None
+        })
+    }
+    fn close_page(who: u64) { Shared.with_mutex(notes, { mut n => n.pages.retain({ p => p.0 != who }) }) }
+}
+
+/// Numbers that look random but are the same in every run.
+pub struct Dice { priv seed: u64 }
+pub fn Dice.new(seed: u64) -> Dice { Dice { seed: seed * 7_919 + 17 } }
+/// From 0 to 1.
+pub fn Dice.roll(mut d: Dice) -> f64 {
+    d.seed = (d.seed * 1_103_515_245 + 12_345) % 2_147_483_648
+    (d.seed >> 8).to_f64() / 8_388_608.0
+}
+
+/// How long the next message takes.
+pub fn Kind.trip(k: Kind, mut d: Dice) -> i64 {
+    let r = d.roll()
+    k.least_us + ((k.most_us - k.least_us).to_f64() * r * r * r).to_i64()
+}
+
+/// What a listener hears of a stream of stamped pieces.
+pub struct Ear {
+    who: u64
+    open_us: i64
+    output_us: i64
+    open: bool
+    /// The output runs from here on.
+    ready_at: i64
+    /// Up to when sound is heard without a gap, or 0 in silence.
+    until: i64
+}
+
+pub fn Ear.new(who: u64, k: Kind) -> Ear { Ear { who, open_us: k.open_us, output_us: k.output_us, open: false, ready_at: 0, until: 0 } }
+
+pub fn Ear.start(mut e: Ear, now: i64) needs { Stage } {
+    e.hush(now)
+    if !e.open { e.ready_at = now + e.open_us }
+    e.open = true
+}
+
+/// Forgets everything that was not heard yet.
+pub fn Ear.hush(mut e: Ear, now: i64) needs { Stage } {
+    if e.until > now { Stage.say(Moment { who: e.who, what: .Silent, at: now, off: 0 }) }
+    e.until = 0
+}
+
+pub fn Ear.end(mut e: Ear, now: i64) needs { Stage } {
+    e.hush(now)
+    e.open = false
+}
+
+/// A piece that is to be heard from `at` for `length`, and came in at `came`. The speaker believes
+/// that the time is `wrong` more than it is.
+pub fn Ear.piece(mut e: Ear, at: i64, length: i64, came: i64, wrong: i64) needs { Stage } {
+    if !e.open { return }
+    let ready = std.num.max(came, e.ready_at) + e.output_us
+    if e.until == 0 {
+        if ready >= at + length { return }
+        let first = std.num.max(at, ready)
+        Stage.say(Moment { who: e.who, what: .Heard, at: first - wrong, off: -wrong })
+    } else if at > e.until + 1_000 {
+        Stage.say(Moment { who: e.who, what: .Dropout(at - e.until), at: e.until, off: -wrong })
+    } else if at < e.until - 1_000 {
+        // Two pieces for the same moment: the end of another programme was not taken away.
+        Stage.say(Moment { who: e.who, what: .Dropout(e.until - at), at, off: -wrong })
+    } else if ready > at {
+        Stage.say(Moment { who: e.who, what: .Dropout(std.num.min(ready - at, length)), at, off: -wrong })
+    }
+    e.until = at + length
+}
+
+/// Bytes on their way through the air, in order.
+struct Air { waiting: std.VecDeque<(i64, Vec<u8>)>, last: i64, held: u64 }
+
+priv fn Air.new() -> Air { Air { waiting: std.VecDeque.new(), last: 0, held: 0 } }
+
+/// 20 million bits a second.
+priv fn air_time(bytes: u64) -> i64 { (bytes * 2 / 5).to_i64() }
+
+priv fn Air.send(mut a: Air, now: i64, trip: i64, bytes: [u8]) {
+    a.last = std.num.max(a.last, now + trip) + air_time(bytes.len())
+    a.held += bytes.len()
+    a.waiting.push_back((a.last, bytes.to_vec()))
+}
+
+priv fn Air.arrive(mut a: Air, now: i64) -> Option<(i64, Vec<u8>)> {
+    if a.waiting.front() is .Some(f) && f.0 <= now {
+        let got = a.waiting.pop_front() ?? (0, [])
+        a.held -= got.1.len()
+        return .Some(got)
+    }
+    .None
+}
+
+priv fn Air.next(a: Air) -> i64 { if a.waiting.front() is .Some(f) { f.0 } else { std.i64.MAX } }
+
+priv fn b64(b: [u8]) -> str { std.enc.base64_str(b, .UrlNoPad) }
+priv fn unb64(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(std.bytes.of_str(s), .UrlNoPad)? }
+
+/// The published key of speakers that play for anyone, and the secret of those that do not.
+priv const OPEN_KEY: str = "1b5e24dbc1aed95fc2a5a338a90c05df44bd10f5ec1f4cd66cbf86272767b9d3"
+priv fn hex_key(text: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = (std.num.parse_u64_radix(text[i * 2..i * 2 + 2], 16) ?? 0).to_u8() }
+    out
+}
+priv fn token_key(who: u64) -> [u8; 32] { [(who + 50).to_u8(); 32] }
+priv fn identity(who: u64) -> link.noise.Identity needs { link.noise.Curve } fails { link.noise.Broken } {
+    link.noise.Identity.from_secret(Vec.filled(link.noise.IDENTITY_LEN, (who + 100).to_u8()))?
+}
+
+/// The pairing token that a Google speaker's page shows.
+pub fn token(who: u64) -> str needs { link.noise.Curve } fails { link.noise.Broken } {
+    let all = identity(who)?.keys(.X25519Sha256).public.clone()
+    all.append_move(token_key(who).to_vec())
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    let out = "SP:0"
+    let held: u64 = 0
+    let bits: u64 = 0
+    for b in all {
+        held = held << 8 | b.to_u64()
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            let c = (held >> bits & 31)
+            // The token writes 9 where the usual alphabet has 2.
+            out.push(if c == 26 { "9" } else { letters[c..c + 1] })
+        }
+        held = held & 0xff
+    }
+    if bits > 0 {
+        let c = held << (5 - bits) & 31
+        out.push(if c == 26 { "9" } else { letters[c..c + 1] })
+    }
+    out
+}
+
+priv enum Step { Upgrade, Greet, Shake, Hello, Active }
+
+struct Player {
+    who: u64
+    kind: Kind
+    paired: bool
+    step: Step
+    me: link.noise.Identity
+    once: link.noise.Identity
+    server: Vec<u8>
+    first: Vec<u8>
+    channel: Option<link.noise.Channel>
+    lasting: [u8; 32]
+    ear: Ear
+    /// Its clock: the best of its last questions, and how wrong that makes it.
+    trips: Vec<(i64, i64)>
+    asked: u64
+    ask_at: i64
+    known: bool
+    volume: u64
+    out: std.bytes.Bytes
+}
+
+priv fn Player.text(mut p: Player, body: str) {
+    http.ws_encode_frame_into(mut p.out, true, http.WS_OPCODE_TEXT, std.bytes.of_str(body), .Some([1, 2, 3, 4]))
+}
+
+priv fn Player.tell(mut p: Player, kind: str, payload: str) fails { link.noise.Broken } {
+    let .Some(c) = p.channel.clone() else { fail link.noise.Broken {} }
+    let plain: Vec<u8> = [0]
+    plain.append_move(std.bytes.of_str("{\"type\":\"$kind\",\"payload\":$payload}"))
+    let sealed = c.seal(plain)?
+    p.channel = .Some(c)
+    http.ws_encode_frame_into(mut p.out, true, http.WS_OPCODE_BINARY, sealed, .Some([1, 2, 3, 4]))
+}
+
+/// What its own clock says when the time is `now`.
+priv fn Player.clock(p: Player, now: i64) -> i64 { now + (now.to_f64() * p.kind.slower / 1_000_000.0).to_i64() + 77_000_000 }
+
+/// How much more than the truth it believes the shared time to be.
+priv fn Player.wrong(p: Player, now: i64) -> i64 {
+    if p.trips.is_empty() { return 0 }
+    let best = p.trips[0]
+    for t in p.trips { if t.0 < best.0 { best = t } }
+    p.clock(now) + best.1 - now
+}
+
+priv fn Player.state(mut p: Player) fails { link.noise.Broken } {
+    p.tell("client/state", "{\"available\":true,\"player\":{\"volume\":${p.volume},\"muted\":false,\"output_delay_ms\":0,\"required_lead_time_ms\":${p.kind.lead_ms},\"min_buffer_ms\":${p.kind.buffer_ms},\"supported_commands\":[\"volume\"]}}")?
+}
+
+priv fn Player.on_text(mut p: Player, body: [u8], now: i64) needs { link.noise.Curve } fails { link.noise.Broken, std.json.Bad, std.Malformed } {
+    let m = std.json.Cursor.new(body)
+    match p.step {
+        .Greet => {
+            // Both greetings, byte for byte, open the handshake.
+            p.first.append_move(body.to_vec())
+            p.server = unb64(m.field("payload")?.field("server_id")?.as_str()?)?
+            p.step = .Shake
+        }
+        .Shake => {
+            let data = unb64(m.field("payload")?.field("data")?.as_str()?)?
+            let (reading, hint) = link.noise.ClientHandshake.read(.ChaChaPoly, p.first, p.me.keys(.X25519Sha256), p.server, data)?
+            let how = std.bytes.to_str(hint)?
+            let key = if how.contains("\"lt\"") { p.lasting } else if how.contains("\"pr\"") { token_key(p.who) } else { hex_key(OPEN_KEY) }
+            let (channel, answer) = reading.answer(p.once.keys(.X25519Sha256), key, b"{}")?
+            p.channel = .Some(channel)
+            p.text("{\"type\":\"noise/handshake\",\"payload\":{\"data\":\"${b64(answer)}\"}}")
+            p.step = .Hello
+            p.ask_at = now
+        }
+        _ => fail link.noise.Broken {}
+    }
+}
+
+priv fn Player.on_binary(mut p: Player, sealed: [u8], now: i64) needs { Stage, link.noise.Curve } fails { link.noise.Broken, std.json.Bad, std.Malformed } {
+    let .Some(c) = p.channel.clone() else { fail link.noise.Broken {} }
+    let plain = c.open(sealed)?
+    let before = c.handshake_hash()
+    p.channel = .Some(c)
+    if plain[0] == 4 {
+        let at: i64 = 0
+        for i in 1..9u64 { at = at << 8 | plain[i].to_i64() }
+        let frames = ((plain.len() - 13) / 4).to_i64()
+        let print: u64 = 0
+        for i in 0..200u64 { print = (print * 31 + plain[13 + i * 19].to_u64()) & 0xffff_ffff_ffff }
+        if !Stage.agree(at, print) { Stage.say(Moment { who: p.who, what: .Differs, at, off: 0 }) }
+        p.ear.piece(at, frames * 1_000_000 / 48_000, now, p.wrong(now))
+        return
+    }
+    let m = std.json.Cursor.new(plain.view_of()[1..plain.len()])
+    let load = m.field("payload")?
+    match m.field("type")?.as_str()? {
+        "server/hello" => {
+            p.tell("client/hello", "{\"name\":\"${p.kind.name}\",\"supported_roles\":[\"player@v1\"],\"player@v1_support\":{\"supported_formats\":[{\"codec\":\"pcm\",\"channels\":2,\"sample_rate\":48000,\"bit_depth\":16}],\"buffer_capacity\":2000000},\"supported_pair_methods\":{},\"unpaired_access\":{\"enabled\":${!p.paired}}}")?
+        }
+        "server/activate" => {
+            if (std.bytes.to_str(plain.view_of()[1..plain.len()])?).contains("\"pairing\"") {
+                p.tell("client/pair-finalize", "{\"long_term_psk\":\"${b64(p.lasting)}\"}")?
+            } else {
+                p.step = .Active
+                p.ask_at = now
+            }
+        }
+        "noise/handshake" => {
+            let data = unb64(load.field("data")?.as_str()?)?
+            let (reading, _) = link.noise.ClientHandshake.read(.ChaChaPoly, before, p.me.keys(.X25519Sha256), p.server, data)?
+            let (channel, answer) = reading.answer(p.once.keys(.X25519Sha256), p.lasting, b"{}")?
+            p.tell("noise/handshake", "{\"data\":\"${b64(answer)}\"}")?
+            p.channel = .Some(channel)
+        }
+        "server/time" => {
+            let sent = load.field("client_transmitted")?.as_i64()?
+            let took = load.field("server_received")?.as_i64()?
+            let left = load.field("server_transmitted")?.as_i64()?
+            let here = p.clock(now)
+            if p.trips.len() >= 16 { let _ = p.trips.remove(0) ?? (0, 0) }
+            p.trips.push(((here - sent) - (left - took), ((took - sent) + (left - here)) / 2))
+            if !p.known && p.trips.len() >= 5 {
+                p.known = true
+                p.state()?
+                Stage.say(Moment { who: p.who, what: .Joined, at: now, off: 0 })
+            }
+        }
+        "stream/start" => p.ear.start(now)
+        "stream/clear" => p.ear.hush(now)
+        "stream/end" => p.ear.end(now)
+        "server/command" => {
+            p.volume = load.field("player")?.field("volume")?.as_u64()?
+            Stage.say(Moment { who: p.who, what: .Volume(p.volume), at: now, off: 0 })
+            p.state()?
+        }
+        _ => {}
+    }
+}
+
+/// Everything that has arrived whole.
+priv fn Player.hear(mut p: Player, mut rx: std.bytes.Bytes, now: i64) needs { Stage, link.noise.Curve } fails { link.noise.Broken, std.json.Bad, std.Malformed } {
+    if p.step is .Upgrade {
+        let seen: u64 = 0
+        if (try http.scan_head(rx.view_of(), mut seen)) is .Ok(end) {
+            rx.consume(end)
+            let hello = "{\"type\":\"client/init\",\"payload\":{\"client_id\":\"${b64(p.me.keys(.X25519Sha256).public)}\",\"version\":1,\"suite\":\"25519_ChaChaPoly_SHA256\"}}"
+            p.first = std.bytes.of_str(hello)
+            p.text(hello)
+            p.step = .Greet
+        } else { return }
+    }
+    while http.ws_decode_frame(rx.view_of(), 1_000_000) is .Frame { frame, consumed } {
+        let body = frame.payload.clone()
+        let kind = frame.opcode
+        rx.consume(consumed)
+        if kind == http.WS_OPCODE_TEXT { p.on_text(body, now)? }
+        if kind == http.WS_OPCODE_BINARY { p.on_binary(body, now)? }
+        if kind == http.WS_OPCODE_PING { http.ws_encode_frame_into(mut p.out, true, http.WS_OPCODE_PONG, body, .Some([1, 2, 3, 4])) }
+        if kind == http.WS_OPCODE_CLOSE { fail link.noise.Broken {} }
+    }
+}
+
+/// More than this is not under way at once. The rest waits on the sending side, as in real life.
+priv const IN_THE_AIR: u64 = 65_536
+
+/// Plays for the server at `port` until that hangs up, the page is closed or the program ends.
+/// `paired` is for speakers that only play for who they were paired with.
+pub fn play(who: u64, k: Kind, port: u16, paired: bool)
+    needs { Stage, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, link.noise.Broken, std.json.Bad, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let raw = fd.borrow().raw_fd()
+    let _ = try std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, IN_THE_AIR.to_i32())
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let dice = Dice.new(who + 1)
+    let lasting: [u8; 32] = [(who + 7).to_u8(); 32]
+    let secret: Vec<u8> = Vec.filled(link.noise.IDENTITY_LEN, 0)
+    for i in 0..secret.len() { secret[i] = (dice.roll() * 255.0).to_u8() }
+    let p = Player {
+        who, kind: k.clone(), paired, step: .Upgrade, me: identity(who)?, once: link.noise.Identity.from_secret(secret)?, server: [], first: [], channel: .None
+        lasting, ear: Ear.new(who, k), trips: [], asked: 0, ask_at: std.i64.MAX, known: false, volume: 30, out: std.bytes.Bytes.new()
+    }
+    let there = Air.new()
+    let back = Air.new()
+    let rx = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.new()
+    back.send(server.steady_us(), k.trip(mut dice), std.bytes.of_str("GET /sendspin HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"))
+    while !std.tasks.scope_cancelled() {
+        let now = server.steady_us()
+        while there.arrive(now) is .Some(got) {
+            rx.push_bytes(got.1)
+            p.hear(mut rx, now)?
+        }
+        if p.step is .Active && now >= p.ask_at {
+            p.tell("client/time", "{\"client_transmitted\":${p.clock(now)}}")?
+            p.asked += 1
+            // As our own speakers do: many questions at first, then a few every five seconds.
+            p.ask_at = now + if p.asked < 16 || p.asked % 8 != 0 { 60_000 } else { 5_000_000 }
+        }
+        if p.out.len() > 0 {
+            back.send(now, k.trip(mut dice), p.out.view_of())
+            p.out.clear()
+        }
+        while back.arrive(now) is .Some(got) { std.sys.Net.send(fd, got.1)? }
+        if paired && Stage.page(who).is_none() { return }
+        let full = there.held >= IN_THE_AIR
+        if !full {
+            buf.clear()
+            let n = std.sys.Net.recv_upto(fd, mut buf, 16_384) catch {
+                std.sys.IoError { kind, .. } if kind is .WouldBlock => 1
+                e => fail e
+            }
+            if n == 0 { return }
+            if buf.len() > 0 {
+                there.send(now, k.trip(mut dice), buf.view_of())
+                continue
+            }
+        }
+        let next = std.num.min(std.num.min(there.next(), back.next()), p.ask_at)
+        let nap = std.num.clamp(next - server.steady_us(), 0, 200_000).to_u64() * 1_000
+        if full { std.sys.Clock.sleep(std.time.nanos(nap)) } else { let _ = std.sys.Poll.wait(mut poller, mut events, .Some(nap))? }
+    }
+}
