@@ -396,7 +396,7 @@ priv fn SpotifyAccount.tell(a: SpotifyAccount, link: str) needs { State, http.Ss
 
 /// Answers errands until the program ends.
 pub fn run_errands(account: SpotifyAccount, reach: link.stream.Reach)
-    needs { State, http.SseHub, Library, Errands, MusicOrders, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    needs { State, http.SseHub, Library, Errands, MusicOrders, SpotifyInbox, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let a = account.clone()
     a.tell("")
     if !a.refresh.is_empty() { let _ = Errands.give(.SyncSpotify) }
@@ -416,7 +416,7 @@ priv fn found(id: u64) needs { State, http.SseHub, std.sys.Clock } {
 }
 
 fn SpotifyAccount.run(mut a: SpotifyAccount, e: Errand, reach: link.stream.Reach)
-    needs { State, http.SseHub, Library, Errands, MusicOrders, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    needs { State, http.SseHub, Library, Errands, MusicOrders, SpotifyInbox, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     match e {
         .FindStations { id, text } => {
             let items = find_stations(text, reach) catch { _ => {
@@ -435,6 +435,7 @@ fn SpotifyAccount.run(mut a: SpotifyAccount, e: Errand, reach: link.stream.Reach
             found(id)
         }
         .PlaySpotify(uris) => {
+            let _ = SpotifyInbox.give(SpotifyEvent { kind: "from_here" })
             if (try a.play(uris)) is .Err(t) { let _ = MusicOrders.give(.SpotifyFailed(spotify_words(t))) }
         }
         .SkipSpotify(back) => {

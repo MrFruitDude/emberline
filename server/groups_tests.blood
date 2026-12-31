@@ -35,5 +35,11 @@ test "picking the speaker in Spotify brings every room in, and a room can still 
         let _ = on_event(mut p, SpotifyEvent { kind: "playing" })
         let _ = on_event(mut p, SpotifyEvent { kind: "track_changed", title: "Next" })
         assert !Rooms.is_in("Bedroom")
+        // Starting a song on the page keeps the rooms chosen there. Picking the group again does not.
+        let _ = on_event(mut p, SpotifyEvent { kind: "from_here" })
+        let _ = on_event(mut p, SpotifyEvent { kind: "session_connected" })
+        assert !Rooms.is_in("Bedroom")
+        let _ = on_event(mut p, SpotifyEvent { kind: "session_connected" })
+        assert Rooms.is_in("Bedroom")
     }
 }
