@@ -351,3 +351,29 @@ test "fuzz: whatever arrives, the engine stays on its feet" (seed: u64, mut t: s
         let _ = news_of(mut e)
     }
 }
+
+test "the access point is reached over a real connection, and proves who it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, Names.Queue } {
+        for trusted in [pretend.PUBLIC, SPOTIFY_KEY] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let e = Engine.new(Login.read(pretend.LOGIN)?, [Speaker { id: "a", name: "A" }], 0, 5)
+            e.places = .Some(Places { accesspoint: ["127.0.0.1:${std.sys.Net.local_port(listener)?}"], dealer: [], spclient: [] })
+            // Nothing else may leave this machine.
+            for what in ["client", "access"] { let _ = e.underway.insert(what.clone()) }
+            let w = Wires.new(1, hex(trusted))?
+            defer Wires.release(move w)
+            scope {
+                let there = fork { pretend.serve(listener) }
+                defer std.tasks.Task.cancel(move there)
+                let end = std.sys.Clock.now() + 3 * SECOND
+                while std.sys.Clock.now() < end && e.account.is_none() && !(e.point == .Down && e.turn > 0) {
+                    e.turn(std.sys.Clock.now(), 0)
+                    w.wait(mut e, end)
+                }
+            }
+            // Someone in the middle cannot sign with Spotify's key.
+            assert (e.point == .Up) == (trusted == pretend.PUBLIC)
+        }
+    }
+}

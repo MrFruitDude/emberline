@@ -228,7 +228,7 @@ priv fn Engine.random_name(mut e: Engine) -> str {
 
 // Asking, and trying again.
 
-priv fn Engine.ask(mut e: Engine, move ask: link.web.Ask, move why: Why, flows: bool) -> u64 {
+fn Engine.ask(mut e: Engine, move ask: link.web.Ask, move why: Why, flows: bool) -> u64 {
     let id = e.next_id
     e.next_id += 1
     e.asked.insert(id, Asked { why, at: e.now })

@@ -246,7 +246,10 @@ fn Stage.on_news(mut s: Stage, mut e: link.spotify.Engine, n: link.spotify.News)
             let why = spotify_problem(problem, title)
             if e.is_ours() { let _ = MusicOrders.give(.SpotifyFailed(why)) } else { tell_problem(why) }
         }
-        .SignedIn => tell_account("ready", "")
+        .SignedIn => {
+            tell_account("ready", "")
+            tell_can_start(true)
+        }
         .SignedOut(_) => {}
     }
 }
@@ -317,10 +320,20 @@ priv fn Stage.tell_heard(mut s: Stage, mut e: link.spotify.Engine) needs { State
         s.announce(mut e, b)
         if !first { continue }
         s.fix_at = .Some(b.at)
-        if s.asked_us != 0 { publish([core.Report { id: "music.start_ms", name: .Some("Time to first sound"), value: .Number(((steady_us() - s.asked_us) / 1000).to_f64()) }], unix_ms()) }
+        if s.asked_us != 0 {
+            let t = e.times
+            let steps = "song ${step_ms(t.asked, t.song)}, place ${step_ms(t.asked, t.place)}, key ${step_ms(t.asked, t.key)}, first bytes ${step_ms(t.asked, t.first_byte)}, sound ${step_ms(t.asked, t.ready)}"
+            publish([
+                core.Report { id: "music.start_ms", name: .Some("Time to first sound"), value: .Number(((steady_us() - s.asked_us) / 1000).to_f64()) }
+                now_text("start_steps", "Steps to it, in ms", steps)
+            ], unix_ms())
+        }
         s.asked_us = 0
     }
 }
+
+/// When a step was done, in milliseconds after the song was asked for. Some were done before.
+priv fn step_ms(asked: u64, done: u64) -> str { if done <= asked { "0" } else { "${(done - asked) / 100_000 / 10}.${(done - asked) / 100_000 % 10}" } }
 
 /// Moves whole chunks into the programme, starting or restarting it when needed.
 priv fn Stage.deliver(mut s: Stage) needs { State, http.SseHub, Programme, std.sys.Clock } {
@@ -391,8 +404,11 @@ priv fn run_player(setup: SpotifySetup, move login: link.spotify.Login, is_new: 
         SpotifyInbox.set_takes_songs(true)
         defer SpotifyInbox.set_takes_songs(false)
         scope {
+            // Two, so that one slow name does not hold up another.
             let names = fork { link.spotify.look_up_names(bell) }
             defer std.tasks.Task.cancel(move names)
+            let more = fork { link.spotify.look_up_names(bell) }
+            defer std.tasks.Task.cancel(move more)
             defer s.silence()
             // The speakers leave the app's list at once, and not when Spotify notices.
             defer say_goodbye(mut e, mut w)
@@ -461,8 +477,18 @@ priv fn wait_for_sign_in() -> Option<link.spotify.Login>
     .None
 }
 
+/// Whether the page can offer to start a song of Spotify's.
+fn tell_can_start(on: bool) needs { State, http.SseHub, std.sys.Clock } {
+    publish([core.Report { id: "music.can_start_spotify", name: .Some("Can start Spotify songs"), value: .Switch(on) }], unix_ms())
+}
+
+/// Settings for a player without librespot, whose login is in `store`.
+pub fn own_setup(name: str, store: str) -> SpotifySetup {
+    SpotifySetup { is_own: true, program: "", name: name.clone(), store: store.clone(), me: "", key: "", client_id: "" }
+}
+
 /// Keeps the speakers in the app's list until the program ends.
-fn keep_player(setup: SpotifySetup)
+pub fn keep_player(setup: SpotifySetup)
     needs { State, http.SseHub, Programme, Rooms, Groups, Library, SpotifyInbox, MusicOrders, link.tls.Native, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let path = std.path.join(setup.store, "credentials.json")
     let state = "none"
@@ -477,7 +503,9 @@ fn keep_player(setup: SpotifySetup)
             kept = wait_for_sign_in()
         }
         let .Some(login) = kept else { return }
-        match (try run_player(setup, move login, is_new, link.spotify.SPOTIFY_KEY)) {
+        let end = try run_player(setup, move login, is_new, link.spotify.SPOTIFY_KEY)
+        tell_can_start(false)
+        match end {
             .Ok(.Stopped) => return
             .Ok(.Renew) => { refused = false }
             .Ok(.Refused(why)) => {
