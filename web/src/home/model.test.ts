@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Item, Value } from '@/lib/home';
-import { blocked, canPlayList, challenge, dayName, duration, ember, evenly, groups, heardFor, inOrder, lamps, nowPlaying, power, ruleWords, spotifyLink, screenColour, sentence, songsHidden, songStart, speakerKind, speakers, spells, tuneResult, tuneWhy, val } from './model';
+import { blocked, byDay, canPlayList, challenge, dayName, duration, ember, groups, heardFor, hueOf, inOrder, lamps, nowPlaying, pastedList, power, scenes, spotifyLink, screenColour, sentence, songsHidden, songStart, speakerKind, speakers, spells, tuneResult, tuneWhy, val, xyOf } from './model';
 
 const home = (all: Record<string, [string, Value]>, asked: Record<string, Value> = {}) => ({
   items: new Map(Object.entries(all).map(([id, [name, value]]): [string, Item] => [id, { id, name, value }])),
@@ -97,24 +97,11 @@ test('a challenge is told by what happens next', () => {
   expect(challenge(h('reduction'), now)?.about).toBe('Heating less until 21:00');
 });
 
-test('readings are spread evenly, and gaps stay gaps', () => {
-  const parts = evenly([{ at_ms: 0, number: 10 }, { at_ms: 15, number: 20 }, { at_ms: 20 }], 0, 40, 4);
-  expect(parts.map((p) => p.value)).toEqual([10, 15, null, null]);
-});
-
 test('days have the names people use', () => {
   const now = new Date(2027, 0, 5, 9);
   expect(dayName(+new Date(2027, 0, 5, 1), now)).toBe('Today');
   expect(dayName(+new Date(2027, 0, 4, 23), now)).toBe('Yesterday');
   expect(dayName(+new Date(2027, 0, 6, 1), now)).toBe('Tomorrow');
-});
-
-test('a rule says when it runs', () => {
-  const h = home({ 'hue.s.motion': ['Hall sensor', false] });
-  const rule = (r: object) => ruleWords(h, { id: 'x', on: true, rule: { name: 'x', ...r } });
-  expect(rule({ at: 'sunset', offset_min: -20 })).toBe('20 minutes before sunset');
-  expect(rule({ at: '23:30', days: ['sun', 'mon'] })).toBe('At 23:30, Sun and Mon');
-  expect(rule({ when: { id: 'hue.s.motion', on: true } })).toBe('When Hall sensor sees movement');
 });
 
 test('songs that cannot start here are known by their address', () => {
@@ -166,4 +153,28 @@ test('that a playlist hides its songs is not a problem of the music', () => {
   const h = home({ 'music.problem': ['', 'Spotify does not show the songs of this playlist. It can still be played as a whole'] });
   expect(songsHidden(h)).toBe(true);
   expect(nowPlaying(h).problem).toBe('');
+});
+
+test('a pasted list loses its bullets, boxes and numbers, and keeps its words', () => {
+  expect(pastedList('- Milk\r\n* 2 lemons\n\n\u2022 Tea\n- [ ] Rice\n- [x] Flour\n\u2610 Oats\n1. Eggs\n2 % cream\n3-ply tissues')).toEqual(['Milk', '2 lemons', 'Tea', 'Rice', 'Flour', 'Oats', 'Eggs', '2 % cream', '3-ply tissues']);
+});
+
+test('scenes of the same name say which room they are for', () => {
+  const h = home({ 'hue.a.scene': ['Relax', true], 'hue.a.scene_room': ['Relax', 'Kitchen'], 'hue.b.scene': ['Relax', false], 'hue.b.scene_room': ['Relax', 'Den'], 'hue.c.scene': ['Film', false], 'hue.c.scene_room': ['Film', 'Den'] });
+  expect(scenes(h).map((s) => s.label)).toEqual(['Film', 'Relax, Kitchen', 'Relax, Den']);
+});
+
+test('a colour comes back as about the same colour', () => {
+  for (const hue of [0, 40, 90, 150, 200, 260, 320]) {
+    const { x, y } = xyOf(hue);
+    const off = Math.abs((hueOf(x, y) as number) - hue);
+    expect(Math.min(off, 360 - off)).toBeLessThan(5);
+  }
+});
+
+test('the forecast is told by days, without what has passed', () => {
+  const now = new Date(2027, 0, 5, 22, 30);
+  const hour = (day: number, h: number, temperature: number, symbol: string, rain = 0) => ({ time: new Date(2027, 0, day, h).toISOString(), temperature, symbol, rain });
+  const days = byDay([hour(5, 20, -20, 'fog'), hour(5, 22, -4, 'snow', 0.5), hour(5, 23, -5, 'snow', 0.5), hour(6, 0, -6, 'cloudy'), hour(6, 1, -8, 'cloudy'), hour(6, 2, -7, 'fog')], now);
+  expect(days).toEqual([{ day: 'Today', sky: 'Snow', low: -5, high: -4, wet: 1 }, { day: 'Tomorrow', sky: 'Cloudy', low: -8, high: -6, wet: 0 }]);
 });

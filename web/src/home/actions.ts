@@ -1,5 +1,6 @@
 /** Every command the page can give, in one place. */
 import { say, send, type Hope } from '@/lib/home';
+import type { Rule } from './rules';
 import { degrees, type Group, type Lamp, type Speaker, type Thermostat } from './model';
 
 const lampKey = (l: Lamp, what: 'on' | 'brightness') => `hue.${l.id}.${l.kind === 'group' ? 'group_' : ''}${what}`;
@@ -48,16 +49,32 @@ export async function setHeat(t: Thermostat, celsius: number) {
 export type SignIn = 'spotify' | 'spotify-library';
 export const startSignIn = (what: SignIn) => send(`/api/sign-in/${what}`);
 export const finishSignIn = (what: SignIn, address: string) => send(`/api/sign-in/${what}`, { address });
-export const letJoin = (id: string) => send(`/api/join/${id}`, { accept: true });
+/** `room` is the name it gets here. */
+export const answerJoin = (id: string, accept: boolean, room: string) => send(`/api/join/${id}`, accept ? { accept, room } : { accept });
+export const renameRoom = (id: string, name: string) => send(`/api/room/${id}`, { name });
+export const setDelay = (id: string, delay: number) => send(`/api/room/${id}`, { delay }, [[`room.${id}.delay`, delay]]);
+export const removeRoom = (id: string) => send(`/api/room/${id}/remove`);
+/** The loudest room gets this volume, and the others keep their distance to it. */
+export const setAllVolumes = (percent: number) => send('/api/volume', { percent });
 
 export const chooseGroup = (g: Group, all: Speaker[]) =>
   send(`/api/group/${g.id}`, { choose: true }, all.map((s): Hope => [`room.${s.id}.chosen`, g.rooms.includes(s.id)]));
-export const saveGroup = (name: string, rooms: string[]) =>
-  send(`/api/group/${encodeURIComponent(name)}`, { rooms, choose: true });
+/** Makes a group, or changes `old`. */
+export const saveGroup = (name: string, rooms: string[], { old, spotify }: { old?: Group; spotify: boolean }) =>
+  send(`/api/group/${old ? old.id : encodeURIComponent(name)}`, {
+    rooms,
+    choose: true,
+    ...(spotify !== (old?.spotify ?? false) ? { spotify } : {}),
+    ...(old && name !== old.name ? { name } : {}),
+  });
 export const removeGroup = (g: Group) => send(`/api/group/${g.id}`, { rooms: [] });
 
 export const changeList = (order: object) => send('/api/list', order);
 export const switchRule = (id: string, enabled: boolean) => send(`/api/rule/${id}`, { enabled }, [[`rule.${id}.on`, enabled]]);
+export const saveRule = (id: string | undefined, rule: Rule) => send(id ? `/api/rule/${id}/change` : '/api/rules', rule);
+export const removeRule = (id: string) => send(`/api/rule/${id}/remove`);
+export const switchAutomation = (id: string, enabled: boolean) => send(`/api/hue/automation/${id}`, { enabled }, [[`hue.${id}.enabled`, enabled]]);
+export const backUp = () => send('/api/backup');
 export const runRule = async (id: string, name: string) => {
   if (await send(`/api/rule/${id}/run`)) say(`${name} is running`);
 };

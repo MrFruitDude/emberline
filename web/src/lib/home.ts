@@ -40,6 +40,8 @@ const subscribe = (tell: () => void) => {
   return () => listeners.delete(tell);
 };
 export const useHome = () => useSyncExternalStore(subscribe, () => home);
+export const useLoads = () => useSyncExternalStore(subscribe, () => home.loads);
+export const useNotice = () => useSyncExternalStore(subscribe, () => home.notice);
 
 let noticeTimer = 0;
 export function say(notice: string, stay = false) {
@@ -133,6 +135,7 @@ async function start() {
     say('');
     retry = 0;
   } catch (e) {
+    if (document.hidden) return;
     lost(e instanceof TypeError ? LOST : (e as Error).message);
     again = window.setTimeout(start, Math.min(30000, 1000 * 2 ** retry++));
     return;
@@ -156,8 +159,11 @@ async function start() {
 }
 
 export function connect() {
+  // Nothing is sent to a page that nobody sees. It reads everything afresh when it is seen again.
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) void start();
+    if (!document.hidden) return void start();
+    clearTimeout(again);
+    source?.close();
   });
   void start();
 }

@@ -15,7 +15,7 @@ import * as m from './model';
 const PILL = 'press h-13 w-full rounded-full text-[17px] tracking-[-0.015em]';
 const MOST_ROOMS = 12;
 
-export function TuneSheet({ home }: { home: Home }) {
+export default function TuneSheet({ home }: { home: Home }) {
   const { close } = useSheet();
   const speakers = m.speakers(home);
   const stage = m.tuneStage(home);
