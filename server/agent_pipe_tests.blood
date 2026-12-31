@@ -1,0 +1,22 @@
+namespace server
+
+priv fn parsed(json: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(json)? }
+
+test "the headers repeat what is in the message, and nothing can be slipped into them" {
+    let none = Agreed { session: "", version: "", name: "" }
+    let modern = headers_for(parsed(r#"{"id":1,"method":"tools/call","params":{"name":"run_script","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#)?, none, "T")
+    assert modern.contains("Authorization: Bearer T\r\n") && modern.contains("Mcp-Method: tools/call\r\n") && modern.contains("Mcp-Name: run_script\r\n") && modern.contains("MCP-Protocol-Version: 2026-07-28\r\n")
+    assert !modern.contains("Mcp-Session-Id")
+    let evil = headers_for(parsed(r#"{"id":1,"method":"a\r\nX-Evil: 1","params":{"name":"b\r\nX-Evil: 2"}}"#)?, none, "T")
+    assert !evil.contains("X-Evil") && evil.contains("Mcp-Name: =?base64?")
+}
+
+test "an older session is kept up in every later message" {
+    let agreed = Agreed { session: "abc", version: "2025-11-25", name: "old-client" }
+    let h = headers_for(parsed(r#"{"id":2,"method":"tools/list"}"#)?, agreed, "T")
+    assert h.contains("Mcp-Session-Id: abc\r\n") && h.contains("MCP-Protocol-Version: 2025-11-25\r\n") && h.contains("User-Agent: old-client\r\n")
+    // Saying hello starts a new one.
+    assert !headers_for(parsed(r#"{"id":1,"method":"initialize","params":{}}"#)?, agreed, "T").contains("abc")
+    assert header_in("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMCP-Session-Id:  xyz \r\n\r\n", "mcp-session-id") == "xyz"
+    assert failure(parsed(r#""a""#)?, "no \"luck\"") == r#"{"jsonrpc":"2.0","id":"a","error":{"code":-32603,"message":"no \"luck\""}}"#
+}
