@@ -236,6 +236,8 @@ pub struct Engine {
     priv now: u64
     priv wall_ms: i64
     pub times: Times
+    /// Grows whenever the order, or what is known of its songs, may be another one.
+    pub version: u64
 }
 
 /// `seed` must be random. It names this session, and shuffles songs.
@@ -248,7 +250,7 @@ pub fn Engine.new(move login: Login, speakers: Vec<Speaker>, volume: u64, seed: 
         pass: .None, signed_in: false, dead: false, seats, active: .None, shown: Shown { volume }, rows: Rows.new(), pending: .None, rest: std.VecDeque.new()
         more_asked: "", list_wanted: "", store: "", near_until: 0, parked: std.VecDeque.new(), slot: .None, ahead: .None, hint: "", serial: 0, unheard: std.VecDeque.new(), songs: Map.new(), known: std.VecDeque.new(), unknown: Set.new(), keys: Map.new(), files: Map.new()
         key_number: 0, key_asked: Map.new(), wishes: std.VecDeque.new(), likely: "", wishes_left: MOST_WISHES, wishes_until: 0, failed: 0, is_lost: false, seed: seed | 1, now: 0, wall_ms: 0
-        times: Times {}
+        times: Times {}, version: 1
     }
     e.shown.session = e.random_name()
     e
@@ -666,6 +668,7 @@ priv fn Engine.on_answer(mut e: Engine, w: Why, body: Vec<u8>) fails { Problem }
 
 /// Remembers what a song is, and forgets the oldest ones.
 fn Engine.learn(mut e: Engine, uri: str, song: Song) {
+    e.version += 1
     if !e.songs.contains(uri) { e.known.push_back((uri.clone(), e.now)) }
     e.songs.insert(uri.clone(), song.clone())
     while e.known.front() is .Some(k) {
@@ -781,6 +784,7 @@ pub fn Engine.set_level(mut e: Engine, level: u64) {
 
 /// The apps have to hear about something soon.
 priv fn Engine.changed(mut e: Engine) {
+    e.version += 1
     let .Some(a) = e.active else { return }
     if e.seats[a].due.is_some() { return }
     e.seats[a].reason = .Changed
@@ -819,6 +823,7 @@ priv fn Engine.leave(mut e: Engine) {
     let .Some(a) = e.active else { return }
     e.stop_song()
     e.active = .None
+    e.version += 1
     e.seats[a].due = .None
     if e.pass is .Some(p) && !e.seats[a].connection.is_empty() {
         let ask = p.put_inactive(e.seats[a].speaker.id, e.seats[a].connection, e.random() % 4_294_967_296)
@@ -1053,6 +1058,27 @@ pub fn Engine.next(mut e: Engine, uri: str, uid: str) -> bool {
     if !found { e.finish(); return false }
     e.begin(0, false)
     true
+}
+
+/// Shuffles what the app plays, or no longer. Its own page shows it, too. Not for our own queue.
+pub fn Engine.shuffle(mut e: Engine, on: bool) {
+    if e.shown.ours || !e.is_active() || on == e.rows.shuffled { return }
+    e.rows.shuffle(on, e.random())
+    e.order_changed()
+}
+
+/// Repeats all of the list, or one song of it, or neither.
+pub fn Engine.repeat(mut e: Engine, all: bool, one: bool) {
+    if e.shown.ours || !e.is_active() { return }
+    e.rows.repeat_all = all
+    e.rows.repeat_one = one
+    e.order_changed()
+}
+
+/// What Spotify calls the list that plays, or empty.
+pub fn Engine.list_name(e: Engine) -> str {
+    for n in e.rows.notes { if n.0 == "context_description" { return n.1.clone() } }
+    ""
 }
 
 pub fn Engine.back(mut e: Engine) {

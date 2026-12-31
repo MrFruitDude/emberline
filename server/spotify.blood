@@ -54,6 +54,21 @@ pub struct SpotifyEvent {
     /// The numbers of the clip and of the song in our queue, or 0.
     pub clip_row: u64 = 0
     pub row: u64 = 0
+    /// For shuffle.
+    pub on: bool = false
+}
+
+/// What the Spotify app plays and has coming, when it was chosen there and not in our queue.
+@derive(Eq, Show)
+pub struct AppList {
+    /// The name and the address of the playlist or album.
+    pub list: str = ""
+    pub uri: str = ""
+    pub shuffled: bool = false
+    pub repeat: str = "off"
+    pub now: Option<music.library.Item> = .None
+    /// The next songs, each with a key to go to it. Those that nobody looked up have no title yet.
+    pub rows: Vec<(str, music.library.Item)> = []
 }
 
 pub shareable service SpotifyInbox {
@@ -69,6 +84,9 @@ pub shareable service SpotifyInbox {
     /// ask at a time.
     fn find(words: str, wait_ns: u64) -> Option<Sought>
     fn sought(move s: Sought)
+    /// The app's own order, or `None` when it has none.
+    fn app_list() -> Option<AppList>
+    fn set_app_list(l: Option<AppList>)
 }
 
 /// What the player found, best first.
@@ -86,8 +104,8 @@ priv fn drop_events(move q: std.sync.Channel<SpotifyEvent>) { std.sync.Channel.r
 priv fn new_sought() -> std.sync.Channel<Sought> { std.sync.Channel.new(4) }
 priv fn drop_sought(move q: std.sync.Channel<Sought>) { std.sync.Channel.release(move q) }
 
-priv struct Bell { waker: Option<std.sys.Waker>, takes_songs: bool, searches: u64 }
-priv fn new_bell_rope() -> Shared<Mutex<Bell>> { Shared.new_mutex(Bell { waker: .None, takes_songs: false, searches: 0 }) }
+priv struct Bell { waker: Option<std.sys.Waker>, takes_songs: bool, searches: u64, app: Option<AppList> }
+priv fn new_bell_rope() -> Shared<Mutex<Bell>> { Shared.new_mutex(Bell { waker: .None, takes_songs: false, searches: 0, app: .None }) }
 priv fn drop_bell_rope(move b: Shared<Mutex<Bell>>) {
     Shared.release_mutex_with(move b) { move x =>
         let Bell { waker, .. } = move x
@@ -117,6 +135,8 @@ pub layer SpotifyInbox.Queue: SpotifyInbox {
     fn takes_songs() -> bool { Shared.with_mutex(bell, { b => b.takes_songs }) }
     fn set_takes_songs(on: bool) { Shared.with_mutex(bell, { mut b => b.takes_songs = on }) }
     fn take(wait_ns: u64) -> Option<SpotifyEvent> { waiting.recv_timeout(wait_ns).ok() }
+    fn app_list() -> Option<AppList> { Shared.with_mutex(bell, { b => b.app.clone() }) }
+    fn set_app_list(l: Option<AppList>) { Shared.with_mutex(bell, { mut b => b.app = l.clone() }) }
     fn sought(move s: Sought) { let _ = found.try_send(move s) }
     fn find(words: str, wait_ns: u64) -> Option<Sought> {
         let (id, ready) = Shared.with_mutex(bell, { mut b => b.searches += 1; (b.searches, b.takes_songs) })
@@ -297,6 +317,9 @@ priv fn tell_song(p: Player) needs { State, http.SseHub, Programme, std.sys.Cloc
         now_text("station", "Station", "")
         now_text("art", "Picture", safe_picture(e.art))
         core.Report { id: "music.length", name: .Some("Length"), value: .Number((e.length_ms / 1000).to_f64()) }
+        now_text("uri", "Address", if e.track.is_empty() { "" } else { "spotify:track:${e.track}" })
+        now_text("album", "Album", "")
+        core.Report { id: "music.can_seek", name: .Some("Can go to a place"), value: .Switch(false) }
     ], unix_ms())
 }
 

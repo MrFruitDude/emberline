@@ -25,7 +25,7 @@ pub fn music_actions() -> Vec<Action> {
             ]
         }
         Action {
-            name: "music.control", about: "Pauses, goes on and skips. Seeking works in recordings only", path: "/api/music/control", route: 213, only_shorts: true, words: "pause resume stop skip next previous"
+            name: "music.control", about: "Pauses, goes on, skips, and goes to a place in what is heard, whoever chose it. Seeking works while music.canSeek is true", path: "/api/music/control", route: 213, only_shorts: true, words: "pause resume stop skip next previous"
             args: [
                 Arg { name: "op", kind: .Text, required: true, words: ["play", "pause", "stop", "next", "previous", "seek", "crossfade"] }
                 Arg { name: "seconds", kind: .Number, most: 999_999.0 }
@@ -59,18 +59,20 @@ pub fn music_actions() -> Vec<Action> {
         }
         Action { name: "music.recordings", about: "Recordings on this server, in a folder or at the top", effect: .Read, args: [Arg { name: "folder", kind: .Text, most: LONGEST_URI }], gives: "{items: $ITEM[], folders: string[]}" }
         Action { name: "music.ambientSounds", about: "Rain, waves and other sounds without an end", effect: .Read, gives: "$ITEM[]", words: "sleep noise relax" }
-        Action { name: "music.queue", about: "What plays now and next, in order", effect: .Read, gives: "{now: number, shuffled: boolean, repeat: string, rows: {id: number, item: $ITEM}[]}" }
+        Action { name: "music.queue", about: "What plays now and next, in order. While the Spotify app chose the music, our own queue rests and spotify has the app's order", effect: .Read, gives: "{now: number, shuffled: boolean, repeat: string, rows: {id: number, item: $ITEM}[], spotify?: {list: string, now: $ITEM, rows: {key: string, item: $ITEM}[]}}" }
         Action {
-            name: "music.changeQueue", about: "Changes the queue. An id comes from queue()", path: "/api/music/queue", route: 212, only_shorts: true, words: "shuffle repeat"
+            name: "music.changeQueue", about: "Changes the queue. An id comes from queue(). Shuffle and repeat are for whoever chose the music, us or the Spotify app", path: "/api/music/queue", route: 212, only_shorts: true, words: "shuffle repeat"
             args: [
                 Arg { name: "op", kind: .Text, required: true, words: ["go", "remove", "move", "clear", "shuffle", "repeat"] }
                 Arg { name: "id", kind: .Whole, most: 9007199254740991.0 }
+                Arg { name: "key", kind: .Text, about: "of one of the Spotify app's next songs, from queue().spotify.rows" }
                 Arg { name: "to", kind: .Whole, most: 20_000.0, about: "the new place, from 0" }
                 Arg { name: "on", kind: .Yes }
                 Arg { name: "how", kind: .Text, words: ["off", "all", "one"], form: "\"off\"|\"all\"|\"one\"" }
             ]
             shorts: [
                 Short { name: "goTo", args: ["id"], fixed: r#"{"op":"go"}"#, sounds: true }
+                Short { name: "goToInApp", args: ["key"], fixed: r#"{"op":"go"}"#, sounds: true }
                 Short { name: "unqueue", args: ["id"], fixed: r#"{"op":"remove"}"# }
                 Short { name: "moveInQueue", args: ["id", "to"], fixed: r#"{"op":"move"}"# }
                 Short { name: "clearQueue", fixed: r#"{"op":"clear"}"# }
@@ -143,7 +145,11 @@ struct TextItem { uri: str, kind: str, title: str, artists: str, album: str, sec
 @derive(std.Json)
 priv struct TextRow { id: u64, item: TextItem }
 @derive(std.Json)
-priv struct TextQueue { now: u64, shuffled: bool, repeat: str, rows: Vec<TextRow> }
+priv struct TextQueue { now: u64, shuffled: bool, repeat: str, rows: Vec<TextRow>, @std.Json(omit_empty) spotify: Option<TextApp> }
+@derive(std.Json)
+priv struct TextAppRow { key: str, item: TextItem }
+@derive(std.Json)
+priv struct TextApp { list: str, now: Option<TextItem>, rows: Vec<TextAppRow> }
 @derive(std.Json)
 priv struct TextPlayed { time: str, item: TextItem }
 @derive(std.Json)
@@ -187,8 +193,13 @@ priv fn searched(id: u64) -> Done needs { State, Errands, std.sys.Clock } {
     Done.refused(504, "the search took too long. Try again")
 }
 
+priv fn told_app() -> Option<TextApp> needs { State, Library, SpotifyInbox } {
+    let .Some(a) = app_answer() else { return .None }
+    .Some(TextApp { list: a.list.clone(), now: if a.now is .Some(i) { .Some(told_item(i)) } else { .None }, rows: a.rows.map { r => TextAppRow { key: r.key.clone(), item: told_item(r.item) } } })
+}
+
 /// The actions of this file that only read.
-priv fn read_music(name: str, args: std.json.Value, setup: MusicSetup) -> Done needs { Library, Radio, Errands, std.sys.Fs, std.sys.Clock } {
+priv fn read_music(name: str, args: std.json.Value, setup: MusicSetup) -> Done needs { State, SpotifyInbox, Library, Radio, Errands, std.sys.Fs, std.sys.Clock } {
     let data = match name {
         "music.library" => {
             let kind = word_of(args, "kind")
@@ -199,7 +210,7 @@ priv fn read_music(name: str, args: std.json.Value, setup: MusicSetup) -> Done n
         "music.ambientSounds" => match folder_of(browse("ambient", "", setup)) { .Ok(f) => std.json.encode(f.items), .Err(d) => return d.clone() }
         "music.queue" => {
             let q = Library.queue()
-            std.json.encode(TextQueue { now: q.now, shuffled: q.shuffled, repeat: q.repeat.clone(), rows: q.rows.map { r => TextRow { id: r.id, item: told_item(shown(r.item)) } } })
+            std.json.encode(TextQueue { now: q.now, shuffled: q.shuffled, repeat: q.repeat.clone(), rows: q.rows.map { r => TextRow { id: r.id, item: told_item(shown(r.item)) } }, spotify: told_app() })
         }
         "music.radioStations" => std.json.encode(radio_answer())
         "music.played" => {

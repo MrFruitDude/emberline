@@ -66,6 +66,8 @@ struct Turntable {
     ours: (str, u64)
     /// The song that was next in the app when the radio host was last asked for them.
     told_next: str
+    /// How the app's order was when it was last passed on.
+    told_version: u64
     /// The clip that is heard now.
     on_clip: bool
     /// Nothing of ours follows what is on air.
@@ -89,7 +91,7 @@ struct Turntable {
 fn Turntable.new(rooms: Vec<Option<Vec<str>>>) -> Turntable {
     Turntable {
         mode: .Quiet, paused: false, smooth: Smoother.new(), pcm: [], taken: 0, song_from: 0, marks: std.VecDeque.new(), held: 0, song: .None, uri: ""
-        air: music.mix.Air.new(music.mix.Manner { blend: false }), cues: [], numbers: 0, lead: .None, awaits_song: false, app_clips: [], ours: ("", 0), told_next: "", on_clip: false, draining: false, at_end: .None
+        air: music.mix.Air.new(music.mix.Manner { blend: false }), cues: [], numbers: 0, lead: .None, awaits_song: false, app_clips: [], ours: ("", 0), told_next: "", told_version: 0, on_clip: false, draining: false, at_end: .None
         rooms: rooms.clone(), asked_us: 0, broke_us: 0, fix_at: .None, told_run: 0, list_asked: false
     }
 }
@@ -166,20 +168,24 @@ priv fn Turntable.tell_place(mut s: Turntable) needs { State, http.SseHub, Progr
     ], unix_ms())
 }
 
-priv fn tell_title(s: link.spotify.Song) needs { State, http.SseHub, std.sys.Clock } {
-    publish([
+/// `i` is the item in our own form, which another service may know by another name.
+priv fn tell_title(s: link.spotify.Song, i: music.library.Item) needs { State, http.SseHub, Library, std.sys.Clock } {
+    let all = about_heard(i, true)
+    all.append_cloned([
         now_text("title", "Title", link.stream.clean_text(std.bytes.of_str(s.title), 300))
         now_text("artists", "Artists", link.stream.clean_text(std.bytes.of_str(s.artists), 300))
         now_text("source", "Source", "spotify")
         now_text("station", "Station", "")
         now_text("art", "Picture", safe_picture(s.art()))
         core.Report { id: "music.length", name: .Some("Length"), value: .Number((s.length_ms / 1000).to_f64()) }
-    ], unix_ms())
+    ])
+    publish(all, unix_ms())
 }
 
 /// The page hears which station's clip this is.
-priv fn tell_clip(station: str) needs { State, http.SseHub, std.sys.Clock } {
-    publish([
+priv fn tell_clip(station: str) needs { State, http.SseHub, Library, std.sys.Clock } {
+    let all = about_heard(music.library.Item { uri: "" }, false)
+    all.append_cloned([
         now_text("title", "Title", station)
         now_text("artists", "Artists", "")
         now_text("source", "Source", "clip")
@@ -187,11 +193,12 @@ priv fn tell_clip(station: str) needs { State, http.SseHub, std.sys.Clock } {
         now_text("art", "Picture", "")
         now_text("on_air", "On air", station)
         core.Report { id: "music.length", name: .Some("Length"), value: .Number(0.0) }
-    ], unix_ms())
+    ])
+    publish(all, unix_ms())
 }
 
 /// A song or a clip is heard from now on. The first of a series is announced a moment early.
-priv fn Turntable.announce(mut s: Turntable, mut e: link.spotify.Engine, m: Begin) needs { State, http.SseHub, Programme, Rooms, Library, Radio, MusicOrders, std.sys.Clock } {
+priv fn Turntable.announce(mut s: Turntable, mut e: link.spotify.Engine, m: Begin) needs { State, http.SseHub, Programme, Rooms, Library, Radio, MusicOrders, std.sys.Clock, SpotifyInbox } {
     // The one before is over. After a break, its place was kept then.
     if m.at > s.broke_us { s.keep_place(0) }
     s.song_from = m.from
@@ -209,13 +216,33 @@ priv fn Turntable.announce(mut s: Turntable, mut e: link.spotify.Engine, m: Begi
             s.song = .Some(b.song.clone())
             s.uri = b.uri.clone()
             s.ours = (b.uri.clone(), m.row)
-            tell_title(b.song)
+            // Our queue may know it by the name of another service.
+            let own = if m.row == 0 { Option<Queued>.None } else { Library.queue().rows.find({ r => r.id == m.row }) }
+            tell_title(b.song, if own is .Some(r) { r.item.clone() } else { item_of_song(b.uri, b.song) })
+            if !e.is_ours() { s.tell_app(e, true) }
             tell_problem("")
             s.tell_place()
             let _ = MusicOrders.give(.Spotify { kind: "track_changed", track: after_colon(after_colon(b.uri)), row: m.row })
             if e.is_ours() { e.expect(next_in_queue(b.uri)) } else { s.tell_radio(e, b.uri, b.song) }
         }
     }
+}
+
+/// Passes on the app's order when it may be another one, and with `leads` also that it is the one that
+/// counts from now on.
+priv fn Turntable.tell_app(mut s: Turntable, e: link.spotify.Engine, leads: bool) needs { State, http.SseHub, SpotifyInbox, std.sys.Clock } {
+    if e.version == s.told_version && !leads { return }
+    s.told_version = e.version
+    let l = list_of_app(e)
+    let was = SpotifyInbox.app_list()
+    if l != was {
+        SpotifyInbox.set_app_list(l)
+        tell_changed("queue")
+    }
+    if l is .Some(list) {
+        // Once chosen in the app, it leads until our own queue plays.
+        if leads || was.is_none() || State.has_text("music.led_by", "spotify") { app_leads(list) }
+    } else if State.has_text("music.led_by", "spotify") && !e.is_active() { publish([now_text("led_by", "Chosen in", ""), now_text("list", "List", "")], unix_ms()) }
 }
 
 /// The radio host has to know what the app plays, to choose the clip that comes after it.
@@ -272,7 +299,7 @@ fn spotify_problem(p: link.spotify.Problem, title: str) -> str {
 }
 
 /// Does what the page or our queue asks for.
-fn Turntable.obey(mut s: Turntable, mut e: link.spotify.Engine, v: SpotifyEvent) needs { State, http.SseHub, Programme, Rooms, Library, Tap, MusicOrders, std.sys.Clock } {
+fn Turntable.obey(mut s: Turntable, mut e: link.spotify.Engine, v: SpotifyEvent) needs { State, http.SseHub, Programme, Rooms, Library, Tap, MusicOrders, std.sys.Clock, SpotifyInbox } {
     match v.kind {
         "play" => {
             // Our queue hands the programme over with the song. Without it, the song is not wanted any more.
@@ -310,6 +337,15 @@ fn Turntable.obey(mut s: Turntable, mut e: link.spotify.Engine, v: SpotifyEvent)
             s.make_room_for_clip(mut e)
         }
         "facts" => e.look_up(v.uris)
+        "shuffle" => { e.shuffle(v.on); s.tell_app(e, true) }
+        "repeat" => { e.repeat(v.title == "all", v.title == "one"); s.tell_app(e, true) }
+        // One of the app's next songs.
+        "go_to" => if !e.is_ours() && e.is_active() && !v.uris.is_empty() {
+            s.asked_us = steady_us()
+            // A choice is a wish to hear it.
+            if s.paused { e.shown.paused = false }
+            let _ = e.next(v.uris[0], v.track)
+        }
         "similar" => if !v.uris.is_empty() { e.find_similar(v.uris[0]) }
         "play_all" => {
             if v.uris.is_empty() || Programme.holder() != .Spotify { return }
@@ -446,10 +482,11 @@ priv fn Turntable.pause(mut s: Turntable, mut e: link.spotify.Engine) needs { St
     s.tell_place()
 }
 
-priv fn Turntable.resume(mut s: Turntable, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, std.sys.Clock } {
+priv fn Turntable.resume(mut s: Turntable, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, SpotifyInbox, std.sys.Clock } {
     if !s.paused { return }
     s.paused = false
     tell_music(true)
+    if !e.is_ours() { s.tell_app(e, true) }
     if s.mode == .Paused {
         let at = s.app_place_ms()
         if Programme.resume_for(.Spotify, steady_us() + Programme.lead()) { s.mode = .Playing } else {
@@ -467,7 +504,7 @@ priv fn Turntable.resume(mut s: Turntable, mut e: link.spotify.Engine) needs { S
     s.tell_place()
 }
 
-fn Turntable.on_news(mut s: Turntable, mut e: link.spotify.Engine, n: link.spotify.News) needs { State, http.SseHub, Programme, Rooms, Library, Radio, Tap, MusicOrders, std.sys.Clock } {
+fn Turntable.on_news(mut s: Turntable, mut e: link.spotify.Engine, n: link.spotify.News) needs { State, http.SseHub, Programme, Rooms, Library, Radio, Tap, MusicOrders, std.sys.Clock, SpotifyInbox } {
     match n {
         .Taken { speaker, here } => {
             if !here { s.list_asked = false }
@@ -491,6 +528,10 @@ fn Turntable.on_news(mut s: Turntable, mut e: link.spotify.Engine, n: link.spoti
             if s.paused && !e.shown.paused { tell_music(true) }
             s.paused = e.shown.paused
             if s.asked_us == 0 { s.asked_us = steady_us() }
+            // Going to another place while paused makes no sound that would show it.
+            if s.paused && e.is_active() && e.shown.song.is_some() {
+                publish([core.Report { id: "music.position", name: .Some("Position"), value: .Number((e.shown.ms / 1000).to_f64()) }], unix_ms())
+            }
         }
         .Pause => s.pause(mut e)
         .Resume => s.resume(mut e)
@@ -524,7 +565,8 @@ fn Turntable.on_news(mut s: Turntable, mut e: link.spotify.Engine, n: link.spoti
 }
 
 /// Moves sound on, and says when it wants to be called again, on the steady clock.
-fn Turntable.play(mut s: Turntable, mut e: link.spotify.Engine) -> i64 needs { State, http.SseHub, Programme, Rooms, Library, Radio, Tap, MusicOrders, std.sys.Clock } {
+fn Turntable.play(mut s: Turntable, mut e: link.spotify.Engine) -> i64 needs { State, http.SseHub, Programme, Rooms, Library, Radio, Tap, MusicOrders, std.sys.Clock, SpotifyInbox } {
+    s.tell_app(e, false)
     let now = steady_us()
     let later = now + 3_600_000_000
     let holder = Programme.holder()
@@ -672,7 +714,7 @@ priv fn Turntable.mix(mut s: Turntable) {
     }
 }
 
-priv fn Turntable.tell_heard(mut s: Turntable, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, Library, Radio, MusicOrders, std.sys.Clock } {
+priv fn Turntable.tell_heard(mut s: Turntable, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, Library, Radio, MusicOrders, std.sys.Clock, SpotifyInbox } {
     if s.mode != .Playing { return }
     if s.fix_at is .Some(f) && s.taken_us() - s.ahead() >= f {
         s.fix_at = .None

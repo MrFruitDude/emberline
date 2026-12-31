@@ -379,6 +379,7 @@ fn Pretend.length_ms(p: Pretend) -> u64 {
 priv fn fill_track(mut t: link.spotify.Writer, uri: str, empty: bool, length_ms: u64) {
     t.text(2, "Song ${uri[31..uri.len()]}")
     t.part(3, { mut a =>
+        a.text(2, "Record ${uri[31..uri.len()]}")
         a.part(6, { mut d => d.number(1, 2 * (1_960 + uri.byte(35).to_u64() % 60)) })
         a.part(17, { mut g =>
         for (id, width) in [(1u8, 64u64), (2, 640), (3, 300)] {
