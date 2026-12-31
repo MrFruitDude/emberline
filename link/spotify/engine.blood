@@ -136,6 +136,7 @@ priv struct Asked { why: Why, at: u64 }
 
 /// Something that failed, and when it may be tried again.
 /// `lost` means that nobody answered, so it is worth another try as soon as anyone does.
+@derive(Copy)
 priv struct Later { until: u64, tries: u64, lost: bool = false }
 
 pub struct Engine {

@@ -153,7 +153,7 @@ fn spotify_problem(p: link.spotify.Problem, title: str) -> str {
 }
 
 /// Does what the page or our queue asks for.
-fn Stage.obey(mut s: Stage, mut e: link.spotify.Engine, v: SpotifyEvent) needs { State, http.SseHub, Programme, Rooms, Library, MusicOrders, std.sys.Clock } {
+fn Stage.obey(mut s: Stage, mut e: link.spotify.Engine, v: SpotifyEvent) needs { State, http.SseHub, Programme, Rooms, Library, std.sys.Clock } {
     match v.kind {
         "play" => {
             if v.uris.is_empty() { return }
@@ -343,7 +343,7 @@ priv fn Stage.tell_heard(mut s: Stage, mut e: link.spotify.Engine) needs { State
 priv fn step_ms(asked: u64, done: u64) -> str { if done <= asked { "0" } else { "${(done - asked) / 100_000 / 10}.${(done - asked) / 100_000 % 10}" } }
 
 /// Moves whole chunks into the programme, starting or restarting it when needed.
-priv fn Stage.deliver(mut s: Stage) needs { State, http.SseHub, Programme, std.sys.Clock } {
+priv fn Stage.deliver(mut s: Stage) needs { Programme, std.sys.Clock } {
     while s.smooth.take() is .Some(chunk) {
         let now = steady_us()
         // While quiet, the programme is only ours when the queue passed it on, to follow what is in it.
@@ -356,7 +356,7 @@ priv fn Stage.deliver(mut s: Stage) needs { State, http.SseHub, Programme, std.s
 }
 
 /// Another source plays now, or nothing is wanted anymore. The programme is not ours to stop.
-priv fn Stage.step_back(mut s: Stage, mut e: link.spotify.Engine) needs { Programme } {
+priv fn Stage.step_back(mut s: Stage, mut e: link.spotify.Engine) {
     s.mode = .Quiet
     s.smooth.reset()
     s.marks.clear()

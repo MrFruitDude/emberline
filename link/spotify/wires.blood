@@ -505,7 +505,7 @@ priv fn Wires.check_time(mut w: Wires, mut e: Engine, now: u64) needs { link.tls
 }
 
 /// Dials the lines whose address was not known yet.
-priv fn Wires.dial_late(mut w: Wires, mut e: Engine, now: u64) needs { link.tls.Native, Names, std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn Wires.dial_late(mut w: Wires, mut e: Engine, now: u64) needs { link.tls.Native, Names, std.sys.Net, std.sys.Poll } {
     if !w.meeting.place.is_empty() && w.point.is_closed() && w.meeting.cipher.is_none() {
         let (host, port) = (w.meeting.place.clone(), w.meeting.port)
         if w.address(host, port, now) is .Some(a) {

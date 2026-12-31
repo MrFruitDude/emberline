@@ -15,6 +15,7 @@ const RANGE: u64 = 131_072
 pub const RATE: u64 = 44_100
 
 /// A search for a place inside the song: between which bytes it lies, and which frames those are.
+@derive(Copy)
 priv struct Hunt { low: u64, high: u64, low_frame: u64, high_frame: u64, tries: u64 }
 
 /// What decoding gave.
@@ -161,14 +162,14 @@ priv fn Track.aim(mut t: Track) {
 }
 
 /// Looks at the first page after a jump. Returns false if it was a bad guess, and the search goes on.
-priv fn Track.landed(mut t: Track) -> bool fails { Problem } {
+priv fn Track.landed(mut t: Track) -> bool {
     let .Some(h) = t.hunt else { return true }
     let .Some(g) = t.pages.granule else { return true }
     // The page's own packets end at `g`, so sound is only known from there on.
     let bad = g > t.from || t.from - g > 3 * RATE
     if bad && h.tries < 6 && t.next > OWN_PAGE {
         let begin = t.next - t.pages.rx.len()
-        let n = h.clone()
+        let n = h
         n.tries += 1
         if g > t.from { n.high = std.num.max(begin, n.low + 1); n.high_frame = std.num.max(g, n.low_frame + 1) } else {
             n.low = begin
@@ -190,7 +191,7 @@ pub fn Track.sound(mut t: Track, mut pcm: Vec<f32>) -> Made fails { Problem } {
     while !t.over {
         if t.hunt.is_some() {
             if !t.pages.turn()? { return .Hungry }
-            if !t.landed()? { return .Hungry }
+            if !t.landed() { return .Hungry }
         }
         let found = t.pages.next()?
         if found == .Hungry {
