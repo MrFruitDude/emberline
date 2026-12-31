@@ -1,0 +1,12 @@
+/// `link.decode`: turns compressed sound into plain sound in a locked-in child process.
+Package {
+    name: "link.decode"
+    caps: [.Process, .Clock]
+    ffi: Ffi {
+        symbols: ["ember_decode"]
+        common: Link {
+            c_sources: ["ember_decode.c"]
+            c_flags: ["-std=c17", "-Wall", "-Wextra", "-O2"]
+        }
+    }
+}

@@ -1,0 +1,38 @@
+namespace link.decode
+
+test "words are put together however they arrive" {
+    let wire: [u8; 40] = [1, 4, 0, 0, 0, 1, 2, 3, 4, 2, 5, 0, 0, 0, 65, 0, 66, 67, 68, 3, 8, 0, 0, 0, 16, 39, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    for step in 1..41u64 {
+        let l = Listener.new()
+        let all: Vec<Said> = []
+        let at: u64 = 0
+        while at < 37 {
+            let end = std.num.min(at + step, 37)
+            l.hear(wire[at..end])
+            while l.next() is .Some(s) { all.push(s) }
+            at = end
+        }
+        let want: Vec<Said> = [Said.Sound([1, 2, 3, 4]), Said.Title { artist: [65], title: [66, 67, 68] }, Said.Length(10_000), Said.Sound([])]
+        assert all == want && !l.is_broken()
+    }
+}
+
+test "fuzz: a decoder that lies cannot stop the program" (seed: u64, mut t: std.Tape) {
+    let l = Listener.new()
+    let given: u64 = 0
+    let got: u64 = 0
+    for _ in 0..t.pick(40) {
+        let piece: Vec<u8> = []
+        if t.pick(2) == 0 { piece.push_bytes([(t.pick(5)).to_u8(), (t.pick(24)).to_u8(), 0, 0, 0]) }
+        for _ in 0..t.pick(24) { piece.push(t.pick(256).to_u8()) }
+        given += piece.len()
+        l.hear(piece)
+        while l.next() is .Some(s) {
+            if s is .Sound(pcm) {
+                assert pcm.len() % 4 == 0
+                got += pcm.len()
+            }
+        }
+    }
+    assert got <= given
+}

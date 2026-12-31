@@ -10,6 +10,11 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
             pass_on_event()
             return
         }
+        // And Emberline runs itself to decode sound, locked in where bad sound can do no harm.
+        if std.sys.Env.arg(0) == .Some(link.decode.ROLE) {
+            provide { link.decode.Native } { link.decode.run_child(std.os.args()) }
+            return
+        }
         let bridge = load_bridge()?
         let hilo_login = load_hilo()?
         let dir = config_dir()?
