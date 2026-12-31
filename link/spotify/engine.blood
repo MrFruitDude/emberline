@@ -68,6 +68,8 @@ priv const SECOND: u64 = 1_000_000_000
 priv const PATIENCE: u64 = 10 * SECOND
 /// Changes are gathered for a moment before the apps are told.
 priv const GATHER: u64 = 200_000_000
+/// How long a song waits for a lost network.
+priv const MOST_DRY: u64 = 600 * SECOND
 /// Songs that failed in a row before we give up.
 priv const MOST_FAILED: u64 = 5
 /// How many songs may be looked up ahead of time in ten minutes.
@@ -108,6 +110,8 @@ priv struct Slot {
     part_jump: u64 = 0
     begun: bool = false
     over: bool = false
+    /// Since when it has had nothing to give.
+    dry_since: u64 = 0
     times: Times
 }
 
@@ -477,13 +481,13 @@ pub fn Engine.answered(mut e: Engine, id: u64, status: u16, headers: str, move b
     match w {
         .Access => if p is .TokenRefused(_) { e.give_up(p) }
         .Song(uri) => {
-            if e.slot is .Some(s) && s.uri == uri && (final || tries > 5) { e.song_failed(p) } else if final && e.ahead is .Some(a) && a.uri == uri {
+            if e.slot is .Some(s) && s.uri == uri && final { e.song_failed(p) } else if final && e.ahead is .Some(a) && a.uri == uri {
                 // Better to find out now than when it is due.
                 e.ahead = .None
                 if e.shown.ours { e.hint = "" } else { e.rows.drop(uri) }
             }
         }
-        .File(file) => if e.slot_file(true) == file && (final || tries > 5) { e.song_failed(p) }
+        .File(file) => if e.slot_file(true) == file && final { e.song_failed(p) }
         .List { uri, first } => if first && (final || tries > 3) { e.list_failed(uri, p) } else if !first && !final { e.rest.push_front(uri) }
         .State { seat, reason } => {
             e.seats[seat].sending = false
@@ -1196,6 +1200,9 @@ priv fn Engine.move_slots(mut e: Engine) {
     if std.mem.take(mut e.slot) is .Some(s) {
         if (try song_id(s.uri)).is_err() { e.slot = .Some(s); e.song_failed(.NoFile); return }
         e.supply(mut s, true)
+        // A network that is gone for so long is not coming back for this song.
+        let since = if s.track.is_none() { s.times.asked } else { s.dry_since }
+        if since != 0 && !s.over && e.now > since + MOST_DRY { e.slot = .Some(s); e.finish(); e.news.push_back(.Trouble { problem: .Unreachable, title: "" }); return }
         e.slot = .Some(s)
     }
 }
@@ -1255,8 +1262,9 @@ pub fn Engine.pull(mut e: Engine, mut pcm: Vec<f32>) -> Pulled {
             e.song_failed(p)
             .Wait
         }
-        .Ok(.Hungry) => { e.slot = .Some(s); .Wait }
+        .Ok(.Hungry) => { if s.dry_since == 0 { s.dry_since = std.num.max(e.now, 1) }; e.slot = .Some(s); .Wait }
         .Ok(.Sound(_)) => {
+            s.dry_since = 0
             if s.begun { e.slot = .Some(s); return .Sound }
             s.begun = true
             s.times.ready = std.num.max(e.now, 1)
