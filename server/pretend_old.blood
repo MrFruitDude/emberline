@@ -1,0 +1,53 @@
+/// Watches the make-believe older Google speaker of `fake_receiver`, whatever it plays.
+namespace server.pretend_old
+
+/// Silent or not, and when it was last compared with the programme.
+struct Watch { who: u64, sounding: bool, compared: i64 }
+
+/// Sixteen samples that lie `ahead` samples after what is heard now, as four bytes each.
+priv fn coming(s: server.fake_speaker.Fake, ahead: u64) -> Option<Vec<u8>> {
+    let at = (s.heard - s.dropped.to_f64()).to_u64() + ahead
+    let b = s.waiting.view_of()
+    if (at + 16) * 4 > b.len() { return .None }
+    .Some(b[at * 4..(at + 16) * 4].to_vec())
+}
+
+/// How late the programme is heard, found by looking for what comes next in the programme itself.
+priv fn off_by(s: server.fake_speaker.Fake) -> Option<i64> needs { server.Programme } {
+    let want = coming(s, 960) ?? return .None
+    let due = s.now.to_i64() + 20_000 - ((s.heard - std.f64.floor(s.heard)) / 0.048).to_i64()
+    let first = server.Programme.chunk(0) ?? return .None
+    let middle = first.number.to_i64() + (due - first.at) / server.CHUNK_US
+    let sound: Vec<u8> = []
+    let from: i64 = 0
+    for n in middle - 6..middle + 7 {
+        if n < 0 { continue }
+        let c = server.Programme.chunk(n.to_u64()) ?? break
+        if c.number.to_i64() != n { continue }
+        if sound.is_empty() { from = c.at }
+        sound.append_move(c.sound.clone())
+    }
+    let i: u64 = 0
+    while i + 64 <= sound.len() {
+        if sound.view_of()[i..i + 64] == want.view_of() { return .Some(due - from - (i.to_f64() / 4.0 / 0.048).to_i64()) }
+        i += 4
+    }
+    .None
+}
+
+/// Serves the speaker again and again until the program ends.
+pub fn serve(dir: str, who: u64, port: u16)
+    needs { server.pretend.Stage, server.Programme, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let w = Watch { who, sounding: false, compared: 0 }
+    while !std.tasks.scope_cancelled() {
+        let _ = server.fake_receiver.serve_watched(dir, port, 100_000, 30.0, { _ => () }, { s, muted =>
+            let now = server.steady_us()
+            let loud = false
+            if s.playing && !muted && coming(s, 0) is .Some(b) { loud = b.any({ x => x != 0 }) }
+            if loud && !w.sounding { server.pretend.Stage.say(server.pretend.Moment { who, what: .Heard, at: now, off: off_by(s) ?? 0 }) }
+            if !loud && w.sounding { server.pretend.Stage.say(server.pretend.Moment { who, what: .Silent, at: now, off: 0 }) }
+            w.sounding = loud
+        }) catch { _ => server.fake_receiver.nothing() }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}

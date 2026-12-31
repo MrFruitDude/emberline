@@ -166,6 +166,27 @@ blood build music.bring.main -o bring
 ./bring copy-of-library.db ~/.config/emberline
 ```
 
+## How soon speakers play
+
+Each speaker says how long before the first sound it needs to have it. The quickest one that is ready
+waits for the others for up to 300 ms. Slower ones join a moment later, in the right place, so nobody
+waits for them and nothing is ever out of step. The rule is in `server/lead.blood`.
+
+Opening the page on a Google speaker takes seconds and makes it chime. So speakers without a screen
+keep it open for half an hour after the music, and others for two minutes. When someone opens
+Emberline or picks it in the Spotify app, it only connects to the speakers, which they do not show. If
+you have heard that opening the page is silent on yours, add `"opens_silently": true` to it in
+`cast.json`, and it is opened then already. The rules are in `server/early.blood`.
+
+`blood build server.start_check.main -o start_check` makes a tool that measures all this:
+
+```sh
+# Five made-up speakers on this machine, a hundred rounds of start, volume, skip, pause and resume.
+./start_check pretend 100
+# Real speakers, with nothing but silence. They fetch it from port 8929 here.
+./start_check real 8929 20 silent page=192.0.2.10 stream=192.0.2.11 air=Kitchen joins=1
+```
+
 ## AirPlay speakers
 
 `blood build server.airplay_check.main -o airplay_check` makes a tool that lists the speakers it finds
