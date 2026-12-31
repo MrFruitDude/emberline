@@ -4,7 +4,6 @@ import { Fold } from '@/components/bits';
 import { Button } from '@/components/obsidian/button';
 import { Switch } from '@/components/Switch';
 import type { Home } from '@/lib/home';
-import { cn } from '@/lib/utils';
 import * as act from '../actions';
 import { CHIP } from '../GroupChips';
 import * as m from '../model';
