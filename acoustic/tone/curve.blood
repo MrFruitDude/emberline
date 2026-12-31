@@ -1,0 +1,103 @@
+/// How loud a speaker is at each of its volumes.
+///
+/// Makers use different scales. On some, each percent adds the same number of decibels, on others the
+/// first few percent do nearly everything. Nearly all lie between those two, so a few measured points
+/// say where, and that also holds for volumes nobody measured.
+namespace acoustic.tone
+
+/// `percent` is the speaker's own volume from 0 to 100.
+@derive(Copy, Eq, Show)
+pub struct Point { pub percent: f64, pub db: f64 }
+
+pub struct Curve {
+    priv base: f64
+    priv size: f64
+    /// 1 when every percent adds as much, 0 when it is the logarithm that counts.
+    priv even: f64
+    /// How far the measured points lie from that shape.
+    priv off: Vec<Point>
+}
+
+/// Below 1 % there is nothing to tell apart.
+priv const LEAST: f64 = 1.0
+/// Softer than anything that can be heard.
+pub const SILENT_DB: f64 = -120.0
+
+/// The two shapes, both 0 at full volume and about 40 dB down at 10 %.
+priv fn shape(even: f64, percent: f64) -> f64 { even * 0.45 * (percent - 100.0) + (1.0 - even) * 40.0 * std.f64.log10(percent / 100.0) }
+
+/// A speaker nobody has measured, in decibels below its loudest.
+pub fn Curve.usual() -> Curve { Curve { base: 0.0, size: 1.0, even: 0.5, off: [] } }
+
+/// Fits the shape to measured points. One is enough to begin with, and three tell the shape.
+pub fn Curve.fit(points: [Point]) -> Curve {
+    let p: Vec<Point> = []
+    for x in points { if std.f64.is_finite(x.db) && x.percent >= LEAST && x.percent <= 100.0 && !p.any({ y => std.f64.abs(y.percent - x.percent) < 0.5 }) { p.push(x) } }
+    if p.is_empty() { return Curve.usual() }
+    std.sort.sort_by_key(mut p, { x => (x.percent * 100.0).to_i64() })
+    let n = p.len().to_f64()
+    let best = Curve.usual()
+    let least = std.f64.MAX
+    for step in 0..=20u64 {
+        let even = step.to_f64() / 20.0
+        let (sx, sy) = (0.0f64, 0.0f64)
+        for x in p {
+            sx += shape(even, x.percent) / n
+            sy += x.db / n
+        }
+        let (xy, xx) = (0.0f64, 0.0f64)
+        for x in p {
+            xy += (shape(even, x.percent) - sx) * (x.db - sy)
+            xx += (shape(even, x.percent) - sx) * (shape(even, x.percent) - sx)
+        }
+        // Held near the usual size, and never the wrong way round.
+        let size = std.f64.clamp((xy + 4.0) / (xx + 4.0), 0.4, 2.0)
+        let base = sy - size * sx
+        let wrong = 2.0 * (size - 1.0) * (size - 1.0) + 0.5 * (even - 0.5) * (even - 0.5)
+        for x in p { wrong += (base + size * shape(even, x.percent) - x.db) * (base + size * shape(even, x.percent) - x.db) }
+        if wrong < least {
+            least = wrong
+            best = Curve { base, size, even, off: [] }
+        }
+    }
+    for x in p { best.off.push(Point { percent: x.percent, db: x.db - best.db(x.percent) }) }
+    // A point that would make more volume softer is a mistake, so then the shape alone counts.
+    for i in 1..101u64 { if best.db(i.to_f64()) <= best.db(i.to_f64() - 1.0) { return Curve { base: best.base, size: best.size, even: best.even, off: [] } } }
+    best
+}
+
+/// The largest distance of a measured point from the shape. More than about 2 dB and one was wrong.
+pub fn Curve.doubt(c: Curve) -> f64 {
+    let most = 0.0f64
+    for x in c.off { most = std.f64.max(most, std.f64.abs(x.db)) }
+    most
+}
+
+/// How loud it is at a volume.
+pub fn Curve.db(c: Curve, percent: f64) -> f64 {
+    if percent < LEAST { return if percent <= 0.0 { SILENT_DB } else { c.db(LEAST) + 20.0 * std.f64.log10(percent) } }
+    let p = std.f64.min(percent, 100.0)
+    let extra = 0.0f64
+    let n = c.off.len()
+    if n > 0 {
+        extra = c.off[if p <= c.off[0].percent { 0 } else { n - 1 }].db
+        for i in 1..n {
+            let (a, b) = (c.off[i - 1], c.off[i])
+            if p > a.percent && p <= b.percent { extra = a.db + (b.db - a.db) * (p - a.percent) / (b.percent - a.percent) }
+        }
+    }
+    c.base + c.size * shape(c.even, p) + extra
+}
+
+/// The volume at which it is this loud, from 0 to 100.
+pub fn Curve.percent(c: Curve, db: f64) -> f64 {
+    if db >= c.db(100.0) { return 100.0 }
+    if db <= SILENT_DB || db < c.db(LEAST) - 6.0 { return 0.0 }
+    if db <= c.db(LEAST) { return LEAST }
+    let (low, high) = (LEAST, 100.0f64)
+    for _ in 0..24 {
+        let middle = (low + high) / 2.0
+        if c.db(middle) < db { low = middle } else { high = middle }
+    }
+    high
+}

@@ -1,0 +1,54 @@
+namespace acoustic.tone
+
+/// How real speakers may turn percent into decibels.
+fn scale(kind: u64, p: f64) -> f64 {
+    match kind {
+        // Every percent the same.
+        0 => 0.5 * (p - 100.0)
+        1 => 0.3 * (p - 100.0)
+        // The amplitude itself, its square and its cube.
+        2 => 20.0 * std.f64.log10(p / 100.0)
+        3 => 40.0 * std.f64.log10(p / 100.0)
+        4 => 60.0 * std.f64.log10(p / 100.0)
+        // Fifteen steps, as on Android.
+        _ => 40.0 * std.f64.log10(std.f64.max(std.f64.ceil(p / 100.0 * 15.0), 1.0) / 15.0)
+    }
+}
+
+test "three points tell the whole scale of very different speakers" {
+    for kind in 0..5u64 {
+        let c = Curve.fit([Point { percent: p, db: scale(kind, p) - 31.0 } for p in [20.0f64, 40.0, 75.0]])
+        for p in 15..=100u64 { assert std.f64.abs(c.db(p.to_f64()) - scale(kind, p.to_f64()) + 31.0) < 0.7 }
+        assert c.doubt() < 0.6
+    }
+}
+
+test "volume and loudness turn into each other, always upwards" {
+    for kind in 0..6u64 {
+        let c = Curve.fit([Point { percent: p, db: scale(kind, p) } for p in [15.0f64, 30.0, 47.0]])
+        for p in 1..100u64 {
+            assert c.db(p.to_f64() + 1.0) > c.db(p.to_f64())
+            assert std.f64.abs(c.percent(c.db(p.to_f64())) - p.to_f64()) < 0.01
+        }
+        assert c.percent(SILENT_DB) == 0.0 && c.percent(900.0) == 100.0 && c.db(0.0) == SILENT_DB
+    }
+}
+
+test "one point, no point and a mistake still give something usable" {
+    assert std.f64.abs(Curve.fit([Point { percent: 40.0, db: -12.0 }]).db(40.0) + 12.0) < 0.01
+    assert Curve.fit([]).db(100.0) == 0.0
+    let wrong = Curve.fit([Point { percent: 20.0, db: -10.0 }, Point { percent: 30.0, db: -30.0 }, Point { percent: 50.0, db: -12.0 }])
+    for p in 1..100u64 { assert wrong.db(p.to_f64() + 1.0) > wrong.db(p.to_f64()) }
+}
+
+test "loudness follows the ear" {
+    let flat: Vec<f64> = Vec.filled(BANDS, 0.0f64)
+    assert std.f64.abs(loudness(flat)) < 0.001
+    // Published values of the K curve.
+    assert std.f64.abs(ear_db(1_000.0) - 0.7) < 0.1 && std.f64.abs(ear_db(100.0) + 1.1) < 0.2 && std.f64.abs(ear_db(10_000.0) - 4.0) < 0.1
+    let louder = flat.clone()
+    for i in 0..BANDS { louder[i] = 6.0 }
+    assert std.f64.abs(loudness(louder) - 6.0) < 0.001
+    let v = music.shape.Version { gain: -5.0 }
+    assert std.f64.abs(change_by(v, flat) + 5.0) < 0.001
+}
