@@ -4,7 +4,7 @@ namespace server
 pub const PORT: u16 = 8140
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
-    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, Programme.Memory, CdRate.Memory, link.airplay.PreciseClock.Memory, std.os.Libc, Relays.Memory, link.noise.Curve, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, TvInbox.Queue, Tap.Worker, MusicOrders.Queue, Errands.Queue, http.SseHub.Memory(http.SseHubConfig {}), http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, Programme.Memory, Tuner.Memory, CdRate.Memory, link.airplay.PreciseClock.Memory, std.os.Libc, Relays.Memory, link.noise.Curve, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, TvInbox.Queue, Tap.Worker, MusicOrders.Queue, Errands.Queue, http.SseHub.Memory(http.SseHubConfig {}), http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
         // librespot runs this same program to report what it does.
         if std.sys.Env.arg(0) == .Some("spotify-event") {
             pass_on_event()
@@ -34,6 +34,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
         let groups = load_groups()?
         let airplay = load_airplay()?
         let airplay_keys = load_pairings()?
+        let delays = load_delays()?.now
         let random = std.sys.Random.bytes(24) catch { _ => fail BadConfig { why: "no secure random numbers" } }
         let event_key = std.enc.hex_str(random)
         let spotify = load_spotify(event_key)?
@@ -50,6 +51,8 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
         provide { Keyring.File(move ring, move ring_dir), Rooms.Memory(left_out), Groups.Memory(groups), Library.File(move library), History.Files(past), Shopping.File(wanted, dir), Rules.Book(move plans) } {
         // Runs last, when nothing changes anymore.
         defer History.catch_up(unix_ms(), true)
+        Rooms.set_delays(delays)
+        publish(delays.map { d => room_delay(d.name, d.ms) }, unix_ms())
         scope {
             // Cancelled on every way out. The scope then waits for it to finish.
             let hue = fork { keep_paired_hue(bridge) }
@@ -82,6 +85,8 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
             defer State.ring()
             let own_rules = fork { keep_rules() }
             defer std.tasks.Task.cancel(move own_rules)
+            let ears = fork { keep_tuning() }
+            defer std.tasks.Task.cancel(move ears)
             let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: PORT, max_conns: 64 })?
             defer http.ServerHandle.release(move handle)
             std.sys.Stdio.eprintln("Emberline is on http://localhost:$PORT")

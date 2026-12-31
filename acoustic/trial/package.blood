@@ -1,0 +1,11 @@
+/// `acoustic.trial`: made-up rooms with echo, noise and imperfect microphones, to find out how far
+/// `acoustic` can be trusted. Nothing here runs in the server.
+Package {
+    name: "acoustic.trial"
+    entry: "acoustic.trial.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "acoustic", caps: [] }
+        Dep { name: "audio", source: .Blood }
+    ]
+}

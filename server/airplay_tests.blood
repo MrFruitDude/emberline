@@ -34,8 +34,8 @@ test "the programme at 44.1 kHz keeps its times and its sound" {
 }
 
 test "a speaker is cut off when the programme changes, and follows the new one" {
-    provide { std.sys.Host, Programme.Memory, CdRate.Memory } {
-        let f = AirFeed.new()
+    provide { std.sys.Host, Programme.Memory, Rooms.Memory([]), CdRate.Memory } {
+        let f = AirFeed.new("Den")
         let now = steady_us()
         assert f.take(0, 0, now) == .None
         let first = Programme.begin(now + 1_000_000)
@@ -54,8 +54,8 @@ test "a speaker is cut off when the programme changes, and follows the new one" 
 }
 
 test "a speaker that joins late skips what it cannot play in time" {
-    provide { std.sys.Host, Programme.Memory, CdRate.Memory } {
-        let f = AirFeed.new()
+    provide { std.sys.Host, Programme.Memory, Rooms.Memory([]), CdRate.Memory } {
+        let f = AirFeed.new("Den")
         let now = steady_us()
         let run = Programme.begin(now - 100_000)
         for n in 0..50u64 { Programme.add(tone_chunk(n)) }

@@ -168,7 +168,7 @@ priv fn chime(who: str, only: Option<link.airplay.Way>) -> u8
     for way in ways {
         say("trying the ${way_name(way)} way")
         let began: u64 = 0
-        let feed = server.AirFeed.new()
+        let feed = server.AirFeed.new("Den")
         let quiet = false
         let result = try link.airplay.run(addr, link.airplay.Plan { way, codec, precise, known: known.clone(), volume: .None }, { news =>
             match news {

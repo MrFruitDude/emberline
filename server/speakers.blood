@@ -224,6 +224,7 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
     let joined = false
     let run: u64 = 0
     let next: u64 = 0
+    let shift: i64 = 0
     let told: Option<u64> = .None
     let ordered: u64 = 0
     let opened = steady_us()
@@ -306,10 +307,13 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
                 queue(mut tx, s.set_volume(order.percent)?)
             }
             let wanted = if Rooms.is_in(s.speaker.name) { Programme.current() } else { 0 }
+            let shifted = Rooms.shift(s.speaker.name)
             // A new programme, or a speaker that is busy with something else, ends the old stream.
-            if wanted != run || !s.speaker.available {
+            // So does new timing, because what the speaker already holds has the old one.
+            if wanted != run || shifted != shift || !s.speaker.available {
                 queue(mut tx, s.stop()?)
                 run = wanted
+                shift = shifted
                 next = 0
             }
             // Checked every time round, because a speaker may only become free later.
@@ -321,9 +325,11 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
             while s.speaker.playing.is_some() && tx.len() == 0 && s.has_room(CHUNK_BYTES, steady_us()) {
                 let .Some(c) = Programme.chunk(next) else { break }
                 next = c.number + 1
+                let at = c.at + shift
                 // A speaker that joins late skips what it can no longer play in time.
-                if c.at - steady_us() < s.speaker.lead() && c.at - steady_us() < 100_000 { continue }
-                queue(mut tx, [s.audio(c.at, CHUNK_US, c.sound, steady_us())?])
+                if at - steady_us() < s.speaker.lead() && at - steady_us() < 100_000 { continue }
+                let sound = if Rooms.is_hushed(s.speaker.name, run, c.number) { Vec.filled(CHUNK_BYTES, 0u8) } else { c.sound }
+                queue(mut tx, [s.audio(at, CHUNK_US, sound, steady_us())?])
                 flush(fd, mut tx)?
             }
         }

@@ -1,0 +1,66 @@
+namespace acoustic
+
+priv fn pcm(x: Vec<f32>, gain: f64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for v in x {
+        let n = std.num.clamp((v.to_f64() * gain).to_i64(), -32_768, 32_767)
+        out.push_u16_le((if n < 0 { n + 65_536 } else { n }).to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "every speaker gets three turns of its own, with different waits between them" {
+    for n in 1..=12u64 {
+        let p = plan(n)
+        let taken: Set<u64> = Set.new()
+        for v in 0..n {
+            let t = p.turns[v]
+            assert t[0] < t[1] && t[1] < t[2] && t[2] < p.length
+            assert t[1] - t[0] != t[2] - t[1]
+            for x in t {
+                assert taken.insert(x)
+                assert p.speaker(x) == .Some(v)
+            }
+        }
+        assert p.length <= 3 * n + 2
+    }
+}
+
+test "the signal is quiet at its ends, even in level, and the same at both rates" {
+    let a = signal(3)
+    assert a.len() == SIGNAL_SIZE * 4 && std.f32.abs(a[0]) < 0.001 && std.f32.abs(a[a.len() - 1]) < 0.001
+    let top = 0.0f32
+    for v in a { top = std.f32.max(top, v.abs()) }
+    // Played at 2% of full scale, it stays far from clipping.
+    assert top < 6.0
+    let b = draw(3, 1)
+    for i in 0..SIGNAL_SIZE { assert std.f32.abs(a[i * 4] - b[i]) < 0.01 }
+}
+
+test "a signal is found to a hundredth of a millisecond, and only its own" {
+    let x: Vec<f32> = Vec.filled(48_000 * 3, 0.0)
+    let s = signal(1)
+    for i in 0..s.len() { x[50_001 + i] = s[i] }
+    let h = Hearing.new(pcm(x, 1_000.0), 48_000)?
+    let mine = h.trace(signal_shape(1))
+    let at = best_moments(mine, 1)[0]
+    assert mine[at] > 0.8
+    let exact = peak(at.to_f64() / 12_000.0, 1.0 / 12_000.0) { t => mine[std.f64.round(t * 12_000.0).to_u64()].to_f64() }
+    assert std.f64.abs(exact - 50_001.0 / 48_000.0) < 0.00001
+    let other = h.trace(signal_shape(2))
+    assert other[best_moments(other, 1)[0]] < 0.02
+}
+
+test "what cannot be used is refused" {
+    assert (try Hearing.new(Vec.filled(200_000, 1u8), 4_000)).err() == .Some(.Rate)
+    assert (try Hearing.new(Vec.filled(1_000, 1u8), 48_000)).err() == .Some(.Short)
+    assert (try Hearing.new(Vec.filled(200_001, 1u8), 48_000)).err() == .Some(.Short)
+    assert (try Hearing.new(Vec.filled(200_000, 0u8), 48_000)).err() == .Some(.Silent)
+}
+
+test "nothing is found in plain noise" {
+    let d = Dice.new(77)
+    let x: Vec<f32> = [(d.roll() - 0.5).to_f32() for _ in 0..16_000 * 8]
+    let m = measure(Hearing.new(pcm(x, 9_000.0), 16_000)?, plan(3))
+    for s in m.speakers { assert s.is_none() }
+}

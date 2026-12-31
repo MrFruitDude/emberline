@@ -39,6 +39,8 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
 - **Music:** a queue of radio stations, recordings and ambient sounds, with favourites, playlists,
   history, even loudness and crossfade. Tested without speakers so far. The page has no buttons for it
   yet: [its addresses are described here](server/music_web.md).
+- **Speaker timing by microphone:** rooms take turns with a soft sound, and a recording says how late
+  each one is heard. Tested in made-up rooms only, not yet with real speakers.
 
 Room and scene buttons are in the page but have not been tried on real lights yet. History, rules and
 the shopping list have addresses (below) but no place in the page yet.
@@ -62,6 +64,7 @@ the shopping list have addresses (below) but no place in the page yet.
 | `rules` | Decides when a rule is due |
 | `tvhome` | Shows a clock on displays while a TV launcher runs |
 | `music` | Audio analysis and mixing, the library and queue, ambient sounds, and moving a library here |
+| `acoustic` | Finds when each speaker is heard in a recording. `acoustic/trial` tests it in made-up rooms |
 | `server`, `page` | The program, its HTTP API and the web page |
 
 ## Build

@@ -10,13 +10,13 @@ enum Act { Pause, Resume, Skip }
 
 /// Plays the programme for `seconds` of make-believe time to a speaker whose clock is `slower`
 /// millionths slow, over a network that now and then hangs for `hang_ms`.
-fn listen(seconds: u64, slower: f64, late_us: f64, hang_ms: i64, acts: Vec<(i64, Act)>, seed: u64) -> Heard needs { Programme } {
+fn listen(seconds: u64, slower: f64, late_us: f64, hang_ms: i64, acts: Vec<(i64, Act)>, seed: u64) -> Heard needs { Programme, Rooms } {
     let start: i64 = 5_000_000_000
     let s = server.fake_speaker.Fake.new(start.to_f64(), slower, seed)
     let h = Hearing.new()
     let f = Feed.new()
     let p = Pace.new(start.to_f64())
-    let r = Relay { token: "", peer: "", hearing: h, late_us, turn: 1, asked: 0, stalls: 0, loud: 0, stale: 0, run: 0, places: 0, slid: 0, off_us: 0.0, worst_us: 0.0 }
+    let r = Relay { token: "", peer: "", room: "", hearing: h, late_us, turn: 1, asked: 0, stalls: 0, loud: 0, stale: 0, run: 0, places: 0, slid: 0, off_us: 0.0, worst_us: 0.0 }
     s.take(wav_start())
     let _ = Programme.begin(start + 1_200_000)
     let asked: i64 = 0
@@ -110,7 +110,7 @@ fn listen(seconds: u64, slower: f64, late_us: f64, hang_ms: i64, acts: Vec<(i64,
 test "an old speaker keeps time for ten minutes, whatever its clock and delay" {
     let cases: Vec<(f64, f64, u64)> = [(60.0, 0.0, 1), (-60.0, 0.0, 2), (15.0, 180_000.0, 3), (0.0, -40_000.0, 4)]
     for c in cases {
-        provide { Programme.Memory } {
+        provide { Programme.Memory, Rooms.Memory([]) } {
             let h = listen(600, c.0, c.1, 0, [], c.2)
             dbg(h)
             assert h.wrong == 0 && h.stops == 0
@@ -122,7 +122,7 @@ test "an old speaker keeps time for ten minutes, whatever its clock and delay" {
 }
 
 test "a pause, a resume and a skip are heard at once, and nothing wrong slips out" {
-    provide { Programme.Memory } {
+    provide { Programme.Memory, Rooms.Memory([]) } {
         // The test sound repeats every second, so a pause that delays it by whole seconds leaves
         // every sample due when it says.
         let acts: Vec<(i64, Act)> = [(20_000, .Pause), (29_800, .Resume), (40_000, .Skip), (41_000, .Skip), (60_000, .Pause), (60_800, .Resume)]
@@ -137,7 +137,7 @@ test "a pause, a resume and a skip are heard at once, and nothing wrong slips ou
 }
 
 test "after the network hangs, the room comes back in time" {
-    provide { Programme.Memory } {
+    provide { Programme.Memory, Rooms.Memory([]) } {
         // Short ones pass unnoticed.
         let short = listen(300, 30.0, 0.0, 1_200, [], 6)
         dbg(short)

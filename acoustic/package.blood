@@ -1,0 +1,7 @@
+/// `acoustic`: hears when each speaker really sounds, from one microphone recording. No I/O, and
+/// nothing is kept.
+Package {
+    name: "acoustic"
+    caps: []
+    deps: [Dep { name: "audio", source: .Blood }]
+}

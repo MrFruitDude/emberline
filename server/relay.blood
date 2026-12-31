@@ -25,6 +25,7 @@ struct Relay {
     token: str
     /// The speaker's address, as four numbers with dots.
     peer: str
+    room: str
     hearing: Hearing
     late_us: f64
     /// Counts fetches. Only the latest one gets sound.
@@ -41,9 +42,11 @@ struct Relay {
 }
 
 pub shareable service Relays {
-    /// Lets the speaker at `peer` fetch the stream under `token`, until `close`.
-    fn open(token: str, peer: str)
+    /// Lets the speaker at `peer` fetch the stream for `room` under `token`, until `close`.
+    fn open(token: str, peer: str, room: str)
     fn close(token: str)
+    /// The room this stream is for.
+    fn room(token: str) -> str
     /// Starts a fetch. `None` if the token or the caller is wrong.
     fn claim(token: str, caller: std.os.Fd) -> Option<u64>
     /// `None` once this fetch is over.
@@ -93,13 +96,16 @@ priv fn find_relay(all: Vec<Relay>, token: str) -> Option<u64> {
 pub layer Relays.Memory: Relays needs { std.os.Libc } {
     let relays: Shared<Mutex<Vec<Relay>>> = Shared.new_mutex([])
 
-    fn open(token: str, peer: str) {
+    fn open(token: str, peer: str, room: str) {
         Shared.with_mutex(relays, { mut all =>
-            all.push(Relay { token: token.clone(), peer: peer.clone(), hearing: Hearing.new(), late_us: 0.0, turn: 0, asked: 0, stalls: 0, loud: 0, stale: 0, run: 0, places: 0, slid: 0, off_us: 0.0, worst_us: 0.0 })
+            all.push(Relay { token: token.clone(), peer: peer.clone(), room: room.clone(), hearing: Hearing.new(), late_us: 0.0, turn: 0, asked: 0, stalls: 0, loud: 0, stale: 0, run: 0, places: 0, slid: 0, off_us: 0.0, worst_us: 0.0 })
         })
     }
     fn close(token: str) {
         Shared.with_mutex(relays, { mut all => if find_relay(all, token) is .Some(i) { let _ = try all.remove(i) } })
+    }
+    fn room(token: str) -> str {
+        Shared.with_mutex(relays, { all => if find_relay(all, token) is .Some(i) { all[i].room.clone() } else { "" } })
     }
     fn claim(token: str, caller: std.os.Fd) -> Option<u64> {
         let bits = std.os.peer_addr(caller) catch { _ => return .None }
@@ -265,7 +271,7 @@ priv const TOP_UP_NS: u64 = 100_000_000
 
 /// Sends the stream until the speaker hangs up or its session ends. The caller closes the socket.
 pub fn serve_relay(fd: std.os.Fd, token: str)
-    needs { Programme, Relays, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    needs { Programme, Rooms, Relays, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let .Some(turn) = Relays.claim(token, fd) else {
         std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))?
         return
@@ -280,6 +286,7 @@ pub fn serve_relay(fd: std.os.Fd, token: str)
     tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: $RELAY_KIND\r\nCache-Control: no-store\r\nAccept-Ranges: none\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
     tx.push_bytes(wav_start())
     let f = Feed.new()
+    f.room = Relays.room(token)
     let p = Pace.new(steady_us().to_f64())
     while !std.tasks.scope_cancelled() {
         flush(fd, mut tx)?
