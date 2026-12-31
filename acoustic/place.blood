@@ -1,0 +1,401 @@
+/// Turns the matches of a whole recording into one moment per speaker.
+///
+/// Every speaker sounds several times. The microphone's clock runs a little fast or slow, which
+/// moves later sounds more than earlier ones, so its speed is worked out from all speakers
+/// together. Only then can the sounds of one speaker be laid over each other.
+namespace acoustic
+
+/// When one speaker sounds, in seconds of the programme.
+pub struct Part { pub at: Vec<f64> }
+
+/// One speaker, as heard.
+@derive(Copy, Show)
+pub struct Heard {
+    /// Where the start of the programme would be in the recording, in seconds, going by this
+    /// speaker. Only the difference between two speakers means anything.
+    pub at: f64
+    /// From 0 to 1. Under `SURE`, treat it as not heard.
+    pub confidence: f64
+    /// How far its sounds disagree with each other, in milliseconds.
+    pub spread_ms: f64
+    /// How many of its sounds were heard where they should be.
+    pub times: u64
+    /// How much louder than the first arrival the loudest echo is, in decibels.
+    pub echo_db: f64
+}
+
+pub const SURE: f64 = 0.5
+
+/// More than any working sound device is off by.
+priv const MAX_DRIFT: f64 = 0.0005
+/// Speakers that follow a shared clock over Wi-Fi keep correcting themselves by a few milliseconds.
+/// Two sounds of one speaker may disagree by this much and still count, in seconds.
+priv const WOBBLE: f64 = 0.006
+/// What sound clocks are typically off by. A larger estimate needs better evidence.
+priv const USUAL_DRIFT: f64 = 0.00005
+/// An echo may be louder than the direct sound, but not by more than this factor (15 dB) ...
+priv const WEAKEST: f64 = 0.032
+/// ... and not later than this, which is 13 m of detour.
+priv const ECHO: f64 = 0.040
+/// Right beside a strong peak there are always weaker ones that are only its ripples. Within this
+/// time, a peak must have at least this share of the strong one to be an arrival of its own. At
+/// worst, a faint first arrival is then missed by that time.
+priv const RIPPLE: f64 = 0.0012
+priv const RIPPLE_SHARE: f64 = 0.16
+/// An arrival must be this much stronger than what the sound's likeness to itself explains.
+priv const UNLIKE: f64 = 4.0
+/// A match this many times above chance stands out from it.
+priv const STANDS_OUT: f64 = 8.0
+
+priv fn order(a: f32, b: f32) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// What chance alone gives in this trace, on average.
+fn chance(trace: Vec<f32>) -> f64 {
+    let some: Vec<f32> = []
+    let i: u64 = 0
+    while i < trace.len() {
+        some.push(trace[i])
+        i += 37
+    }
+    if some.is_empty() { return 1.0 }
+    some.sort_by({ (a: f32, b: f32) -> std.Ordering => order(a, b) })
+    // Chance matches follow an exponential law, so each of these points gives its mean. They
+    // disagree when a recording is partly quiet: chance matches better where other sounds are, and
+    // that is where it must not fool us. Real matches are too short to reach these points.
+    let mean = 0.0f64
+    for q in [(0.5f64, 0.693f64), (0.9, 2.303), (0.97, 3.507)] {
+        mean = std.f64.max(mean, some[(some.len().to_f64() * q.0).to_u64()].to_f64() / q.1)
+    }
+    mean + 1.0e-12
+}
+
+/// The best few moments of a trace, at least 10 ms apart.
+priv fn best_moments(trace: Vec<f32>, count: u64) -> Vec<u64> {
+    let cell: u64 = 120
+    let tops: Vec<(f32, u64)> = []
+    let at: u64 = 0
+    while at < trace.len() {
+        let top = at
+        for i in at..std.num.min(at + cell, trace.len()) { if trace[i] > trace[top] { top = i } }
+        tops.push((trace[top], top))
+        at += cell
+    }
+    tops.sort_by({ (a: (f32, u64), b: (f32, u64)) -> std.Ordering => order(b.0, a.0) })
+    [tops[i].1 for i in 0..std.num.min(count, tops.len())]
+}
+
+/// The strongest match within `reach` samples of `middle`.
+priv fn strongest(trace: Vec<f32>, middle: f64, reach: f64) -> f64 {
+    let a = std.f64.max(std.f64.ceil(middle - reach), 0.0).to_u64()
+    let b = std.f64.max(std.f64.floor(middle + reach) + 1.0, 0.0).to_u64()
+    let top = 0.0f32
+    for i in a..std.num.min(b, trace.len()) { top = std.f32.max(top, trace[i]) }
+    top.to_f64()
+}
+
+/// The trace around one expected sound, in units of chance.
+struct Cut {
+    /// Position of the first sample, relative to where the sound was expected.
+    first: f64
+    z: Vec<f32>
+    /// Seconds from the middle of the programme.
+    from_middle: f64
+}
+
+priv fn Cut.value(c: Cut, y: f64, drift: f64) -> f64 {
+    let p = (y + drift * c.from_middle) * RATE.to_f64() - c.first
+    if p < 1.0 || p >= c.z.len().to_f64() - 3.0 { return 0.0 }
+    let i = p.to_u64()
+    let v = audio.hermite4(c.z[i - 1], c.z[i], c.z[i + 1], c.z[i + 2], (p - i.to_f64()).to_f32())
+    std.f64.max(v.to_f64(), 0.0)
+}
+
+/// Roughly where a speaker is. Everything that is not near it has been dropped.
+pub struct Rough { priv x: f64, priv score: f64, priv rival: f64, priv cuts: Vec<Cut>, priv like: Vec<f64> }
+
+/// Finds the place where most sounds of a speaker fit. `traces` holds one trace for each time in
+/// the part, or a single one if it always plays the same sound. `middle` must be the same for all
+/// speakers of a recording. `like` is the sound's likeness to itself, or empty if it has none.
+pub fn Rough.find(traces: [Vec<f32>], part: Part, middle: f64, like: Vec<f64>) -> Rough requires traces.len() == 1 || traces.len() == part.at.len() {
+    let rate = RATE.to_f64()
+    let floors: Vec<f64> = [chance(t) for t in traces]
+    let best = Rough { x: 0.0, score: 0.0, rival: 0.0, cuts: [], like: like.clone() }
+    let tried: Vec<(f64, f64)> = []
+    for t in 0..traces.len() {
+        for m in best_moments(traces[t], if traces.len() == 1 { 40 } else { 12 }) {
+            for r in 0..part.at.len() {
+                if traces.len() != 1 && r != t { continue }
+                let x = m.to_f64() / rate - part.at[r]
+                let score = 0.0f64
+                for q in 0..part.at.len() {
+                    let k = if traces.len() == 1 { 0 } else { q }
+                    let reach = (MAX_DRIFT * std.f64.abs(part.at[q] - part.at[r]) + WOBBLE) * rate
+                    score += strongest(traces[k], (x + part.at[q]) * rate, reach) / floors[k]
+                }
+                tried.push((x, score))
+                if score > best.score {
+                    best.score = score
+                    best.x = x
+                }
+            }
+        }
+    }
+    for t in tried { if std.f64.abs(t.0 - best.x) > 0.05 { best.rival = std.f64.max(best.rival, t.1) } }
+    for q in 0..part.at.len() {
+        let k = if traces.len() == 1 { 0 } else { q }
+        let want = (best.x + part.at[q]) * rate
+        let half = (ECHO * 2.5 + reach_of(part, middle) * 2.0) * rate
+        let first = std.f64.floor(want - half)
+        let z: Vec<f32> = []
+        for i in 0..(half * 2.0).to_u64() {
+            let at = first + i.to_f64()
+            z.push(if at >= 0.0 && at < traces[k].len().to_f64() { (traces[k][at.to_u64()].to_f64() / floors[k]).to_f32() } else { 0.0 })
+        }
+        best.cuts.push(Cut { first: first - want, z, from_middle: part.at[q] - middle })
+    }
+    best
+}
+
+/// Whether the find is so plain that no control is needed.
+pub fn Rough.is_plain(r: Rough) -> bool { r.evidence() > 150.0 }
+
+/// Holds a find against the same search for a sound that nobody played. If that fits nearly as
+/// well, the find is worth nothing.
+pub fn Rough.compare(mut r: Rough, control: Rough) { r.rival = std.f64.max(r.rival, control.score) }
+
+/// How far clock speed can have moved a speaker's sounds from where they were expected, in seconds.
+priv fn reach_of(part: Part, middle: f64) -> f64 {
+    let far = 0.0f64
+    for a in part.at { far = std.f64.max(far, std.f64.abs(a - middle)) }
+    far * MAX_DRIFT * 2.0 + 0.002
+}
+
+priv fn Rough.together(r: Rough, y: f64, drift: f64) -> f64 {
+    let sum = 0.0f64
+    for c in r.cuts { sum += c.value(y, drift) }
+    sum
+}
+
+priv fn Rough.reach(r: Rough) -> f64 {
+    let far = 0.0f64
+    for c in r.cuts { far = std.f64.max(far, std.f64.abs(c.from_middle)) }
+    far * MAX_DRIFT * 2.0 + 0.002
+}
+
+/// The best fit of one speaker at this clock speed: where, and how good.
+fn Rough.top(r: Rough, drift: f64) -> (f64, f64) {
+    let step = 1.0 / RATE.to_f64()
+    let n = (r.reach() / step).to_i64()
+    let top = (0.0f64, 0.0f64)
+    for i in -n..=n {
+        let y = i.to_f64() * step
+        let v = r.together(y, drift)
+        if v > top.1 { top = (y, v) }
+    }
+    top
+}
+
+/// Places all speakers of one recording. Returns the microphone's clock error too, as a share of 1.
+pub fn place_all(all: [Rough]) -> (Vec<Option<Heard>>, f64) {
+    let drift = drift_of(all)
+    let out: Vec<Option<Heard>> = [r.place(drift) for r in all]
+    // Speakers with a steady clock are done. The rest are taken one sound at a time.
+    let steady = true
+    for i in 0..all.len() {
+        if !all[i].is_clear() { continue }
+        steady = steady && (if out[i] is .Some(h) { h.times == all[i].cuts.len() } else { false })
+    }
+    if steady { return (by_our_clock(out, drift), drift) }
+    drift = loose_drift(all)
+    for i in 0..all.len() {
+        let together = all[i].place(drift)
+        let apart = all[i].place_apart(drift)
+        let more = match (together, apart) {
+            (.Some(a), .Some(b)) => b.times > a.times
+            (.None, .Some(_)) => true
+            _ => false
+        }
+        out[i] = if more { apart } else { together }
+    }
+    (by_our_clock(out, drift), drift)
+}
+
+/// Speakers may be seconds apart, and the microphone's clock measured that a little wrong too.
+priv fn by_our_clock(list: Vec<Option<Heard>>, drift: f64) -> Vec<Option<Heard>> {
+    let out = list.clone()
+    for i in 0..out.len() { if list[i] is .Some(h) { out[i] = .Some(Heard { at: h.at / (1.0 + drift), ..h }) } }
+    out
+}
+
+/// The first arrival of one sound by itself, if it is strong enough for that.
+priv fn Rough.arrival(r: Rough, i: u64, drift: f64) -> Option<f64> {
+    let c = r.cuts[i]
+    let step = 1.0 / RATE.to_f64()
+    let n = ((r.reach() + WOBBLE) / step).to_i64()
+    let (loudest, most) = (0.0f64, 0.0f64)
+    for k in -n..=n {
+        let v = c.value(k.to_f64() * step, drift)
+        if v > most {
+            most = v
+            loudest = k.to_f64() * step
+        }
+    }
+    if most < 25.0 { return .None }
+    let y = first_peak(loudest - ECHO, loudest, std.f64.max(most * WEAKEST, 16.0), r.like, { t => c.value(t, drift) }) ?? loudest
+    .Some(peak(y, step) { t => c.value(t, drift) })
+}
+
+/// The clock error that explains the sounds best when each may be a little off by itself.
+priv fn loose_drift(all: [Rough]) -> f64 {
+    // Pairs of when a sound was played and how late it was, both against its speaker's average.
+    let pairs: Vec<(f64, f64)> = []
+    for r in all {
+        if !r.is_clear() { continue }
+        let mine: Vec<(f64, f64)> = []
+        for i in 0..r.cuts.len() { if r.arrival(i, 0.0) is .Some(y) { mine.push((r.cuts[i].from_middle, y)) } }
+        if mine.len() < 2 { continue }
+        let (t, y) = (0.0f64, 0.0f64)
+        for m in mine {
+            t += m.0 / mine.len().to_f64()
+            y += m.1 / mine.len().to_f64()
+        }
+        for m in mine { pairs.push((m.0 - t, m.1 - y)) }
+    }
+    let drift = 0.0f64
+    // The more the sounds disagree with a straight line, the less it is believed.
+    for _ in 0..4 {
+        let off = 1.0e-10f64
+        for p in pairs { off += std.f64.pow(p.1 - drift * p.0, 2.0) / std.num.max(pairs.len(), 1).to_f64() }
+        let (up, down) = (0.0f64, off / (USUAL_DRIFT * USUAL_DRIFT))
+        for p in pairs {
+            up += p.0 * p.1
+            down += p.0 * p.0
+        }
+        drift = std.f64.clamp(up / down, -MAX_DRIFT, MAX_DRIFT)
+    }
+    drift
+}
+
+/// The average moment of a speaker whose sounds do not line up exactly.
+priv fn Rough.place_apart(r: Rough, drift: f64) -> Option<Heard> {
+    if !r.is_clear() { return .None }
+    let ys: Vec<f64> = []
+    for i in 0..r.cuts.len() { if r.arrival(i, drift) is .Some(y) { ys.push(y) } }
+    // Leave out a sound that is far from most others, such as one that a noise covered.
+    ys.sort_by({ (a: f64, b: f64) -> std.Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    if ys.len() < 2 { return .None }
+    let usual = ys[ys.len() / 2]
+    let near = ys.filter { y => std.f64.abs(y - usual) <= WOBBLE * 1.5 }
+    if near.len() < 2 { return .None }
+    let n = near.len().to_f64()
+    let (sum, off) = (0.0f64, 0.0f64)
+    for y in near { sum += y / n }
+    for y in near { off += (y - sum) * (y - sum) / n }
+    let clear = 1.0 - std.f64.exp(-r.evidence() / 25.0)
+    .Some(Heard {
+        at: r.x + sum, confidence: clear * std.f64.sqrt(n / r.cuts.len().to_f64()) * r.alone(),
+        spread_ms: std.f64.sqrt(off) * 1000.0, times: near.len(), echo_db: 0.0,
+    })
+}
+
+/// Near 1 when no other place in the recording fits as well.
+priv fn Rough.alone(r: Rough) -> f64 { std.f64.clamp((1.0 - r.rival / r.score) * 3.0, 0.0, 1.0) }
+
+/// How much faster than the programme's clock the microphone's ran, if all sounds keep exact time.
+pub fn drift_of(all: [Rough]) -> f64 {
+    let best = 0.0f64
+    // First in steps that cannot miss the peak, then finer around it.
+    for pass in [(MAX_DRIFT, 0.00002f64), (0.00002, 0.000004), (0.000004, 0.000001)] {
+        let middle = best
+        let most = 0.0f64
+        let n = std.f64.round(pass.0 / pass.1).to_i64()
+        for i in -n..=n {
+            let d = middle + i.to_f64() * pass.1
+            let sum = 0.0f64
+            // Speakers that were not found have nothing to say about the clock.
+            for r in all { if r.is_clear() { sum += r.top(d).1 } }
+            if sum > most {
+                most = sum
+                best = d
+            }
+        }
+    }
+    best
+}
+
+/// Whether the sounds stand out enough, and fit in one place only.
+fn Rough.is_clear(r: Rough) -> bool { r.evidence() > 0.0 && r.rival < r.score * 0.8 }
+
+/// How far the score is above what the best of many chance places reaches.
+fn Rough.evidence(r: Rough) -> f64 {
+    let n = r.cuts.len().to_f64()
+    r.score - (12.0 + 8.0 * n)
+}
+
+/// The exact moment of a speaker, or `None` if it was not heard.
+pub fn Rough.place(r: Rough, drift: f64) -> Option<Heard> {
+    if !r.is_clear() { return .None }
+    let step = 1.0 / RATE.to_f64()
+    let n = r.cuts.len().to_f64()
+    let (loudest, most) = r.top(drift)
+    let y = first_peak(loudest - ECHO, loudest, std.f64.max(most * WEAKEST, 8.0 + 3.0 * n), r.like, { t => r.together(t, drift) }) ?? loudest
+    y = peak(y, step) { t => r.together(t, drift) }
+    let first = r.together(y, drift)
+    let times: u64 = 0
+    let off = 0.0f64
+    for c in r.cuts {
+        let own = y
+        for i in -5..=5i64 {
+            let t = y + i.to_f64() * step
+            if c.value(t, drift) > c.value(own, drift) { own = t }
+        }
+        if c.value(own, drift) < STANDS_OUT { continue }
+        own = peak(own, step) { t => c.value(t, drift) }
+        times += 1
+        off += (own - y) * (own - y)
+    }
+    if times < 2 { return .None }
+    let spread = std.f64.sqrt(off / times.to_f64())
+    let clear = 1.0 - std.f64.exp(-r.evidence() / 25.0)
+    let agree = times.to_f64() / n
+    .Some(Heard {
+        at: r.x + y, confidence: clear * std.f64.sqrt(agree) * r.alone(), spread_ms: spread * 1000.0, times,
+        echo_db: 10.0 * std.f64.log10(std.f64.max(most / std.f64.max(first, 1.0e-9), 1.0)),
+    })
+}
+
+/// How far around a place its surroundings are searched for what may explain it, in samples.
+priv const AROUND: u64 = 480
+
+/// Walks from `from` to `to`, and returns the first peak above `bar` that is an arrival of its own.
+/// `like` is the sound's likeness to itself, or empty.
+fn first_peak(from: f64, to: f64, bar: f64, like: Vec<f64>, value: f64 -> f64) -> Option<f64> {
+    let step = 1.0 / RATE.to_f64()
+    let ripple = (RIPPLE / step).to_u64()
+    let n = ((to - from) / step).to_u64() + 1
+    let start = from - AROUND.to_f64() * step
+    let v: Vec<f64> = [value(start + i.to_f64() * step) for i in 0..n + AROUND * 2]
+    // The width of one arrival, so that its samples are not counted several times.
+    let width = 1.0f64
+    for k in 1..std.num.min(ripple, like.len()) { width += like[k] * 2.0 }
+    for i in AROUND..AROUND + n {
+        if v[i] < bar || v[i] < v[i - 1] || v[i] < v[i + 1] { continue }
+        let near = 0.0f64
+        for j in i..=i + ripple { near = std.f64.max(near, v[j]) }
+        if v[i] < near * RIPPLE_SHARE { continue }
+        let explained = 0.0f64
+        for k in ripple..std.num.min(AROUND, like.len()) { explained += (v[i - k] + v[i + k]) * like[k] / width }
+        if v[i] >= explained * UNLIKE { return .Some(start + i.to_f64() * step) }
+    }
+    .None
+}
+
+/// Where between samples a peak really is, from the shape of its top.
+fn peak(at: f64, step: f64, value: f64 -> f64) -> f64 {
+    let a = std.f64.ln(value(at - step) + 1.0e-9)
+    let b = std.f64.ln(value(at) + 1.0e-9)
+    let c = std.f64.ln(value(at + step) + 1.0e-9)
+    let bend = a - 2.0 * b + c
+    if bend >= -1.0e-9 { return at }
+    at + step * std.f64.clamp(0.5 * (a - c) / bend, -1.0, 1.0)
+}

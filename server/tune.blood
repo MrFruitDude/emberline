@@ -1,0 +1,462 @@
+/// Measures with a microphone when each room is really heard, and corrects it.
+///
+/// Someone starts it on the page. The rooms then take turns with a soft sound, the page records it
+/// and sends the recording here. The recording stays in memory, is dropped as soon as it has been
+/// measured, and is never written anywhere. Only the delays are kept.
+namespace server
+
+/// The longest recording that is taken, in seconds and bytes. Twelve rooms need 35 seconds.
+priv const LONGEST_S: u64 = 60
+pub const MOST_SOUND: u64 = 4_500_000
+priv const MOST_ROOMS: u64 = 12
+/// From "start recording" to the first sound. Speakers and the page both need a moment.
+priv const READY_US: i64 = 1_500_000
+/// Silent turns before the first one. Speakers settle once sound flows.
+priv const SETTLE: u64 = 2
+/// How long a speaker that had to be woken gets to set its clock.
+priv const CLOCK_US: i64 = 6_000_000
+/// The slowest speaker is waited for this long after the last turn.
+priv const TAIL_US: i64 = 2_500_000
+/// How long speakers get to wake up, and the page to send its recording.
+priv const WAKE_US: i64 = 25_000_000
+priv const SEND_US: i64 = 60_000_000
+/// Average level against full scale. Music at the same volume is about ten times as loud.
+priv const LEVEL: f64 = 0.02
+
+/// One room in the result.
+@derive(std.Json, Eq, Show)
+pub struct TunedRoom {
+    pub room: str
+    pub name: str
+    pub heard: bool = false
+    /// How much later than the reference room it was heard. Only when it was.
+    @std.Json(omit_empty)
+    pub late_ms: Option<f64> = .None
+    /// From 0 to 1.
+    pub confidence: f64 = 0.0
+    /// How far its sounds disagreed with each other. Speakers on Wi-Fi often wander by 1 to 3 ms.
+    pub spread_ms: f64 = 0.0
+    /// The delay it plays with now, and the one that would correct it.
+    pub delay_ms: f64 = 0.0
+    pub next_ms: f64 = 0.0
+}
+
+/// What the page shows. `stage` is one of: idle, waking, playing, waiting, working, done, failed.
+@derive(std.Json, Eq, Show)
+pub struct Tuning {
+    pub stage: str = "idle"
+    /// Why it failed, as one word: rooms, asleep, music, stopped, late, short, silent, unheard, unsteady.
+    pub why: str = ""
+    /// How long the page should record, from "playing" on.
+    pub seconds: f64 = 0.0
+    pub reference: str = ""
+    pub rooms: Vec<TunedRoom> = []
+    pub clipped: bool = false
+    /// The proposed delays are in use.
+    pub applied: bool = false
+    pub can_undo: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TuneOrder {
+    /// The rooms to measure, by their short names. Always named, because all others must stay as
+    /// they are: not even woken.
+    pub rooms: Option<Vec<str>>
+    /// The room that stays as it is.
+    pub reference: Option<str>
+}
+
+pub struct Recording { pub rate: u32, pub pcm: Vec<u8> }
+
+/// Overwrites the sound, so that it is not left behind in freed memory.
+priv fn Recording.wipe(mut r: Recording) {
+    for i in 0..r.pcm.len() { r.pcm[i] = 0 }
+    r.pcm.clear()
+}
+
+pub shareable service Tuner {
+    fn view() -> Tuning
+    fn show(t: Tuning)
+    /// Starts a measurement, unless one is running.
+    fn start(move o: TuneOrder) -> bool
+    fn next() -> Option<TuneOrder>
+    /// Stops a running measurement.
+    fn stop()
+    fn is_stopped() -> bool
+    /// Hands in a recording. It is only taken while a measurement waits for one.
+    fn give_sound(move r: Recording) -> bool
+    fn take_sound(wait_ns: u64) -> Option<Recording>
+    /// Whether a recording is in memory here.
+    fn holds_sound() -> bool
+}
+
+struct TuneDesk { view: Tuning, stopped: bool, sound: Option<Recording> }
+
+priv fn drop_sound(mut d: TuneDesk) {
+    let old: Option<Recording> = .None
+    std.mem.swap(mut d.sound, mut old)
+    if move old is .Some(r) { r.wipe() }
+}
+
+priv fn new_tune_orders() -> std.sync.Channel<TuneOrder> { std.sync.Channel.new(1) }
+priv fn drop_tune_orders(move q: std.sync.Channel<TuneOrder>) { std.sync.Channel.release(move q) }
+priv fn new_tune_bell() -> std.sync.Channel<bool> { std.sync.Channel.new(1) }
+priv fn drop_tune_bell(move q: std.sync.Channel<bool>) { std.sync.Channel.release(move q) }
+
+priv fn is_busy(stage: str) -> bool { stage != "idle" && stage != "done" && stage != "failed" }
+
+pub layer Tuner.Memory: Tuner {
+    let desk: Shared<Mutex<TuneDesk>> = Shared.new_mutex(TuneDesk { view: Tuning {}, stopped: false, sound: .None })
+    let orders: std.sync.Channel<TuneOrder> = new_tune_orders()
+    defer drop_tune_orders(move orders)
+    /// Rings when a recording arrives.
+    let bell: std.sync.Channel<bool> = new_tune_bell()
+    defer drop_tune_bell(move bell)
+
+    fn view() -> Tuning { Shared.with_mutex(desk, { d => d.view.clone() }) }
+    fn show(t: Tuning) {
+        Shared.with_mutex(desk, { mut d =>
+            d.view = t.clone()
+            // One that arrived just as the wait ended would otherwise stay.
+            if t.stage != "waiting" && d.sound.is_some() { drop_sound(mut d) }
+        })
+    }
+    fn start(move o: TuneOrder) -> bool {
+        let free = Shared.with_mutex(desk, { mut d =>
+            if is_busy(d.view.stage) {
+                false
+            } else {
+                d.view = Tuning { stage: "waking" }
+                d.stopped = false
+                d.sound = .None
+                true
+            }
+        })
+        free && orders.try_send(move o).is_ok()
+    }
+    // Waits without waking up. A program that is stopping ends the wait.
+    fn next() -> Option<TuneOrder> { try { .Some(orders.recv()?) } catch { _ => Option<TuneOrder>.None } }
+    fn stop() {
+        Shared.with_mutex(desk, { mut d => d.stopped = true })
+        let _ = bell.try_send(false)
+    }
+    fn is_stopped() -> bool { Shared.with_mutex(desk, { d => d.stopped }) }
+    fn give_sound(move r: Recording) -> bool {
+        let fresh: Option<Recording> = .Some(move r)
+        let taken = Shared.with_mutex(desk, { mut d =>
+            if d.view.stage != "waiting" || d.stopped || d.sound.is_some() {
+                false
+            } else {
+                std.mem.swap(mut d.sound, mut fresh)
+                true
+            }
+        })
+        if taken { let _ = bell.try_send(true) }
+        taken
+    }
+    fn take_sound(wait_ns: u64) -> Option<Recording> {
+        let _ = bell.recv_timeout(wait_ns)
+        let out: Option<Recording> = .None
+        Shared.with_mutex(desk, { mut d => std.mem.swap(mut d.sound, mut out) })
+        out
+    }
+    fn holds_sound() -> bool { Shared.with_mutex(desk, { d => d.sound.is_some() }) }
+}
+
+priv fn show_stage(t: Tuning) needs { State, http.SseHub, Tuner, std.sys.Clock } {
+    Tuner.show(t)
+    publish([core.Report { id: "tune.stage", name: .Some("Speaker timing"), value: .Text(t.stage.clone()) }], unix_ms())
+}
+
+priv fn failed(t: Tuning, why: str) -> Tuning {
+    let out = t.clone()
+    out.stage = "failed"
+    out.why = why.clone()
+    out
+}
+
+/// What is heard in one chunk of a plan. `signals[i]` is the sound of speaker `i`.
+priv fn turn_chunk(p: acoustic.Plan, signals: [Vec<f32>], chunk: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    let frames = CHUNK_BYTES / 4
+    let each = turn_chunks()
+    let who = if chunk / each < SETTLE { Option<u64>.None } else { p.speaker(chunk / each - SETTLE) }
+    let from = chunk % each * frames
+    for i in 0..frames {
+        let v: i64 = match who {
+            .Some(s) if from + i < signals[s].len() => std.f64.round(signals[s][from + i].to_f64() * LEVEL * 32_767.0).to_i64()
+            _ => 0
+        }
+        let bits = (if v < 0 { v + 65_536 } else { v }).to_u16()
+        out.push_u16_le(bits)
+        out.push_u16_le(bits)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Chunks in one turn.
+fn turn_chunks() -> u64 { (acoustic.TURN_SECONDS * 1_000_000.0 + 0.5).to_u64() / CHUNK_US.to_u64() }
+
+/// The rooms that play along and were asked for, by name. The second says whether a speaker is there.
+priv fn rooms_to_tune(o: TuneOrder) -> Vec<(str, bool)> needs { State } {
+    let out: Vec<(str, bool)> = []
+    let items = State.snapshot().items
+    for i in items {
+        if !i.id.starts_with("room.") || !i.id.ends_with(".chosen") || i.on != .Some(true) { continue }
+        let .Some(name) = i.name.clone() else { continue }
+        let short = slug(name)
+        if !(o.rooms ?? []).contains(short) { continue }
+        let there = items.any({ x => x.id == "room.$short.connected" && x.on == .Some(true) })
+        out.push((name, there))
+    }
+    out
+}
+
+priv fn is_music_on() -> bool needs { State } { State.snapshot().items.any({ i => i.id == "music.playing" && i.on == .Some(true) }) }
+
+/// Ends the hold on the rooms. The music goes off first, or the other rooms would be woken now.
+priv fn let_go() needs { State, Programme, Rooms } {
+    if Programme.current() == 0 && !is_music_on() { Rooms.set_music(false) }
+    Rooms.only(.None)
+}
+
+/// Runs one measurement from start to finish.
+priv fn run_tuning(o: TuneOrder)
+    needs { State, http.SseHub, Tuner, Programme, Rooms, std.sys.Clock } {
+    let t = Tuning { stage: "waking", can_undo: Tuner.view().can_undo }
+    if Programme.current() != 0 { return show_stage(failed(t, "music")) }
+    show_stage(t)
+    let rooms = rooms_to_tune(o)
+    if rooms.len() < 2 || rooms.len() > MOST_ROOMS { return show_stage(failed(t, "rooms")) }
+    // Before anything is woken.
+    Rooms.only(.Some(rooms.map { r => r.0.clone() }))
+    Rooms.set_music(true)
+    defer let_go()
+    let began = steady_us()
+    let ready = began
+    while (rooms.any({ r => !r.1 }) && steady_us() - began < WAKE_US) || steady_us() < ready {
+        // One of them is still asleep, so whenever the last one comes, it needs its time.
+        if steady_us() - began < WAKE_US && rooms.any({ r => !r.1 }) { ready = steady_us() + CLOCK_US }
+        if Tuner.is_stopped() || std.tasks.scope_cancelled() { return show_stage(failed(t, "stopped")) }
+        if Programme.current() != 0 { return show_stage(failed(t, "music")) }
+        std.sys.Clock.sleep(std.time.millis(250))
+        rooms = rooms_to_tune(o)
+    }
+    let names: Vec<str> = []
+    for r in rooms {
+        let delay = 0.0f64
+        for d in Rooms.delays() { if d.name == r.0 { delay = d.ms } }
+        t.rooms.push(TunedRoom { room: slug(r.0), name: r.0.clone(), delay_ms: delay, next_ms: delay })
+        if r.1 { names.push(r.0.clone()) }
+    }
+    if rooms.len() < 2 || rooms.len() > MOST_ROOMS { return show_stage(failed(t, "rooms")) }
+    if names.len() < 2 { return show_stage(failed(t, "asleep")) }
+    let p = acoustic.plan(names.len())
+    let slowest: i64 = 0
+    for n in names { slowest = std.num.max(slowest, Rooms.shift(n)) }
+    let length = READY_US + ((SETTLE + p.length) * turn_chunks()).to_i64() * CHUNK_US + slowest + TAIL_US
+    t.seconds = length.to_f64() / 1.0e6
+    if !play_turns(mut t, p, names, length) { return }
+    let .Some(sound) = wait_for_sound() else {
+        return show_stage(failed(t, if Tuner.is_stopped() || std.tasks.scope_cancelled() { "stopped" } else { "late" }))
+    }
+    t.stage = "working"
+    show_stage(t)
+    let heard = try acoustic.Hearing.new(sound.pcm, sound.rate)
+    sound.wipe()
+    match heard {
+        .Err(e) => show_stage(failed(t, if e == .Silent { "silent" } else { "short" }))
+        // The spectra are gone when this returns, and with them the last trace of the sound.
+        .Ok(h) => show_stage(judge(t, names, acoustic.measure(h, p), o.reference))
+    }
+}
+
+/// Lets the rooms take their turns. Returns false if that was cut short, which is then shown.
+priv fn play_turns(mut t: Tuning, p: acoustic.Plan, names: Vec<str>, length: i64) -> bool
+    needs { State, http.SseHub, Tuner, Programme, Rooms, std.sys.Clock } {
+    let signals: Vec<Vec<f32>> = [acoustic.signal(v) for v in 0..names.len()]
+    t.stage = "playing"
+    show_stage(t)
+    let began = steady_us()
+    let start = began + READY_US
+    let run = Programme.begin(start)
+    let turns: Vec<Option<str>> = [Option<str>.None for _ in 0..SETTLE]
+    for n in 0..p.length { turns.push(if p.speaker(n) is .Some(v) { .Some(names[v].clone()) } else { Option<str>.None }) }
+    Rooms.take_turns(Turns { run, each: turn_chunks(), rooms: turns })
+    let sent: u64 = 0
+    let why = ""
+    let end = began + length
+    while steady_us() < end {
+        if Programme.current() != run { why = "music" }
+        if Tuner.is_stopped() || std.tasks.scope_cancelled() { why = "stopped" }
+        if !why.is_empty() { break }
+        // A few seconds ahead, like music, and silence to the very end so that nothing is cut off.
+        while Programme.end_at() < std.num.min(steady_us() + 4_000_000, end) {
+            Programme.add(turn_chunk(p, signals, sent))
+            sent += 1
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    if why != "music" {
+        // Empty, so that music that was paused does not continue with our sound.
+        let _ = Programme.begin(steady_us())
+        Programme.end()
+    }
+    Rooms.take_turns(Turns.none())
+    let_go()
+    if !why.is_empty() {
+        show_stage(failed(t, why))
+        return false
+    }
+    t.stage = "waiting"
+    show_stage(t)
+    true
+}
+
+priv fn wait_for_sound() -> Option<Recording> needs { Tuner, std.sys.Clock } {
+    let began = steady_us()
+    while steady_us() - began < SEND_US && !Tuner.is_stopped() && !std.tasks.scope_cancelled() {
+        if Tuner.take_sound(1_000_000_000) is .Some(r) { return .Some(r) }
+    }
+    .None
+}
+
+/// Turns what was heard into a delay for each room. The reference room stays as it is.
+fn judge(before: Tuning, names: Vec<str>, m: acoustic.Measured, wish: Option<str>) -> Tuning {
+    let t = before.clone()
+    t.clipped = m.clipped > 0.001
+    let found: Vec<(u64, acoustic.Heard)> = []
+    for i in 0..names.len() {
+        let .Some(h) = m.speakers[i] else { continue }
+        for r in 0..t.rooms.len() {
+            if t.rooms[r].name != names[i] { continue }
+            t.rooms[r].confidence = std.f64.round(h.confidence * 100.0) / 100.0
+            t.rooms[r].spread_ms = std.f64.round(h.spread_ms * 100.0) / 100.0
+            if h.confidence >= acoustic.SURE { found.push((r, h)) }
+        }
+    }
+    if found.len() < 2 { return failed(t, "unheard") }
+    // The recording has gaps, or someone walked around with the microphone.
+    for f in found { if f.1.spread_ms > 5.0 { return failed(t, "unsteady") } }
+    let base = found[0]
+    for f in found { if f.1.confidence > base.1.confidence { base = f } }
+    if wish is .Some(w) { for f in found { if t.rooms[f.0].room == w { base = f } } }
+    t.reference = t.rooms[base.0].room.clone()
+    for f in found {
+        let late = std.f64.round((f.1.at - base.1.at) * 100_000.0) / 100.0
+        t.rooms[f.0].heard = true
+        t.rooms[f.0].late_ms = .Some(late)
+        t.rooms[f.0].next_ms = std.f64.round((t.rooms[f.0].delay_ms - late) * 100.0) / 100.0
+    }
+    t.stage = "done"
+    t
+}
+
+/// Waits for someone to start a measurement, again and again, until the program stops.
+pub fn keep_tuning() needs { State, http.SseHub, Tuner, Programme, Rooms, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        let .Some(o) = Tuner.next() else { return }
+        run_tuning(o)
+    }
+}
+
+/// The delays after a measurement, with the rooms that were not part of it left as they were.
+priv fn with_tuned(now: Vec<RoomDelay>, t: Tuning) -> Vec<RoomDelay> {
+    let out: Vec<RoomDelay> = []
+    for d in now { if !t.rooms.any({ r => r.heard && r.name == d.name }) { out.push(d.clone()) } }
+    for r in t.rooms { if r.heard { out.push(RoomDelay { name: r.name.clone(), ms: r.next_ms }) } }
+    out
+}
+
+priv fn use_delays(next: SavedDelays, dir: str) -> bool needs { State, http.SseHub, Rooms, std.sys.Fs, std.sys.Clock } {
+    if !save_delays(dir, next) { return false }
+    let news: Vec<core.Report> = []
+    for d in Rooms.delays() { if !next.now.any({ n => n.name == d.name }) { news.push(room_delay(d.name, 0.0)) } }
+    for d in next.now { news.push(room_delay(d.name, d.ms)) }
+    Rooms.set_delays(next.now)
+    publish(news, unix_ms())
+    true
+}
+
+/// The addresses of this feature. `add_tuning` and `answer_tuning` are all the web interface needs.
+priv const FIRST_ROUTE: u32 = 20
+
+pub fn add_tuning(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/tune", 20)?
+    b.add(.Post, "/api/tune", 21)?
+    b.add(.Post, "/api/tune/recording/{rate}", 22, http.RoutePolicy { max_body: .Some(MOST_SOUND) })?
+    b.add(.Post, "/api/tune/apply", 23)?
+    b.add(.Post, "/api/tune/undo", 24)?
+    b.add(.Post, "/api/tune/stop", 25)?
+}
+
+pub fn is_tuning(route: u32) -> bool { route >= FIRST_ROUTE && route <= 25 }
+
+pub fn answer_tuning(route: u32, mut req: http.Request, dir: str) -> http.Response
+    needs { State, http.SseHub, Tuner, Rooms, std.sys.Fs, std.sys.Clock } {
+    if route == 20 {
+        let t = Tuner.view()
+        t.can_undo = saved_before(dir).is_some()
+        return http.Response.json(200, t)
+    }
+    if req.header("x-emberline").is_none() { return http.Response.text(403, "missing X-Emberline header\n") }
+    match route {
+        21 => {
+            let o = req.json<TuneOrder>() catch { http.Answered { answer } => return answer }
+            if (o.rooms ?? []).len() < 2 { return http.Response.text(400, "name at least two rooms\n") }
+            if is_music_on() { return http.Response.text(409, "pause the music first\n") }
+            if !Tuner.start(move o) { return http.Response.text(409, "a measurement is already running\n") }
+            http.Response.empty(202)
+        }
+        22 => {
+            let rate = std.num.parse_u64(req.param(0) ?? "") catch { _ => 0 }
+            if rate < acoustic.MIN_RATE.to_u64() || rate > acoustic.MAX_RATE.to_u64() { return http.Response.text(400, "the rate must be from 8000 to 96000\n") }
+            let size = req.body_bytes().len()
+            if size % 2 != 0 || size < rate * 2 { return http.Response.text(400, "send at least a second of 16-bit samples\n") }
+            if size > rate * 2 * LONGEST_S { return http.Response.text(413, "the recording is too long\n") }
+            // Not even a copy is made unless someone started a measurement that waits for this.
+            if Tuner.view().stage != "waiting" { return http.Response.text(409, "nobody asked for a recording\n") }
+            if !Tuner.give_sound(Recording { rate: rate.to_u32(), pcm: req.body_bytes().to_vec() }) { return http.Response.text(409, "nobody asked for a recording\n") }
+            // Closing the connection frees the memory that the upload arrived in.
+            http.Response.empty(202).with_header("Connection", "close")
+        }
+        23 => {
+            let t = Tuner.view()
+            if t.stage != "done" || t.applied { return http.Response.text(409, "there is no new result\n") }
+            let old = Rooms.delays()
+            let next = with_tuned(old, t)
+            if spread(next) > WIDEST_MS { return http.Response.text(409, "the rooms are too far apart to be corrected\n") }
+            if !use_delays(SavedDelays { now: next, before: .Some(old) }, dir) { return http.Response.text(500, "the timing could not be stored\n") }
+            t.applied = true
+            Tuner.show(t)
+            http.Response.empty(202)
+        }
+        24 => {
+            let .Some(old) = saved_before(dir) else { return http.Response.text(409, "there is nothing to undo\n") }
+            if !use_delays(SavedDelays { now: old, before: .None }, dir) { return http.Response.text(500, "the timing could not be stored\n") }
+            // The result was measured with the delays that are now gone.
+            Tuner.show(Tuning {})
+            http.Response.empty(202)
+        }
+        _ => {
+            Tuner.stop()
+            http.Response.empty(202)
+        }
+    }
+}
+
+priv fn spread(list: Vec<RoomDelay>) -> f64 {
+    let (low, high) = (0.0f64, 0.0f64)
+    for d in list {
+        low = std.f64.min(low, d.ms)
+        high = std.f64.max(high, d.ms)
+    }
+    high - low
+}
+
+/// What undo would return to.
+priv fn saved_before(dir: str) -> Option<Vec<RoomDelay>> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(dir, "delays.json")) catch { _ => return .None }
+    let saved = std.json.decode<SavedDelays>(text) catch { _ => return .None }
+    saved.before
+}

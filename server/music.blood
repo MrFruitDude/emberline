@@ -233,7 +233,7 @@ priv fn Deck.pause(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Li
     if d.doing != .Playing { return }
     d.news()
     let at = d.position_ms()
-    if !Programme.pause_for(.Queue, steady_us()) { return }
+    if !Programme.pause_for(.Queue, steady_us() - Rooms.held_back()) { return }
     d.doing = .Paused
     d.paused_ms = at
     Rooms.set_music(false)

@@ -16,7 +16,7 @@ test "the WAV header has its 44 bytes and no end" {
 }
 
 /// Fetches from the serving side of a listener on this machine, and returns the first bytes.
-fn fetch(listener: std.os.Fd, token: str, want: u64) -> std.bytes.Bytes needs { Programme, Relays, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+fn fetch(listener: std.os.Fd, token: str, want: u64) -> std.bytes.Bytes needs { Programme, Rooms, Relays, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let port = std.sys.Net.local_port(listener)?
     let caller = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer { std.sys.Net.close(move caller) ?? () }
@@ -32,15 +32,15 @@ fn fetch(listener: std.os.Fd, token: str, want: u64) -> std.bytes.Bytes needs { 
 }
 
 test "a stream is served to its own speaker while its session lasts, and to no one else" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Programme.Memory, Relays.Memory } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Programme.Memory, Rooms.Memory([]), Relays.Memory } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
         defer { std.sys.Net.close(move listener) ?? () }
         assert fetch(listener, TOKEN_A, 12)?.to_str()?.starts_with("HTTP/1.1 404")
         // Someone else on the network learned the address.
-        Relays.open(TOKEN_A, "192.0.2.7")
+        Relays.open(TOKEN_A, "192.0.2.7", "Den")
         assert fetch(listener, TOKEN_A, 12)?.to_str()?.starts_with("HTTP/1.1 404")
         Relays.close(TOKEN_A)
-        Relays.open(TOKEN_A, "127.0.0.1")
+        Relays.open(TOKEN_A, "127.0.0.1", "Den")
         let got = fetch(listener, TOKEN_A, 300_000)?
         assert std.bytes.to_str(got.view_of()[0..15])? == "HTTP/1.1 200 OK"
         // A second fetch takes over from the first.
@@ -53,9 +53,11 @@ test "a stream is served to its own speaker while its session lasts, and to no o
 }
 
 test "cast.json says which kind a speaker is, and old files still work" {
+    provide { Rooms.Memory([]) } {
     let list = read_casts("{\"speakers\":[{\"name\":\"A\",\"addr\":\"192.0.2.1\"},{\"name\":\"B\",\"addr\":\"192.0.2.2\",\"port\":32100,\"kind\":\"stream\",\"late_ms\":-12.5}]}")?
     assert list[0].kind == "" && list[0].port == 8009 && heard_late_us(list[0]) == 0.0
     assert list[1].kind == "stream" && list[1].port == 32100 && heard_late_us(list[1]) == -12_500.0
     assert (try read_casts("{\"speakers\":[{\"name\":\"A\",\"addr\":\"192.0.2.1\",\"kind\":\"box\"}]}")).is_err()
     assert (try read_casts("{\"speakers\":[{\"name\":\"A\",\"addr\":\"192.0.2.1\",\"late_ms\":1e9}]}")).is_err()
+    }
 }

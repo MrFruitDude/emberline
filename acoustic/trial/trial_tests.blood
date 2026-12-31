@@ -1,0 +1,73 @@
+/// One or two rooms of each kind. `trial rooms` makes hundreds.
+namespace acoustic.trial
+
+/// Draws rooms and returns how many speakers were heard, after checking every answer.
+priv fn check_rooms(s: Setting, count: u64, most_ms: f64) -> (u64, u64) fails { acoustic.Unusable } {
+    let t = Tally {}
+    let errors: Vec<f64> = []
+    for n in 0..count { one_room(s, 1_000 + n, mut t, mut errors)? }
+    for e in errors { assert e < most_ms }
+    assert t.imagined == 0 && t.wrong == 0
+    (t.heard, t.asked)
+}
+
+test "speakers up to 2 s apart are placed, and a missing one is not made up" {
+    let (heard, asked) = check_rooms(Setting { speakers: 3 }, 2, 0.2)?
+    assert heard == asked
+}
+
+test "noise and voices louder than the signal" {
+    let (heard, asked) = check_rooms(Setting { speakers: 2, noise_db: 10.0 }, 1, 0.5)?
+    assert heard == asked
+    let (h2, a2) = check_rooms(Setting { speakers: 2, noise: .Voices, noise_db: 6.0 }, 1, 0.5)?
+    assert h2 == a2
+}
+
+test "with far too much noise the answer is not heard, never a wrong one" {
+    let _ = check_rooms(Setting { speakers: 2, noise_db: 35.0 }, 2, 1.0)?
+}
+
+test "echoes louder than the direct sound do not count as the arrival" {
+    let _ = check_rooms(Setting { speakers: 2, direct: Range { low: 0.35, high: 0.5 }, ring: Range { low: 0.6, high: 1.0 } }, 2, 1.0)?
+}
+
+test "clipping, a slow telephone microphone and a wrong clock" {
+    let (heard, asked) = check_rooms(Setting { speakers: 2, level: 6.0 }, 1, 0.3)?
+    assert heard == asked
+    let (h2, a2) = check_rooms(Setting { speakers: 2, rate: .Some(8_000), drift: 0.0004 }, 1, 0.3)?
+    assert h2 == a2
+}
+
+test "music that rooms take turns with places them too" {
+    let d = acoustic.Dice.new(4)
+    let t = Tally {}
+    let errors: Vec<f64> = []
+    one_tune(TuneSetting { speakers: 2 }, song(16.1, false, mut d), 8, mut t, mut errors)?
+    assert t.heard == 2 && errors[0] < 0.5
+}
+
+test "speakers that keep correcting their own clocks are placed at their average" {
+    let t = Tally {}
+    let errors: Vec<f64> = []
+    for n in 0..2u64 { one_room(Setting { speakers: 3, wobble_ms: 1.0 }, 2_000 + n, mut t, mut errors)? }
+    assert t.heard == t.asked && t.imagined == 0
+    for e in errors { assert e < 3.0 }
+}
+
+test "in quiet rooms a silent speaker is not imagined, whichever it is" {
+    let t = Tally {}
+    let errors: Vec<f64> = []
+    for n in 0..5u64 { one_room(Setting {}, n * 7 + 1, mut t, mut errors)? }
+    assert t.imagined == 0 && t.heard == t.asked
+    for e in errors { assert e < 0.5 }
+}
+
+test "speakers that play the same music nearly in time are never told apart by guessing" {
+    for n in 0..3u64 {
+        let d = acoustic.Dice.new(n + 20)
+        let t = Tally {}
+        let errors: Vec<f64> = []
+        one_tune(TuneSetting { speakers: 2, at_once: true, late: 0.03 }, song(8.1, false, mut d), n + 40, mut t, mut errors)?
+        assert t.heard == 0
+    }
+}

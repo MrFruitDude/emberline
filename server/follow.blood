@@ -152,6 +152,8 @@ pub fn Hearing.jumpiness(h: Hearing) -> f64 {
 
 /// Writes the stream for one speaker, 20 ms at a time.
 pub struct Feed {
+    /// Whose stream this is. During a measurement, rooms take turns.
+    pub room: str
     /// Stereo samples in the stream so far.
     pub made: u64
     /// Where the last sound in the stream ends. After it comes silence.
@@ -191,7 +193,7 @@ priv const MOST_FRAMES: i64 = 2
 priv const FADE_FRAMES: u64 = 240
 
 pub fn Feed.new() -> Feed {
-    Feed { made: 0, loud: 0, stale: 0, run: 0, placed: false, chunk: 0, chunk_at: 0, frame: 0, before: SILENT, faded: FADE_FRAMES, sliding: false, off_us: 0.0, slid: 0, places: 0 }
+    Feed { room: "", made: 0, loud: 0, stale: 0, run: 0, placed: false, chunk: 0, chunk_at: 0, frame: 0, before: SILENT, faded: FADE_FRAMES, sliding: false, off_us: 0.0, slid: 0, places: 0 }
 }
 
 pub fn frames_us(frames: u64) -> f64 { frames.to_f64() * US_A_FRAME }
@@ -228,7 +230,7 @@ priv fn Feed.silence(mut f: Feed) -> Vec<u8> {
 /// The next 20 ms of the stream, or `None` if the programme is not ready that far. With `hurry`
 /// the speaker cannot wait, so silence fills the gap. `late_us` is how much later than it reports
 /// the speaker is really heard.
-pub fn Feed.next(mut f: Feed, line: Option<Line>, late_us: f64, hurry: bool) -> Option<Vec<u8>> needs { Programme } {
+pub fn Feed.next(mut f: Feed, line: Option<Line>, late_us: f64, hurry: bool) -> Option<Vec<u8>> needs { Programme, Rooms } {
     let run = Programme.current()
     if run != f.run {
         f.lose_place()
@@ -324,7 +326,7 @@ pub fn Feed.next(mut f: Feed, line: Option<Line>, late_us: f64, hurry: bool) -> 
 }
 
 /// Up to `want` samples of the programme from the present place on, fewer if it has no more.
-priv fn Feed.read(f: Feed, want: u64) -> Vec<Pair> needs { Programme } {
+priv fn Feed.read(f: Feed, want: u64) -> Vec<Pair> needs { Programme, Rooms } {
     let out: Vec<Pair> = Vec.with_capacity(want)
     let number = f.chunk
     let at = f.chunk_at
@@ -333,8 +335,9 @@ priv fn Feed.read(f: Feed, want: u64) -> Vec<Pair> needs { Programme } {
         let .Some(c) = Programme.chunk(number) else { return out }
         // Another programme has just begun, or this chunk is already gone.
         if c.number != number || c.at != at { return out }
+        let hushed = Rooms.is_hushed(f.room, f.run, number)
         while frame < CHUNK_FRAMES && out.len() < want {
-            out.push(read_pair(c.sound, frame))
+            out.push(if hushed { SILENT } else { read_pair(c.sound, frame) })
             frame += 1
         }
         frame = 0

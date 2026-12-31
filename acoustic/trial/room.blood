@@ -1,0 +1,176 @@
+/// A room with speakers in it and one microphone, made from numbers.
+namespace acoustic.trial
+
+pub const RATE: f64 = 48_000.0
+
+/// One speaker, as the microphone gets it.
+pub struct Placed {
+    /// Seconds from when it should be heard to when its first sound arrives.
+    pub delay: f64
+    /// 1 is the level that `noise_db` is measured against.
+    pub gain: f64
+    /// How long the room rings, until it is 60 dB quieter. 0 is a field without echo.
+    pub ring: f64
+    /// The direct sound against the first echoes. Under 1, an echo is louder.
+    pub direct: f64
+}
+
+pub struct Mic {
+    pub rate: u32 = 48_000
+    /// Its clock's error, as a share of 1.
+    pub drift: f64 = 0.0
+    /// The loudest moment against what it can express. Above 1, it clips.
+    pub level: f64 = 0.3
+}
+
+/// Random numbers with a bell curve.
+pub fn bell(mut d: acoustic.Dice) -> f64 {
+    let a = d.roll() + 1.0e-12
+    std.f64.sqrt(-2.0 * std.f64.ln(a)) * std.f64.cos(std.f64.TAU * d.roll())
+}
+
+/// Adds one sharp arrival between samples.
+priv fn tap(mut to: Vec<f32>, at: f64, gain: f64) {
+    let whole = std.f64.floor(at)
+    for j in -15..=16i64 {
+        let p = whole + j.to_f64()
+        if p < 0.0 || p >= to.len().to_f64() { continue }
+        let x = p - at
+        let w = 0.5 + 0.5 * std.f64.cos(std.f64.PI * x / 17.0)
+        let s = if std.f64.abs(x) < 1.0e-9 { 1.0 } else { std.f64.sin(std.f64.PI * x) / (std.f64.PI * x) }
+        to[p.to_u64()] = to[p.to_u64()] + (gain * w * s).to_f32()
+    }
+}
+
+/// What the room makes of a click, starting with the fraction of a sample that the delay leaves.
+priv fn answer(p: Placed, part: f64, mut d: acoustic.Dice) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(((p.ring * 0.7 + 0.05) * RATE).to_u64(), 0.0)
+    tap(mut out, 20.0 + part, p.gain * p.direct)
+    if p.ring <= 0.0 { return out }
+    // A few clear echoes from walls, floor and furniture ...
+    for _ in 0..14 {
+        let late = 0.0007 + 0.030 * d.roll() * d.roll()
+        let sign = if d.roll() < 0.5 { -1.0 } else { 1.0 }
+        tap(mut out, 20.0 + part + late * RATE, p.gain * sign * (0.25 + 0.45 * d.roll()) * std.f64.exp(-6.9 * late / p.ring))
+    }
+    // ... then a dense tail.
+    let start = (0.006 * RATE).to_u64()
+    for i in start..out.len() {
+        let t = i.to_f64() / RATE
+        out[i] = out[i] + (p.gain * 0.022 * bell(mut d) * std.f64.exp(-6.9 * t / p.ring)).to_f32()
+    }
+    out
+}
+
+/// Adds `dry`, heard through `ir`, to `to` from sample `at` on.
+priv fn add_heard(mut to: Vec<f32>, dry: Vec<f32>, ir: Vec<f32>, at: u64) {
+    let n: u64 = 65_536
+    let hop = n - ir.len()
+    let hr: Vec<f32> = Vec.filled(n, 0.0)
+    let hi: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..ir.len() { hr[i] = ir[i] }
+    audio.fft_radix2_inplace(mut hr, mut hi, n)
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let from: u64 = 0
+    while from < dry.len() {
+        for i in 0..n {
+            re[i] = if i < hop && from + i < dry.len() { dry[from + i] } else { 0.0 }
+            im[i] = 0.0
+        }
+        audio.fft_radix2_inplace(mut re, mut im, n)
+        for i in 0..n {
+            let (a, b) = (re[i], im[i])
+            re[i] = a * hr[i] - b * hi[i]
+            im[i] = a * hi[i] + b * hr[i]
+        }
+        audio.ifft_radix2_inplace(mut re, mut im, n)
+        for i in 0..n { if at + from + i < to.len() { to[at + from + i] = to[at + from + i] + re[i] } }
+        from += hop
+    }
+}
+
+/// A small box: takes away bass, differently for each speaker, like real ones.
+priv fn small_box(x: Vec<f32>, mut d: acoustic.Dice) -> Vec<f32> {
+    let w = std.f64.TAU * (120.0 + 380.0 * d.roll()) / RATE
+    let (s, c) = std.f64.sin_cos(w)
+    let alpha = s / 1.414
+    let a0 = 1.0 + alpha
+    let (b0, a1, a2) = ((1.0 + c) / 2.0 / a0, -2.0 * c / a0, (1.0 - alpha) / a0)
+    let (x1, x2, y1, y2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let out: Vec<f32> = Vec.with_capacity(x.len())
+    for v in x {
+        let now = v.to_f64()
+        let y = b0 * now - 2.0 * b0 * x1 + b0 * x2 - a1 * y1 - a2 * y2
+        x2 = x1
+        x1 = now
+        y2 = y1
+        y1 = y
+        out.push(y.to_f32())
+    }
+    out
+}
+
+/// Everything that reaches the microphone, at 48 kHz. `dry[i]` is what speaker `i` plays from the
+/// start of the programme, which is `before` seconds into the recording.
+pub fn in_room(dry: [Vec<f32>], placed: [Placed], before: f64, seconds: f64, mut d: acoustic.Dice) -> Vec<f32> requires dry.len() == placed.len() {
+    let out: Vec<f32> = Vec.filled((seconds * RATE).to_u64(), 0.0)
+    for i in 0..dry.len() {
+        if placed[i].gain == 0.0 { continue }
+        let at = (before + placed[i].delay) * RATE - 20.0
+        let whole = std.f64.floor(at)
+        let ir = answer(placed[i], at - whole, mut d)
+        add_heard(mut out, small_box(dry[i], mut d), ir, whole.to_u64())
+    }
+    out
+}
+
+/// The average power between 700 and 5,000 Hz.
+pub fn band_power(x: Vec<f32>) -> f64 {
+    let n: u64 = 65_536
+    let total = 0.0f64
+    let blocks: u64 = 0
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    while (blocks + 1) * n <= x.len() {
+        for i in 0..n {
+            re[i] = x[blocks * n + i]
+            im[i] = 0.0
+        }
+        audio.fft_radix2_inplace(mut re, mut im, n)
+        for k in 956..6_827u64 { total += 2.0 * (re[k] * re[k] + im[k] * im[k]).to_f64() / n.to_f64() / n.to_f64() }
+        blocks += 1
+    }
+    total / std.num.max(blocks, 1).to_f64()
+}
+
+/// Mixes in noise so that a speaker of gain 1 is `noise_db` below it (or above, when negative).
+pub fn add_noise(mut to: Vec<f32>, noise: Vec<f32>, noise_db: f64) requires noise.len() > 0 {
+    let g = std.f64.sqrt(std.f64.pow(10.0, noise_db / 10.0) / band_power(noise)).to_f32()
+    for i in 0..to.len() { to[i] = to[i] + noise[i % noise.len()] * g }
+}
+
+/// What the microphone's owner uploads.
+pub fn record(x: Vec<f32>, m: Mic) -> Vec<u8> {
+    let top = 1.0e-9f32
+    for v in x { top = std.f32.max(top, v.abs()) }
+    let gain = m.level.to_f32() / top * 32_767.0
+    let warped: Vec<f32> = Vec.with_capacity(x.len())
+    let i: u64 = 0
+    while true {
+        let p = i.to_f64() / (1.0 + m.drift) + 1.0
+        let k = p.to_u64()
+        if k + 2 >= x.len() { break }
+        warped.push(audio.hermite4(x[k - 1], x[k], x[k + 1], x[k + 2], (p - k.to_f64()).to_f32()))
+        i += 1
+    }
+    let r = audio.MonoResampler.new(48_000, m.rate)
+    let small: Vec<f32> = Vec.filled((warped.len().to_f64() * m.rate.to_f64() / RATE).to_u64() + 16, 0.0)
+    let done = r.process(warped.view_of(), mut small.slice_mut(0, small.len()))
+    let out = std.bytes.Bytes.with_capacity(done.written * 2)
+    for j in 0..done.written {
+        let v = std.num.clamp((small[j] * gain).to_i64(), -32_768, 32_767)
+        out.push_u16_le((if v < 0 { v + 65_536 } else { v }).to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
