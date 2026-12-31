@@ -4,7 +4,8 @@ namespace server
 
 /// No address of an item is longer.
 priv const LONGEST_URI: f64 = 2048.0
-priv const ITEM: str = "{uri: string, kind: \"track\" | \"station\" | \"recording\" | \"ambient\", title: string, artists: string, album: string, seconds: number, favourite: boolean}"
+/// What a list of music holds. `Thing.about` of the music explains it once.
+priv const ITEM: str = "Item"
 
 priv fn uris(about: str) -> Arg { Arg { name: "uris", kind: .Texts, most: LONGEST_URI, count: music.library.MOST_IN_LIST, about: about.clone() } }
 priv fn list_id() -> Arg { Arg { name: "id", kind: .Whole, most: 9007199254740991.0, about: "from playlists()" } }

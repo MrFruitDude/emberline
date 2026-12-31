@@ -18,25 +18,45 @@ pub fn Action.in_order(a: Action) -> bool {
     a.args.len() == 1 || (!a.args.is_empty() && a.args.len() <= 3 && a.args[0].required && (optional == 0 || a.effect == .Read))
 }
 
-/// `percent: 1-100`, or only the name where that says enough.
-priv fn Arg.brief(x: Arg) -> str {
-    if !x.form.is_empty() { return "${x.name}: ${x.form}" }
-    if x.kind == .Number || x.kind == .Whole { return "${x.name}: ${script.number_text(x.least)}-${script.number_text(x.most)}" }
-    if x.kind == .Texts { return "${x.name}: [...]" }
-    x.name.clone()
+/// Larger numbers are no limit that anyone would run into, such as those of ids.
+priv const TELLING: f64 = 10_000.0
+
+/// `percent: 1-100`, or only the name where that says enough. In an object everything can be left
+/// out, so only a value in order gets a question mark.
+priv fn Arg.brief(x: Arg, in_order: bool) -> str {
+    let name = if in_order && !x.required { "${x.name}?" } else { x.name.clone() }
+    if !x.form.is_empty() { return "$name: ${x.form}" }
+    if (x.kind == .Number || x.kind == .Whole) && x.most <= TELLING { return "$name: ${script.number_text(x.least)}-${script.number_text(x.most)}" }
+    if x.kind == .Texts { return "$name: [...]" }
+    name
+}
+
+/// `{id, name, done}[]` of `{id: number, name: string, done: boolean}[]`.
+priv fn brief_result(gives: str) -> str {
+    let out = ""
+    let skipping = false
+    for i in 0..gives.len() {
+        let c = gives.byte(i)
+        // What is inside another object is worth naming too.
+        if c == ':' && !gives[i..gives.len()].starts_with(": {") { skipping = true }
+        if c == ',' || c == '}' { skipping = false }
+        if !skipping && c < 128 { out.push_byte(c) }
+    }
+    out
 }
 
 /// `set({on, percent: 1-100})`, and the shorter names.
 priv fn Action.brief(a: Action) -> str {
     let names: Vec<str> = []
-    for i in a.shown() { names.push(a.args[i].brief()) }
+    for i in a.shown() { names.push(a.args[i].brief(a.in_order())) }
     let inner = std.text.join(names, ", ")
     if !a.in_order() && !names.is_empty() { inner = "{$inner}" }
     let calls: Vec<str> = []
-    if !a.only_shorts { calls.push("${verb_of(a.name)}($inner)") }
+    let gives = if a.gives.is_empty() { "" } else { " -> ${brief_result(a.gives)}" }
+    if !a.only_shorts { calls.push("${verb_of(a.name)}($inner)$gives") }
     for s in a.shorts {
         let own: Vec<str> = []
-        for w in s.args { if a.args.find_index({ x => x.name == w }) is .Some(i) { own.push(if a.only_shorts { a.args[i].brief() } else { w.clone() }) } }
+        for w in s.args { if a.args.find_index({ x => x.name == w }) is .Some(i) { own.push(if !a.only_shorts { w.clone() } else if a.args[i].form.is_empty() { w.clone() } else { "$w: ${a.args[i].form}" }) } }
         calls.push("${s.name}(${std.text.join(own, ", ")})")
     }
     std.text.join(calls, ", ")
@@ -44,7 +64,7 @@ priv fn Action.brief(a: Action) -> str {
 
 priv fn Arg.told(x: Arg) -> str {
     let parts: Vec<str> = []
-    if x.kind == .Number || x.kind == .Whole { parts.push("${script.number_text(x.least)} to ${script.number_text(x.most)}") }
+    if x.kind == .Number || x.kind == .Whole { if x.most <= TELLING { parts.push("${script.number_text(x.least)} to ${script.number_text(x.most)}") } }
     if !x.words.is_empty() { parts.push(std.text.join(x.words.map { w => "\"$w\"" }, " | ")) }
     if !x.form.is_empty() { parts.push(x.form.clone()) }
     if !x.about.is_empty() { parts.push(x.about.clone()) }

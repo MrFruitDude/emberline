@@ -132,6 +132,7 @@ test "another lane joins with a layer, and what disturbs people needs leave" {
         let tools = agent_tools(Actions.things(), Actions.all())?
         assert tools[0].input_schema.as_str().contains("allow_disruptive")
         assert Visit.new(.Trial).look_up("test sounds", true).contains("home.tuning.measure(): number")
+        assert brief_result("{now: number, rows: {id: number, item: Item}[], days: string[]}") == "{now, rows: {id, item}[], days}"
     }
 }
 

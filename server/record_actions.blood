@@ -53,8 +53,8 @@ pub fn record_actions() -> Vec<Action> {
         }
         Action { name: "rules.run", about: "Does what the rule does, now", path: "/api/rule/{id}/run", route: 47, words: "trigger start" }
         Action {
-            name: "rules.details", about: "What the rule does, and when it runs next", effect: .Read
-            gives: "{at?: string, offset_min?: number, days?: string[], when?: object, then: object[], next: string | null}"
+            name: "rules.details", about: "What the rule does, and when it runs next. What does not apply is missing", effect: .Read
+            gives: "{at: string, offset_min: number, days: string[], when: object, then: object[], next: string}"
         }
         Action {
             name: "shopping.items", about: "The shopping list, in order", effect: .Read, gives: "{id: number, name: string, done: boolean}[]", words: "groceries buy list"
