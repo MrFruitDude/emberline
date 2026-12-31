@@ -304,6 +304,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
         let library = server.open_library(dir)?
         let list = server.ShoppingList { version: 1, items: [server.ListItem { id: 1, name: "Milk", done: false }, server.ListItem { id: 2, name: "Bread", done: true }] }
         let past = std.path.join(dir, "history")
+        server.take_in_past(dir, now)
         let access = server.Access { owner: .Some("owner@example.com") }
         let page = if std.sys.Env.var("EMBERLINE_PAGE") is .Some(folder) { server.load_page(folder)? } else { server.Page.empty() }
         let backups = "$dir-backups"

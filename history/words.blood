@@ -67,6 +67,7 @@ pub fn Teller.see(mut t: Teller, e: Entry, who: Known, name: Option<str>) {
     if who.id == SELF {
         // Nobody knows when things changed while Emberline was away.
         t.before = Map.new<str, core.Value>()
+        if is_away(who.id, e.value) { return }
         t.found.push(Happening { at_ms: e.at_ms, ids: [who.id.clone()], names: [], what: "Emberline started", spoken: true })
         return
     }

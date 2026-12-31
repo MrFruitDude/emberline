@@ -1,0 +1,11 @@
+/// `history.bring`: brings over what Home Assistant knows about the past. It is a program of its own,
+/// so that Emberline itself does not carry a reader for SQLite files.
+Package {
+    name: "history.bring"
+    entry: "history.bring.main"
+    deps: [
+        Dep { name: "core", caps: [] }
+        Dep { name: "history", caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

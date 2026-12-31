@@ -1,0 +1,42 @@
+/// Takes in the readings that `history.bring` left in the settings folder from another program.
+namespace server
+
+/// Far more than ten years of an ordinary home.
+priv const MOST_PAST_BYTES: u64 = 67_108_864
+
+/// Call it before anything is written to the history. It never stops a start: what cannot be stored
+/// stays where it is for the next one, and what was stored already is not added twice.
+pub fn take_in_past(dir: str, now_ms: i64) needs { std.sys.Fs, std.sys.Stdio } {
+    let path = std.path.join(dir, "history.import")
+    let there = std.sys.Fs.exists(path) catch { _ => false }
+    if !there { return }
+    match (try add_past(path, std.path.join(dir, "history"), now_ms)) {
+        .Ok(days) => std.sys.Stdio.eprintln("Readings from before Emberline were added to $days days of the history")
+        .Err(e) => std.sys.Stdio.eprintln("The readings in history.import could not all be stored, and are tried again at the next start. ${e.kind}")
+    }
+}
+
+priv fn add_past(path: str, dir: str, now_ms: i64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = history.Past.open(std.sys.Fs.read_regular_bounded(path, MOST_PAST_BYTES)?)
+    let filled: u64 = 0
+    if p.reach() is .Some((first, last)) {
+        make_private_dir(dir)?
+        let today = day_of(now_ms)
+        for day in std.num.max(day_of(first), today - KEEP_DAYS)..=std.num.min(day_of(last), today) {
+            let from = day * DAY_MS
+            let own = day_file(dir, day)?
+            let goes_on = history.begins_known(day_file(dir, day + 1)?, from + DAY_MS)
+            let .Some(whole) = p.fill(own, from, std.num.min(from + DAY_MS, now_ms), goes_on) else { continue }
+            write_new(std.path.join(dir, day_name(day)), whole)?
+            filled += 1
+        }
+    }
+    std.sys.Fs.remove(path)?
+    filled
+}
+
+/// Unlike `read_day`, it does not take a file that cannot be read for an empty one.
+priv fn day_file(dir: str, day: i64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, day_name(day))
+    if std.sys.Fs.exists(path)? { std.sys.Fs.read(path)? } else { [] }
+}

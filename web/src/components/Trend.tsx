@@ -1,4 +1,5 @@
-/** One reading over time, as a line that holds each value until the next one. Touch it, or use the
+/** One reading over time, as a line that holds each value until the next one. An average has no such steps:
+ * the line goes through the middle of its time, in a pale band from the lowest to the highest value. Touch it, or use the
  * arrow keys, to read it at a moment. The same numbers are in a table below for whoever prefers it. */
 import { useEffect, useId, useRef, useState, type PointerEvent } from 'react';
 import { cn } from '@/lib/utils';
@@ -7,6 +8,9 @@ export interface Step {
   at: number;
   /** `null` while nothing was known. */
   value: number | null;
+  /** Behind an average. A real reading has none. */
+  low?: number;
+  high?: number;
 }
 
 /** Round numbers that cover a range, at most four. */
@@ -32,6 +36,27 @@ export const valueAt = (steps: Step[], at: number) => {
 
 /** Room for the axis at the left. */
 const AXIS = 44;
+/** The corners of a line, one list for each stretch in which something was known. */
+export function stretches(steps: Step[], from: number, end: number, of: (s: Step) => number): [number, number][][] {
+  const out: [number, number][][] = [];
+  let open = false;
+  steps.forEach((s, i) => {
+    const at = Math.max(s.at, from);
+    const next = Math.min(steps[i + 1]?.at ?? end, end);
+    if (s.value === null || next <= at) {
+      if (s.value === null) open = false;
+      return;
+    }
+    if (!open) out.push([]);
+    const run = out[out.length - 1];
+    const goesOn = next < end && steps[i + 1]?.value != null;
+    if (s.low === undefined) run.push([at, of(s)], [next, of(s)]);
+    else run.push(...(open ? [] : [[at, of(s)] as [number, number]]), [(at + next) / 2, of(s)], ...(goesOn ? [] : [[next, of(s)] as [number, number]]));
+    open = true;
+  });
+  return out;
+}
+
 const TOP = 10;
 const BOTTOM = 22;
 
@@ -49,6 +74,7 @@ export function Trend({
   most = (n) => `At most ${say(n)}`,
   height = 132,
   dim,
+  band = true,
 }: {
   label: string;
   steps: Step[];
@@ -67,6 +93,8 @@ export function Trend({
   most?: (n: number) => string;
   height?: number;
   dim?: boolean;
+  /** Whether to show the lowest and highest values behind averages. */
+  band?: boolean;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
@@ -81,8 +109,8 @@ export function Trend({
   }, []);
 
   const end = Math.min(now, to);
-  const all = [...steps, ...(goal?.steps ?? [])].flatMap((s) => (s.value === null ? [] : [s.value]));
-  const seen = steps.flatMap((s) => (s.value === null ? [] : [s.value]));
+  const all = [...steps, ...(goal?.steps ?? [])].flatMap((s) => (s.value === null ? [] : band ? [s.low ?? s.value, s.high ?? s.value] : [s.value]));
+  const seen = steps.flatMap((s) => (s.value === null ? [] : band ? [s.low ?? s.value, s.high ?? s.value] : [s.value]));
   const lowest = Math.min(...all, floor ?? Infinity);
   const highest = Math.max(...all, floor ?? -Infinity);
   // A quiet day should not look like a wild one.
@@ -93,26 +121,34 @@ export function Trend({
   const x = (t: number) => AXIS + ((Math.min(Math.max(t, from), to) - from) / (to - from)) * plot;
   const y = (v: number) => TOP + (1 - (v - low) / (high - low)) * (height - TOP - BOTTOM);
 
-  const line = (list: Step[]) => {
-    let d = '';
-    list.forEach((s, i) => {
-      const next = Math.min(list[i + 1]?.at ?? end, end);
-      if (s.value === null || next <= from || s.at >= end) return;
-      const joined = i > 0 && list[i - 1].value !== null && list[i - 1].at < end && s.at > from;
-      d += `${joined ? 'V' : `M${x(s.at).toFixed(1)} `}${y(s.value).toFixed(1)}H${x(next).toFixed(1)}`;
-    });
-    return d;
-  };
+  const drawn = stretches(steps, from, end, (s) => s.value ?? 0);
+  const path = (corners: [number, number][]) => corners.map(([t, v], i) => `${i ? 'L' : 'M'}${x(t).toFixed(1)} ${y(v).toFixed(1)}`).join('');
+  const line = (list: [number, number][][]) => list.map(path).join('');
   /** Each stretch by itself, closed down to the floor. */
-  const wash = () => steps.map((s, i) => (s.value === null || s.at >= end ? '' : `M${x(s.at).toFixed(1)} ${y(low)}V${y(s.value).toFixed(1)}H${x(Math.min(steps[i + 1]?.at ?? end, end)).toFixed(1)}V${y(low)}Z`)).join('');
+  const wash = () => drawn.map((c) => `${path(c)}V${y(low)}H${x(c[0][0]).toFixed(1)}Z`).join('');
+  /** From the lowest to the highest value behind averages. It has no width at real readings. */
+  const spread = () => {
+    const under = stretches(steps, from, end, (s) => s.low ?? s.value ?? 0);
+    return stretches(steps, from, end, (s) => s.high ?? s.value ?? 0).map((c, i) => `${path([...c, ...under[i].reverse()])}Z`).join('');
+  };
+  /** Where the line is at a moment. Between the middles of two averages, it is on its way. */
+  const heightAt = (t: number) => {
+    const c = drawn.find((d) => d[0][0] <= t && d[d.length - 1][0] >= t);
+    const i = c?.findIndex((p, k) => k > 0 && p[0] >= t && p[0] > c[k - 1][0]) ?? -1;
+    if (!c || i < 1) return null;
+    const [[a, v], [b, w]] = [c[i - 1], c[i]];
+    return y(v + ((w - v) * (t - a)) / (b - a));
+  };
 
   const point = (e: PointerEvent) => {
     const r = e.currentTarget.getBoundingClientRect();
     setAt(Math.min(end, Math.max(from, from + ((e.clientX - r.left - AXIS) / Math.max(1, r.width - AXIS)) * (to - from))));
   };
   const read = at === null ? null : valueAt(steps, at);
+  const average = at !== null && steps.findLast((s) => s.at <= at)?.low !== undefined;
+  const saidOf = (n: number) => `${say(n)}${average && band ? ' on average' : ''}`;
   const wanted = at === null || !goal ? null : valueAt(goal.steps, at);
-  const told = at === null ? '' : `${read === null ? 'Not known' : say(read)}, ${when(at)}`;
+  const told = at === null ? '' : `${read === null ? 'Not known' : saidOf(read)}, ${when(at)}`;
   const rows = 12;
 
   return (
@@ -123,7 +159,7 @@ export function Trend({
           {at !== null ? (
             <>
               <span className="truncate">
-                <span className="font-semibold text-foreground">{read === null ? 'Not known' : say(read)}</span>
+                <span className="font-semibold text-foreground">{read === null ? 'Not known' : saidOf(read)}</span>
                 {wanted !== null && `, ${goal?.name.toLowerCase()} ${say(wanted)}`}
               </span>
               <span className="shrink-0">{when(at)}</span>
@@ -167,8 +203,9 @@ export function Trend({
               </g>
             ))}
             {floor !== undefined && <path d={wash()} fill="var(--text-primary)" opacity={0.1} />}
-            {goal && <path d={line(goal.steps)} fill="none" stroke="var(--text-tertiary)" strokeWidth={1.5} strokeDasharray="6 4" />}
-            <path d={line(steps)} fill="none" stroke="var(--text-primary)" strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
+            {band && steps.some((s) => s.low !== undefined) && <path d={spread()} fill="var(--text-primary)" opacity={0.14} />}
+            {goal && <path d={line(stretches(goal.steps, from, end, (s) => s.value ?? 0))} fill="none" stroke="var(--text-tertiary)" strokeWidth={1.5} strokeDasharray="6 4" />}
+            <path d={line(drawn)} fill="none" stroke="var(--text-primary)" strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
             {marks.map((m) => (
               <text key={m.at} x={x(m.at)} y={height - 4} textAnchor={x(m.at) > width - 16 ? 'end' : 'middle'} className="fill-muted-foreground text-[11px] tabular-nums">
                 {m.text}
@@ -177,7 +214,7 @@ export function Trend({
             {at !== null && (
               <>
                 <line x1={x(at)} x2={x(at)} y1={TOP} y2={height - BOTTOM} stroke="var(--text-tertiary)" />
-                {read !== null && <circle cx={x(at)} cy={y(read)} r={4.5} fill="var(--text-primary)" stroke="var(--bg-primary)" strokeWidth={2} />}
+                {read !== null && <circle cx={x(at)} cy={heightAt(at) ?? y(read)} r={4.5} fill="var(--text-primary)" stroke="var(--bg-primary)" strokeWidth={2} />}
               </>
             )}
           </svg>

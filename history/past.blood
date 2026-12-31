@@ -1,0 +1,198 @@
+/// Readings that another program kept, put where Emberline knows nothing: days before it began, and
+/// hours when it did not run. What Emberline saw itself is never changed.
+namespace history
+
+/// What `SELF` says where such readings begin and end. Unlike a start, it is no news to anybody.
+pub const AWAY: str = "away"
+
+/// Behind the id of an entity: what it was on average until the next one, and the least and the most
+/// in that time. No home has ids with this sign, so older programs see nothing instead of something
+/// wrong.
+const MEAN: str = "~mean"
+const LOW: str = "~low"
+const HIGH: str = "~high"
+
+/// A shorter break is not worth filling. Nobody would see it in a chart.
+const LEAST_GAP_MS: i64 = 600_000
+/// Blocks stay well below the most that a reader takes.
+priv const BLOCK_BYTES: u64 = 32_768
+
+/// Adds the average of a stretch of time. The average comes last, and brings the others into force.
+pub fn Writer.add_mean(mut w: Writer, at_ms: i64, id: str, name: str, mean: f64, low: f64, high: f64) {
+    w.add(at_ms, "$id$LOW", name, .Number(low))
+    w.add(at_ms, "$id$HIGH", name, .Number(high))
+    w.add(at_ms, "$id$MEAN", name, .Number(mean))
+}
+
+/// The entity that an id is about, without a sign for averages.
+pub fn plain_id(id: str) -> str {
+    let at = id.find("~") catch { _ => return id.clone() }
+    "${id[0..at]}"
+}
+
+priv struct Row { at_ms: i64, id: str, name: str, value: core.Value, carried: bool }
+
+priv fn rows_of(file: [u8]) -> (Vec<Row>, u64) {
+    let rows: Vec<Row> = []
+    let r = read(file, { e, who => rows.push(Row { at_ms: e.at_ms, id: who.id.clone(), name: who.name.clone(), value: e.value.clone(), carried: e.carried }) })
+    (rows, r.good)
+}
+
+fn is_away(id: str, value: core.Value) -> bool { id == SELF && value == .Text(AWAY) }
+
+/// Readings from elsewhere, gone through once from the oldest to the newest.
+pub struct Past {
+    priv rows: Vec<Row>
+    priv next: u64
+    /// How things stood at the last moment that was asked for, and the name of each.
+    priv now: std.OrderedMap<str, core.Value>
+    priv names: Map<str, str>
+}
+
+/// `file` is written like a day, but may hold any stretch of time.
+pub fn Past.open(file: [u8]) -> Past {
+    let (rows, _) = rows_of(file)
+    Past { rows, next: 0, now: std.OrderedMap.new<str, core.Value>(), names: Map.new<str, str>() }
+}
+
+/// The first and the last moment it tells of.
+pub fn Past.reach(p: Past) -> Option<(i64, i64)> {
+    if p.rows.is_empty() { return .None }
+    .Some((p.rows[0].at_ms, p.rows[p.rows.len() - 1].at_ms))
+}
+
+priv fn Past.take(mut p: Past) -> Row {
+    let r = p.rows[p.next].clone()
+    p.next += 1
+    // Averages end where real readings begin, and the other way round.
+    let plain = plain_id(r.id)
+    if plain == r.id { for end in [LOW, HIGH, MEAN] { let _ = p.now.remove("$plain$end") } } else { let _ = p.now.remove(plain) }
+    p.now.insert(r.id.clone(), r.value.clone())
+    p.names.insert(r.id.clone(), r.name.clone())
+    r
+}
+
+priv struct Gap { from_ms: i64, to_ms: i64, before: u64 }
+
+/// Keeps a break when it is long enough, as far as there is something to fill it with.
+priv fn Past.offer(p: Past, mut gaps: Vec<Gap>, a: i64, b: i64, before: u64) {
+    let .Some((first, last)) = p.reach() else { return }
+    let (from, to) = (std.num.max(a, first), std.num.min(b, last))
+    if to - from >= LEAST_GAP_MS { gaps.push(Gap { from_ms: from, to_ms: to, before }) }
+}
+
+priv fn away(at_ms: i64) -> Row { Row { at_ms, id: SELF, name: "Emberline", value: .Text(AWAY), carried: false } }
+
+/// Whether Emberline knew how things stood from the first moment of this day.
+pub fn begins_known(file: [u8], day_ms: i64) -> bool {
+    let (rows, _) = rows_of(file)
+    if rows.is_empty() { return false }
+    rows[0].carried || (is_away(rows[0].id, rows[0].value) && rows[0].at_ms == day_ms)
+}
+
+priv struct Pen { w: Writer, out: Vec<u8> }
+
+priv fn Pen.put(mut p: Pen, r: Row) {
+    if p.w.waiting() > 0 && (p.w.carried != r.carried || p.w.waiting() > BLOCK_BYTES) { p.out.append_move(p.w.take()) }
+    p.w.carried = r.carried
+    p.w.add(r.at_ms, r.id, r.name, r.value)
+}
+
+/// Fills one day. `own` is its file so far, or empty. `goes_on` says that Emberline still ran when the
+/// day ended. Days must come in order. `None` when there is nothing to add.
+pub fn Past.fill(mut p: Past, own: [u8], from_ms: i64, to_ms: i64, goes_on: bool) -> Option<Vec<u8>> {
+    let .Some((_, last)) = p.reach() else { return .None }
+    let (rows, _) = rows_of(own)
+    let gaps: Vec<Gap> = []
+    let heard = from_ms
+    for i in 0..rows.len() {
+        if rows[i].id == SELF && !is_away(rows[i].id, rows[i].value) { p.offer(mut gaps, heard, rows[i].at_ms, i) }
+        heard = std.num.max(heard, rows[i].at_ms)
+    }
+    if !goes_on { p.offer(mut gaps, heard, to_ms, rows.len()) }
+
+    let pen = Pen { w: Writer.new(Names.new()), out: [] }
+    let done: u64 = 0
+    let added: u64 = 0
+    for g in gaps {
+        while p.next < p.rows.len() && p.rows[p.next].at_ms <= g.from_ms { let _ = p.take() }
+        let known: Vec<Row> = []
+        p.now.for_each { id, v => if v != .Unknown { known.push(Row { at_ms: g.from_ms, id: id.clone(), name: p.names.lookup(id) ?? "$id", value: v.clone(), carried: false }) } }
+        if known.is_empty() && (p.next == p.rows.len() || p.rows[p.next].at_ms >= g.to_ms) { continue }
+        while done < g.before { pen.put(rows[done]); done += 1 }
+        pen.put(away(g.from_ms))
+        for r in known { pen.put(r) }
+        while p.next < p.rows.len() && p.rows[p.next].at_ms < g.to_ms { pen.put(p.take()) }
+        // What ends at midnight must say so here, because a day without readings gets no file.
+        for i in p.next..p.rows.len() {
+            if p.rows[i].at_ms > g.to_ms { break }
+            if p.rows[i].value == .Unknown { pen.put(p.rows[i]) }
+        }
+        // Over midnight the next day goes on by itself.
+        if g.to_ms < to_ms || g.to_ms == last { pen.put(away(g.to_ms)) }
+        added += 1
+    }
+    if added == 0 { return .None }
+    while done < rows.len() { pen.put(rows[done]); done += 1 }
+    pen.out.append_move(pen.w.take())
+    .Some(pen.out)
+}
+
+/// What was so and since when, for one entity. `None` while nothing was known.
+pub struct Line { pub id: str, pub steps: Vec<(i64, Option<f64>)>, priv heard_ms: i64, priv away: bool }
+
+pub fn Line.new(id: str) -> Line { Line { id: id.clone(), steps: [], heard_ms: 0, away: false } }
+
+/// Takes in Emberline's own readings only, in order.
+pub fn Line.see(mut l: Line, e: Entry, who: Known) {
+    if who.id == SELF {
+        l.away = is_away(who.id, e.value)
+        l.steps.push((if l.away { e.at_ms } else { l.heard_ms }, .None))
+    } else {
+        if e.carried { l.away = false }
+        if who.id == l.id && !l.away { l.steps.push((e.at_ms, as_number(e.value))) }
+    }
+    l.heard_ms = e.at_ms
+}
+
+/// Ends it where the last thing was heard.
+pub fn Line.close(mut l: Line) { l.steps.push((l.heard_ms, .None)) }
+
+/// A switch counts as 0 or 1.
+pub fn as_number(v: core.Value) -> Option<f64> {
+    match v {
+        .Number(n) => .Some(n)
+        .Switch(on) => .Some(if on { 1.0 } else { 0.0 })
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct Agreement {
+    /// How long both knew something.
+    pub ms: i64
+    /// How far apart they were on average, and how large the first one was.
+    pub apart: f64
+    pub size: f64
+}
+
+/// Compares two rows of steps over the time when both knew something.
+pub fn agreement(a: Vec<(i64, Option<f64>)>, b: Vec<(i64, Option<f64>)>) -> Agreement {
+    let (i, j): (u64, u64) = (0, 0)
+    let (x, y): (Option<f64>, Option<f64>) = (.None, .None)
+    let (time, apart, size): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let at: i64 = 0
+    while i < a.len() || j < b.len() {
+        let next = if j == b.len() || (i < a.len() && a[i].0 <= b[j].0) { a[i].0 } else { b[j].0 }
+        if x is .Some(p) { if y is .Some(q) { if next > at {
+            let w = (next - at).to_f64()
+            time += w
+            apart += std.f64.abs(p - q) * w
+            size += std.f64.abs(p) * w
+        } } }
+        at = std.num.max(at, next)
+        if j == b.len() || (i < a.len() && a[i].0 <= b[j].0) { x = a[i].1; i += 1 } else { y = b[j].1; j += 1 }
+    }
+    if time == 0.0 { return Agreement { ms: 0, apart: 0.0, size: 0.0 } }
+    Agreement { ms: time.to_i64(), apart: apart / time, size: size / time }
+}

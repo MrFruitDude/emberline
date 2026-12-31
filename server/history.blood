@@ -4,7 +4,7 @@
 namespace server
 
 /// About 13 months, so that a month can be compared with the same one a year before.
-priv const KEEP_DAYS: i64 = 400
+const KEEP_DAYS: i64 = 400
 const DAY_MS: i64 = 86_400_000
 /// How long a change may wait before it is written.
 priv const WAIT_MS: i64 = 900_000
@@ -65,9 +65,9 @@ pub fn is_kept(id: str) -> bool {
 }
 
 /// Rounds down, also before 1970.
-priv fn day_of(ms: i64) -> i64 { if ms >= 0 { ms / DAY_MS } else { (ms + 1) / DAY_MS - 1 } }
+fn day_of(ms: i64) -> i64 { if ms >= 0 { ms / DAY_MS } else { (ms + 1) / DAY_MS - 1 } }
 
-priv fn day_name(day: i64) -> str { "${std.time.format_date(std.time.civil_from_days(std.num.clamp(day, 0, 2_000_000)))}.log" }
+fn day_name(day: i64) -> str { "${std.time.format_date(std.time.civil_from_days(std.num.clamp(day, 0, 2_000_000)))}.log" }
 
 /// The day a file is for, or `None` if it is not one of ours.
 priv fn day_in(name: str) -> Option<i64> {

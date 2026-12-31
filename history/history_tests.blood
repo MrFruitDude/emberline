@@ -128,3 +128,91 @@ test "what a restart finds is not told as news" {
     let log = told([(0, "hue.a.on", .Switch(false)), (5000, SELF, .Text("started")), (6000, "hue.a.on", .Switch(true)), (90_000, "hue.a.on", .Switch(false))])
     assert log == ["Desk turned off", "Emberline started"]
 }
+
+priv const HOUR: i64 = 3_600_000
+priv const NIGHT: i64 = 24 * HOUR
+
+test "averages come with their lowest and highest, also when a chart is thinned" {
+    let w = Writer.new(Names.new())
+    w.add_mean(0, "p", "Power", 100.0, 10.0, 900.0)
+    w.add_mean(HOUR, "p", "Power", 200.0, 150.0, 250.0)
+    w.add(2 * HOUR, "p", "Power", .Number(300.0))
+    w.add(3 * HOUR, "p", "Power", .Unknown)
+    let file = w.take()
+    let few = Chart.new("p", 0, 4 * HOUR, 10)
+    let many = Chart.new("p", 0, 4 * HOUR, 2)
+    let later = Chart.new("p", 2 * HOUR, 4 * HOUR, 10)
+    let _ = read(file, { e, who => few.see(e, who); many.see(e, who); later.see(e, who) })
+    let d = few.draw()
+    assert d.thinned && d.points.map { p => p.number } == [.Some(100.0), .Some(200.0), .Some(300.0), .None]
+    assert d.points[0].low == .Some(10.0) && d.points[0].high == .Some(900.0) && d.points[2].low.is_none()
+    let t = many.draw()
+    assert t.points[0].number == .Some(150.0) && t.points[0].low == .Some(10.0) && t.points[0].high == .Some(900.0)
+    let l = later.draw()
+    assert !l.thinned && l.points[0].low.is_none()
+}
+
+priv fn past_of(rows: Vec<(i64, core.Value)>) -> Past { Past.open(written(rows.map { r => (r.0, "t", r.1.clone()) })) }
+priv fn chart_of(files: Vec<Vec<u8>>, id: str, to_ms: i64) -> Vec<(i64, Option<f64>)> {
+    let c = Chart.new(id, 0, to_ms, 100)
+    for f in files { let _ = read(f, { e, who => c.see(e, who) }) }
+    c.draw().points.map { p => (p.at_ms, p.number) }
+}
+
+test "readings from elsewhere fill what came before and the breaks, and ours win" {
+    let p = past_of([(HOUR, .Number(1.0)), (9 * HOUR, .Number(2.0)), (13 * HOUR, .Number(3.0)), (21 * HOUR, .Number(4.0)), (NIGHT - 1000, .Unknown)])
+    let own = written([
+        (8 * HOUR, SELF, .Text("started")), (8 * HOUR, "t", .Number(10.0)), (10 * HOUR, "t", .Number(11.0)),
+        // Off for four hours, and a moment later for a minute.
+        (14 * HOUR, SELF, .Text("started")), (14 * HOUR, "t", .Number(12.0)), (15 * HOUR - 60_000, "u", .Number(1.0)), (15 * HOUR, SELF, .Text("started")), (15 * HOUR + 60_000, "t", .Number(13.0)),
+        (20 * HOUR, "t", .Number(14.0)), (20 * HOUR + 60_000, SELF, .Text("started")), (20 * HOUR + 61_000, "t", .Number(15.0)),
+    ])
+    let full = p.fill(own, 0, NIGHT, true) ?? fail std.NotFound {}
+    assert chart_of([full.clone()], "t", 12 * HOUR) == [(HOUR, .Some(1.0)), (8 * HOUR, .Some(10.0)), (10 * HOUR, .Some(11.0)), (10 * HOUR, .Some(2.0))]
+    let c = chart_of([full.clone()], "t", NIGHT)
+    assert c.contains((13 * HOUR, .Some(3.0))) && c.contains((14 * HOUR, .Some(12.0))) && c.contains((20 * HOUR + 61_000, .Some(15.0)))
+    // Emberline ran until midnight, so nothing of the evening is taken.
+    assert !c.contains((21 * HOUR, .Some(4.0)))
+    // Every reading of ours is still there, in order.
+    let kept: Vec<(i64, core.Value)> = []
+    let l = Line.new("t")
+    let _ = read(full, { e, who => if who.id == "t" { kept.push((e.at_ms, e.value.clone())) }; l.see(e, who) })
+    for n in 10..16i64 { assert kept.contains(((if n == 10 { 8 } else if n == 11 { 10 } else if n == 12 { 14 } else if n == 13 { 15 } else { 20 }) * HOUR + (if n == 13 { 60_000 } else if n == 15 { 61_000 } else { 0 }), .Number(n.to_f64()))) }
+    // What was taken in is not mistaken for our own.
+    assert !l.steps.any { s => s.1 == .Some(1.0) || s.1 == .Some(3.0) }
+    // A second time there is nothing left to fill.
+    let again = past_of([(HOUR, .Number(1.0)), (9 * HOUR, .Number(2.0)), (NIGHT - 1000, .Unknown)])
+    assert again.fill(full, 0, NIGHT, true).is_none()
+}
+
+test "days from before go on over midnight, end where the readings end, and are no news" {
+    let p = past_of([(HOUR, .Number(1.0)), (NIGHT + 2 * HOUR, .Number(2.0)), (NIGHT + 5 * HOUR, .Unknown)])
+    let own = written([(NIGHT + 9 * HOUR, SELF, .Text("started")), (NIGHT + 9 * HOUR, "t", .Number(9.0))])
+    let first = p.fill([], 0, NIGHT, begins_known(own, NIGHT)) ?? fail std.NotFound {}
+    let second = p.fill(own, NIGHT, 2 * NIGHT, true) ?? fail std.NotFound {}
+    assert begins_known(second, NIGHT) && begins_known(first, 0) == false
+    let c = chart_of([first.clone(), second.clone()], "t", 2 * NIGHT)
+    assert c == [(HOUR, .Some(1.0)), (NIGHT, .Some(1.0)), (NIGHT + 2 * HOUR, .Some(2.0)), (NIGHT + 5 * HOUR, .None), (NIGHT + 9 * HOUR, .Some(9.0))]
+    // The second day stands on its own.
+    let alone = Chart.new("t", NIGHT + HOUR, NIGHT + 3 * HOUR, 10)
+    let _ = read(second, { e, who => alone.see(e, who) })
+    assert alone.draw().points[0].number == .Some(1.0)
+    let t = Teller.new()
+    let _ = read(second, { e, who => t.see(e, who, .None) })
+    assert t.tell(2 * NIGHT, 10).map { x => x.text.clone() } == ["Emberline started"]
+    let again = past_of([(HOUR, .Number(1.0)), (NIGHT + 5 * HOUR, .Unknown)])
+    assert again.fill(first, 0, NIGHT, begins_known(second, NIGHT)).is_none() && again.fill(second, NIGHT, 2 * NIGHT, true).is_none()
+}
+
+test "two sources are compared only while both knew something" {
+    let a = agreement([(0, .Some(10.0)), (100, .None), (200, .Some(20.0)), (300, .None)], [(50, .Some(11.0)), (250, .Some(20.0)), (400, .None)])
+    assert a == Agreement { ms: 150, apart: (50.0 + 450.0) / 150.0, size: (500.0 + 2000.0) / 150.0 }
+}
+
+test "a break that begins at midnight stays open over days without a file" {
+    let p = past_of([(HOUR, .Number(1.0)), (NIGHT, .Unknown), (3 * NIGHT + HOUR, .Number(2.0)), (3 * NIGHT + 5 * HOUR, .Unknown)])
+    let files: Vec<Vec<u8>> = []
+    for day in 0..4i64 { if p.fill([], day * NIGHT, (day + 1) * NIGHT, false) is .Some(f) { files.push(f) } }
+    assert files.len() == 2
+    assert chart_of(files, "t", 4 * NIGHT) == [(HOUR, .Some(1.0)), (NIGHT, .None), (3 * NIGHT + HOUR, .Some(2.0)), (3 * NIGHT + 5 * HOUR, .None)]
+}

@@ -39,6 +39,8 @@ export function Past({ title, series, say, floor, most }: { title: string; serie
           marks={marksFor(range, from, to)}
           floor={floor}
           most={most}
+          // Of a switch it would always be the whole chart.
+          band={!most}
           dim={first.busy}
         />
       ) : (

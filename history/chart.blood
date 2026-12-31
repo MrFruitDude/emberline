@@ -9,7 +9,7 @@ pub const SELF: str = "emberline"
 @derive(std.Json, Eq, Show)
 pub struct Point {
     pub at_ms: i64
-    /// The average, when points were thinned. For a switch it is then the share of the time it was
+    /// The average, when points were thinned or only averages are known. For a switch it is then the share of the time it was
     /// on, from 0 to 1.
     @std.Json(omit_empty)
     pub number: Option<f64>
@@ -24,13 +24,18 @@ pub struct Point {
     pub text: Option<str>
 }
 
-priv fn plain_point(at_ms: i64, value: core.Value) -> Point {
+/// `spread` has the lowest and highest value behind an average. A real reading has none.
+priv fn plain_point(at_ms: i64, value: core.Value, spread: Option<(f64, f64)>) -> Point {
     let p = Point { at_ms, number: .None, low: .None, high: .None, on: .None, text: .None }
     match value {
         .Unknown => {}
         .Switch(on) => { p.on = .Some(on) }
         .Number(n) => { p.number = .Some(n) }
         .Text(s) => { p.text = .Some(s.clone()) }
+    }
+    if spread is .Some((low, high)) {
+        p.low = .Some(low)
+        p.high = .Some(high)
     }
     p
 }
@@ -47,14 +52,20 @@ pub struct Chart {
     priv slots: Vec<Slot>
     /// More changes came than fit, so averages are needed.
     priv full: bool
+    /// Some of it is only known as averages.
+    priv coarse: bool
     priv holds: core.Value
+    priv spread: Option<(f64, f64)>
+    /// Of the average that comes next.
+    priv low: f64
+    priv high: f64
     priv since_ms: i64
     priv heard_ms: i64
 }
 
 pub fn Chart.new(id: str, from_ms: i64, to_ms: i64, most: u64) -> Chart requires most > 0 && to_ms > from_ms {
     Chart {
-        id: id.clone(), from_ms, to_ms, most, plain: [], full: false, holds: .Unknown, since_ms: from_ms, heard_ms: from_ms,
+        id: id.clone(), from_ms, to_ms, most, plain: [], full: false, coarse: false, holds: .Unknown, spread: .None, low: 0.0, high: 0.0, since_ms: from_ms, heard_ms: from_ms,
         slots: Vec.filled(most, Slot { weight: 0.0, sum: 0.0, low: 0.0, high: 0.0 }),
     }
 }
@@ -66,9 +77,11 @@ priv fn Chart.slot_start(c: Chart, i: u64) -> i64 {
 /// Counts the present value for the time from `since_ms` to `until`.
 priv fn Chart.weigh(mut c: Chart, until: i64) {
     let n = match c.holds { .Number(n) => n, .Switch(on) => if on { 1.0 } else { 0.0 }, _ => return }
+    let (least, greatest) = c.spread ?? (n, n)
     let at = std.num.max(c.since_ms, c.from_ms)
     let end = std.num.min(until, c.to_ms)
     if at >= end { return }
+    if c.spread.is_some() { c.coarse = true }
     let i = std.num.min(((at - c.from_ms).to_f64() * c.most.to_f64() / (c.to_ms - c.from_ms).to_f64()).to_u64(), c.most - 1)
     while at < end && i < c.most {
         let stop = if i + 1 == c.most { end } else { std.num.min(c.slot_start(i + 1), end) }
@@ -77,8 +90,8 @@ priv fn Chart.weigh(mut c: Chart, until: i64) {
             let w = (stop - at).to_f64()
             c.slots[i] = Slot {
                 weight: s.weight + w, sum: s.sum + n * w,
-                low: if s.weight == 0.0 || n < s.low { n } else { s.low },
-                high: if s.weight == 0.0 || n > s.high { n } else { s.high },
+                low: if s.weight == 0.0 || least < s.low { least } else { s.low },
+                high: if s.weight == 0.0 || greatest > s.high { greatest } else { s.high },
             }
             at = stop
         }
@@ -86,34 +99,42 @@ priv fn Chart.weigh(mut c: Chart, until: i64) {
     }
 }
 
-priv fn Chart.turn(mut c: Chart, at_ms: i64, value: core.Value) {
-    if value == c.holds { return }
+priv fn Chart.turn(mut c: Chart, at_ms: i64, value: core.Value, spread: Option<(f64, f64)>) {
+    if value == c.holds && spread == c.spread { return }
     // What is known from before the start is where the chart begins.
     if at_ms <= c.from_ms {
         c.holds = value.clone()
+        c.spread = spread
         return
     }
-    if c.plain.is_empty() && c.holds != .Unknown { c.plain.push(plain_point(c.from_ms, c.holds)) }
+    if c.plain.is_empty() && c.holds != .Unknown { c.plain.push(plain_point(c.from_ms, c.holds, c.spread)) }
     c.weigh(at_ms)
     c.holds = value.clone()
+    c.spread = spread
     c.since_ms = at_ms
     if at_ms >= c.to_ms { return }
+    // Where readings from elsewhere go on over midnight, nothing was unknown in between.
+    if !c.plain.is_empty() && c.plain[c.plain.len() - 1] == plain_point(at_ms, .Unknown, .None) { let _ = c.plain.pop() ?? return }
     if c.plain.len() == c.most {
         c.full = true
         // Averages take over from here. Words cannot be averaged, so the newest ones win.
         if !(value is .Text(_)) { return }
         c.plain.remove(0) ?? return
     }
-    c.plain.push(plain_point(at_ms, value))
+    c.plain.push(plain_point(at_ms, value, spread))
 }
 
 /// Give every change of every entity, in order. The others show when Emberline was alive.
 pub fn Chart.see(mut c: Chart, e: Entry, who: Known) {
     if who.id == SELF {
-        // It was running at least until the last thing it heard.
-        c.turn(c.heard_ms, .Unknown)
+        // It was running at least until the last thing it heard. Readings from elsewhere say when they end.
+        c.turn(if is_away(who.id, e.value) { e.at_ms } else { c.heard_ms }, .Unknown, .None)
     } else if who.id == c.id {
-        c.turn(e.at_ms, e.value)
+        c.turn(e.at_ms, e.value, .None)
+    } else if who.id.len() > c.id.len() && who.id.starts_with(c.id) && who.id.byte(c.id.len()) == '~' {
+        if e.value is .Number(n) {
+            if who.id.ends_with(LOW) { c.low = n } else if who.id.ends_with(HIGH) { c.high = n } else { c.turn(e.at_ms, e.value, .Some((c.low, c.high))) }
+        }
     }
     c.heard_ms = e.at_ms
 }
@@ -136,7 +157,7 @@ pub fn Chart.draw(move c: Chart) -> Drawn {
     if averaged {
         for i in 0..c.most {
             let s = c.slots[i]
-            let p = plain_point(c.slot_start(i), .Unknown)
+            let p = plain_point(c.slot_start(i), .Unknown, .None)
             if s.weight > 0.0 {
                 p.number = .Some(std.f64.round(s.sum / s.weight * 100.0) / 100.0)
                 p.low = .Some(s.low)
@@ -147,8 +168,8 @@ pub fn Chart.draw(move c: Chart) -> Drawn {
             points.push(p)
         }
     } else {
-        if c.plain.is_empty() && last != .Unknown { points.push(plain_point(c.from_ms, last)) }
+        if c.plain.is_empty() && last != .Unknown { points.push(plain_point(c.from_ms, last, c.spread)) }
         for p in c.plain { points.push(p.clone()) }
     }
-    Drawn { id: c.id.clone(), from_ms: c.from_ms, to_ms: c.to_ms, thinned: c.full, points }
+    Drawn { id: c.id.clone(), from_ms: c.from_ms, to_ms: c.to_ms, thinned: c.full || c.coarse, points }
 }
