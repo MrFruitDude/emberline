@@ -1,0 +1,73 @@
+/// The bridge's older interface, for what the newer one leaves out. Scenes that an app made for single
+/// lamps, and not for a room, exist only there. Google Assistant's wake-up light is one. And whoever
+/// knew a scene by its older id can find it again.
+namespace link.hue
+
+/// Marks the ids of scenes that only the older interface has.
+pub const OLDER: str = "v1-"
+
+/// What the newer interface says about older ids.
+struct Links {
+    /// The older ids of the scenes that both have.
+    scenes: Set<str>
+    /// The names of rooms and zones, by their older ids.
+    rooms: Map<str, str>
+}
+
+/// The last part of `/scenes/abc`, or `None` when it is something else.
+fn older_id(path: str, kind: str) -> Option<str> {
+    let start = "/$kind/"
+    if !path.starts_with(start) { return .None }
+    let id: str = "${path[start.len()..path.len()]}"
+    if is_plain(id) { .Some(id) } else { .None }
+}
+
+/// Reads the newer interface's listing for them.
+fn read_links(body: [u8]) -> Links fails { std.json.Bad } {
+    let out = Links { scenes: Set.new(), rooms: Map.new() }
+    let items = std.json.Cursor.new(body).field("data")?
+    while items.next_elem()? is .Some(r) {
+        let path = r.str_or("id_v1", "")?
+        match r.str_or("type", "")? {
+            "scene" => { if older_id(path, "scenes") is .Some(id) { let _ = out.scenes.insert(id) } }
+            "room" | "zone" => {
+                if older_id(path, "groups") is .Some(id) && r.opt_field("metadata")? is .Some(m) { out.rooms.insert(id, m.str_or("name", "")?) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Reads the older interface's scenes, `{"ID": {"name": ..., "recycle": ...}}`, and reports those that
+/// the newer one does not have. Apps leave throwaway scenes behind, which are marked `recycle`.
+fn read_older_scenes(body: [u8], known: Links) -> Vec<core.Report> fails { std.json.Bad } {
+    let out: Vec<core.Report> = []
+    let all = std.json.Cursor.new(body)
+    while all.next_field()? is .Some(f) {
+        let id = std.text.from_utf8_lossy(f.key_raw)
+        let s = f.value
+        let name = s.str_or("name", "")?
+        if !is_plain(id) || known.scenes.contains(id) || name.is_empty() || s.bool_or("recycle", false)? { continue }
+        // The older interface does not say which scene shows.
+        add(mut out, "$OLDER$id", "scene", .Some(name.clone()), .Switch(false))
+        if known.rooms.lookup(s.str_or("group", "")?) is .Some(room) { add(mut out, "$OLDER$id", "scene_room", .Some(name), .Text(room)) }
+    }
+    out
+}
+
+/// The request that shows such a scene. Group 0 is every lamp, and only the scene's own ones change.
+fn older_scene_body(rid: str) -> Option<str> {
+    if !rid.starts_with(OLDER) { return .None }
+    let id: str = "${rid[OLDER.len()..rid.len()]}"
+    if is_plain(id) { .Some("{\"scene\":\"$id\"}") } else { .None }
+}
+
+/// The older interface says yes to every request, and tells in its answer what went wrong.
+fn older_refused(body: [u8]) -> bool {
+    try {
+        let list = std.json.Cursor.new(body)
+        while list.next_elem()? is .Some(x) { if x.opt_field("error")? is .Some(_) { return true } }
+        false
+    } catch { std.json.Bad { .. } => true }
+}

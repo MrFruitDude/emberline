@@ -54,6 +54,8 @@ priv fn read_resource(r: std.json.Cursor, mut out: Vec<core.Report>) fails { std
             if r.opt_field("status")? is .Some(st) {
                 if st.opt_str("active")? is .Some(a) { add(mut out, rid, "scene", name, .Switch(a != "inactive")) }
             }
+            // Whoever knew it before the newer interface knows it by this id.
+            if older_id(r.str_or("id_v1", "")?, "scenes") is .Some(old) { add(mut out, rid, "old_id", name, .Text(old)) }
             let colours = scene_colours(r)?
             if !colours.is_empty() { add(mut out, rid, "colors", name, .Text(std.text.join(colours, " "))) }
         }
