@@ -99,8 +99,8 @@ test "the library comes over, and songs are started on our own player" {
             assert asked[3].starts_with("GET /v1/me/tracks?limit=50&offset=0 ") && asked[3].contains("Bearer T2")
             assert asked[5].starts_with("GET /v1/playlists/pppppppppppppppppppppp/items?")
             assert asked[6].contains("q=sec+%26+ond")
-            assert asked[8].starts_with("PUT /v1/me/player/shuffle?state=false&device_id=d1 ")
-            assert asked[9].starts_with("PUT /v1/me/player/play?device_id=d1 ") && asked[9].contains(r#"{"uris":["spotify:track:aaaaaaaaaaaaaaaaaaaaaa","spotify:track:bbbbbbbbbbbbbbbbbbbbbb"]}"#)
+            assert asked[9].starts_with("PUT /v1/me/player/shuffle?state=false&device_id=d1 ")
+            assert asked[8].starts_with("PUT /v1/me/player/play?device_id=d1 ") && asked[8].contains(r#"{"uris":["spotify:track:aaaaaaaaaaaaaaaaaaaaaa","spotify:track:bbbbbbbbbbbbbbbbbbbbbb"]}"#)
             // The page asks who wants to know, and learns nothing.
             for q in asked { assert q.contains("User-Agent: radio/1.0\r\n") }
             assert found is .Ok(all) && all.len() == 1 && all[0].title == "Second"

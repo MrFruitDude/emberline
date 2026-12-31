@@ -41,8 +41,10 @@ pub enum SpotifyTrouble {
     SignedOut
     /// Spotify limits how much may be asked.
     TooMuch
-    /// Playing needs Premium, or the account may not do this.
+    /// Playing needs Premium.
     NotAllowed
+    /// Spotify refused, for a reason that may pass.
+    NotNow
     /// Emberline is not in the list of devices yet.
     NoDevice
     NoAnswer
@@ -53,6 +55,7 @@ pub fn spotify_words(t: SpotifyTrouble) -> str {
         .SignedOut => "Sign in to Spotify again to use your library here"
         .TooMuch => "Spotify asks to wait a while before the next request"
         .NotAllowed => "Spotify does not allow this for your account. Playing needs Premium"
+        .NotNow => "Spotify refused that just now. Try again"
         .NoDevice => "Emberline has not joined Spotify yet. Try again in a moment"
         .NoAnswer => "Spotify does not answer"
     }
@@ -183,7 +186,10 @@ priv fn SpotifyAccount.ask(mut a: SpotifyAccount, method: str, path: str, body: 
         match h.status {
             401 if !renewed => { a.access = "" }
             401 => fail .SignedOut
-            403 => fail .NotAllowed
+            403 => {
+                if (std.bytes.to_str(text) ?? "").contains("PREMIUM_REQUIRED") { fail .NotAllowed }
+                fail .NotNow
+            }
             404 => fail .NoDevice
             429 => {
                 a.away_until = std.sys.Clock.now() + std.num.clamp(h.retry_after, 1, 86_400) * SECOND_NS
@@ -378,9 +384,10 @@ pub fn SpotifyAccount.play(mut a: SpotifyAccount, uris: Vec<str>)
             let .Some(id) = d.id else { continue }
             let place = ""
             std.url.push_query(mut place, "device_id", id)
-            // Our queue has its own order. Spotify's shuffle would undo it.
-            let _ = try a.ask("PUT", "/me/player/shuffle?state=false&$place", "")
             let _ = a.ask("PUT", "/me/player/play?$place", std.json.encode(PlayBody { uris: uris.clone() }))?
+            // Our queue has its own order. Spotify's shuffle would undo it. It only takes this once
+            // something plays.
+            let _ = try a.ask("PUT", "/me/player/shuffle?state=false&$place", "")
             return
         }
     }
