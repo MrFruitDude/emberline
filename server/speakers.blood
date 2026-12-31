@@ -318,7 +318,6 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
     let next: u64 = 0
     let shift: i64 = 0
     let told: Option<u64> = .None
-    let ordered: u64 = 0
     let opened = steady_us()
     let heard = opened
     let events: Vec<std.sys.PollEvent> = []
@@ -398,7 +397,6 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
                     }
                     if event == .Some(.Ready) {
                         told = s.speaker.volume
-                        ordered = Rooms.order(s.speaker.name, false).number
                         on_news(s.speaker)
                         std.sys.Stdio.eprintln("Speaker joined: ${s.speaker.name}, free: ${s.speaker.available}, holds ${s.speaker.capacity} bytes")
                     }
@@ -424,11 +422,7 @@ pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker
                 told = s.speaker.volume
                 on_news(s.speaker)
             }
-            let order = Rooms.order(s.speaker.name, false)
-            if order.number != ordered {
-                ordered = order.number
-                queue(mut tx, s.set_volume(order.percent)?)
-            }
+            if Rooms.new_volume(s.speaker.name, false) is .Some(percent) { queue(mut tx, s.set_volume(percent)?) }
             let plays = Rooms.is_in(s.speaker.name) && s.speaker.available && s.speaker.formats.contains(PLAY)
             let wanted = if plays { Programme.current() } else { 0 }
             let shifted = Rooms.shift(s.speaker.name)

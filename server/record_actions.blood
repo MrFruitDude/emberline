@@ -51,7 +51,7 @@ pub fn record_actions() -> Vec<Action> {
             name: "rules.setEnabled", about: "Switches the rule on or off", path: "/api/rule/{id}", route: 46
             args: [Arg { name: "enabled", kind: .Yes, required: true }]
         }
-        Action { name: "rules.run", about: "Does what the rule does, now", path: "/api/rule/{id}/run", route: 47, words: "trigger start" }
+        Action { name: "rules.run", about: "Does what the rule does, now", path: "/api/rule/{id}/run", route: 47, sounds: true, words: "trigger start" }
         Action {
             name: "rules.details", about: "What the rule does, and when it runs next. What does not apply is missing", effect: .Read
             gives: "{at: string, offset_min: number, days: string[], when: object, then: object[], next: string}"

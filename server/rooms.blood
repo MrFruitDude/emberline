@@ -12,6 +12,8 @@ pub struct Room {
     pub left_out: bool
     pub volume: Option<u64>
     pub order: VolumeOrder
+    /// The last order that reached the speaker. One given while it was away waits for it here.
+    pub done: u64
     /// Its volume is set through Google Cast, not through the connection that carries the sound.
     pub by_cast: bool
 }
@@ -60,6 +62,8 @@ pub shareable service Rooms {
     fn volume(name: str) -> Option<u64>
     /// The loudest room that plays, or `None` before any speaker reported.
     fn loudest() -> Option<u64>
+    /// A volume that somebody asked for and that the speaker does not have yet. It is given out once.
+    fn new_volume(name: str, by_cast: bool) -> Option<u64>
     fn order(name: str, by_cast: bool) -> VolumeOrder
     /// How much later or earlier each room plays than the others. See `timing.blood`.
     fn delays() -> Vec<RoomDelay>
@@ -88,7 +92,7 @@ struct Plan { music: bool, rooms: Vec<Room>, delays: Vec<RoomDelay>, turns: Turn
 
 priv fn Plan.room(mut p: Plan, name: str) -> u64 {
     for i in 0..p.rooms.len() { if p.rooms[i].name == name { return i } }
-    p.rooms.push(Room { name: name.clone(), left_out: false, volume: .None, order: VolumeOrder { number: 0, percent: 0 }, by_cast: false })
+    p.rooms.push(Room { name: name.clone(), left_out: false, volume: .None, order: VolumeOrder { number: 0, percent: 0 }, done: 0, by_cast: false })
     p.rooms.len() - 1
 }
 
@@ -199,6 +203,17 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
         })
     }
     fn loudest() -> Option<u64> { Shared.with_mutex(plan, { p => p.loudest() }) }
+    fn new_volume(name: str, by_cast: bool) -> Option<u64> {
+        Shared.with_mutex(plan, { mut p =>
+            for i in 0..p.rooms.len() {
+                let o = p.rooms[i].order
+                if p.rooms[i].name != name || p.rooms[i].by_cast != by_cast || o.number == p.rooms[i].done { continue }
+                p.rooms[i].done = o.number
+                return .Some(o.percent)
+            }
+            Option<u64>.None
+        })
+    }
     fn order(name: str, by_cast: bool) -> VolumeOrder {
         Shared.with_mutex(plan, { p =>
             for r in p.rooms { if r.name == name && r.by_cast == by_cast { return r.order } }

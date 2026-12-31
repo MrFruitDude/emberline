@@ -13,7 +13,7 @@ priv fn list_id() -> Arg { Arg { name: "id", kind: .Whole, most: 900719925474099
 pub fn music_actions() -> Vec<Action> {
     [
         Action {
-            name: "music.play", about: "Plays songs, stations, recordings or ambient sounds in the rooms that play along. Every item's uri comes from another call here", path: "/api/music/play", route: 211, words: "start song radio listen"
+            name: "music.play", about: "Plays songs, stations, recordings or ambient sounds in the rooms that play along. Every item's uri comes from another call here", path: "/api/music/play", route: 211, sounds: true, words: "start song radio listen"
             args: [
                 uris("what to play, in order")
                 Arg { name: "playlist", kind: .Whole, most: 9007199254740991.0, about: "or the id of a playlist" }
@@ -30,10 +30,10 @@ pub fn music_actions() -> Vec<Action> {
             ]
             shorts: [
                 Short { name: "pause", fixed: r#"{"op":"pause"}"# }
-                Short { name: "resume", fixed: r#"{"op":"play"}"# }
+                Short { name: "resume", fixed: r#"{"op":"play"}"#, sounds: true }
                 Short { name: "stop", fixed: r#"{"op":"stop"}"# }
-                Short { name: "next", fixed: r#"{"op":"next"}"# }
-                Short { name: "previous", fixed: r#"{"op":"previous"}"# }
+                Short { name: "next", fixed: r#"{"op":"next"}"#, sounds: true }
+                Short { name: "previous", fixed: r#"{"op":"previous"}"#, sounds: true }
                 Short { name: "seek", args: ["seconds"], fixed: r#"{"op":"seek"}"# }
                 Short { name: "setCrossfade", args: ["seconds"], fixed: r#"{"op":"crossfade"}"# }
             ]
@@ -68,7 +68,7 @@ pub fn music_actions() -> Vec<Action> {
                 Arg { name: "how", kind: .Text, words: ["off", "all", "one"], form: "\"off\"|\"all\"|\"one\"" }
             ]
             shorts: [
-                Short { name: "goTo", args: ["id"], fixed: r#"{"op":"go"}"# }
+                Short { name: "goTo", args: ["id"], fixed: r#"{"op":"go"}"#, sounds: true }
                 Short { name: "unqueue", args: ["id"], fixed: r#"{"op":"remove"}"# }
                 Short { name: "moveInQueue", args: ["id", "to"], fixed: r#"{"op":"move"}"# }
                 Short { name: "clearQueue", fixed: r#"{"op":"clear"}"# }

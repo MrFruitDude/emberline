@@ -14,7 +14,7 @@ pub fn timing_things() -> Vec<Thing> {
 pub fn timing_actions() -> Vec<Action> {
     [
         Action {
-            name: "timing.measure", about: "Lets the named rooms play soft test sounds in turn. Works only while Emberline's page is open on a phone in the middle, which records them", effect: .Disruptive, path: "/api/tune", route: 21
+            name: "timing.measure", about: "Lets the named rooms play soft test sounds in turn. Works only while Emberline's page is open on a phone in the middle, which records them", effect: .Disruptive, sounds: true, path: "/api/tune", route: 21
             args: [
                 Arg { name: "rooms", kind: .Texts, required: true, about: "names of at least two rooms. Others are left alone" }
                 Arg { name: "reference", kind: .Text, about: "the room that stays as it is" }

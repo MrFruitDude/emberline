@@ -15,9 +15,17 @@ pub enum Leave {
     Disrupt
 }
 
+/// From ten in the evening until eight in the morning, by the clock on the wall.
+pub fn is_night(at_ms: i64) -> bool needs { std.sys.Clock } {
+    let hour = (at_ms + zone_offset_ms(at_ms)) % 86_400_000 / 3_600_000
+    hour >= 22 || hour < 8
+}
+
 /// One script's view of the home.
 pub struct Visit {
     priv leave: Leave
+    /// People may be asleep, and nobody said that they asked for this sound.
+    priv hush: bool
     priv things: Vec<Thing>
     priv actions: Vec<Action>
     /// Every area of `home`: the things, and names that only have actions. A `script.Ref` of kind
@@ -30,7 +38,7 @@ pub struct Visit {
     priv acts: u64
 }
 
-pub fn Visit.new(leave: Leave) -> Visit needs { Actions, State } {
+pub fn Visit.new(leave: Leave, hush: bool) -> Visit needs { Actions, State } {
     let things = Actions.things()
     let actions = Actions.all()
     let areas: Vec<str> = []
@@ -39,7 +47,7 @@ pub fn Visit.new(leave: Leave) -> Visit needs { Actions, State } {
         let area = area_of(a.name)
         if area != "home" && !areas.contains(area) { areas.push(area) }
     }
-    let v = Visit { leave, things, actions, areas, items: std.OrderedMap.new(), seq: 0, done: [], acts: 0 }
+    let v = Visit { leave, hush, things, actions, areas, items: std.OrderedMap.new(), seq: 0, done: [], acts: 0 }
     v.load(State.snapshot())
     v
 }
@@ -359,6 +367,9 @@ priv fn Visit.decide(mut v: Visit, of: script.Ref, word: str, args: Vec<script.P
     if effect == .Disruptive && v.leave == .Act {
         return .Finished(.Err("$word can disturb people or lose something. Ask the person first, then run this again with allow_disruptive set to true"))
     }
+    if v.hush && v.leave != .Trial && v.can_be_heard(a, short, of, given) {
+        return .Finished(.Err("$word can be heard, and people may be asleep from 22:00 to 08:00. If the person asked for this sound now, run this again with asked_for_sound set to true. Otherwise leave it"))
+    }
     if v.acts >= MOST_ACTS { return .Finished(.Err("one script may change at most $MOST_ACTS things")) }
     v.acts += 1
     let what = told(given)
@@ -372,6 +383,23 @@ priv fn Visit.decide(mut v: Visit, of: script.Ref, word: str, args: Vec<script.P
     }
     v.done.push(said)
     .Perform { action: name, target: of.id.clone(), args: given }
+}
+
+/// Whether this starts sound or makes it louder. Pausing, stopping and turning down never do.
+priv fn Visit.can_be_heard(v: Visit, a: Action, short: Option<u64>, of: script.Ref, given: std.json.Value) -> bool {
+    if a.sounds { return true }
+    if short is .Some(s) { if a.shorts[s].sounds { return true } }
+    if given.get_view("chosen") is .Some(on) { if on.as_bool() == .Some(true) { return true } }
+    if given.get_view("choose") is .Some(on) { if on.as_bool() == .Some(true) { return true } }
+    let field = if a.name == "rooms.set" { "volume" } else if a.name == "music.setVolume" { "percent" } else { return false }
+    let to: f64 = 0.0
+    if given.get_view(field) is .Some(v) { to = v.as_f64() ?? 100.0 } else { return false }
+    // For all rooms together, what counts is the loudest.
+    let now: f64 = 0.0
+    for i in v.items.values() {
+        if i.id.starts_with("room.") && i.id.ends_with(".volume") && (a.name != "rooms.set" || i.id == "room.${of.id}.volume") { now = std.f64.max(now, i.number ?? 0.0) }
+    }
+    to > now
 }
 
 /// The last thing written down did not happen after all.

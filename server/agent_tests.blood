@@ -26,7 +26,7 @@ priv fn furnish() needs { State, Rooms, Groups, http.SseHub, std.sys.Clock } {
     tell_groups()
 }
 
-priv fn ask(code: str, leave: Leave) -> str needs { Actions, State, std.sys.Clock, std.sys.Stdio } { run_agent_script(code, leave, "test").0 }
+priv fn ask(code: str, leave: Leave) -> str needs { Actions, State, std.sys.Clock, std.sys.Stdio } { run_agent_script(code, leave, true, "test").0 }
 
 test "a script controls everything a person can" {
     provide { std.sys.Host } {
@@ -89,7 +89,7 @@ test "secrets are not in anything an agent can read" {
             let said = ask(code, .Act)
             assert !said.contains("SECRET") && !said.contains("authorize")
         }
-        let v = Visit.new(.Trial)
+        let v = Visit.new(.Trial, false)
         for full in [true, false] { assert !v.look_up("", full).contains("SECRET") }
     }
 }
@@ -139,8 +139,36 @@ test "another lane joins with a layer, and what disturbs people needs leave" {
         assert ask("home.light('desk').turnOff()", .Act) == "Done: Desk lamp: off"
         let tools = agent_tools(Actions.things(), Actions.all())?
         assert tools[0].input_schema.as_str().contains("allow_disruptive")
-        assert Visit.new(.Trial).look_up("test sounds", true).contains("home.tuning.measure(): number")
+        assert Visit.new(.Trial, false).look_up("test sounds", true).contains("home.tuning.measure(): number")
         assert brief_result("{now: number, rows: {id: number, item: Item}[], days: string[]}") == "{now, rows: {id, item}[], days}"
+    }
+}
+
+/// Whether a script was held back because people may be asleep.
+priv fn is_hushed_at(code: str, hush: bool) -> bool needs { Actions, State, std.sys.Clock } {
+    let visit = Shared.new_mutex(Visit.new(.Act, hush))
+    let e = provide { script.Outside.Home(visit, std.sys.Clock.now()) } { script.run(code, script.Limits {}) }
+    Shared.release_mutex(move visit)
+    if e.fault is .Some(f) { f.why.contains("asked_for_sound") } else { false }
+}
+
+test "at night nothing starts to sound or gets louder unless somebody asked for it" {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent"), Actions.Loud } {
+        furnish()
+        for code in ["home.room('kitchen').setVolume(41)", "home.room('kitchen').choose()", "home.speakerGroup('all').choose()", "home.music.setVolume(60)"] {
+            assert is_hushed_at(code, true)
+            assert !is_hushed_at(code, false)
+        }
+        // Quieter is always welcome, and so is everything without a sound.
+        for code in ["home.room('kitchen').setVolume(10)", "home.room('kitchen').leaveOut()", "home.music.setVolume(5)", "home.light('desk').turnOff()"] { assert !is_hushed_at(code, true) }
+    }
+}
+
+test "the night is from ten to eight by the clock on the wall" {
+    provide { std.sys.Host } {
+        // Midnight here, on a day without a change to summer time.
+        let midnight = 1_798_675_200_000 - zone_offset_ms(1_798_675_200_000)
+        for hour in 0..24i64 { assert is_night(midnight + hour * 3_600_000) == (hour < 8 || hour >= 22) }
     }
 }
 

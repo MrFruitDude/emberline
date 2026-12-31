@@ -62,7 +62,6 @@ priv struct Kept { measured: u64, total: f64, worst: f64 }
 /// What one session with a speaker knows.
 priv struct Watch {
     nature: Nature
-    seen: u64
     open: bool
     played: i64
     muted: bool
@@ -70,8 +69,8 @@ priv struct Watch {
     let_go: bool
 }
 
-priv fn Watch.new(s: CastSpeaker, n: Nature) -> Watch needs { Rooms } {
-    Watch { nature: n, seen: Rooms.order(s.name, true).number, open: false, played: 0, muted: false, let_go: false }
+priv fn Watch.new(n: Nature) -> Watch {
+    Watch { nature: n, open: false, played: 0, muted: false, let_go: false }
 }
 
 /// `says_busy` is 0 until the speaker has said so, 1 when nobody else plays on it and 2 when
@@ -86,14 +85,11 @@ priv fn Watch.next(mut w: Watch, s: CastSpeaker, says_busy: u64, now: i64) -> li
         w.let_go = true
         return link.cast.Order.Stop
     }
+    // Before the first sound, or it would start as loud as it was last.
+    if Rooms.new_volume(s.name, true) is .Some(percent) { return link.cast.Order.Volume(percent) }
     if to_be.stage == .Open && !w.open {
         w.open = true
         return link.cast.Order.Open
-    }
-    let o = Rooms.order(s.name, true)
-    if o.number != w.seen {
-        w.seen = o.number
-        return link.cast.Order.Volume(o.percent)
     }
     if to_be.until == NEVER { link.cast.Order.Nothing } else { link.cast.Order.Later((to_be.until - now).to_u64() * 1_000) }
 }
@@ -102,7 +98,7 @@ priv fn Watch.next(mut w: Watch, s: CastSpeaker, says_busy: u64, now: i64) -> li
 priv fn page_once(s: CastSpeaker, port: u16, n: Nature) -> bool needs { State, http.SseHub, Rooms, Keyring, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { link.cast.Error } {
     let addr = std.sys.SocketAddr.parse("${s.addr}:${s.port}") catch { _ => fail .Unreachable }
     let .Some(us) = link.cast.our_address(s.addr) else { fail .Unreachable }
-    let w = Watch.new(s, n)
+    let w = Watch.new(n)
     let busy = Slot.new()
     let ear = Slot.new()
     defer Rooms.leave(ear.get())
@@ -143,7 +139,7 @@ priv fn stream_once(s: CastSpeaker, port: u16, n: Nature) -> bool needs { State,
         if Relays.account(token) is .Some(a) { if a.places > 0 { std.sys.Stdio.eprintln("${s.name} ${tell_account_of(a)}") } }
         Relays.close(token)
     }
-    let w = Watch.new(s, n)
+    let w = Watch.new(n)
     let busy = Slot.new()
     let ear = Slot.new()
     defer Rooms.leave(ear.get())

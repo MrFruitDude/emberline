@@ -104,7 +104,7 @@ priv fn about_run(things: Vec<Thing>, actions: Vec<Action>) -> str {
 @derive(std.Json)
 priv struct FindWant { query: str = "", full: bool = false }
 @derive(std.Json)
-priv struct ScriptWant { code: str, allow_disruptive: bool = false }
+priv struct ScriptWant { code: str, allow_disruptive: bool = false, asked_for_sound: bool = false }
 
 priv fn hints(title: str, only_reads: bool) -> mcp.Tool.Annotations {
     mcp.Tool.Annotations { title: .Some(title.clone()), read_only_hint: .Some(only_reads), destructive_hint: .Some(!only_reads), idempotent_hint: .Some(only_reads), open_world_hint: .Some(false) }
@@ -116,7 +116,8 @@ priv fn agent_tools(things: Vec<Thing>, actions: Vec<Action>) -> Vec<mcp.Tool> f
     let look = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{$code},\"required\":[\"code\"],\"additionalProperties\":false}")?
     // Only worth its words where something disruptive exists.
     let extra = if actions.any({ a => a.effect == .Disruptive || a.shorts.any({ s => s.effect == .Some(.Disruptive) }) }) { r#","allow_disruptive":{"type":"boolean","description":"Only after the person agreed: allows actions that disturb people or can lose something"}"# } else { "" }
-    let act = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{$code$extra},\"required\":[\"code\"],\"additionalProperties\":false}")?
+    let ask = if actions.any({ a => a.sounds || a.shorts.any({ s => s.sounds }) }) { r#","asked_for_sound":{"type":"boolean","description":"Only if the person asked for this sound now. From 22:00 to 08:00 nothing starts playing or gets louder without it"}"# } else { "" }
+    let act = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{$code$extra$ask},\"required\":[\"code\"],\"additionalProperties\":false}")?
     [
         mcp.Tool.new("run_script", about_run(things, actions), move act).with_annotations(hints("Control the home", false))
         mcp.Tool.new("read_home", ABOUT_READ.clone(), move look).with_annotations(hints("Look at the home", true))
@@ -186,9 +187,10 @@ priv fn report(code: str, e: script.Ended, done: Vec<str>, trial: bool) -> str {
 }
 
 /// Runs one script for an agent, and writes down who did what.
-pub fn run_agent_script(code: str, leave: Leave, who: str) -> (str, bool) needs { Actions, State, std.sys.Clock, std.sys.Stdio } {
+/// `asked` is whether the person asked for sound now, which matters at night.
+pub fn run_agent_script(code: str, leave: Leave, asked: bool, who: str) -> (str, bool) needs { Actions, State, std.sys.Clock, std.sys.Stdio } {
     let began = std.sys.Clock.now()
-    let visit = Shared.new_mutex(Visit.new(leave))
+    let visit = Shared.new_mutex(Visit.new(leave, !asked && is_night(unix_ms())))
     let e = provide { script.Outside.Home(visit, began) } { script.run(code, script.Limits {}) }
     let done = Shared.with_mutex(visit, { v => v.done.clone() })
     Shared.release_mutex(move visit)
@@ -203,12 +205,12 @@ pub fn run_agent_script(code: str, leave: Leave, who: str) -> (str, bool) needs 
 priv fn answer_tool(call: mcp.Tool.Call, who: str) -> mcp.Tool.Result needs { Actions, State, std.sys.Clock, std.sys.Stdio } {
     if call.name == "find_actions" {
         let want = call.decode<FindWant>() catch { bad => return mcp.Tool.Result.error("find_actions takes {query: string, full?: boolean}") }
-        let v = Visit.new(.Trial)
+        let v = Visit.new(.Trial, false)
         return mcp.Tool.Result.text(v.look_up(want.query, want.full))
     }
     let want = call.decode<ScriptWant>() catch { bad => return mcp.Tool.Result.error("${call.name} takes {code: string}, a JavaScript program") }
     let leave: Leave = if call.name == "read_home" { .Trial } else if want.allow_disruptive { .Disrupt } else { .Act }
-    let (text, is_wrong) = run_agent_script(want.code, leave, who)
+    let (text, is_wrong) = run_agent_script(want.code, leave, want.asked_for_sound, who)
     if is_wrong { mcp.Tool.Result.error(text) } else { mcp.Tool.Result.text(text) }
 }
 

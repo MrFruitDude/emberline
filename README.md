@@ -253,7 +253,8 @@ would change, and `find_actions` searches what there is.
 **What a script can do.** Everything a person can do on the page, within the same limits, except
 signing in to Spotify. It cannot reach files, the network or your keys, and it is stopped when it
 works for more than 2 seconds, waits for more than 45, or grows too large. Actions that would disturb
-people or lose something need your word each time. Every script leaves one line in Emberline's log
+people or lose something need your word each time. From 22:00 to 08:00 agents cannot start sound or
+make it louder unless you asked for it. Your phone, Spotify and the page always can. Every script leaves one line in Emberline's log
 that says who ran it and what it did.
 
 **Adding something new.** Describe it once in a list like `server/home_actions.blood`, and agents have
