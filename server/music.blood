@@ -614,15 +614,16 @@ fn tell_settings(crossfade_ms: u64) needs { State, http.SseHub, Library, std.sys
     ], unix_ms())
 }
 
-/// The numbers of the rows after this one, in the order in which they play.
+/// The row that is heard after this one. Those that cannot be played are stepped over, as `Library.follow` does.
 priv fn row_after(q: QueueView, id: u64) -> Option<Queued> {
     let .Some(i) = q.rows.find_index({ r => r.id == id }) else { return .None }
     if q.repeat == "one" { return .Some(q.rows[i].clone()) }
-    if i + 1 < q.rows.len() { return .Some(q.rows[i + 1].clone()) }
-    if q.repeat == "all" { .Some(q.rows[0].clone()) } else { .None }
+    for k in i + 1..q.rows.len() { if q.rows[k].item.can_play() { return .Some(q.rows[k].clone()) } }
+    if q.repeat == "all" { for k in 0..i + 1 { if q.rows[k].item.can_play() { return .Some(q.rows[k].clone()) } } }
+    .None
 }
 
-priv fn can_lend(q: Queued) -> bool { q.item.kind == .Track && q.item.uri.starts_with("spotify:track:") }
+priv fn can_lend(q: Queued) -> bool { q.item.kind == .Track && q.item.can_play() && (q.item.is_episode() || q.item.sound().starts_with("spotify:track:")) }
 
 /// This row and what goes with it: a clip together with the song after it, or one song.
 priv fn lendable(row: Queued) -> Vec<Queued> needs { Library } {
@@ -634,7 +635,12 @@ priv fn lendable(row: Queued) -> Vec<Queued> needs { Library } {
 
 priv fn lending(kind: str, list: Vec<Queued>) -> SpotifyEvent {
     let e = SpotifyEvent { kind: kind.clone() }
-    for r in list { if r.item.kind == .Clip { e.clip = r.item.uri.clone(); e.clip_row = r.id } else { e.uris = [r.item.uri.clone()]; e.row = r.id } }
+    for r in list { if r.item.kind == .Clip { e.clip = r.item.uri.clone(); e.clip_row = r.id } else {
+        e.uris = [r.item.sound()]
+        e.row = r.id
+        // An episode goes on where somebody stopped.
+        if !r.item.done { e.length_ms = r.item.resume.to_u64() * 1_000 }
+    } }
     e
 }
 
@@ -669,7 +675,7 @@ priv fn Deck.lend(mut d: Deck, row: Queued) needs { State, http.SseHub, Programm
     }
     // What is still on its way is heard to its end, and Spotify's sound follows it.
     Programme.hand_to(.Spotify)
-    let given = if direct { SpotifyInbox.give(lending("play", list)) } else { Errands.give(.PlaySpotify(list.map { r => r.item.uri.clone() })) }
+    let given = if direct { SpotifyInbox.give(lending("play", list)) } else { Errands.give(.PlaySpotify(list.map { r => r.item.sound() })) }
     if !given { tell_problem("Too much is going on"); d.doing = .Lending; d.stop(); return }
     d.begun = false
     d.job = 0
@@ -729,8 +735,7 @@ priv fn Deck.tell_went(d: Deck) needs { Programme, Radio, std.sys.Clock } {
 /// Follows Spotify's player through the songs it was asked to play.
 priv fn Deck.on_spotify(mut d: Deck, kind: str, track: str, row: u64) needs { State, http.SseHub, Programme, Rooms, Library, Radio, Tap, SpotifyInbox, Errands, std.sys.Clock } {
     if d.doing != .Lending { return }
-    let uri = "spotify:track:$track"
-    let place = d.lent.find_index { r => if row != 0 { r.id == row } else { r.item.uri == uri } }
+    let place = d.lent.find_index { r => if row != 0 { r.id == row } else { !track.is_empty() && r.item.sound().ends_with(":$track") } }
     match kind {
         "track_changed" => {
             let .Some(i) = place else {

@@ -247,6 +247,14 @@ priv fn radio_song(uri: str, s: link.spotify.Song) -> music.radio.Song {
     }
 }
 
+/// An item under the name of what is really played, or `None` when that is nothing.
+fn as_played(i: music.library.Item) -> Option<music.library.Item> {
+    if !i.can_play() { return .None }
+    let x = i.clone()
+    x.uri = i.sound()
+    .Some(x)
+}
+
 /// The same for an item of our library, which knows less.
 fn Booth.song_of(b: Booth, i: music.library.Item) -> music.radio.Song {
     if b.facts.get_view(i.uri) is .Some(s) { return radio_song(i.uri, s) }
@@ -260,10 +268,11 @@ fn Booth.song_of(b: Booth, i: music.library.Item) -> music.radio.Song {
 priv const CLIP: str = "clip:"
 
 fn Booth.item_of(b: Booth, id: str, i: music.library.Item, by_radio: bool) -> music.radio.Item {
-    let song = i.kind == .Track && is_spotify_uri(i.uri, "track")
+    let played = as_played(i) ?? i
+    let song = i.kind == .Track && is_spotify_uri(played.uri, "track")
     music.radio.Item {
         id: id.clone(), kind: if song { "song" } else if i.kind == .Clip { "break" } else { "other" }, radio: by_radio
-        clip: if i.kind == .Clip { after_colon(i.uri) } else { "" }, song: if song { .Some(b.song_of(i)) } else { .None }
+        clip: if i.kind == .Clip { after_colon(i.uri) } else { "" }, song: if song { .Some(b.song_of(played)) } else { .None }
     }
 }
 
@@ -344,7 +353,8 @@ priv fn Booth.ask_genres(mut b: Booth, song: music.radio.Song) needs { Errands }
 priv fn Booth.learn_library(mut b: Booth) needs { Library } {
     let all = Library.search("", .Some(.Track), false, music.library.MOST_ITEMS)
     for l in Library.lists() { if Library.list(l.id) is .Some(found) { all.append_cloned(found.1) } }
-    for i in all {
+    for own in all {
+        let .Some(i) = as_played(own) else { continue }
         if !is_spotify_uri(i.uri, "track") || i.title.is_empty() { continue }
         let song = b.song_of(i)
         if b.host.memory.keeps(song) { continue }
@@ -439,14 +449,22 @@ fn Booth.plan(mut b: Booth) -> bool needs { State, http.SseHub, Library, Radio, 
     let from = q.now - std.num.min(q.now, BEFORE)
     let to = std.num.min(q.rows.len(), q.now + AFTER)
     let items: Vec<music.radio.Item> = []
-    for i in from..to { items.push(b.item_of("${q.rows[i].id}", q.rows[i].item, q.rows[i].radio)) }
-    let plan = b.host.plan(view_of("queue", items, q.now - from, to == q.rows.len(), station))
+    // The host does not see what cannot be played. Those rows stay behind the ones they follow now.
+    let seen: Vec<u64> = []
+    let held: u64 = 0
+    for i in from..to {
+        if !q.rows[i].item.can_play() { continue }
+        if i < q.now { held += 1 }
+        seen.push(i)
+        items.push(b.item_of("${q.rows[i].id}", q.rows[i].item, q.rows[i].radio))
+    }
+    let plan = b.host.plan(view_of("queue", items, held, to == q.rows.len(), station))
     b.answer_wishes(plan)
-    let changed = plan.changed && b.take_over(q, from, to, plan)
+    let changed = plan.changed && b.take_over(q, from, to, seen, plan)
     if changed { queue_changed() } else { let _ = MusicOrders.give(.Changed) }
     if b.starting {
         let now = Library.queue()
-        if now.now < now.rows.len() && now.rows.any({ r => r.item.kind == .Track }) {
+        if now.now < now.rows.len() && now.rows.any({ r => r.item.kind == .Track && r.item.can_play() }) {
             b.starting = false
             let _ = MusicOrders.give(.Begin(b.asked))
         } else if b.host.memory.kept_songs() == 0 { tell_problem("The radio needs to know some of your songs first. Save a few in Spotify, or open one of your playlists here") }
@@ -455,8 +473,9 @@ fn Booth.plan(mut b: Booth) -> bool needs { State, http.SseHub, Library, Radio, 
     on && to == q.rows.len() && to - q.now < 4
 }
 
-/// Makes the plan the queue's new order. False when somebody was quicker.
-priv fn Booth.take_over(b: Booth, q: QueueView, from: u64, to: u64, plan: music.radio.Plan) -> bool needs { Library } {
+/// Makes the plan the queue's new order. False when somebody was quicker. `seen` are the places of the
+/// rows that the host was shown.
+priv fn Booth.take_over(b: Booth, q: QueueView, from: u64, to: u64, seen: Vec<u64>, plan: music.radio.Plan) -> bool needs { Library } {
     let records: Vec<music.library.Record> = []
     let order: Vec<Put> = []
     let was: Vec<u64> = []
@@ -469,8 +488,14 @@ priv fn Booth.take_over(b: Booth, q: QueueView, from: u64, to: u64, plan: music.
         }
     }
     for i in from..q.rows.len() { was.push(q.rows[i].id) }
+    let stays: Vec<bool> = [!q.rows[i].item.can_play() for i in from..to]
+    let first = if seen.is_empty() { to } else { seen[0] }
+    for i in from..first { order.push(Put { id: q.rows[i].id }); stays[i - from] = false }
     for p in plan.items {
-        if p.keep is .Some(k) { order.push(Put { id: q.rows[from + k].id }) } else if p.clip is .Some(c) {
+        if p.keep is .Some(k) {
+            order.push(Put { id: q.rows[seen[k]].id })
+            for i in seen[k] + 1..(if k + 1 < seen.len() { seen[k + 1] } else { to }) { order.push(Put { id: q.rows[i].id }); stays[i - from] = false }
+        } else if p.clip is .Some(c) {
             let i = b.clip_item(c)
             if Library.find(i.uri).is_none() { records.push(music.library.Record.of(i)) }
             order.push(Put { uri: i.uri.clone() })
@@ -482,6 +507,8 @@ priv fn Booth.take_over(b: Booth, q: QueueView, from: u64, to: u64, plan: music.
             order.push(Put { uri: uri.clone(), radio: true })
         }
     }
+    // The row they followed is gone, but nobody asked for them to go.
+    for i in from..to { if stays[i - from] { order.push(Put { id: q.rows[i].id }) } }
     for i in to..q.rows.len() { order.push(Put { id: q.rows[i].id }) }
     if !records.is_empty() { let _ = Library.change(records) }
     Library.edit(.Arrange { from: begin, was, order })
