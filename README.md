@@ -19,8 +19,7 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
 - **Philips Hue:** pairing, live changes, and switching, dimming and colouring lights. Lamps the
   bridge has lost show as out of reach, even though the bridge still calls them on.
 - **Hilo** (Hydro-Québec's home service): thermostats and the power meter, and setting temperatures
-  between 5 and 30 °C. Its gateway, challenges, savings and weather are written from public
-  descriptions and have not been tried on a real account yet.
+  between 5 and 30 °C. It also shows the gateway, challenges, savings and Hilo's weather.
 - **Sun and weather:** sun times are calculated locally. Forecasts come from MET Norway.
 - **Looking back:** charts of any reading over the last 13 months, and a log in plain words.
 - **Your own rules:** at a time, by the sun, or when something changes.
@@ -31,8 +30,13 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
   milliseconds of each other by their own reports. Older Google speakers cannot keep time by
   themselves, so Emberline steers a plain stream for them. That has only run against a made-up
   speaker so far.
-- **Music building blocks:** finding beats, matching loudness and blending songs. There is no music
-  player yet.
+- **Spotify:** "All speakers" is a speaker in the Spotify app, through librespot. Real songs have
+  played on five speakers at once. Your library, search and starting songs from here are written, but
+  were only tested against a stand-in.
+- **Speaker groups:** choose which rooms play together. "All speakers" always has every one.
+- **Music:** a queue of radio stations, recordings and ambient sounds, with favourites, playlists,
+  history, even loudness and crossfade. Tested without speakers so far. The page has no buttons for it
+  yet: [its addresses are described here](server/music_web.md).
 
 Room and scene buttons are in the page but have not been tried on real lights yet. History, rules and
 the shopping list have addresses (below) but no place in the page yet.
@@ -47,16 +51,18 @@ the shopping list have addresses (below) but no place in the page yet.
 | `link/hue`, `link/hilo` | One package per device family |
 | `link/noise`, `link/speaker` | The encrypted connection to synchronised speakers |
 | `link/cast` | Opens the player on Google speakers, and sets their volume |
+| `link/stream` | Radio streams, their titles, and the playlist files that lead to them |
+| `link/decode` | Decodes sound with the system's FFmpeg, in a child process that can open no file and no connection |
 | `sky` | Sun times and forecasts |
 | `history` | Packs changes into less than 1 MB a month, thins them for charts and tells them in words |
 | `rules` | Decides when a rule is due |
 | `tvhome` | Shows a clock on displays while a TV launcher runs |
-| `music` | Audio analysis and mixing |
+| `music` | Audio analysis and mixing, the library and queue, ambient sounds, and moving a library here |
 | `server`, `page` | The program, its HTTP API and the web page |
 
 ## Build
 
-You need Linux, Blood 0.0.28, OpenSSL 4 and Clang 16 or newer. Avoid Clang 23 before 23.1.8, which
+You need Linux, Blood 0.0.28, OpenSSL 4, FFmpeg 9 and Clang 16 or newer. Avoid Clang 23 before 23.1.8, which
 Blood warns can miscompile optimised loops.
 
 ```sh
@@ -119,6 +125,27 @@ Stop Emberline before you restore. Files that would be replaced are moved to a `
 
 `tools/archive-container.sh` archives the data of a stopped container, such as Home Assistant's, and
 tests that the archive can be restored.
+
+## Music
+
+`music.json` in the settings folder names your own folders. `loops` holds sounds to repeat for ever:
+
+```json
+{"recordings": "/music/recordings", "loops": "/music/loops", "crossfade_ms": 3000}
+```
+
+For your Spotify library, make an app for yourself in
+[Spotify's dashboard](https://developer.spotify.com/dashboard) with the redirect address
+`http://127.0.0.1:5589/callback`, and put its client id into `spotify.json` as `client_id`. This needs
+Spotify Premium, and is for personal use only. The sign-in has to be renewed every six months.
+
+To move a Music Assistant library here, once, give a copy of its `library.db` to `music.bring`. Emberline
+adds the result when it next starts:
+
+```sh
+blood build music.bring.main -o bring
+./bring copy-of-library.db ~/.config/emberline
+```
 
 ## Access
 

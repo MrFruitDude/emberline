@@ -4,7 +4,7 @@ namespace server
 pub const PORT: u16 = 8140
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
-    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, Programme.Memory, std.os.Libc, Relays.Memory, link.noise.Curve, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, TvInbox.Queue, http.SseHub.Memory(http.SseHubConfig {}), http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, Programme.Memory, std.os.Libc, Relays.Memory, link.noise.Curve, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, TvInbox.Queue, Tap.Worker, MusicOrders.Queue, Errands.Queue, http.SseHub.Memory(http.SseHubConfig {}), http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
         // librespot runs this same program to report what it does.
         if std.sys.Env.arg(0) == .Some("spotify-event") {
             pass_on_event()
@@ -12,6 +12,11 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
         }
         if std.sys.Env.arg(0) is .Some(word) {
             if word == "backup" || word == "restore" { return run_backup_command(word == "restore")? }
+        }
+        // And Emberline runs itself to decode sound, locked in where bad sound can do no harm.
+        if std.sys.Env.arg(0) == .Some(link.decode.ROLE) {
+            provide { link.decode.Native } { link.decode.run_child(std.os.args()) }
+            return
         }
         let bridge = load_bridge()?
         let hilo_login = load_hilo()?
@@ -31,12 +36,16 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
         let event_key = std.enc.hex_str(random)
         let spotify = load_spotify(event_key)?
         let home = std.sys.Env.var("HOME") ?? "/"
+        let library = open_library(dir)?
+        let music = load_music()?
+        let account = open_spotify_account(spotify, dir)?
+        let sources = music.sources(std.sys.Process.self_path()?)
         let ring_dir = dir.clone()
         let past = std.path.join(dir, "history")
         let backups = backup_dir(dir)?
         let wanted = load_shopping()?
         let plans = load_rules(place, dir, unix_ms())?
-        provide { Keyring.File(move ring, move ring_dir), Rooms.Memory(left_out), Groups.Memory(groups), History.Files(past), Shopping.File(wanted, dir), Rules.Book(move plans) } {
+        provide { Keyring.File(move ring, move ring_dir), Rooms.Memory(left_out), Groups.Memory(groups), Library.File(move library), History.Files(past), Shopping.File(wanted, dir), Rules.Book(move plans) } {
         // Runs last, when nothing changes anymore.
         defer History.catch_up(unix_ms(), true)
         scope {
@@ -55,8 +64,14 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
             defer std.tasks.Task.cancel(move speakers)
             let google = fork { keep_casts(casts) }
             defer std.tasks.Task.cancel(move google)
-            let music = fork { keep_spotify(spotify, home) }
-            defer std.tasks.Task.cancel(move music)
+            let connect = fork { keep_spotify(spotify, home) }
+            defer std.tasks.Task.cancel(move connect)
+            let worker = fork { run_tap(sources) }
+            defer std.tasks.Task.cancel(move worker)
+            let player = fork { keep_music(music.crossfade_ms) }
+            defer std.tasks.Task.cancel(move player)
+            let errands = fork { run_errands(account, .Internet) }
+            defer std.tasks.Task.cancel(move errands)
             let memory = fork { keep_records(dir, backups) }
             defer std.tasks.Task.cancel(move memory)
             // It sleeps until something happens, so stopping has to be something that happens.
@@ -66,7 +81,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
             let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: PORT, max_conns: 64 })?
             defer http.ServerHandle.release(move handle)
             std.sys.Stdio.eprintln("Emberline is on http://localhost:$PORT")
-            provide { Web(hook, event_key, dir, access, page) } { bound.run_on_signals(signals)? }
+            provide { Web(hook, event_key, dir, access, page), MusicPages(access, music) } { bound.run_on_signals(signals)? }
         }
         }
     }

@@ -1,0 +1,70 @@
+/// Finds stations in the Radio Browser directory, which volunteers keep and anyone may use.
+namespace server
+
+priv const DIRECTORY: str = "https://all.api.radio-browser.info"
+
+@derive(std.Json)
+priv struct Listed {
+    stationuuid: str
+    name: str
+    url: str = ""
+    url_resolved: str = ""
+    favicon: str = ""
+    tags: str = ""
+    countrycode: str = ""
+}
+
+/// Asks the directory. It learns the words and nothing about who asks.
+pub fn find_stations(text: str, reach: link.stream.Reach) -> Vec<music.library.Item>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { link.stream.Error } {
+    let query = "$DIRECTORY/json/stations/search?limit=60&hidebroken=true&order=clickcount&reverse=true&"
+    std.url.push_query(mut query, "name", text)
+    ask_directory(query, reach)?
+}
+
+priv fn ask_directory(query: str, reach: link.stream.Reach) -> Vec<music.library.Item>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { link.stream.Error } {
+    let (h, body) = link.stream.fetch(link.stream.parse_address(query)?, link.stream.Ask { reach }, 2_097_152)?
+    if h.status != 200 { fail .Refused }
+    read_stations(body)?
+}
+
+/// Anyone can add a station, so nothing in the list is trusted.
+fn read_stations(body: [u8]) -> Vec<music.library.Item> fails { link.stream.Error } {
+    let text = std.bytes.to_str(body) catch { _ => fail .Garbled }
+    let listed = std.json.decode<Vec<Listed>>(text) catch { _ => fail .Garbled }
+    let out: Vec<music.library.Item> = []
+    for l in listed {
+        let raw = if l.url_resolved.is_empty() { l.url.clone() } else { l.url_resolved.clone() }
+        let address = link.stream.parse_address(raw) catch { _ => continue }
+        if !is_uuid(l.stationuuid) { continue }
+        let title = link.stream.clean_text(std.bytes.of_str(l.name), 200)
+        if title.is_empty() { continue }
+        out.push(music.library.Item {
+            uri: "radio:${l.stationuuid}", kind: .Station, title, address: address.text.clone(),
+            artists: link.stream.clean_text(std.bytes.of_str(l.tags.replace(",", ", ")), 120), art: safe_picture(l.favicon),
+        })
+    }
+    out
+}
+
+/// Pictures only over an encrypted connection, as the page would not show others.
+pub fn safe_picture(address: str) -> str {
+    let u = link.stream.parse_address(address) catch { _ => return "" }
+    if u.scheme == "https" { u.text.clone() } else { "" }
+}
+
+fn is_uuid(text: str) -> bool {
+    if text.len() != 36 { return false }
+    for b in std.bytes.of_str(text) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || b == '-') { return false } }
+    true
+}
+
+/// Where the directory says that a station is now.
+fn new_address(uri: str, reach: link.stream.Reach) -> Option<str>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let id = after_colon(uri)
+    if !uri.starts_with("radio:") || !is_uuid(id) { return .None }
+    let found = ask_directory("$DIRECTORY/json/stations/byuuid/$id", reach) catch { _ => return .None }
+    if found.is_empty() { .None } else { .Some(found[0].address.clone()) }
+}
