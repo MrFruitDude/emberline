@@ -70,6 +70,11 @@ priv fn head_text(method: str, path: str, b: Bridge, accept: str) -> str {
 /// Reads the current state of everything on the bridge.
 pub fn Bridge.read_all(b: Bridge) -> Vec<core.Report>
     needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
+    read_all(b.listing()?.view_of()) catch { _ => fail .Garbled }
+}
+
+priv fn Bridge.listing(b: Bridge) -> std.bytes.Bytes
+    needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
     if !is_plain(b.app_key.expose()) { fail .Refused(401) }
     let all = std.bytes.Bytes.new()
     let head = head_text("GET", "/clip/v2/resource", b, "application/json")
@@ -81,14 +86,18 @@ pub fn Bridge.read_all(b: Bridge) -> Vec<core.Report>
         !too_long
     })?
     if too_long { fail .Garbled }
-    read_all(all.view_of()) catch { _ => fail .Garbled }
+    all
 }
 
 /// What one piece of the stream means. The first piece is empty: the stream is open, so it is now
 /// safe to read everything.
 priv fn Bridge.stream_part(b: Bridge, part: [u8], mut parser: http.SseParser, mut reach: Reach) -> Vec<core.Report>
     needs { link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
-    if part.len() == 0 { return reach.pass(b.read_all()?) }
+    if part.len() == 0 {
+        let all = b.listing()?
+        reach.set_groups(read_groups(all.view_of()) catch { _ => fail .Garbled })
+        return reach.pass(read_all(all.view_of()) catch { _ => fail .Garbled })
+    }
     let out: Vec<core.Report> = []
     let at: u64 = 0
     while (parser.step(part, mut at) catch { _ => fail .Garbled }) is .Some(event) {

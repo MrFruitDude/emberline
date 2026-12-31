@@ -118,6 +118,58 @@ pub fn read_all(body: [u8]) -> Vec<core.Report> fails { std.json.Bad } {
     out
 }
 
+/// The things listed in one field of a resource, by kind and id.
+priv fn listed(r: std.json.Cursor, field: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    if r.opt_field(field)? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(x) { out.push((x.str_or("rtype", "")?, x.str_or("rid", "")?)) }
+    }
+    out
+}
+
+/// Reads the same reply for the lamps that each `grouped_light` stands for. A room lists its
+/// devices, a zone its lamps, and the whole home its rooms.
+pub fn read_groups(body: [u8]) -> Map<str, Vec<str>> fails { std.json.Bad } {
+    let lamps: Map<str, Vec<str>> = Map.new()
+    let inside: Map<str, Vec<str>> = Map.new()
+    let group_of: Vec<(str, str)> = []
+    let items = std.json.Cursor.new(body).field("data")?
+    while items.next_elem()? is .Some(r) {
+        let rid = r.field("id")?.as_str()?
+        match r.str_or("type", "")? {
+            "light" => {
+                lamps.insert(rid.clone(), [rid.clone()])
+                if r.opt_field("owner")? is .Some(o) {
+                    let device = o.str_or("rid", "")?
+                    let all = lamps.lookup(device) ?? []
+                    all.push(rid)
+                    lamps.insert(device, all)
+                }
+            }
+            "room" | "zone" | "bridge_home" => {
+                inside.insert(rid.clone(), listed(r, "children")?.map { c => c.1.clone() })
+                for s in listed(r, "services")? { if s.0 == "grouped_light" { group_of.push((s.1.clone(), rid.clone())) } }
+            }
+            _ => {}
+        }
+    }
+    let out: Map<str, Vec<str>> = Map.new()
+    for g in group_of {
+        let found: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        let open: Vec<str> = [g.1.clone()]
+        while (try open.pop()) is .Ok(x) {
+            if seen.contains(x) { continue }
+            let _ = seen.insert(x.clone())
+            for l in lamps.lookup(x) ?? [] { if !found.contains(l) { found.push(l.clone()) } }
+            for c in inside.lookup(x) ?? [] { open.push(c.clone()) }
+        }
+        out.insert(g.0.clone(), found)
+    }
+    out
+}
+
 /// Reads the data of one pushed event, `[{"type": "update", "data": [...]}]`.
 pub fn read_event(data: [u8]) -> Vec<core.Report> fails { std.json.Bad } {
     let out: Vec<core.Report> = []

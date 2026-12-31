@@ -33,3 +33,50 @@ test "losing and regaining a lamp hides and restores its newest state" {
     let back = reach.pass(read_event(std.bytes.of_str(link_event("connected")))?)
     assert value_of(back, "hue.l1.on") == .Some(.Switch(false))
 }
+
+/// Two lamps in a room, a zone with only the second, and the home around them.
+priv fn house(first: str, second_on: bool) -> str {
+    let lamps = "{\"id\":\"l1\",\"type\":\"light\",\"owner\":{\"rid\":\"d1\"},\"on\":{\"on\":true}},{\"id\":\"l2\",\"type\":\"light\",\"owner\":{\"rid\":\"d2\"},\"on\":{\"on\":$second_on}}"
+    let links = "{\"id\":\"c1\",\"type\":\"zigbee_connectivity\",\"owner\":{\"rid\":\"d1\"},\"status\":\"$first\"},{\"id\":\"c2\",\"type\":\"zigbee_connectivity\",\"owner\":{\"rid\":\"d2\"},\"status\":\"connected\"}"
+    let places = r#"{"id":"r","type":"room","children":[{"rid":"d1","rtype":"device"},{"rid":"d2","rtype":"device"}],"services":[{"rid":"gr","rtype":"grouped_light"}]},{"id":"z","type":"zone","children":[{"rid":"l2","rtype":"light"}],"services":[{"rid":"gz","rtype":"grouped_light"}]},{"id":"h","type":"bridge_home","children":[{"rid":"r","rtype":"room"}],"services":[{"rid":"gh","rtype":"grouped_light"}]}"#
+    let two: Vec<str> = ["gr", "gh"]
+    let groups = std.text.join(two.map { g => "{\"id\":\"$g\",\"type\":\"grouped_light\",\"on\":{\"on\":true},\"dimming\":{\"brightness\":50}}" }, ",")
+    "{\"data\":[$groups,{\"id\":\"gz\",\"type\":\"grouped_light\",\"on\":{\"on\":$second_on}},$lamps,$links,$places]}"
+}
+
+/// What was said last about `id`.
+priv fn told(list: Vec<core.Report>, id: str) -> Option<core.Value> {
+    let out: Option<core.Value> = .None
+    for r in list { if r.id == id { out = .Some(r.value.clone()) } }
+    out
+}
+
+test "a room that is on only through a lost lamp is shown as off, until a lamp in reach is on" {
+    let body = house("connectivity_issue", false)
+    let groups = read_groups(std.bytes.of_str(body))?
+    assert groups.lookup("gr") == .Some(["l1", "l2"]) || groups.lookup("gr") == .Some(["l2", "l1"])
+    assert groups.lookup("gz") == .Some(["l2"]) && (groups.lookup("gh") ?? []).len() == 2
+    let reach = Reach.new()
+    reach.set_groups(groups)
+    let first = reach.pass(read_all(std.bytes.of_str(body))?)
+    for g in ["gr", "gh"] { assert told(first, "hue.$g.group_on") == .Some(.Switch(false)) && told(first, "hue.$g.group_brightness") == .Some(.Number(0.0)) }
+    // The bridge has nothing new to say about the room when the other lamp goes on.
+    let lit = reach.pass(read_event(std.bytes.of_str(r#"[{"type":"update","data":[{"id":"l2","type":"light","on":{"on":true}}]}]"#))?)
+    for g in ["gr", "gh"] { assert told(lit, "hue.$g.group_on") == .Some(.Switch(true)) && told(lit, "hue.$g.group_brightness") == .Some(.Number(50.0)) }
+    let out = reach.pass(read_event(std.bytes.of_str(r#"[{"type":"update","data":[{"id":"l2","type":"light","on":{"on":false}}]}]"#))?)
+    assert told(out, "hue.gr.group_on") == .Some(.Switch(false))
+    // The lost lamp gets power again, and is on.
+    let back = reach.pass(read_event(std.bytes.of_str(r#"[{"type":"update","data":[{"id":"c1","type":"zigbee_connectivity","owner":{"rid":"d1"},"status":"connected"}]}]"#))?)
+    assert told(back, "hue.gr.group_on") == .Some(.Switch(true)) && told(back, "hue.l1.on") == .Some(.Switch(true))
+}
+
+test "a room whose lamps are all in reach is shown as the bridge says" {
+    let body = house("connected", false)
+    let reach = Reach.new()
+    reach.set_groups(read_groups(std.bytes.of_str(body))?)
+    let shown = reach.pass(read_all(std.bytes.of_str(body))?)
+    assert told(shown, "hue.gr.group_on") == .Some(.Switch(true)) && told(shown, "hue.gz.group_on") == .Some(.Switch(false))
+    // Off by the bridge stays off, also with a lost lamp.
+    let off = reach.pass(read_event(std.bytes.of_str(r#"[{"type":"update","data":[{"id":"gr","type":"grouped_light","on":{"on":false}}]}]"#))?)
+    assert told(off, "hue.gr.group_on") == .Some(.Switch(false))
+}

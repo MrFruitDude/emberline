@@ -1,5 +1,6 @@
 /// The bridge keeps repeating the last state of a device it has lost, so a lamp switched off at
-/// the wall still reads as on. This hides such values until the device is back.
+/// the wall still reads as on. This hides such values until the device is back. The bridge also
+/// calls a room on when only such a lamp is, so rooms are corrected too.
 namespace link.hue
 
 pub struct Reach {
@@ -7,9 +8,29 @@ pub struct Reach {
     priv up: Map<str, bool>
     /// The newest value the bridge gave for each id, hidden or not.
     priv last: Map<str, core.Value>
+    /// The lamps of each `grouped_light`.
+    priv lamps: Map<str, Vec<str>>
+    /// The groups that are shown as off though the bridge says on.
+    priv dark: Set<str>
 }
 
-pub fn Reach.new() -> Reach { Reach { owner_of: Map.new(), up: Map.new(), last: Map.new() } }
+pub fn Reach.new() -> Reach { Reach { owner_of: Map.new(), up: Map.new(), last: Map.new(), lamps: Map.new(), dark: Set.new() } }
+
+/// Which lamps belong together, from the last full listing.
+pub fn Reach.set_groups(mut s: Reach, lamps: Map<str, Vec<str>>) { s.lamps = lamps.clone() }
+
+/// Whether a group is on only because of lamps that cannot be reached.
+priv fn Reach.is_dark(s: Reach, group: str) -> bool {
+    if s.last.lookup("hue.$group.group_on") != .Some(.Switch(true)) { return false }
+    let lost = false
+    for l in s.lamps.lookup(group) ?? [] {
+        let id = "hue.$l.on"
+        if s.last.lookup(id) != .Some(.Switch(true)) { continue }
+        if s.shown(id, .Switch(true)) != .Unknown { return false }
+        lost = true
+    }
+    lost
+}
 
 priv fn Reach.shown(s: Reach, id: str, value: core.Value) -> core.Value {
     let .Some(owner) = s.owner_of.lookup(id) else { return value.clone() }
@@ -46,6 +67,24 @@ pub fn Reach.pass(mut s: Reach, reports: Vec<core.Report>) -> Vec<core.Report> {
         if !moved.contains(owner) { continue }
         let .Some(value) = s.last.lookup(id) else { continue }
         out.push(core.Report { id: id.clone(), name: .None, value: s.shown(id, value) })
+    }
+    // Rooms last, when all their lamps are known.
+    for g in s.lamps.keys_view() {
+        let (on, level) = ("hue.$g.group_on", "hue.$g.group_brightness")
+        let dark = s.is_dark(g)
+        let changed = dark != s.dark.contains(g)
+        if dark { let _ = s.dark.insert(g.clone()) } else { let _ = s.dark.remove(g) }
+        if dark {
+            for i in 0..out.len() {
+                if out[i].id == on { out[i].value = .Switch(false) } else if out[i].id == level { out[i].value = .Number(0.0) }
+            }
+        }
+        if !changed { continue }
+        for id in [on.clone(), level.clone()] {
+            if fresh.contains(id) { continue }
+            let .Some(value) = s.last.lookup(id) else { continue }
+            out.push(core.Report { id: id.clone(), name: .None, value: if !dark { value } else if id == on { .Switch(false) } else { .Number(0.0) } })
+        }
     }
     out
 }
