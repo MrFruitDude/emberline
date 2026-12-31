@@ -798,7 +798,12 @@ priv fn Engine.obey(mut e: Engine, seat: u64, move c: Command) -> bool {
         }
         .Pause => e.news.push_back(.Pause)
         .Resume => {
-            if e.slot.is_none() && e.rows.now.is_some() { e.begin(0, false) } else { e.news.push_back(.Resume) }
+            // The rooms hear of it first, so that they take the programme before the sound comes.
+            e.news.push_back(.Resume)
+            if e.slot.is_none() && e.rows.now.is_some() {
+                e.shown.paused = false
+                e.begin(0, false)
+            }
         }
         .Seek(ms) => e.seek(ms)
         .Next { uri, uid } => {
