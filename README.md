@@ -45,7 +45,7 @@ the shopping list have addresses (below) but no place in the page yet.
 | `link/hue`, `link/hilo` | One package per device family |
 | `link/noise`, `link/speaker` | The encrypted connection to synchronised speakers |
 | `sky` | Sun times and forecasts |
-| `history` | Packs changes into about half a megabyte a month, thins them for charts and tells them in words |
+| `history` | Packs changes into less than 1 MB a month, thins them for charts and tells them in words |
 | `rules` | Decides when a rule is due |
 | `tvhome` | Shows a clock on displays while a TV launcher runs |
 | `music` | Audio analysis and mixing |
