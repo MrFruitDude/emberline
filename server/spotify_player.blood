@@ -167,6 +167,8 @@ fn Turntable.obey(mut s: Turntable, mut e: link.spotify.Engine, v: SpotifyEvent)
                 return
             }
             s.paused = false
+            // After a pause or a stop, nothing else says that there is music again.
+            tell_music(true)
             e.play_here(v.uris[0], v.length_ms, rest_of_queue())
         }
         "soon" => e.wish(v.uris)

@@ -122,6 +122,30 @@ test "a pause is exact, and playing goes on with the very next sound" {
     }
 }
 
+test "a song started on the page after a stop or a pause shows as playing" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+        let t = theatre(6)?
+        SpotifyInbox.set_takes_songs(true)
+        let (a, b) = (link.spotify.pretend.uri(20), link.spotify.pretend.uri(21))
+        shelve(a, .Track)
+        shelve(b, .Track)
+        shelve("file:c.mp3", .Recording)
+        let _ = Library.edit(.Replace { uris: [a.clone(), b.clone(), "file:c.mp3"], first: 0 })
+        t.play(1_000)?
+        for how in [true, false] {
+            t.deck.obey(.Start)
+            t.play(2_000)?
+            assert State.has_switch("music.playing", true) && Rooms.music() && Programme.current() != 0
+            if how { t.deck.obey(.Stop) } else { t.deck.obey(.Pause) }
+            t.play(1_000)?
+            assert State.has_switch("music.playing", false) && Programme.current() == 0
+        }
+        t.deck.obey(.Start)
+        t.play(2_000)?
+        assert State.has_switch("music.playing", true) && Programme.current() != 0
+    }
+}
+
 test "songs of our own queue start in the chosen rooms, follow each other, and hand over to a recording" {
     provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
         let t = theatre(6)?
