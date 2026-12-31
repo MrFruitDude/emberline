@@ -5,7 +5,7 @@ import XCTest
 final class FirstLook: XCTestCase {
     private var home: String { ProcessInfo.processInfo.environment["HOME_ADDRESS"] ?? "http://localhost:8150" }
 
-    private func open(page: Bool = false, _ more: [String] = []) -> XCUIApplication {
+    private func open(_ more: [String] = [], page: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["-address", home, "-page", page ? "YES" : "NO"] + more
         app.launch()
@@ -62,6 +62,9 @@ final class FirstLook: XCTestCase {
         app.buttons["Queue"].tap()
         sleep(1)
         picture("queue")
+        app.buttons["Rooms"].tap()
+        sleep(1)
+        picture("rooms")
         app.buttons["Close"].tap()
         let heater = app.buttons["heat-2"]
         scroll(app, to: heater)
@@ -114,6 +117,53 @@ final class FirstLook: XCTestCase {
         let place = station.frame.minY
         station.swipeUp()
         XCTAssertLessThan(station.exists ? station.frame.minY : -1, place)
+    }
+
+    /// The link of the home's own `/app` fills in the address, and one touch is left.
+    func testFirstStart() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-forget", "YES"]
+        app.launch()
+        XCTAssertTrue(app.textFields.firstMatch.waitForExistence(timeout: 10))
+        picture("first-start")
+        app.open(URL(string: "emberline://connect?home=\(home.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!)")!)
+        XCTAssertTrue(app.buttons["Connect"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.textFields.firstMatch.value as? String, home)
+        app.buttons["Connect"].tap()
+        XCTAssertTrue(app.buttons["main-action"].waitForExistence(timeout: 15))
+        app.terminate()
+    }
+
+    /// Somebody else switches a lamp. How long until it is on this screen, by the clock of the home?
+    func testChangesFromOutside() async throws {
+        let app = open(["-measure", "YES"])
+        let told = app.staticTexts["started"]
+        XCTAssertTrue(told.waitForExistence(timeout: 15))
+        var all: [String] = []
+        for n in 0..<10 {
+            var order = URLRequest(url: URL(string: "\(home)/api/hue/light/lamp4")!)
+            order.httpMethod = "POST"
+            order.setValue("1", forHTTPHeaderField: "X-Emberline")
+            order.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            order.httpBody = Data("{\"on\":\(n % 2 == 1)}".utf8)
+            _ = try await URLSession.shared.data(for: order)
+            try await Task.sleep(for: .seconds(1))
+            all.append(told.label.components(separatedBy: " ").last ?? "?")
+        }
+        let lateness = XCTAttachment(string: all.joined(separator: " "))
+        lateness.name = "lateness"
+        lateness.lifetime = .keepAlways
+        add(lateness)
+    }
+
+    /// The music goes on in the Dynamic Island when somebody leaves the app.
+    func testLockScreen() {
+        let app = open()
+        XCTAssertTrue(app.buttons["main-action"].waitForExistence(timeout: 10))
+        sleep(2)
+        XCUIDevice.shared.press(.home)
+        sleep(3)
+        picture("island")
     }
 
     func testLargeText() {
@@ -182,10 +232,10 @@ final class FirstLook: XCTestCase {
     private func measureStart(page: Bool) {
         var all: [String] = []
         for _ in 0..<8 {
-            let app = open(page: page, ["-measure", "YES"])
+            let app = open(["-measure", "YES"], page: page)
             let started = app.staticTexts["started"]
             XCTAssertTrue(started.waitForExistence(timeout: 60))
-            all.append(started.label)
+            all.append(started.label.components(separatedBy: " ").first ?? "?")
             app.terminate()
         }
         let told = XCTAttachment(string: all.joined(separator: " "))

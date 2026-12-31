@@ -2,12 +2,15 @@ import SwiftUI
 
 /// Asks once where the home is.
 struct SetupView: View {
+    /// From the link that the home itself shows at `/app`, or the address used until now.
+    var offered = ""
     var done: (URL) -> Void
 
     @State private var typed = ""
     @State private var problem = ""
     @State private var looking = false
     @FocusState private var focused
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         ScrollView {
@@ -20,22 +23,35 @@ struct SetupView: View {
                     .accessibilityAddTraits(.isHeader)
                     .padding(.top, 40)
                 StationView(ember: looking ? 0.8 : 0.3, width: 320)
-                Text("Type the address where you open Emberline in the browser. This device has to be on your Tailscale network.")
+                Text("Open Emberline in this phone's browser with /app at the end of its address, and touch the link there. Or enter the address here.")
                     .font(.subheadline)
                     .foregroundStyle(.quiet)
                     .multilineTextAlignment(.center)
-                TextField("home.example.ts.net", text: $typed)
-                    .keyboardType(.URL)
-                    .textContentType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.go)
-                    .focused($focused)
-                    .onSubmit(look)
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 52)
-                    .background(.track, in: .rect(cornerRadius: 12))
-                    .padding(.top, 24)
+                if !Tailnet.isOn {
+                    Button("Tailscale is off. Turn it on first") { openURL(Tailnet.app) }
+                        .font(.subheadline.weight(.medium))
+                        .tint(.ember)
+                        .padding(.top, 16)
+                }
+                HStack(spacing: 8) {
+                    TextField("home.example.ts.net", text: $typed)
+                        .keyboardType(.URL)
+                        .textContentType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.go)
+                        .focused($focused)
+                        .onSubmit(look)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 52)
+                        .background(.track, in: .rect(cornerRadius: 12))
+                    PasteButton(payloadType: String.self) { texts in
+                        typed = texts.first ?? typed
+                    }
+                    .labelStyle(.iconOnly)
+                    .tint(.ink)
+                }
+                .padding(.top, 24)
                 if !problem.isEmpty { Text(problem).font(.footnote).foregroundStyle(.down).multilineTextAlignment(.center).padding(.top, 12) }
                 Button(looking ? "Looking for your home" : "Connect", action: look)
                     .buttonStyle(MainAction())
@@ -49,6 +65,10 @@ struct SetupView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .background(.ground)
+        .onChange(of: offered, initial: true) {
+            guard !offered.isEmpty else { return }
+            typed = offered
+        }
     }
 
     /// A bare name means an encrypted connection. Anything else is only for this machine itself.
@@ -76,7 +96,7 @@ struct SetupView: View {
                 default: problem = "Something answered, but it is not Emberline."
                 }
             } catch {
-                problem = "Nothing answered there. Check the address, and that Tailscale is on."
+                problem = Tailnet.isMissing(for: address) ? "Tailscale is off. Turn it on and try again." : "Nothing answered there. Check the address."
             }
         }
     }

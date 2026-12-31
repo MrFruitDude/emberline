@@ -9,23 +9,23 @@ struct QueueView: View {
         List {
             Section {
                 ForEach(queue.rows) { row in
-                    Button { store.ask(.init(order: "queue-go", id: "\(row.id)")) } label: { line(row) }
+                    Button { store.ask(.init(order: queue.ours ? "queue-go" : "queue-app", id: row.id)) } label: { line(row) }
                         .buttonStyle(.plain)
-                        .deleteDisabled(row.clip)
-                        .moveDisabled(row.clip)
+                        .deleteDisabled(row.clip || !queue.ours)
+                        .moveDisabled(row.clip || !queue.ours)
                 }
-                .onDelete { places in for i in places { store.ask(.init(order: "queue-remove", id: "\(queue.rows[i].id)")) } }
+                .onDelete { places in for i in places { store.ask(.init(order: "queue-remove", id: queue.rows[i].id)) } }
                 .onMove { places, to in
                     guard let from = places.first else { return }
                     let place = queue.first + (to > from ? to - 1 : to)
-                    store.ask(.init(order: "queue-move", id: "\(queue.rows[from].id)", number: Double(place)))
+                    store.ask(.init(order: "queue-move", id: queue.rows[from].id, number: Double(place)))
                 }
                 .listRowBackground(Color.card)
             } header: {
                 HStack {
                     Text(queue.title)
                     Spacer()
-                    if !queue.rows.isEmpty { Button("Clear") { store.ask(.init(order: "queue-clear")) }.font(.footnote.weight(.medium)) }
+                    if queue.ours && !queue.rows.isEmpty { Button("Clear") { store.ask(.init(order: "queue-clear")) }.font(.footnote.weight(.medium)) }
                 }
             } footer: {
                 Text(queue.note).frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.vertical, 12)

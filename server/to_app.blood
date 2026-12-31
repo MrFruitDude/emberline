@@ -1,0 +1,28 @@
+/// `GET /app` leads the iPhone app to this home. Opened in the phone's browser, it is one link that opens
+/// the app with the address filled in, so nobody has to type it.
+namespace server
+
+/// Only our own addresses reach this, `is_allowed` has seen to that. Outside of this machine they are
+/// always encrypted.
+pub fn home_address(host: str) -> str { if host.starts_with("localhost") || host.starts_with("127.0.0.1") { "http://$host" } else { "https://$host" } }
+
+/// `None` for something that is no host.
+pub fn app_page(host: str) -> Option<str> {
+    // A host that was let in has no signs that would need care here. This is for those that come later.
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == ':') { return .None }
+    }
+    let address = home_address(host)
+    let link = "emberline://connect?home=${address.replace(":", "%3A").replace("/", "%2F")}"
+    .Some("<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><meta name=color-scheme content=\"light dark\"><title>Emberline for iPhone</title><h1>Emberline for iPhone</h1><p><a href=\"$link\"><big>Open the app with this home</big></a><p>If nothing happens, install the app first. Or type this address into it: <b>$address</b></html>")
+}
+
+pub fn to_app(host: str) -> http.Response {
+    let .Some(page) = app_page(host) else { return http.Response.text(400, "that is not an address\n") }
+    http.Response.bytes(200, std.bytes.of_str(page))
+        .with_content_type("text/html; charset=utf-8")
+        .with_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cache-Control", "no-store")
+}

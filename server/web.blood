@@ -41,6 +41,7 @@ pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page
         add_home_routes(mut b)?
         add_tuning(mut b)?
         b.add(.Get, "/", 10)?
+        b.add(.Get, "/app", 12)?
         b.add(.Get, "/{file}", 11)?
         b.add(.Get, "/things/{name}", 13)?
     }
@@ -66,6 +67,7 @@ pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page
         if (meta.route_id == 10 || meta.route_id == 2) && req.header(QUIET).is_none() { Rooms.expect(steady_us()) }
         if meta.route_id >= HOME_ROUTES { return .Reply(home_answer(meta.route_id, mut req)) }
         if is_tuning(meta.route_id) { return .Reply(answer_tuning(meta.route_id, mut req, rooms_dir)) }
+        if meta.route_id == 12 { return .Reply(to_app(req.header("host") ?? "")) }
         if meta.route_id == 13 { return .Reply(picture(page, req.param(0) ?? "")) }
         if meta.route_id == 10 || meta.route_id == 11 {
             return .Reply(page_file(page, req.param(0) ?? "index.html", req.header("accept-encoding"), req.header("if-none-match")))

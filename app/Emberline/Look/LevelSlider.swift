@@ -7,6 +7,7 @@ struct LevelSlider: View {
     var value: Double?
     var least = 0.0
     var fill: Color = .ink
+    var height: CGFloat = 56
     /// Called while it moves, a few times a second, and once at the end.
     var change: (Double) -> Void
 
@@ -34,7 +35,7 @@ struct LevelSlider: View {
                     context.fill(Path(box), with: .color(i < lit ? fill : .track))
                 }
             }
-            .frame(height: 56)
+            .frame(height: height)
             .clipShape(.rect(cornerRadius: 10))
             .contentShape(.rect)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }

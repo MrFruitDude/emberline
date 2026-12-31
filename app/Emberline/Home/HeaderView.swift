@@ -31,6 +31,7 @@ struct HeaderView: View {
                     if main.order.isEmpty { store.sheet = .page("main-action") } else { store.ask(.init(order: main.order)) }
                 }
                     .buttonStyle(MainAction())
+                    .disabled(screen.link != "up")
                     .padding(.top, 24)
                     .accessibilityIdentifier("main-action")
             }

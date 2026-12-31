@@ -18,6 +18,9 @@ final class Face {
     /// Everything there is, and later what changed.
     func take(_ news: Data, fresh: Bool) { call(fresh ? 2 : 3, news) }
 
+    /// The home as it was last time, until it answers.
+    func remember(_ news: Data) { call(14, news) }
+
     func ask(_ order: Order) -> [Post] { tell(4, order).flatMap { try? decoder.decode([Post].self, from: $0) } ?? [] }
 
     func answered(_ post: Post, status: Int, said: String) { tell(5, Answer(order: post.order, status: status, said: said)) }

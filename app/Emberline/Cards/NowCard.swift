@@ -6,14 +6,15 @@ struct NowCard: View {
     var store: HomeStore
 
     @State private var place = Place.playing
-    private enum Place: String, CaseIterable { case playing = "Playing", queue = "Queue" }
+    private enum Place: String, CaseIterable { case playing = "Playing", queue = "Queue", rooms = "Rooms" }
 
     var body: some View {
         NavigationStack {
             Group {
                 switch place {
-                case .playing: PlayingView(now: now, store: store)
+                case .playing: PlayingView(now: now, store: store) { place = .rooms }
                 case .queue: QueueView(queue: now.queue, store: store)
+                case .rooms: RoomsView(music: store.screen?.music, store: store)
                 }
             }
             .background(.card)
@@ -21,7 +22,7 @@ struct NowCard: View {
                 ToolbarItem(placement: .principal) {
                     Picker("Music", selection: $place) { ForEach(Place.allCases, id: \.self) { Text($0.rawValue) } }
                         .pickerStyle(.segmented)
-                        .frame(width: 200)
+                        .frame(width: 230)
                 }
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Library", systemImage: "music.note.list") { store.sheet = .page("library") }

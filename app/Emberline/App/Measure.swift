@@ -4,6 +4,14 @@ import Foundation
 enum Measure {
     static var wanted: Bool { UserDefaults.standard.bool(forKey: "measure") }
 
+    /// How long ago the change in this news happened, by the clock of the server.
+    static func lateness(of news: Data) -> Int? {
+        struct Change: Decodable { var changed_ms: Double? }
+        struct News: Decodable { var items: [Change] }
+        guard let at = (try? JSONDecoder().decode(News.self, from: news))?.items.compactMap(\.changed_ms).max() else { return nil }
+        return Int(Date.now.timeIntervalSince1970 * 1000 - at)
+    }
+
     static func sinceStart() -> Int {
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride

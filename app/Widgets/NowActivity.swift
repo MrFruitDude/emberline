@@ -9,11 +9,11 @@ struct NowActivity: Widget {
         ActivityConfiguration(for: NowAttributes.self) { context in
             VStack(spacing: 12) {
                 HStack(spacing: 12) {
-                    words(context.state)
+                    words(context.state, isOld: context.isStale)
                     Spacer(minLength: 0)
                     buttons(context.state)
                 }
-                SongLine(song: context.state)
+                if !context.isStale { if !context.isStale { SongLine(song: context.state) } }
             }
             .padding(16)
             .activityBackgroundTint(.card)
@@ -21,9 +21,9 @@ struct NowActivity: Widget {
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) { Image(systemName: "music.note.house").foregroundStyle(.ember).font(.title2).padding(.leading, 6) }
-                DynamicIslandExpandedRegion(.center) { words(context.state) }
+                DynamicIslandExpandedRegion(.center) { words(context.state, isOld: context.isStale) }
                 DynamicIslandExpandedRegion(.trailing) { buttons(context.state) }
-                DynamicIslandExpandedRegion(.bottom) { SongLine(song: context.state) }
+                DynamicIslandExpandedRegion(.bottom) { if !context.isStale { SongLine(song: context.state) } }
             } compactLeading: {
                 Image(systemName: "music.note.house").foregroundStyle(.ember)
             } compactTrailing: {
@@ -34,10 +34,11 @@ struct NowActivity: Widget {
         }
     }
 
-    private func words(_ song: Face.Song) -> some View {
+    /// After the end of a song nobody has said yet what came next, so it does not pretend to know.
+    private func words(_ song: Face.Song, isOld: Bool) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(song.title).font(.headline).lineLimit(1)
-            Text(song.line).font(.subheadline).lineLimit(1).foregroundStyle(.secondary)
+            Text(isOld ? "Music at home" : song.title).font(.headline).lineLimit(1)
+            Text(isOld ? "Open Emberline to see what plays" : song.line).font(.subheadline).lineLimit(1).foregroundStyle(.secondary)
         }
     }
 

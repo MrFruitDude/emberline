@@ -3,6 +3,7 @@ import SwiftUI
 struct PlayingView: View {
     var now: Face.NowCard
     var store: HomeStore
+    var openRooms: () -> Void
 
     var body: some View {
         let song = now.song
@@ -46,7 +47,7 @@ struct PlayingView: View {
             ProgressLine(song: now.song) { store.ask(.init(order: "seek", number: $0)) }
             HStack {
                 side("Shuffle", "shuffle", on: now.song.shuffle) { store.ask(.init(order: "shuffle", on: !now.song.shuffle)) }
-                    .disabled(now.song.source == "spotify")
+                    .disabled(!now.song.canOrder)
                 Spacer()
                 side("Previous", "backward.end.fill", on: true, large: true) { store.ask(.init(order: "music", word: "previous")) }
                     .disabled(!now.song.canSkip)
@@ -63,17 +64,12 @@ struct PlayingView: View {
                 side(now.repeats, now.song.repeats == "one" ? "repeat.1" : "repeat", on: now.song.repeats != "off") {
                     store.ask(.init(order: "repeat", word: ["off": "all", "all": "one"][now.song.repeats] ?? "off"))
                 }
-                .disabled(now.song.source == "spotify")
+                .disabled(!now.song.canOrder)
             }
             if !now.hint.isEmpty { Text(now.hint).font(.footnote).foregroundStyle(.quiet) }
             if !now.song.problem.isEmpty { Text(now.song.problem).font(.footnote).foregroundStyle(.down).multilineTextAlignment(.center) }
             HStack(spacing: 8) {
-                Menu(now.rooms) {
-                    ForEach(store.screen?.music?.speakers ?? []) { speaker in
-                        Toggle(speaker.name, isOn: Binding { speaker.chosen } set: { store.ask(.init(order: "speaker", id: speaker.id, on: $0)) })
-                    }
-                }
-                .menuActionDismissBehavior(.disabled)
+                Button(now.rooms, systemImage: "hifispeaker.2.fill", action: openRooms)
                 Button("Stop", systemImage: "stop.fill") { store.ask(.init(order: "music", word: "stop")) }
             }
             .buttonStyle(.bordered)

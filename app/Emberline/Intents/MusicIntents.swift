@@ -1,7 +1,7 @@
 import AppIntents
 
 /// Plays or pauses. It works from a widget, a control and the Lock Screen too.
-struct PlayPause: AppIntent {
+struct PlayPause: LiveActivityIntent {
     static let title: LocalizedStringResource = "Play or Pause Music"
     static let description = IntentDescription("Pauses the music at home, or goes on with it.")
 
@@ -9,16 +9,19 @@ struct PlayPause: AppIntent {
         let home = try HomeOnce()
         let playing = try await home.look().music?.song.playing == true
         try await home.ask(.init(order: "music", word: playing ? "pause" : "play"))
+        await home.settle()
         return .result()
     }
 }
 
-struct NextSong: AppIntent {
+struct NextSong: LiveActivityIntent {
     static let title: LocalizedStringResource = "Next Song"
     static let description = IntentDescription("Skips to the next song at home.")
 
     @MainActor func perform() async throws -> some IntentResult {
-        try await HomeOnce().ask(.init(order: "music", word: "next"))
+        let home = try HomeOnce()
+        try await home.ask(.init(order: "music", word: "next"))
+        await home.settle()
         return .result()
     }
 }

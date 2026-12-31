@@ -1,5 +1,7 @@
 import Foundation
+import Network
 import Observation
+import WidgetKit
 
 /// Keeps the connection to the home while somebody looks at it, and carries messages between the
 /// server and `face`.
@@ -16,6 +18,14 @@ final class HomeStore {
     @ObservationIgnored private var listening: Task<Void, Never>?
     @ObservationIgnored private var timer: Task<Void, Never>?
     @ObservationIgnored private let session: URLSession
+    @ObservationIgnored private var network = NWPathMonitor()
+    /// It waits before it tries again. A network that comes back ends that.
+    @ObservationIgnored private var pause: Task<Void, Never>?
+    @ObservationIgnored private var way: String?
+    /// The home is only there through Tailscale, and that is off.
+    private(set) var needsTailscale = false
+    /// For the checks: how long ago the last change happened when it was on the screen, in ms.
+    private(set) var lateness: Int?
 
     init(address: URL) {
         self.address = address
@@ -23,6 +33,7 @@ final class HomeStore {
         how.timeoutIntervalForRequest = 45
         how.waitsForConnectivity = false
         session = URLSession(configuration: how)
+        if let last = LastHome.read() { face.remember(last) }
         screen = face.screen()
     }
 
@@ -30,11 +41,36 @@ final class HomeStore {
     func start() {
         guard listening == nil else { return }
         listening = Task { await listen() }
+        // One that was stopped cannot start again.
+        network = NWPathMonitor()
+        network.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            let way = path.availableInterfaces.map(\.name).joined(separator: " ")
+            Task { @MainActor in self?.heard(way) }
+        }
+        network.start(queue: .main)
+    }
+
+    /// A network that is back, or another one. The old connection may hang without saying so.
+    private func heard(_ way: String) {
+        defer { self.way = way }
+        guard listening != nil, let old = self.way else { return }
+        if old != way {
+            listening?.cancel()
+            listening = Task { await listen() }
+        }
+        pause?.cancel()
     }
 
     func stop() {
         listening?.cancel()
         listening = nil
+        pause?.cancel()
+        network.cancel()
+        way = nil
+        // Widgets and controls ask for themselves when they are drawn again.
+        WidgetCenter.shared.reloadAllTimelines()
+        ControlCenter.shared.reloadAllControls()
     }
 
     func ask(_ order: Face.Order) {
@@ -64,10 +100,13 @@ final class HomeStore {
                 continue
             } catch {
                 if Task.isCancelled { return }
+                needsTailscale = Tailnet.isMissing(for: address)
                 face.lost(status: (error as? Refused)?.status ?? 0)
                 show()
             }
-            try? await Task.sleep(for: .seconds(min(30, 1 << min(tries, 5))))
+            let wait = Duration.seconds(min(30, 1 << min(tries, 5)))
+            pause = Task { try? await Task.sleep(for: wait) }
+            await pause?.value
             tries += 1
         }
     }
@@ -77,8 +116,10 @@ final class HomeStore {
         let (all, answer) = try await session.data(from: address.appending(path: "api/home"))
         if let status = (answer as? HTTPURLResponse)?.statusCode, status != 200 { throw Refused(status: status) }
         face.take(all, fresh: true)
+        needsTailscale = false
         show()
         connected()
+        LastHome.keep(all)
         let seq = try JSONDecoder().decode(Seq.self, from: all).seq
         let (stream, _) = try await session.bytes(from: address.appending(path: "api/changes/\(seq)"))
         var event = ""
@@ -87,8 +128,10 @@ final class HomeStore {
                 event = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
                 if event == "reload" { return }
             } else if line.hasPrefix("data:"), event == "change" {
-                face.take(Data(line.dropFirst(5).utf8), fresh: false)
+                let news = Data(line.dropFirst(5).utf8)
+                face.take(news, fresh: false)
                 show()
+                if Measure.wanted { lateness = Measure.lateness(of: news) }
             }
         }
         throw URLError(.networkConnectionLost)
@@ -121,6 +164,8 @@ final class HomeStore {
 
     private func show() {
         let next = face.screen()
+        let song = next?.music?.song
+        if song != screen?.music?.song, next?.link == "up" { Task { await LockScreen.show(song) } }
         if next != screen { screen = next }
         if sheet != nil, let now = face.card(), now != card { card = now }
         for read in face.reads() { Task { await fetch(read) } }

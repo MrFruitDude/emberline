@@ -54,6 +54,12 @@ struct HomeOnce {
         return screen
     }
 
+    /// Waits until the music has done what it was asked, and tells the Lock Screen.
+    func settle() async {
+        try? await Task.sleep(for: .milliseconds(600))
+        if let screen = try? await look() { await LockScreen.show(screen.music?.song) }
+    }
+
     /// No person looks at the home now, so no speaker has to get ready for music.
     private func request(_ path: String) -> URLRequest {
         var request = URLRequest(url: address.appending(path: path))
