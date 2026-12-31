@@ -39,6 +39,11 @@ pub struct Record {
     pub uris: Vec<str> = []
     @std.Json(omit_empty)
     pub places: Vec<u32> = []
+    /// Which rows of the queue the radio added, and which radio is on.
+    @std.Json(omit_empty)
+    pub radio: Vec<u32> = []
+    @std.Json(omit_empty)
+    pub station: str = ""
 }
 
 /// `None` for zero, which keeps the lines short.

@@ -1,0 +1,119 @@
+namespace server
+
+priv const SHOW: str = "spotify:show:aaaaaaaaaaaaaaaaaaaaaa"
+priv const TALK: str = "spotify:episode:bbbbbbbbbbbbbbbbbbbbbb"
+priv const APPLE: str = "apple:track:7"
+
+test "lists, matches, lyrics and podcasts work through the page" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("sources")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.path()
+    let library = open_library(root)?
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Groups.Memory([]), Tuner.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Facts.File(root), Web("", "", "", access, page_files), MusicPages(access, MusicSetup {}), SourcePages(access) } {
+        let page = http.TestServer.new()?
+        assert page.call(get("/api/music/library")).status == 200
+        assert page.call(http.TestReq.get("/api/music/lists").host("evil.example")).status == 403
+        assert page.call(http.TestReq.post("/api/music/match").host("localhost").header("Content-Type", "application/json").body_text(r#"{"uri":"x"}"#)).status == 403
+        let records: Vec<music.library.Record> = [
+            music.library.Record.of(music.library.Item { uri: SONG_A, title: "First", artists: "One, Two", album: "Record", seconds: 61, kept: true })
+            music.library.Record.of(music.library.Item { uri: APPLE, title: "Second", artists: "Two", seconds: 61, kept: true })
+            music.library.Record.of(music.library.Item { uri: SHOW, title: "Talks", kept: true })
+            music.library.Record { op: "list", id: .Some(1), title: "Mixed", uri: "apple:playlist:p", uris: [APPLE, SONG_A] }
+        ]
+        let _ = Library.change(records)
+
+        // Lists that make themselves.
+        let lists = page.call(get("/api/music/lists")).body_text()?
+        assert lists.contains(r#"{"id":"recently-added","name":"Recently added","about":"The newest songs of the library","items":2,"endless":false}"#)
+        assert page.call(get("/api/music/list/random-songs?seed=5")).body_text()?.contains(r#""seed":5,"items":[{"uri":"spotify:track:a"#)
+        assert page.call(get("/api/music/list/nothing")).status == 404 && page.call(post("/api/music/play", r#"{"list":"nothing"}"#)).status == 404
+        assert page.call(post("/api/music/play", r#"{"list":"favourites"}"#)).status == 409
+        assert page.call(post("/api/music/play", r#"{"list":"endless-library","when":"last"}"#)).status == 409
+        assert page.call(post("/api/music/play", r#"{"list":"endless-library","seed":3}"#)).status == 202 && MusicOrders.take(0) is .Some(.Start)
+        assert page.call(get("/api/music/queue")).body_text()?.contains(r#""endless":"endless-library""#)
+
+        // A song without a match says why, and the rest of its list plays.
+        assert page.call(get("/api/music/playlist/1")).body_text()?.contains(r#""note":"Not looked for yet""#)
+        let alone = page.call(post("/api/music/play", "{\"uris\":[\"$APPLE\"]}"))
+        assert alone.status == 409 && alone.body_text()? == "Not looked for yet\n"
+        assert page.call(post("/api/music/play", r#"{"playlist":1}"#)).status == 202 && (Library.current() ?? Queued { id: 0, item: file_item("", "") }).item.uri == SONG_A
+        assert page.call(get("/api/music/queue")).body_text()?.contains(r#""endless":"""#)
+        assert page.call(post("/api/music/queue", "{\"op\":\"go\",\"id\":${Library.queue().rows[0].id}}")).status == 409
+        assert page.call(post("/api/music/match", "{\"uri\":\"$APPLE\",\"to\":\"$SONG_B\"}")).status == 404
+        assert page.call(post("/api/music/match", "{\"uri\":\"$SONG_A\",\"again\":true}")).status == 409
+        assert page.call(post("/api/music/match", "{\"uri\":\"$APPLE\"}")).status == 400
+        Errands.answer(Answer { id: 9, items: [music.library.Item { uri: SONG_B, title: "Second" }], problem: "" })
+        assert page.call(post("/api/music/match", "{\"uri\":\"$APPLE\",\"to\":\"$SONG_B\"}")).status == 202
+        assert (Library.find(APPLE) ?? file_item("", "")).sound() == SONG_B && page.call(post("/api/music/play", "{\"uris\":[\"$APPLE\"]}")).status == 202
+        while Errands.take(0).is_some() {}
+        assert page.call(post("/api/music/match", "{\"uri\":\"$APPLE\",\"again\":true}")).status == 202 && Errands.take(0) is .Some(.Match)
+
+        // Lyrics of an item, and of what plays now.
+        assert page.call(get("/api/music/lyrics?uri=$SONG_A")).body_text()?.contains(r#""state":"looking""#)
+        let .Some(q) = Facts.take(0) else { assert false; return }
+        Facts.keep(q.key(), "ready", std.json.encode(Lyrics { timed: true, lines: [LyricLine { at: 1.5, text: "la" }], source: "LRCLIB", ..no_lyrics() }))
+        assert page.call(get("/api/music/lyrics?uri=$SONG_A")).body_text()? == r#"{"state":"ready","timed":true,"instrumental":false,"lines":[{"at":1.5,"text":"la"}],"source":"LRCLIB"}"#
+        assert page.call(get("/api/music/lyrics")).status == 404
+        publish([now_text("title", "Title", "First"), now_text("artists", "Artists", "One, Two"), core.Report { id: "music.length", name: .None, value: .Number(61.0) }], 1)
+        assert page.call(get("/api/music/lyrics")).body_text()?.contains(r#""state":"ready""#)
+
+        // An artist's songs are there before anything else is known.
+        let artist = page.call(get("/api/music/artist?name=two")).body_text()?
+        assert artist.contains(r#""state":"looking""#) && artist.contains(r#""title":"First""#) && artist.contains(r#""title":"Second""#)
+        assert page.call(get("/api/music/artist?name=")).status == 400 && page.call(get("/api/music/art?uri=nothing")).status == 404
+        assert page.call(get("/api/music/art?uri=$SONG_A")).body_text()? == r#"{"state":"looking","art":""}"#
+
+        // A podcast, whose episodes are played like songs.
+        assert page.call(get("/api/music/podcasts")).body_text()?.contains(r#""kind":"podcast","title":"Talks""#)
+        assert !page.call(get("/api/music/library")).body_text()?.contains("Talks")
+        assert page.call(get("/api/music/library?kind=podcast&text=tal")).body_text()?.contains("Talks") && !page.call(get("/api/music/library?kind=podcast&text=other")).body_text()?.contains("Talks")
+        assert page.call(get("/api/music/podcast?uri=$SHOW")).body_text()?.contains(r#""state":"looking""#)
+        assert Errands.take(0) is .Some(.OpenPodcast { uri, from: 0 }) && uri == SHOW
+        let talks = talks_of(r#"{"items":[{"uri":"URI","name":"Hello","description":"About it","duration_ms":600000,"release_date":"2026-12-24","images":[]},null,{"uri":"spotify:track:x"}],"next":"more"}"#.replace("URI", TALK), "Talks", "All of it")?
+        Facts.keep(podcast_key(SHOW, 0), "ready", std.json.encode(talks))
+        keep_stop(TALK, 90_500, 600_000)
+        let opened = page.call(get("/api/music/podcast?uri=$SHOW")).body_text()?
+        assert opened.contains(r#""kind":"episode","title":"Hello","artists":"Talks""#) && opened.contains(r#""resume":90,"done":false,"about":"About it","date":"2026-12-24""#) && opened.contains(r#""more":true"#)
+        assert page.call(post("/api/music/play", "{\"uris\":[\"$SHOW\"]}")).status == 409
+        assert page.call(post("/api/music/play", "{\"uris\":[\"$TALK\",\"$SONG_A\"]}")).status == 202
+        assert (Library.current() ?? Queued { id: 0, item: file_item("", "") }).item.resume == 90
+        keep_stop(TALK, 575_000, 600_000)
+        assert (Library.find(TALK) ?? file_item("", "")).done
+        assert page.call(post("/api/music/heard", "{\"uri\":\"$TALK\",\"seconds\":0}")).status == 202 && Library.stop_in(TALK) == music.library.Stop { seconds: 0, done: false }
+        assert page.call(post("/api/music/heard", "{\"uri\":\"$SONG_A\",\"done\":true}")).status == 409
+        // The last seconds do not count, and neither does a song.
+        keep_stop(TALK, 3_000, 600_000)
+        keep_stop(SONG_A, 30_000, 60_000)
+        assert Library.stop_in(TALK).seconds == 0 && Library.stop_in(SONG_A).seconds == 0
+    }
+    // Positions and matches are still there after a restart.
+    let again = open_library(root)?
+    provide { Library.File(move again) } { assert Library.next_search().1 == 1 && Library.podcasts().len() == 1 }
+    }
+}
+
+test "shows that somebody follows come over once, and stay out when taken out here" {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, Library.File(no_library()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let a = stand_in_account(std.sys.Net.local_port(listener)?)
+        a.access = "T"
+        a.until = std.u64.MAX
+        a.refresh = "R"
+        let shows = reply("200 OK", r#"{"items":[{"show":{"uri":"SHOW","name":"Talks","images":[{"url":"https://i.example/s","width":300}]}},null],"next":null}"#.replace("SHOW", SHOW))
+        let about = reply("200 OK", r#"{"uri":"SHOW","name":"Talks","description":"All of it"}"#.replace("SHOW", SHOW))
+        let answers: Vec<str> = [shows.clone(), shows, about, reply("200 OK", r#"{"items":[],"next":null}"#)]
+        scope {
+            let server = fork { stand_in(listener, answers) }
+            assert (try a.sync_podcasts()).is_ok() && Library.podcasts().len() == 1 && Library.podcasts()[0].art == "https://i.example/s"
+            let _ = Library.change([music.library.Record { op: "keep", uri: SHOW, on: .Some(false) }])
+            assert (try a.sync_podcasts()).is_ok() && Library.podcasts().is_empty()
+            assert (try a.open_podcast(SHOW, 0)) is .Ok(text) && text.contains(r#""about":"All of it","items":[],"more":false"#)
+            let asked = std.tasks.Task.join_ok(move server)
+            assert asked[2].starts_with("GET /v1/shows/aaaaaaaaaaaaaaaaaaaaaa ") && asked[3].starts_with("GET /v1/shows/aaaaaaaaaaaaaaaaaaaaaa/episodes?limit=50&offset=0 ")
+        }
+    }
+}

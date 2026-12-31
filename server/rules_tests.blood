@@ -133,7 +133,7 @@ test "a page can see rules, switch them and run them" {
         let tmp = std.r#test.TempDir.with_prefix("rules")?
         let dir = tmp.path()
         defer std.r#test.TempDir.close_quiet(move tmp)
-        provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, dir), Rules.Book(new_rules(written()?, [], .None, dir, NOON)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("", "", "", access, page_files) } {
+        provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, dir), Rules.Book(new_rules(written()?, [], .None, dir, NOON)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("", "", "", access, page_files) } {
             let page = http.TestServer.new()?
             let seen = std.json.decode<Vec<RuleItem>>(page.call(http.TestReq.get("/api/rules").host("localhost")).body_text()?)?
             assert seen.len() == 5 && seen[2].problem == .Some("celsius must be from 5 to 30")

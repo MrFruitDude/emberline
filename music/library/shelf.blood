@@ -1,7 +1,14 @@
 namespace music.library
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Track, Station, Ambient, Recording }
+pub enum Kind {
+    Track
+    Station
+    Ambient
+    Recording
+    /// A few words, a jingle or a commercial of a radio station, played between songs.
+    Clip
+}
 
 pub fn Kind.word(k: Kind) -> str {
     match k {
@@ -9,6 +16,7 @@ pub fn Kind.word(k: Kind) -> str {
         .Station => "station"
         .Ambient => "ambient"
         .Recording => "recording"
+        .Clip => "clip"
     }
 }
 
@@ -17,6 +25,7 @@ pub fn Kind.from_word(w: str) -> Kind {
         "station" => .Station
         "ambient" => .Ambient
         "recording" => .Recording
+        "clip" => .Clip
         _ => .Track
     }
 }
@@ -44,7 +53,88 @@ pub struct Item {
     pub plays: u32 = 0
     /// When it was last played, in seconds since 1970.
     pub last: i64 = 0
+    /// The song that is played instead: the same recording at a service that Emberline can play.
+    pub plays_as: str = ""
+    /// Why it cannot be played.
+    pub gap: Gap = Gap.None
+    /// Where somebody stopped in an episode, in seconds, and whether they heard it to its end.
+    pub resume: u32 = 0
+    pub done: bool = false
 }
+
+/// What keeps a song of another service from being played.
+@derive(Copy, Eq, Show)
+pub enum Gap {
+    None
+    /// Nobody has looked for it yet.
+    Waiting
+    NotThere
+    /// Only a live version, a remix or the like is there.
+    OtherVersion
+    /// It is there clean and explicit, and nobody knows which one this is.
+    CleanOrExplicit
+}
+
+pub fn Gap.word(g: Gap) -> str {
+    match g {
+        .None => ""
+        .Waiting => "waiting"
+        .NotThere => "missing"
+        .OtherVersion => "other"
+        .CleanOrExplicit => "rating"
+    }
+}
+
+fn Gap.from_word(w: str) -> Gap {
+    match w {
+        "missing" => .NotThere
+        "other" => .OtherVersion
+        "rating" => .CleanOrExplicit
+        _ => .Waiting
+    }
+}
+
+/// One short line for people, or empty when it can be played.
+pub fn Item.note(i: Item) -> str {
+    match i.gap {
+        .None => ""
+        .Waiting => "Not looked for yet"
+        .NotThere => "Not on Spotify"
+        .OtherVersion => "Only another version is on Spotify"
+        .CleanOrExplicit => "Clean or explicit? Spotify has both"
+    }
+}
+
+/// The name of what is really played.
+pub fn Item.sound(i: Item) -> str { if i.plays_as.is_empty() { i.uri.clone() } else { i.plays_as.clone() } }
+pub fn Item.can_play(i: Item) -> bool { i.gap == .None && !i.is_podcast() }
+
+/// Talk is played like a song. Only its name tells them apart.
+pub fn Item.is_episode(i: Item) -> bool { i.uri.starts_with("spotify:episode:") }
+pub fn Item.is_podcast(i: Item) -> bool { i.uri.starts_with("spotify:show:") }
+pub fn Item.is_song(i: Item) -> bool { i.kind == .Track && !i.is_episode() && !i.is_podcast() }
+
+/// What it is, for people.
+pub fn Item.word(i: Item) -> str { if i.is_episode() { "episode" } else if i.is_podcast() { "podcast" } else { i.kind.word() } }
+
+/// Whether this names a song that has to be found at another service first.
+pub fn is_foreign(uri: str) -> bool { uri.starts_with("apple:track:") }
+
+/// What is known about finding a song of another service.
+@derive(Eq, Show)
+pub struct Search {
+    /// Codes of the recording (ISRC), with commas between them.
+    pub codes: str = ""
+    /// Whether the other service calls it explicit. It says nothing about most songs.
+    pub explicit: Option<bool> = .None
+    /// The song that was found.
+    pub twin: str = ""
+    pub gap: Gap = Gap.Waiting
+}
+
+/// Where somebody stopped in an episode.
+@derive(Copy, Eq, Show)
+pub struct Stop { pub seconds: u32, pub done: bool }
 
 @derive(Eq, Show)
 pub struct Playlist {
@@ -69,7 +159,13 @@ pub struct Shelf {
     pub playlists: Vec<Playlist>
     /// Oldest first.
     pub history: Vec<Play>
+    /// For songs of another service, by their place in `items`.
+    priv searches: Map<u32, Search>
+    /// By the name of the episode. Only few episodes are ever items here, so they are kept apart.
+    priv stops: Map<str, Stop>
     pub queue: Queue
+    /// The list that goes on for ever, whose songs are in the queue, or empty.
+    pub endless: str
     priv next_list: u64
 }
 
@@ -77,10 +173,11 @@ pub const MOST_ITEMS: u64 = 200_000
 pub const MOST_IN_LIST: u64 = 20_000
 priv const MOST_LISTS: u64 = 5_000
 priv const MOST_HISTORY: u64 = 1_000
+priv const MOST_STOPS: u64 = 20_000
 
 /// `key` must be a fresh secret, or strangers could choose names that are slow to look up.
 pub fn Shelf.new(key: std.crypto.SipKey) -> Shelf {
-    Shelf { items: [], places: Map.new(), key, playlists: [], history: [], queue: Queue.new(), next_list: 1 }
+    Shelf { items: [], places: Map.new(), key, playlists: [], history: [], searches: Map.new(), stops: Map.new(), queue: Queue.new(), endless: "", next_list: 1 }
 }
 
 pub fn Shelf.len(s: Shelf) -> u64 { s.items.len() }
@@ -93,11 +190,89 @@ pub fn Shelf.place(s: Shelf, uri: str) -> Option<u32> {
 
 pub fn Shelf.find(s: Shelf, uri: str) -> Option<Item> {
     let .Some(p) = s.place(uri) else { return .None }
-    .Some(s.items[p.to_u64()].clone())
+    .Some(s.out(p))
 }
 
 pub fn Shelf.playlist(s: Shelf, id: u64) -> Option<u64> {
     for i in 0..s.playlists.len() { if s.playlists[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// An item with everything that is known about it.
+pub fn Shelf.out(s: Shelf, place: u32) -> Item {
+    let i = s.items[place.to_u64()].clone()
+    if is_foreign(i.uri) {
+        i.gap = .Waiting
+        if s.searches.get_view(place) is .Some(x) { i.plays_as = x.twin.clone(); i.gap = x.gap }
+    } else if i.is_episode() && s.stops.lookup(i.uri) is .Some(x) { i.resume = x.seconds; i.done = x.done }
+    i
+}
+
+pub fn Shelf.stop_in(s: Shelf, uri: str) -> Stop { s.stops.lookup(uri) ?? Stop { seconds: 0, done: false } }
+
+/// A song that still has to be looked for, the ones in the library first, and how many there are.
+pub fn Shelf.next_search(s: Shelf) -> (Option<(Item, Search)>, u64) {
+    let found: Option<u32> = .None
+    let left: u64 = 0
+    for i in 0..s.items.len() {
+        let p = i.to_u32()
+        if !is_foreign(s.items[i].uri) { continue }
+        if s.searches.get_view(p) is .Some(x) && x.gap != .Waiting { continue }
+        left += 1
+        let better = if found is .Some(f) { s.items[i].kept && !s.items[f.to_u64()].kept } else { true }
+        if better { found = .Some(p) }
+    }
+    let .Some(p) = found else { return (.None, 0) }
+    (.Some((s.items[p.to_u64()].clone(), s.searches.get_cloned(p) ?? Search {})), left)
+}
+
+/// Whether this song is also here as the one that is played for it, so that a list of the library
+/// would show it twice. A heart that only this one has keeps it.
+fn Shelf.is_double(s: Shelf, place: u32) -> bool {
+    let .Some(x) = s.searches.get_view(place) else { return false }
+    if x.twin.is_empty() { return false }
+    let .Some(p) = s.place(x.twin) else { return false }
+    let twin = s.items[p.to_u64()]
+    twin.kept && (twin.favourite || !s.items[place.to_u64()].favourite)
+}
+
+pub fn Shelf.is_playable(s: Shelf, place: u32) -> bool {
+    let i = s.items[place.to_u64()]
+    if i.is_podcast() { return false }
+    if !is_foreign(i.uri) { return true }
+    if s.searches.get_view(place) is .Some(x) { x.gap == .None } else { false }
+}
+
+/// Goes on to the next row that can be played, when the current one cannot.
+pub fn Shelf.settle(mut s: Shelf) {
+    for _ in 0..s.queue.rows().len() {
+        let .Some(r) = s.queue.current() else { return }
+        if s.is_playable(r.item) { return }
+        let _ = s.queue.skip()
+    }
+    if s.queue.current() is .Some(r) && !s.is_playable(r.item) { s.queue.finish() }
+}
+
+/// Goes back to the last row before this one that can be played. Stays when there is none.
+pub fn Shelf.back(mut s: Shelf) {
+    let was = s.queue.current()
+    for _ in 0..s.queue.rows().len() {
+        let r = s.queue.back() ?? { return }
+        if s.is_playable(r.item) { return }
+    }
+    if was is .Some(r) { let _ = s.queue.go_to(r.id) }
+}
+
+/// The row to play after `id` ends by itself, leaving out what cannot be played.
+pub fn Shelf.follow(mut s: Shelf, id: u64, seed: u64) -> Option<Row> {
+    let at = id
+    for _ in 0..s.queue.rows().len() {
+        let .Some(r) = s.queue.follow(at, seed) else { return .None }
+        if s.is_playable(r.item) { return .Some(r) }
+        // Repeating one song that cannot be played leads nowhere.
+        if r.id == at { return .None }
+        at = r.id
+    }
     .None
 }
 
@@ -156,11 +331,29 @@ pub fn Shelf.apply(mut s: Shelf, r: Record) {
                 s.next_list = std.num.max(s.next_list, id + 1)
             }
         }
+        "code" => if s.place(r.uri) is .Some(p) && is_foreign(r.uri) {
+            let x = s.searches.get_cloned(p) ?? Search {}
+            x.codes = r.title.clone()
+            x.explicit = r.on
+            s.searches.insert(p, move x)
+        }
+        "match" => if s.place(r.uri) is .Some(p) && is_foreign(r.uri) {
+            let x = s.searches.get_cloned(p) ?? Search {}
+            x.twin = if r.uris.is_empty() { "" } else { r.uris[0].clone() }
+            x.gap = if !x.twin.is_empty() { .None } else { Gap.from_word(r.title) }
+            s.searches.insert(p, move x)
+        }
+        "stop" => {
+            let _ = s.stops.remove(r.uri)
+            let x = Stop { seconds: std.num.clamp(at, 0, 86_400).to_u32(), done: on }
+            if (x.seconds > 0 || x.done) && r.uri.starts_with("spotify:episode:") && s.stops.len() < MOST_STOPS { s.stops.insert(r.uri.clone(), x) }
+        }
         "love_list" => if s.playlist(id) is .Some(i) { s.playlists[i].favourite = on }
         "drop_list" => s.playlists.retain { p => p.id != id }
         "queue" => {
             let rows = s.all_places(r.uris)
-            s.queue = Queue.saved(rows, r.places, at, on, Repeat.from_word(r.title))
+            s.queue = Queue.saved(rows, r.places, at, on, Repeat.from_word(r.title), r.radio, r.station)
+            s.endless = r.kind.clone()
         }
         "at" => s.queue.set_now(at)
         _ => {}
@@ -191,9 +384,16 @@ pub fn Shelf.records(s: Shelf, each: (Record) -> ()) {
     for h in s.history { used[h.item.to_u64()] = true }
     for r in s.queue.rows() { used[r.item.to_u64()] = true }
     for i in 0..s.items.len() { if used[i] { each(Record.of(s.items[i])) } }
+    for i in 0..s.items.len() { if used[i] && s.searches.get_view(i.to_u32()) is .Some(x) { x.records(s.items[i].uri, each) } }
+    s.stops.for_each { k, x => each(Record { op: "stop", uri: k.clone(), at: .Some(x.seconds.to_i64()), on: yes(x.done) }) }
     for l in s.playlists { each(s.list_record(l)) }
     for h in s.history { each(Record { op: "past", uri: s.items[h.item.to_u64()].uri.clone(), at: .Some(h.at) }) }
     each(s.queue_record())
+}
+
+priv fn Search.records(x: Search, uri: str, each: (Record) -> ()) {
+    if !x.codes.is_empty() || x.explicit.is_some() { each(Record { op: "code", uri: uri.clone(), title: x.codes.clone(), on: x.explicit }) }
+    if !x.twin.is_empty() { each(Record { op: "match", uri: uri.clone(), uris: [x.twin.clone()] }) } else if x.gap != .Waiting { each(Record { op: "match", uri: uri.clone(), title: x.gap.word() }) }
 }
 
 /// Adds everything from another library, such as one that was moved here. Doing it twice changes
@@ -207,6 +407,9 @@ pub fn Shelf.merge(mut s: Shelf, other: Shelf) {
                 if s.place(r.uri) is .Some(p) { for h in s.history { if h.item == p && h.at == (r.at ?? 0) { known = true } } }
                 if !known { s.apply(r) }
             }
+            // What was found or heard here since is newer.
+            "match" => if s.place(r.uri) is .Some(p) && (if s.searches.get_view(p) is .Some(x) { x.gap == .Waiting } else { true }) { s.apply(r) }
+            "stop" => if !s.stops.contains(r.uri) { s.apply(r) }
             "list" => {
                 let mine = r.clone()
                 mine.id = .Some(s.next_list)
@@ -231,7 +434,8 @@ pub fn Shelf.queue_record(s: Shelf) -> Record {
     let rows = s.queue.rows().to_vec()
     Record {
         op: "queue", uris: rows.map { r => s.items[r.item.to_u64()].uri.clone() }, places: rows.map { r => r.place },
-        at: .Some(s.queue.now_index()), on: yes(s.queue.shuffled()), title: s.queue.repeat().word(),
+        at: .Some(s.queue.now_index()), on: yes(s.queue.shuffled()), title: s.queue.repeat().word(), station: s.queue.station.clone(), kind: s.endless.clone(),
+        radio: [i.to_u32() for i in 0..rows.len() if rows[i].radio],
     }
 }
 
@@ -249,6 +453,8 @@ pub fn Shelf.search(s: Shelf, text: str, kind: Option<Kind>, only_favourites: bo
         let x = s.items[i]
         if !x.kept || (only_favourites && !x.favourite) { continue }
         if kind is .Some(k) && x.kind != k { continue }
+        if x.is_podcast() || x.is_episode() { continue }
+        if s.is_double(i.to_u32()) { continue }
         if words.is_empty() {
             titles.push(i.to_u32())
             if titles.len() == most { break }
@@ -269,6 +475,14 @@ pub fn Shelf.search(s: Shelf, text: str, kind: Option<Kind>, only_favourites: bo
     }
     for p in others { if titles.len() < most { titles.push(p) } }
     titles
+}
+
+/// The shows in the library, by name.
+pub fn Shelf.podcasts(s: Shelf) -> Vec<u32> {
+    let found: Vec<(Vec<u8>, u32)> = []
+    for i in 0..s.items.len() { if s.items[i].kept && s.items[i].is_podcast() { found.push((fold(s.items[i].title), i.to_u32())) } }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    found.map { f => f.1 }
 }
 
 priv fn has_all(line: [u8], words: Vec<Vec<u8>>) -> bool {

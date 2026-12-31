@@ -5,7 +5,7 @@ namespace server
 /// No address of an item is longer.
 priv const LONGEST_URI: f64 = 2048.0
 /// What a list of music holds. `Thing.about` of the music explains it once.
-priv const ITEM: str = "Item"
+const ITEM: str = "Item"
 
 priv fn uris(about: str) -> Arg { Arg { name: "uris", kind: .Texts, most: LONGEST_URI, count: music.library.MOST_IN_LIST, about: about.clone() } }
 priv fn list_id() -> Arg { Arg { name: "id", kind: .Whole, most: 9007199254740991.0, about: "from playlists()" } }
@@ -17,6 +17,8 @@ pub fn music_actions() -> Vec<Action> {
             args: [
                 uris("what to play, in order")
                 Arg { name: "playlist", kind: .Whole, most: 9007199254740991.0, about: "or the id of a playlist" }
+                Arg { name: "list", kind: .Text, about: "or the id of one of autoLists()" }
+                Arg { name: "seed", kind: .Whole, most: 9007199254740991.0, about: "with list: which of the random ones", needs: "list" }
                 Arg { name: "address", kind: .Text, most: LONGEST_URI, about: "or the web address of a radio stream" }
                 Arg { name: "when", kind: .Text, words: ["now", "next", "last"], about: "now replaces the queue, and is meant when left out" }
                 Arg { name: "first", kind: .Whole, most: 20_000.0, about: "the place in the list to begin at, from 0" }
@@ -76,6 +78,25 @@ pub fn music_actions() -> Vec<Action> {
                 Short { name: "setRepeat", args: ["how"], fixed: r#"{"op":"repeat"}"# }
             ]
         }
+        Action {
+            name: "music.radio", about: "The home's own radio: its stations, which one is on (any changes stations by itself, empty is off), and how clips and songs are played", effect: .Read, words: "stations host"
+            gives: "{station: string, stations: {id: string, name: string, clips: number}[], every: number, blend: boolean, level_songs: boolean, level_clips: boolean}"
+        }
+        Action {
+            name: "music.changeRadio", about: "A radio that never ends: songs the person likes, with clips of a station between them. It goes on from what our queue plays, or else starts at once", path: "/api/music/radio", route: 231, only_shorts: true, words: "station host endless similar songs"
+            args: [
+                Arg { name: "station", kind: .Text, about: "\"any\" for one that changes stations by itself, or an id from radio()" }
+                Arg { name: "every", kind: .Whole, most: 50.0, about: "songs between two clips, 0 for no clips" }
+                Arg { name: "blend", kind: .Yes, about: "songs from Spotify blend into each other" }
+                Arg { name: "level_songs", kind: .Yes, about: "songs are equally loud" }
+                Arg { name: "level_clips", kind: .Yes, about: "clips are as loud as the song before" }
+            ]
+            shorts: [
+                Short { name: "playRadio", args: ["station"], sounds: true }
+                Short { name: "stopRadio", fixed: r#"{"station":""}"# }
+                Short { name: "setRadio", args: ["every", "blend", "level_songs", "level_clips"] }
+            ]
+        }
         Action { name: "music.played", about: "The last 200 things played, newest first", effect: .Read, gives: "{time: string, item: $ITEM}[]", words: "history yesterday heard" }
         Action {
             name: "music.setFavourite", about: "Marks an item or a playlist as a favourite, or no longer", path: "/api/music/favourite", route: 214, words: "love like heart"
@@ -118,7 +139,7 @@ pub fn music_actions() -> Vec<Action> {
 
 /// An item as agents see it, without its picture.
 @derive(std.Json)
-priv struct TextItem { uri: str, kind: str, title: str, artists: str, album: str, seconds: u32, favourite: bool }
+struct TextItem { uri: str, kind: str, title: str, artists: str, album: str, seconds: u32, favourite: bool, @std.Json(omit_empty) note: str }
 @derive(std.Json)
 priv struct TextRow { id: u64, item: TextItem }
 @derive(std.Json)
@@ -132,10 +153,10 @@ priv struct TextList { id: u64, name: str, favourite: bool, items: u64, spotify:
 @derive(std.Json)
 priv struct TextListItems { id: u64, name: str, items: Vec<TextItem> }
 
-priv fn told_item(i: Shown) -> TextItem {
-    TextItem { uri: i.uri.clone(), kind: i.kind.clone(), title: i.title.clone(), artists: i.artists.clone(), album: i.album.clone(), seconds: i.seconds, favourite: i.favourite }
+fn told_item(i: Shown) -> TextItem {
+    TextItem { uri: i.uri.clone(), kind: i.kind.clone(), title: i.title.clone(), artists: i.artists.clone(), album: i.album.clone(), seconds: i.seconds, favourite: i.favourite, note: i.note.clone() }
 }
-priv fn told_items(list: Vec<music.library.Item>) -> Vec<TextItem> { list.map { i => told_item(shown(i)) } }
+fn told_items(list: Vec<music.library.Item>) -> Vec<TextItem> { list.map { i => told_item(shown(i)) } }
 
 /// The answer of the page's own function, with the pictures left out.
 priv fn folder_of(r: http.Response) -> Result<TextFolder, Done> {
@@ -167,7 +188,7 @@ priv fn searched(id: u64) -> Done needs { State, Errands, std.sys.Clock } {
 }
 
 /// The actions of this file that only read.
-priv fn read_music(name: str, args: std.json.Value, setup: MusicSetup) -> Done needs { Library, Errands, std.sys.Fs, std.sys.Clock } {
+priv fn read_music(name: str, args: std.json.Value, setup: MusicSetup) -> Done needs { Library, Radio, Errands, std.sys.Fs, std.sys.Clock } {
     let data = match name {
         "music.library" => {
             let kind = word_of(args, "kind")
@@ -180,6 +201,7 @@ priv fn read_music(name: str, args: std.json.Value, setup: MusicSetup) -> Done n
             let q = Library.queue()
             std.json.encode(TextQueue { now: q.now, shuffled: q.shuffled, repeat: q.repeat.clone(), rows: q.rows.map { r => TextRow { id: r.id, item: told_item(shown(r.item)) } } })
         }
+        "music.radio" => std.json.encode(radio_answer())
         "music.played" => {
             let out: Vec<TextPlayed> = []
             for h in Library.history(200) { out.push(TextPlayed { time: local_ms(h.1 * 1000), item: told_item(shown(h.0)) }) }
@@ -202,7 +224,7 @@ priv struct Looked { look: Option<u64> }
 
 /// Carries out the actions of this file for agents.
 pub fn perform_music(name: str, args: std.json.Value, setup: MusicSetup) -> Done
-    needs { State, http.SseHub, Library, Errands, MusicOrders, std.sys.Fs, std.sys.Clock } {
+    needs { State, http.SseHub, Library, Radio, Errands, MusicOrders, SpotifyInbox, std.sys.Fs, std.sys.Clock } {
     let all = music_actions()
     let .Some(i) = find_action(all, name) else { return Done.refused(404, "there is no action \"$name\"") }
     if all[i].route == 0 { return read_music(name, args, setup) }
@@ -212,7 +234,7 @@ pub fn perform_music(name: str, args: std.json.Value, setup: MusicSetup) -> Done
     searched(id ?? 0)
 }
 
-pub layer Actions.Music(setup: MusicSetup): Actions needs { Actions, State, http.SseHub, Library, Errands, MusicOrders, std.sys.Fs, std.sys.Clock } {
+pub layer Actions.Music(setup: MusicSetup): Actions needs { Actions, State, http.SseHub, Library, Radio, Errands, MusicOrders, SpotifyInbox, std.sys.Fs, std.sys.Clock } {
     fn things() -> Vec<Thing> { Actions.things() }
     fn all() -> Vec<Action> {
         let list = Actions.all()

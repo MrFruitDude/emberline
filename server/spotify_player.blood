@@ -2,6 +2,9 @@
 ///
 /// One task does it all and sleeps until something happens. Sound is decoded about four seconds
 /// ahead of what is heard. Whatever depends on the moment a song is heard waits in `marks`.
+///
+/// Between the decoder and the speakers is `music.mix.Air`, which joins songs and the clips of radio
+/// stations. The end of a song is decoded earlier than it is needed, so that the join can be chosen.
 namespace server
 
 /// How long our queue may take to say what follows, and may hold the programme meanwhile.
@@ -14,8 +17,28 @@ priv const MOST_AT_ONCE: u64 = 22_050
 /// After filling up, the task rests until this much has been heard.
 priv const REST_US: i64 = 1_000_000
 
-/// A song that begins at this place in the sound.
-priv struct Begin { at: i64, begun: link.spotify.Begun }
+/// With less than this in hand, a join that is still not ready is given up.
+priv const URGENT_US: i64 = 1_500_000
+/// How soon to look again for the sound of a clip, which comes from a worker that cannot ring.
+priv const CLIP_WAIT_US: i64 = 20_000
+/// Items that may wait behind the one that is mixed.
+priv const MOST_FOLLOWING: u64 = 2
+
+/// What a song or a clip on air is.
+priv enum What {
+    Song { begun: link.spotify.Begun }
+    /// Its address, the station, and the worker's job while its sound is still coming.
+    Clip { uri: str, station: str, job: Option<u64> }
+}
+
+/// An item that `Air` knows by its number. `row` is the one in our queue, or 0.
+priv struct Cue { number: u64, row: u64, what: What }
+
+/// An item that is heard from this place in the sound on. `from` is where its own start would be.
+priv struct Begin { at: i64, from: i64, row: u64, what: What }
+
+/// What our queue sent along with a song.
+priv struct Lead { uri: str, row: u64, clip: str, clip_row: u64 }
 
 struct Turntable {
     mode: Mode
@@ -31,7 +54,23 @@ struct Turntable {
     held: i64
     song: Option<link.spotify.Song>
     uri: str
-    /// The last song of our queue is complete, since then.
+    air: music.mix.Air
+    cues: Vec<Cue>
+    numbers: u64
+    lead: Option<Lead>
+    /// A song was asked for, to follow what is on air, and has not begun to come.
+    awaits_song: bool
+    /// The clips that are due after songs of the app: each song, and its clip.
+    app_clips: Vec<(str, str)>
+    /// The song of our queue that is heard, and its row. It may begin again at another place.
+    ours: (str, u64)
+    /// The song that was next in the app when the radio host was last asked for them.
+    told_next: str
+    /// The clip that is heard now.
+    on_clip: bool
+    /// Nothing of ours follows what is on air.
+    draining: bool
+    /// The last song of our queue has gone to the speakers, since then.
     at_end: Option<i64>
     /// The rooms of each speaker, or `None` for all of them.
     rooms: Vec<Option<Vec<str>>>
@@ -49,7 +88,8 @@ struct Turntable {
 
 fn Turntable.new(rooms: Vec<Option<Vec<str>>>) -> Turntable {
     Turntable {
-        mode: .Quiet, paused: false, smooth: Smoother.new(), pcm: [], taken: 0, song_from: 0, marks: std.VecDeque.new(), held: 0, song: .None, uri: "", at_end: .None
+        mode: .Quiet, paused: false, smooth: Smoother.new(), pcm: [], taken: 0, song_from: 0, marks: std.VecDeque.new(), held: 0, song: .None, uri: ""
+        air: music.mix.Air.new(music.mix.Manner { blend: false }), cues: [], numbers: 0, lead: .None, awaits_song: false, app_clips: [], ours: ("", 0), told_next: "", on_clip: false, draining: false, at_end: .None
         rooms: rooms.clone(), asked_us: 0, broke_us: 0, fix_at: .None, told_run: 0, list_asked: false
     }
 }
@@ -69,12 +109,39 @@ priv fn Turntable.ahead(s: Turntable) -> i64 needs { Programme, Rooms, std.sys.C
 priv fn Turntable.place(s: Turntable) -> i64 needs { Programme, Rooms, std.sys.Clock } { (s.taken_us() - s.ahead() - s.song_from) / 1000 }
 fn Turntable.place_ms(s: Turntable) -> u64 needs { Programme, Rooms, std.sys.Clock } { std.num.max(s.place(), 0).to_u64() }
 
+/// The same for the app, which knows nothing of clips. To it, the song before is at its end.
+priv fn Turntable.app_place_ms(s: Turntable) -> u64 needs { Programme, Rooms, std.sys.Clock } {
+    let length = if s.song is .Some(x) { x.length_ms } else { 0 }
+    if s.on_clip && length > 0 { length } else if length > 0 { std.num.min(s.place_ms(), length) } else { s.place_ms() }
+}
+
+/// Forgets everything that is on its way to be heard.
+priv fn Turntable.clear_air(mut s: Turntable) needs { Tap } {
+    for c in s.cues { if c.what is .Clip { job, .. } && job is .Some(j) { Tap.drop(j) } }
+    s.cues.clear()
+    s.air.clear()
+    s.marks.clear()
+    s.draining = false
+    s.awaits_song = false
+}
+
+/// Remembers where somebody is in an episode, before that is lost. `late_ms` is how much of it may not
+/// have been heard.
+priv fn Turntable.keep_place(s: Turntable, late_ms: u64) needs { Programme, Rooms, Library, std.sys.Clock } {
+    if s.mode == .Quiet || s.on_clip { return }
+    let .Some(x) = s.song else { return }
+    let ms = s.place_ms()
+    keep_stop(s.uri, ms - std.num.min(late_ms, ms), x.length_ms)
+}
+
 /// Stops our sound at once. Spotify keeps the programme, so that the page still controls it.
-priv fn Turntable.silence(mut s: Turntable) needs { Programme } {
+priv fn Turntable.silence(mut s: Turntable) needs { Programme, Rooms, Library, Tap, std.sys.Clock } {
+    s.keep_place(0)
     // While quiet, what may be in the programme is not ours to stop: our sound is to follow it.
     if s.mode != .Quiet && Programme.holder() == .Spotify { Programme.end() }
     s.smooth.reset()
-    s.marks.clear()
+    s.clear_air()
+    s.on_clip = false
     s.mode = .Quiet
     s.at_end = .None
     s.fix_at = .None
@@ -110,25 +177,72 @@ priv fn tell_title(s: link.spotify.Song) needs { State, http.SseHub, std.sys.Clo
     ], unix_ms())
 }
 
-/// A song is heard from now on. The first of a series is announced a moment early.
-priv fn Turntable.announce(mut s: Turntable, mut e: link.spotify.Engine, m: Begin) needs { State, http.SseHub, Programme, Rooms, Library, MusicOrders, std.sys.Clock } {
-    e.heard(m.begun)
-    s.song = .Some(m.begun.song.clone())
-    s.uri = m.begun.uri.clone()
-    s.song_from = m.at - (m.begun.ms * 1000).to_i64()
-    tell_title(m.begun.song)
-    tell_problem("")
-    s.tell_place()
-    let _ = MusicOrders.give(.Spotify { kind: "track_changed", track: after_colon(after_colon(m.begun.uri)) })
-    if e.is_ours() { e.expect(next_in_queue(m.begun.uri)) }
+/// The page hears which station's clip this is.
+priv fn tell_clip(station: str) needs { State, http.SseHub, std.sys.Clock } {
+    publish([
+        now_text("title", "Title", station)
+        now_text("artists", "Artists", "")
+        now_text("source", "Source", "clip")
+        now_text("station", "Station", "")
+        now_text("art", "Picture", "")
+        now_text("on_air", "On air", station)
+        core.Report { id: "music.length", name: .Some("Length"), value: .Number(0.0) }
+    ], unix_ms())
 }
 
-/// The song that our queue has after this one, if Spotify plays it.
+/// A song or a clip is heard from now on. The first of a series is announced a moment early.
+priv fn Turntable.announce(mut s: Turntable, mut e: link.spotify.Engine, m: Begin) needs { State, http.SseHub, Programme, Rooms, Library, Radio, MusicOrders, std.sys.Clock } {
+    // The one before is over. After a break, its place was kept then.
+    if m.at > s.broke_us { s.keep_place(0) }
+    s.song_from = m.from
+    match m.what {
+        .Clip { uri, station, .. } => {
+            s.on_clip = true
+            tell_clip(station)
+            s.tell_place()
+            if s.song.is_some() && m.at > s.broke_us { e.told(true, s.app_place_ms()) }
+            if m.row != 0 { let _ = MusicOrders.give(.Spotify { kind: "track_changed", track: "", row: m.row }) } else { let _ = Radio.tell(.AppClip(uri.clone())) }
+        }
+        .Song(b) => {
+            s.on_clip = false
+            e.heard(b)
+            s.song = .Some(b.song.clone())
+            s.uri = b.uri.clone()
+            s.ours = (b.uri.clone(), m.row)
+            Radio.set_from_app(!e.is_ours())
+            tell_title(b.song)
+            tell_problem("")
+            s.tell_place()
+            let _ = MusicOrders.give(.Spotify { kind: "track_changed", track: after_colon(after_colon(b.uri)), row: m.row })
+            if e.is_ours() { e.expect(next_in_queue(b.uri)) } else { s.tell_radio(e, b.uri, b.song) }
+        }
+    }
+}
+
+/// The radio host has to know what the app plays, to choose the clip that comes after it.
+priv fn Turntable.tell_radio(mut s: Turntable, e: link.spotify.Engine, uri: str, song: link.spotify.Song) needs { Radio } {
+    s.told_next = if e.rows.next() is .Some(n) { n.uri.clone() } else { "" }
+    if Radio.settings().every == 0 || Radio.stations().is_empty() { return }
+    let coming: Vec<AppSong> = []
+    if e.rows.repeat_one { coming.push(AppSong { uri: uri.clone(), song: .Some(song.clone()) }) } else {
+        for r in e.rows.coming() {
+            if coming.len() == 6 { break }
+            // The apps' own lines between two rounds are no songs.
+            if (try link.spotify.song_id(r.uri)).is_ok() { coming.push(AppSong { uri: r.uri.clone(), song: e.known(r.uri) }) }
+        }
+    }
+    let _ = Radio.tell(.App { now: AppSong { uri: uri.clone(), song: .Some(song.clone()) }, coming })
+}
+
+/// The song that our queue has after this one, if Spotify plays it. A clip may come in between.
 priv fn next_in_queue(uri: str) -> str needs { Library } {
     let q = Library.queue()
-    if q.now >= q.rows.len() || q.rows[q.now].item.uri != uri { return "" }
-    let next = if q.repeat == "one" { q.now } else if q.now + 1 < q.rows.len() { q.now + 1 } else if q.repeat == "all" && !q.shuffled { 0 } else { return "" }
-    if q.rows[next].item.kind == .Track { q.rows[next].item.uri.clone() } else { "" }
+    if q.now >= q.rows.len() || q.rows[q.now].item.sound() != uri { return "" }
+    if q.repeat == "one" { return uri.clone() }
+    let next = q.now + 1
+    while next < q.rows.len() && (q.rows[next].item.kind == .Clip || !q.rows[next].item.can_play()) { next += 1 }
+    if next == q.rows.len() { if q.repeat == "all" && !q.shuffled { next = 0 } else { return "" } }
+    if q.rows[next].item.kind == .Track && q.rows[next].item.can_play() { q.rows[next].item.sound() } else { "" }
 }
 
 /// The songs that follow in our queue, for the app to show.
@@ -136,8 +250,9 @@ priv fn rest_of_queue() -> Vec<str> needs { Library } {
     let out: Vec<str> = []
     let q = Library.queue()
     for i in q.now + 1..q.rows.len() {
+        if q.rows[i].item.kind == .Clip || !q.rows[i].item.can_play() { continue }
         if out.len() == 30 || q.rows[i].item.kind != .Track { break }
-        out.push(q.rows[i].item.uri.clone())
+        out.push(q.rows[i].item.sound())
     }
     out
 }
@@ -158,15 +273,16 @@ fn spotify_problem(p: link.spotify.Problem, title: str) -> str {
 }
 
 /// Does what the page or our queue asks for.
-fn Turntable.obey(mut s: Turntable, mut e: link.spotify.Engine, v: SpotifyEvent) needs { State, http.SseHub, Programme, Rooms, Library, std.sys.Clock } {
+fn Turntable.obey(mut s: Turntable, mut e: link.spotify.Engine, v: SpotifyEvent) needs { State, http.SseHub, Programme, Rooms, Library, Tap, MusicOrders, std.sys.Clock } {
     match v.kind {
         "play" => {
             // Our queue hands the programme over with the song. Without it, the song is not wanted any more.
             if v.uris.is_empty() || Programme.holder() != .Spotify { return }
             s.asked_us = steady_us()
+            s.lead = .Some(Lead { uri: v.uris[0].clone(), row: v.row, clip: v.clip.clone(), clip_row: v.clip_row })
             if s.at_end.is_some() && e.is_ours() {
                 s.at_end = .None
-                e.follow(v.uris[0], [])
+                e.follow_from(v.uris[0], v.length_ms)
                 return
             }
             s.paused = false
@@ -174,6 +290,28 @@ fn Turntable.obey(mut s: Turntable, mut e: link.spotify.Engine, v: SpotifyEvent)
             tell_music(true)
             e.play_here(v.uris[0], v.length_ms, rest_of_queue())
         }
+        // What follows in our queue, asked for as soon as the song before it was complete.
+        "follow" => {
+            if s.cues.is_empty() || Programme.holder() != .Spotify { return }
+            if !v.clip.is_empty() { s.add_clip(v.clip, v.clip_row) }
+            if v.uris.is_empty() { return }
+            s.lead = .Some(Lead { uri: v.uris[0].clone(), row: v.row, clip: "", clip_row: 0 })
+            s.awaits_song = true
+            e.follow_from(v.uris[0], v.length_ms)
+        }
+        "drain" => {
+            if s.cues.is_empty() { return }
+            s.draining = true
+            s.air.finish()
+        }
+        "unplay" => s.take_back(mut e, v.row)
+        "queue" => if e.is_ours() && e.is_active() && !s.on_clip { e.expect(next_in_queue(s.uri)) }
+        "clips" => {
+            s.app_clips = [(v.uris[i].clone(), v.clips[i].clone()) for i in 0..std.num.min(v.uris.len(), v.clips.len())]
+            s.make_room_for_clip(mut e)
+        }
+        "facts" => e.look_up(v.uris)
+        "similar" => if !v.uris.is_empty() { e.find_similar(v.uris[0]) }
         "play_all" => {
             if v.uris.is_empty() || Programme.holder() != .Spotify { return }
             s.asked_us = steady_us()
@@ -187,17 +325,115 @@ fn Turntable.obey(mut s: Turntable, mut e: link.spotify.Engine, v: SpotifyEvent)
         "seen" => e.wish(v.uris, false)
         "next" => { s.asked_us = steady_us(); let _ = e.next("", "") }
         "back" => { s.asked_us = steady_us(); e.back() }
-        "seek" => { s.asked_us = steady_us(); e.seek(v.length_ms) }
+        // A clip has no places to go to.
+        "seek" => if !(s.on_clip && e.is_ours()) { s.asked_us = steady_us(); e.seek(v.length_ms) }
         "hold" => s.pause(mut e)
         "go" => s.resume(mut e)
         _ => {}
     }
 }
 
-priv fn Turntable.pause(mut s: Turntable, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, std.sys.Clock } {
+/// Puts a clip behind what is on air, and has its sound decoded.
+priv fn Turntable.add_clip(mut s: Turntable, uri: str, row: u64) needs { Tap } {
+    let item = music.library.Item { uri: uri.clone(), kind: .Clip }
+    s.numbers += 1
+    s.air.add_clip(s.numbers)
+    s.cues.push(Cue { number: s.numbers, row, what: .Clip { uri: uri.clone(), station: after_colon(uri).split("/")[0].clone(), job: .Some(Tap.start(Job { item, from_ms: 0 })) } })
+}
+
+/// A song has begun to come.
+priv fn Turntable.add_song(mut s: Turntable, e: link.spotify.Engine, b: link.spotify.Begun) needs { Radio, Tap } {
+    // Without word from the engine, the song before it is complete now.
+    if s.last_song() is .Some(before) { s.air.complete(before) }
+    let row: u64 = 0
+    s.awaits_song = false
+    if e.is_ours() {
+        if s.lead is .Some(l) && l.uri == b.uri {
+            row = l.row
+            let (clip, clip_row) = (l.clip.clone(), l.clip_row)
+            // It may begin again at another place, but the clip is only heard once.
+            s.lead = .Some(Lead { uri: l.uri.clone(), row, clip: "", clip_row: 0 })
+            if !clip.is_empty() { s.add_clip(clip, clip_row) }
+        } else if s.ours.0 == b.uri { row = s.ours.1 }
+    } else if s.last_song().is_some() && Radio.settings().every > 0 {
+        let after = s.last_uri()
+        if s.app_clips.find_index({ c => c.0 == after }) is .Some(i) {
+            let clip = s.app_clips[i].1.clone()
+            s.app_clips = []
+            s.add_clip(clip, 0)
+        }
+    }
+    s.numbers += 1
+    let even = Radio.settings().level_songs
+    // Spotify plays at one level, and says for each song what brings it there.
+    let level: Option<f64> = if b.gain is .Some(g) { .Some(if even { music.mix.SPOTIFY_POWER } else { music.mix.SPOTIFY_POWER / (g * g).to_f64() }) } else { .None }
+    s.air.add_song(s.numbers, b.song.length_ms - std.num.min(b.ms, b.song.length_ms), if even { b.gain ?? 1.0 } else { 1.0 }, level)
+    s.cues.push(Cue { number: s.numbers, row, what: .Song(b.clone()) })
+}
+
+/// The song on air that came last, and its address.
+priv fn Turntable.last_song(s: Turntable) -> Option<u64> {
+    for k in 0..s.cues.len() { let c = s.cues[s.cues.len() - 1 - k]; if c.what is .Song(_) { return .Some(c.number) } }
+    .None
+}
+priv fn Turntable.last_uri(s: Turntable) -> str {
+    for k in 0..s.cues.len() { if s.cues[s.cues.len() - 1 - k].what is .Song(b) { return b.uri.clone() } }
+    ""
+}
+
+/// Something else follows this row of our queue now. Asks again, unless it is too late.
+priv fn Turntable.take_back(mut s: Turntable, mut e: link.spotify.Engine, row: u64) needs { Tap, MusicOrders } {
+    let .Some(i) = s.cues.find_index({ c => c.row == row }) else { return }
+    if !s.air.take_back_after(s.cues[i].number) { return }
+    s.drop_cues_after(i)
+    s.draining = false
+    s.awaits_song = false
+    s.lead = .None
+    e.forget_next()
+    let _ = MusicOrders.give(.Spotify { kind: "end_of_track", track: "", row })
+}
+
+priv fn Turntable.drop_cues_after(mut s: Turntable, i: u64) needs { Tap } {
+    for k in i + 1..s.cues.len() { if s.cues[k].what is .Clip { job, .. } && job is .Some(j) { Tap.drop(j) } }
+    s.cues.truncate(i + 1)
+}
+
+/// The word that a clip is due came when the song after it had already begun to come. That one then
+/// comes once more, with the clip in front, unless it is mixed already.
+priv fn Turntable.make_room_for_clip(mut s: Turntable, mut e: link.spotify.Engine) needs { Tap } {
+    if e.is_ours() || s.cues.len() < 2 { return }
+    let i = s.cues.len() - 2
+    if !(s.cues[i + 1].what is .Song(_)) { return }
+    let .Song(b) = s.cues[i].what else { return }
+    let uri = b.uri.clone()
+    if !(s.app_clips.any { c => c.0 == uri }) || !s.air.take_back_after(s.cues[i].number) { return }
+    s.drop_cues_after(i)
+    e.forget_next()
+    e.go_on_again()
+}
+
+/// Someone put another song next in the app, while the one that was next had begun to come.
+priv fn Turntable.keep_order(mut s: Turntable, mut e: link.spotify.Engine) needs { Radio, Tap } {
+    if e.is_ours() || !e.is_active() { return }
+    let next = if e.rows.next() is .Some(n) { n.uri.clone() } else { "" }
+    if next != s.told_next && !s.on_clip && s.song.clone() is .Some(x) { let uri = s.uri.clone(); s.tell_radio(e, uri, x) }
+    if e.is_next_right() { return }
+    let .Some(now) = s.air.current() else { return }
+    let last: Option<u64> = .None
+    for i in 0..s.cues.len() { if s.cues[i].what is .Song(b) && b.uri == s.uri { last = .Some(i) } }
+    let .Some(i) = last else { return }
+    // Once the next one is mixed in, the order is put right afterwards.
+    if s.cues[i].number < now || !s.air.take_back_after(s.cues[i].number) { return }
+    s.drop_cues_after(i)
+    e.forget_next()
+    e.go_on_again()
+}
+
+priv fn Turntable.pause(mut s: Turntable, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, Library, std.sys.Clock } {
     if s.paused { return }
     s.paused = true
     s.list_asked = false
+    s.keep_place(0)
     if s.mode == .Playing {
         let ahead = s.ahead()
         if Programme.pause_for(.Spotify, steady_us() - Rooms.held_back()) {
@@ -205,7 +441,7 @@ priv fn Turntable.pause(mut s: Turntable, mut e: link.spotify.Engine) needs { St
             s.mode = .Paused
         }
     }
-    e.told(false, s.place_ms())
+    e.told(false, s.app_place_ms())
     if Programme.holder() == .Queue { return }
     tell_music(false)
     s.tell_place()
@@ -216,7 +452,7 @@ priv fn Turntable.resume(mut s: Turntable, mut e: link.spotify.Engine) needs { S
     s.paused = false
     tell_music(true)
     if s.mode == .Paused {
-        let at = s.place_ms()
+        let at = s.app_place_ms()
         if Programme.resume_for(.Spotify, steady_us() + Programme.lead()) { s.mode = .Playing } else {
             // Someone else played in the meantime, and our sound is gone.
             s.mode = .Quiet
@@ -228,11 +464,11 @@ priv fn Turntable.resume(mut s: Turntable, mut e: link.spotify.Engine) needs { S
         // Whoever plays on takes the programme, also after a stop on the page.
         Programme.hand_to(.Spotify)
     }
-    e.told(true, s.place_ms())
+    e.told(true, s.app_place_ms())
     s.tell_place()
 }
 
-fn Turntable.on_news(mut s: Turntable, mut e: link.spotify.Engine, n: link.spotify.News) needs { State, http.SseHub, Programme, Rooms, MusicOrders, std.sys.Clock } {
+fn Turntable.on_news(mut s: Turntable, mut e: link.spotify.Engine, n: link.spotify.News) needs { State, http.SseHub, Programme, Rooms, Library, Radio, Tap, MusicOrders, std.sys.Clock } {
     match n {
         .Taken { speaker, here } => {
             if !here { s.list_asked = false }
@@ -264,9 +500,12 @@ fn Turntable.on_news(mut s: Turntable, mut e: link.spotify.Engine, n: link.spoti
             publish(now.map { r => room_volume(r.0, r.1) }, unix_ms())
         }
         .SongOver(uri) => {
-            s.at_end = .Some(steady_us())
-            let _ = MusicOrders.give(.Spotify { kind: "end_of_track", track: after_colon(after_colon(uri)) })
+            // All of it is here now, though it is still heard for a while.
+            let .Some(i) = s.cues.find_index({ c => c.number == (s.last_song() ?? 0) }) else { return }
+            s.air.complete(s.cues[i].number)
+            let _ = MusicOrders.give(.Spotify { kind: "end_of_track", track: after_colon(after_colon(uri)), row: s.cues[i].row })
         }
+        .Facts { seed, songs } => { let _ = Radio.tell(.Facts { seed: seed.clone(), songs: songs.clone() }) }
         .Pressed(back) => { let _ = MusicOrders.give(if back { .Back } else { .Next }) }
         .Finished => {
             s.paused = true
@@ -285,7 +524,7 @@ fn Turntable.on_news(mut s: Turntable, mut e: link.spotify.Engine, n: link.spoti
 }
 
 /// Moves sound on, and says when it wants to be called again, on the steady clock.
-fn Turntable.play(mut s: Turntable, mut e: link.spotify.Engine) -> i64 needs { State, http.SseHub, Programme, Rooms, Library, MusicOrders, std.sys.Clock } {
+fn Turntable.play(mut s: Turntable, mut e: link.spotify.Engine) -> i64 needs { State, http.SseHub, Programme, Rooms, Library, Radio, Tap, MusicOrders, std.sys.Clock } {
     let now = steady_us()
     let later = now + 3_600_000_000
     let holder = Programme.holder()
@@ -304,45 +543,56 @@ fn Turntable.play(mut s: Turntable, mut e: link.spotify.Engine) -> i64 needs { S
     // It began again when the first speaker was ready, so it plays since later than was said.
     if s.mode == .Playing && s.song.is_some() && Programme.current() != s.told_run {
         s.tell_place()
-        if s.fix_at.is_none() { e.told(true, s.place_ms()) }
+        if s.fix_at.is_none() { e.told(true, s.app_place_ms()) }
     }
+    let manner = Radio.settings()
+    s.air.set_manner(music.mix.Manner { blend: manner.blend, level: manner.level_clips })
+    s.keep_order(mut e)
     let wake = later
     let made: u64 = 0
     while true {
+        let came = s.supply(mut e)
+        made += came
         let ahead = s.ahead()
-        if s.mode == .Playing && ahead > AHEAD_US { wake = now + ahead - AHEAD_US + REST_US; break }
+        let full = s.mode == .Playing && ahead > AHEAD_US
         s.pcm.clear()
-        let dry = false
-        while s.pcm.len() < BATCH * 2 && !dry {
-            let before = s.pcm.len() / 2
-            match e.pull(mut s.pcm) {
-                .Sound => {}
-                .Begins(b) => s.marks.push_back(Begin { at: ((s.taken + before) * 1_000_000 / link.spotify.RATE).to_i64(), begun: b })
-                .Wait => { dry = true }
-            }
+        if !full { s.mix() }
+        // When time runs out, a plain join or none is better than a hole.
+        if !full && s.pcm.is_empty() && came == 0 && s.mode == .Playing && ahead < URGENT_US && !s.air.is_empty() {
+            s.air.let_go(mut s.pcm)
+            if s.pcm.is_empty() { s.mix() }
         }
-        s.taken += s.pcm.len() / 2
+        let given = s.pcm.len() / 2
+        s.taken += given
         s.smooth.add_floats(s.pcm)
         // It may have been taken away since we looked.
         if (s.mode != .Quiet && Programme.holder() != .Spotify) || s.is_withdrawn(e) { s.step_back(mut e); return later }
         s.deliver()
         if !s.marks.is_empty() { e.tick(std.sys.Clock.now()); s.tell_heard(mut e) }
-        // The network has to be looked after between two pieces.
-        made += s.pcm.len() / 2
-        if !dry && made >= MOST_AT_ONCE { wake = now; break }
-        if dry {
-            if s.mode == .Playing {
-                // Late sound cannot be played in time, so after a gap everyone starts afresh together.
-                let left = Programme.end_at() - steady_us()
-                if left <= 0 {
-                    s.silence()
-                    if e.is_spent() { e.ran_out(); let _ = Programme.end_for(.Spotify) }
-                    return later
-                }
-                wake = steady_us() + left
-            }
-            break
+        if s.draining && s.air.is_empty() {
+            // Our queue goes on by itself from here.
+            s.draining = false
+            s.at_end = .Some(steady_us())
+            let _ = MusicOrders.give(.Spotify { kind: "drained", track: "" })
+            s.cues.clear()
+            return steady_us() + HANDOVER_US
         }
+        // The network has to be looked after between two pieces.
+        made += given
+        if made >= MOST_AT_ONCE { wake = now; break }
+        if came > 0 || given > 0 { continue }
+        if full { wake = now + ahead - AHEAD_US + REST_US } else if s.mode == .Playing {
+            // Late sound cannot be played in time, so after a gap everyone starts afresh together.
+            let left = Programme.end_at() - steady_us()
+            if left <= 0 {
+                s.silence()
+                if e.is_spent() { e.ran_out(); let _ = Programme.end_for(.Spotify) }
+                return later
+            }
+            wake = steady_us() + (if left > URGENT_US { left - URGENT_US } else { left })
+        }
+        if s.waits_for_clip() { wake = std.num.min(wake, steady_us() + CLIP_WAIT_US) }
+        break
     }
     s.tell_heard(mut e)
     let next = if s.fix_at is .Some(f) { Option.Some(f) } else if s.marks.front() is .Some(m) { Option.Some(m.at) } else { Option<i64>.None }
@@ -350,11 +600,78 @@ fn Turntable.play(mut s: Turntable, mut e: link.spotify.Engine) -> i64 needs { S
     wake
 }
 
-priv fn Turntable.tell_heard(mut s: Turntable, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, Library, MusicOrders, std.sys.Clock } {
+/// Gets a little more of everything that is wanted on air. Returns how many frames came.
+priv fn Turntable.supply(mut s: Turntable, mut e: link.spotify.Engine) -> u64 needs { State, http.SseHub, Radio, Tap, MusicOrders, std.sys.Clock } {
+    let came: u64 = 0
+    for i in 0..s.cues.len() {
+        let c = s.cues[i].clone()
+        let .Clip { uri, station, job } = c.what else { continue }
+        let .Some(j) = job else { continue }
+        while s.air.wants(c.number) {
+            let .Some(piece) = Tap.take(j, 0) else { break }
+            let over = false
+            match piece {
+                .Sound(pcm) => { came += pcm.len() / 4; s.air.push(c.number, to_floats(pcm)) }
+                .End => { over = true }
+                // One clip less is no reason to stop the music.
+                .Failed(why) => { tell_problem("$station: $why"); over = true }
+                _ => {}
+            }
+            if !over { continue }
+            s.air.complete(c.number)
+            s.cues[i] = Cue { what: .Clip { uri: uri.clone(), station: station.clone(), job: .None }, ..c }
+            // Without a song behind it, our queue has to say what follows.
+            if c.row != 0 && i + 1 == s.cues.len() && !s.awaits_song { let _ = MusicOrders.give(.Spotify { kind: "end_of_track", track: "", row: c.row }) }
+            break
+        }
+    }
+    let before = came
+    while came - before < BATCH {
+        let tail = s.last_song()
+        // Only what is wanted: the next song begins to come once this one is complete.
+        if tail is .Some(t) && !s.air.wants(t) && !(s.is_complete(t) && s.air.following() < MOST_FOLLOWING) { break }
+        s.pcm.clear()
+        let got = e.pull(mut s.pcm)
+        if got == .Wait { break }
+        if got is .Begins(b) { s.add_song(e, b) }
+        if s.last_song() is .Some(t) { s.air.push(t, s.pcm) }
+        came += s.pcm.len() / 2
+    }
+    while s.air.judged.pop_front() is .Some(j) {
+        for c in s.cues { if c.number == j.number && c.what is .Song(b) { let _ = Radio.tell(.Heard { uri: b.uri.clone(), shares: j.shares.clone() }) } }
+    }
+    came
+}
+
+/// Whether all of this item has come. What is not on air anymore is complete, too.
+priv fn Turntable.is_complete(s: Turntable, number: u64) -> bool { !s.air.has(number) || s.air.is_whole(number) }
+
+priv fn Turntable.waits_for_clip(s: Turntable) -> bool {
+    for c in s.cues { if c.what is .Clip { job, .. } && job.is_some() && s.air.wants(c.number) { return true } }
+    false
+}
+
+/// Mixes a little more, and notes where something new begins in it.
+priv fn Turntable.mix(mut s: Turntable) {
+    for b in s.air.take(BATCH, mut s.pcm) {
+        let .Some(i) = s.cues.find_index({ c => c.number == b.number }) else { continue }
+        let at = ((s.taken + b.at) * 1_000_000 / link.spotify.RATE).to_i64()
+        let ms: u64 = if s.cues[i].what is .Song(x) { x.ms } else { 0 }
+        let from = at - (b.skipped * 1_000_000.0).to_i64() - (ms * 1000).to_i64()
+        // Two songs change their names half way through what they share.
+        let turn = at + (b.shared * 500_000.0).to_i64()
+        let c = s.cues[i].clone()
+        s.marks.push_back(Begin { at: turn, from, row: c.row, what: c.what })
+        // What came before it is only of interest to the page now.
+        s.cues = s.cues.slice(i, s.cues.len())
+    }
+}
+
+priv fn Turntable.tell_heard(mut s: Turntable, mut e: link.spotify.Engine) needs { State, http.SseHub, Programme, Rooms, Library, Radio, MusicOrders, std.sys.Clock } {
     if s.mode != .Playing { return }
     if s.fix_at is .Some(f) && s.taken_us() - s.ahead() >= f {
         s.fix_at = .None
-        e.told(true, s.place_ms())
+        e.told(true, s.app_place_ms())
     }
     while s.marks.front() is .Some(m) {
         // The first song after a break is announced as soon as it is on its way: nothing else is
@@ -362,9 +679,10 @@ priv fn Turntable.tell_heard(mut s: Turntable, mut e: link.spotify.Engine) needs
         let first = m.at <= s.broke_us
         if !first && s.taken_us() - s.ahead() < m.at { return }
         let .Some(b) = s.marks.pop_front() else { return }
+        let at = b.at
         s.announce(mut e, b)
         if !first { continue }
-        s.fix_at = .Some(b.at)
+        s.fix_at = .Some(at)
         if s.asked_us != 0 {
             let t = e.times
             let steps = "song ${step_ms(t.asked, t.song)}, place ${step_ms(t.asked, t.place)}, key ${step_ms(t.asked, t.key)}, first bytes ${step_ms(t.asked, t.first_byte)}, sound ${step_ms(t.asked, t.ready)}"
@@ -399,10 +717,14 @@ priv fn Turntable.is_withdrawn(s: Turntable, e: link.spotify.Engine) -> bool nee
     s.mode == .Quiet && s.at_end.is_none() && (e.is_ours() || s.list_asked) && Programme.holder() != .Spotify
 }
 
-priv fn Turntable.step_back(mut s: Turntable, mut e: link.spotify.Engine) {
+priv fn Turntable.step_back(mut s: Turntable, mut e: link.spotify.Engine) needs { Programme, Rooms, Library, Tap, std.sys.Clock } {
+    // Somebody else has the programme by now, so nobody can say how much of ours was heard.
+    s.keep_place(if s.mode == .Playing { (AHEAD_US / 1_000).to_u64() } else { 0 })
     s.mode = .Quiet
     s.smooth.reset()
-    s.marks.clear()
+    s.clear_air()
+    s.lead = .None
+    s.on_clip = false
     s.at_end = .None
     s.fix_at = .None
     s.broke_us = s.taken_us()
@@ -440,7 +762,7 @@ priv fn our_speakers(name: str) -> (Vec<link.spotify.Speaker>, Vec<Option<Vec<st
 priv fn speaker_of(name: str) -> link.spotify.Speaker { link.spotify.Speaker { id: std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(name))), name: name.clone() } }
 
 priv fn run_player(setup: SpotifySetup, move login: link.spotify.Login, is_new: bool, spotify: str) -> Ended
-    needs { State, http.SseHub, Programme, Rooms, Groups, Library, SpotifyInbox, MusicOrders, link.tls.Native, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { link.spotify.Problem } {
+    needs { State, http.SseHub, Programme, Rooms, Groups, Library, Radio, Tap, SpotifyInbox, MusicOrders, link.tls.Native, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { link.spotify.Problem } {
     let (speakers, rooms) = our_speakers(setup.name)
     let seed: u64 = 0
     for b in std.sys.Random.bytes(8) catch { _ => fail .Stopped } { seed = seed << 8 | b.to_u64() }
@@ -552,7 +874,7 @@ pub fn own_setup(name: str, store: str) -> SpotifySetup {
 
 /// Keeps the speakers in the app's list until the program ends.
 pub fn keep_player(setup: SpotifySetup)
-    needs { State, http.SseHub, Programme, Rooms, Groups, Library, SpotifyInbox, MusicOrders, link.tls.Native, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    needs { State, http.SseHub, Programme, Rooms, Groups, Library, Radio, Tap, SpotifyInbox, MusicOrders, link.tls.Native, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let path = std.path.join(setup.store, "credentials.json")
     let state = "none"
     let refused = false

@@ -1,0 +1,56 @@
+namespace server
+
+priv fn found_page(songs: Vec<str>) -> str { reply("200 OK", r#"{"tracks":{"items":[SONGS]}}"#.replace("SONGS", std.text.join(songs, ","))) }
+
+priv fn foreign(n: u64, title: str) -> music.library.Record {
+    music.library.Record.of(music.library.Item { uri: "apple:track:$n", title: title.clone(), artists: "One, Two", album: "Record", seconds: 61, kept: true })
+}
+
+test "songs of another service are looked for once, by code and then by name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, http.SseHub.None, Radio.Desk(RadioSettings {}), Library.File(no_library()) } {
+        let _ = Library.change([
+            foreign(1, "First"), foreign(2, "Second (feat. Two)"), foreign(3, "Third")
+            music.library.Record { op: "code", uri: "apple:track:1", title: "USAAA2600001" }
+            music.library.Record { op: "code", uri: "apple:track:2", title: "no code,USAAA2600002" }
+        ])
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let a = stand_in_account(std.sys.Net.local_port(listener)?)
+        a.access = "T"
+        a.until = std.u64.MAX
+        a.refresh = "R"
+        let answers: Vec<str> = [
+            found_page([song_json(SONG_A, "First - 2011 Remaster")])
+            // Nobody knows the second code, but the name is there, after a live version.
+            found_page([])
+            found_page([song_json(SONG_A, "Second - Live at Home"), song_json(SONG_B, "Second")])
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\n\r\n"
+        ]
+        scope {
+            let server = fork { stand_in(listener, answers) }
+            assert a.match_next() is .Some(_) && a.match_next() is .Some(_)
+            let wait = a.match_next() ?? 0
+            assert wait > 100 * SECOND_NS && wait <= 121 * SECOND_NS
+            // Nobody is asked until then, not even to find that out.
+            assert a.match_next().is_some()
+            let asked = std.tasks.Task.join_ok(move server)
+            assert asked.len() == 4 && asked[0].contains("&q=isrc%3AUSAAA2600001 ") && asked[1].contains("isrc%3AUSAAA2600002")
+            assert asked[2].contains("track%3A%22Second+%28feat.+Two%29%22+artist%3A%22One%22")
+        }
+        assert (Library.find("apple:track:1") ?? file_item("", "")).sound() == SONG_A
+        assert (Library.find("apple:track:2") ?? file_item("", "")).sound() == SONG_B
+        assert !(Library.find("apple:track:3") ?? file_item("", "")).can_play() && Library.next_search().1 == 1
+        // The rest of the library is played, and the page sees why one song is not.
+        assert Library.edit(.Replace { uris: ["apple:track:3", "apple:track:2"], first: 0 })
+        assert Library.queue().now == 1
+        assert !Library.edit(.Replace { uris: ["apple:track:3"], first: 0 })
+    }
+}
+
+test "without a sign-in nothing is looked for" {
+    provide { std.sys.Host, link.tls.Native, State.Memory, http.SseHub.None, Radio.Desk(RadioSettings {}), Library.File(no_library()) } {
+        let _ = Library.change([music.library.Record.of(music.library.Item { uri: "apple:track:1", title: "First", kept: true })])
+        let a = stand_in_account(1)
+        assert a.match_next().is_none()
+    }
+}

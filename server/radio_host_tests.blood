@@ -1,0 +1,442 @@
+namespace server
+
+/// The whole player with a radio host, a make-believe Spotify and a make-believe decoder for clips.
+priv struct Studio {
+    t: Theatre
+    booth: Booth
+    /// What was heard, one after another: the titles of songs, and the stations of clips.
+    log: Vec<str>
+    /// The longest silence in what the speakers got, and the one that goes on now, in samples.
+    silence: u64
+    quiet: u64
+    /// A clip that is being decoded: the job, and how many pieces are left.
+    job: Option<(u64, u64)>
+    clips: u64
+    rest: u64
+    /// What changed, with the time in tenths of a second.
+    trace: Vec<str>
+    steps: u64
+}
+
+priv const STATIONS: str = "station\tname\tstyles\teras\nrock-fm\tRock FM\trock:1\t1990:1\nsoul-fm\tSoul FM\trnb:1\t1990:1\n"
+
+priv fn studio(seconds: u64, seed: u64) -> Studio fails { link.spotify.Problem } {
+    let b = Booth.new("", "", music.radio.Memory.new())
+    let files: Vec<(str, str, str)> = []
+    for s in ["Rock FM", "Soul FM"] { for i in 0..30u64 { files.push(("$s/$i.mp3", "$s/$i.mp3", s.clone())) } }
+    b.host.offer(music.radio.read_stations(STATIONS), [], files)
+    // What somebody has at home: fifty songs by as many artists.
+    for i in 0..50u64 {
+        b.host.kept(music.radio.Song { id: link.spotify.pretend.uri(100 + i + seed % 7 * 50), title: "Home $i", artist: "Band $i", artist_id: "", year: 1990, genres: [if i % 2 == 0 { "rock" } else { "soul" }], seconds: seconds.to_f64(), popularity: 50, preview: "" })
+    }
+    b.host.artist("Nobody", ["rock"])
+    Studio { t: theatre(seconds)?, booth: b, log: [], silence: 0, quiet: 0, job: .None, clips: 0, rest: 0, trace: [], steps: 0 }
+}
+
+priv fn Studio.play(mut s: Studio, ms: u64)
+    needs { State, http.SseHub, Programme, Rooms, Library, Tap, MusicOrders, SpotifyInbox, Radio, Errands, Forecast, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { link.spotify.Problem } {
+    for _ in 0..(ms + 99) / 100 {
+        s.decode()
+        s.t.play(100)?
+        if s.t.deck.doing == .Playing { s.t.deck.news() }
+        let news = false
+        while Radio.take(0) is .Some(n) { s.booth.hear(n); news = true }
+        s.rest = if news { 0 } else { s.rest + 1 }
+        if news || s.rest % 100 == 0 { let _ = s.booth.plan() }
+        s.listen()
+        s.note()
+    }
+}
+
+priv fn Studio.note(mut s: Studio) needs { Programme, Library } {
+    let q = Library.queue()
+    let st = s.t.stage
+    let line = "now ${if q.now < q.rows.len() { q.rows[q.now].id } else { 0 }} of ${q.rows.len()}, deck ${s.t.deck.doing} lent ${s.t.deck.lent.map { r => r.id }} heard ${if s.t.deck.heard is .Some(h) && q.rows.any({ r => r.id == h.id }) { h.id } else { 0 }}, ${Programme.holder()} ${Programme.current()}, ${st.mode} paused ${st.paused} ${st.cues.map { c => "${c.number}/${c.row}" }} air ${st.air.current() ?? 0}+${st.air.following()} drain ${st.draining}"
+    s.steps += 1
+    let last = if s.trace.is_empty() { "" } else { s.trace[s.trace.len() - 1].clone() }
+    if !last.ends_with(line) { s.trace.push("${s.steps} $line") }
+}
+
+/// Plays until so many songs and clips were heard, or for two minutes.
+priv fn Studio.until(mut s: Studio, count: u64)
+    needs { State, http.SseHub, Programme, Rooms, Library, Tap, MusicOrders, SpotifyInbox, Radio, Errands, Forecast, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { link.spotify.Problem } {
+    for _ in 0..240u64 { if s.log.len() >= count { return } else { s.play(500)? } }
+}
+
+/// A clip of four seconds. All of it fits between the decoder and the player, as nobody would take it
+/// meanwhile.
+priv fn Studio.decode(mut s: Studio) needs { Tap, std.sys.Clock } {
+    if Tap.next_job(0) is .Some(next) {
+        let (n, job) = move next
+        if job.item.kind == .Clip { s.job = .Some((n, 40)); s.clips += 1 }
+    }
+    let .Some((n, left)) = s.job else { return }
+    let more = left
+    for _ in 0..20u64 {
+        if more == 0 { let _ = Tap.give(n, .End); s.job = .None; return }
+        if !Tap.give(n, .Sound(tone(40 - more, 4_410))) { s.job = .None; return }
+        more -= 1
+    }
+    s.job = .Some((n, more))
+}
+
+priv fn Studio.listen(mut s: Studio) needs { State, Programme } {
+    let v = s.t.heard.view_of()
+    for i in 0..v.len() / 2 {
+        if v[i * 2] == 0 && v[i * 2 + 1] == 0 { s.quiet += 1; s.silence = std.num.max(s.silence, s.quiet) } else { s.quiet = 0 }
+    }
+    s.t.heard.clear()
+    let title = shown_text("music.title")
+    if title.is_empty() || (s.log.len() > 0 && s.log[s.log.len() - 1] == title) { return }
+    s.log.push(title)
+}
+
+priv fn shown_text(id: str) -> str needs { State } {
+    for i in State.snapshot().items { if i.id == id { return (i.text ?? "").clone() } }
+    ""
+}
+
+/// What was heard in short: the number of each song, and a star for a clip.
+priv fn Studio.story(s: Studio) -> str {
+    let words: Vec<str> = []
+    for title in s.log {
+        let word = if is_station(title) { "*" } else { "?" }
+        for n in 0..500u64 { if name_of(n) == title { word = "$n"; break } }
+        words.push(word)
+    }
+    std.text.join(words, " ")
+}
+
+/// Leaves everything that helps to understand it in a file, because a failed test shows little.
+priv fn Studio.tell(s: Studio, what: str) -> str needs { State, Programme, Library, std.sys.Fs, std.sys.Clock } {
+    let _ = try std.sys.Fs.write("/tmp/emberline-radio-fuzz.txt", std.bytes.of_str("$what\n${s.state()}\n${std.text.join(s.trace, "\n")}\n"))
+    what.clone()
+}
+
+/// Everything that helps to understand where it got stuck.
+priv fn Studio.state(s: Studio) -> str needs { State, Programme, Library, std.sys.Clock } {
+    let q = Library.queue()
+    let words: Vec<str> = []
+    for i in 0..q.rows.len() {
+        let mark = if i == q.now { ">" } else { "" }
+        let by = if q.rows[i].radio { "r" } else if q.rows[i].item.kind == .Clip { "*" } else { "" }
+        words.push("$mark${q.rows[i].id}$by")
+    }
+    let rows = std.text.join(words, " ")
+    let stage = s.t.stage
+    "[${s.story()}] ${s.t.deck.doing}, lent ${s.t.deck.lent.map { r => r.id }}, heard ${if s.t.deck.heard is .Some(h) && q.rows.any({ r => r.id == h.id }) { h.id } else { 0 }}, ${Programme.holder()} run ${Programme.current()} left ${(Programme.end_at() - steady_us()) / 1000} ms, stage ${stage.mode} paused ${stage.paused} cues ${stage.cues.map { c => "${c.number}/${c.row}" }} drain ${stage.draining} end ${stage.at_end.is_some()} air ${stage.air.is_empty()}, ours ${s.t.engine.is_ours()}, station '${q.station}' ${q.repeat} shuffled ${q.shuffled}, problem '${shown_text("music.problem")}', rows $rows"
+}
+
+priv fn is_station(name: str) -> bool { name.ends_with(" FM") }
+
+priv fn put_songs(from: u64, count: u64, when: str) needs { State, http.SseHub, Library, Radio, SpotifyInbox, std.sys.Clock } {
+    let uris: Vec<str> = []
+    for i in from..from + count {
+        uris.push(link.spotify.pretend.uri(i))
+        let _ = Library.change([music.library.Record.of(music.library.Item { uri: link.spotify.pretend.uri(i), title: name_of(i), artists: "Nobody, Someone Else", seconds: 40 })])
+    }
+    let _ = Library.edit(match when { "now" => .Replace { uris, first: 0 }, "next" => .Next(uris), _ => .Add(uris) })
+    queue_changed()
+}
+
+test "clips also come between songs that the Spotify app plays" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 2, blend: true }), Errands.Queue, Forecast.Memory } {
+        let s = studio(24, 0)?
+        SpotifyInbox.set_takes_songs(true)
+        Radio.set_stations([RadioStation { id: "rock-fm", name: "Rock FM", clips: 30 }, RadioStation { id: "soul-fm", name: "Soul FM", clips: 30 }])
+        s.play(1_000)?
+        s.t.net.app(0, s.t.net.there.command(from_app(1)))
+        s.play(1_000)?
+        let run = Programme.current()
+        s.until(7)?
+        assert s.story() == "1 2 * 3 4 * 5" && s.t.engine.rows.place() == .Some(4)
+        assert Programme.current() == run && s.silence < 48_000 * 2 / 5 && Library.queue().rows.is_empty()
+        // Put next while the song after this one has begun to come. The app is told of songs only.
+        s.t.net.app(0, s.t.net.there.command("{\"endpoint\":\"add_to_queue\",\"track\":{\"uri\":\"${link.spotify.pretend.uri(30)}\",\"provider\":\"queue\"}}"))
+        s.until(9)?
+        assert s.story() == "1 2 * 3 4 * 5 30 *" && State.has_text("music.source", "clip") && s.t.engine.shown.ms <= 25_000
+        // The app's button for the next song works while a clip is heard.
+        s.t.net.app(0, s.t.net.there.command("{\"endpoint\":\"skip_next\"}"))
+        s.play(1_000)?
+        assert s.story() == "1 2 * 3 4 * 5 30 * 6"
+    }
+}
+
+test "a clip comes after every two songs of our queue, blended, without a break" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 2, blend: true }), Errands.Queue, Forecast.Memory } {
+        let s = studio(24, 0)?
+        SpotifyInbox.set_takes_songs(true)
+        s.play(1_000)?
+        put_songs(1, 6, "now")
+        s.t.deck.obey(.Start)
+        s.play(1_000)?
+        let run = Programme.current()
+        s.until(8)?
+        assert s.story() == "1 2 * 3 4 * 5 6"
+        // One stream from the start on, and never quiet.
+        assert Programme.current() == run && s.silence < 48_000 * 2 / 5
+        s.play(28_000)?
+        assert Programme.current() == 0 && s.t.deck.doing == .Nothing && Library.queue().now == Library.queue().rows.len()
+        assert !Library.history(20).any { h => h.0.kind == .Clip }
+    }
+}
+
+test "My Radio starts from nothing, never ends, and lets songs in that somebody adds" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 2, blend: true }), Errands.Queue, Forecast.Memory } {
+        let s = studio(24, 0)?
+        SpotifyInbox.set_takes_songs(true)
+        s.play(1_000)?
+        let _ = Radio.tell(.Turn { station: "any", at: std.sys.Clock.now() })
+        s.play(2_000)?
+        assert s.log.len() == 1 && Programme.current() != 0 && Rooms.music() && State.has_text("music.radio", "any")
+        let q = Library.queue()
+        assert q.rows.len() > 8 && q.rows.all({ r => r.radio || r.item.kind == .Clip })
+        s.play(4_000)?
+        // Behind everything, but it is heard before what the radio had in mind.
+        put_songs(1, 1, "last")
+        s.until(3)?
+        assert s.story().contains(" 1")
+        s.until(8)?
+        let clips: u64 = 0
+        for t in s.log { if is_station(t) { clips += 1 } }
+        assert s.log.len() == 8 && clips >= 2 && s.silence < 48_000 * 2 / 5
+        assert Library.queue().rows.len() - Library.queue().now > 6
+        // Off means that nothing of it is left but the song that plays.
+        let _ = Radio.tell(.Turn { station: "", at: std.sys.Clock.now() })
+        s.play(1_000)?
+        assert Programme.current() != 0 && Library.queue().rows.len() == Library.queue().now + 1 && State.has_text("music.radio", "")
+    }
+}
+
+test "a stop wins over a radio that is still looking for its first song" {
+    for after in [0u64, 100, 300, 1_500] {
+        provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 2 }), Errands.Queue, Forecast.Memory } {
+            let s = studio(24, 0)?
+            SpotifyInbox.set_takes_songs(true)
+            s.play(1_000)?
+            let _ = Radio.tell(.Turn { station: "any", at: std.sys.Clock.now() })
+            if after > 0 { s.play(after)? }
+            std.sys.Clock.Test.advance(std.time.nanos(1))
+            let _ = MusicOrders.give(.Stop)
+            s.play(5_000)?
+            assert Programme.current() == 0 && !Rooms.music() && s.t.deck.doing == .Nothing
+            // The radio is still there, and a press on play begins it.
+            let _ = MusicOrders.give(.Play)
+            s.play(2_000)?
+            assert Programme.current() != 0 && Library.queue().station == "any"
+        }
+    }
+}
+
+/// What somebody may do at any moment.
+priv fn Studio.act(mut s: Studio, what: u64, dice: u64, mut added: Vec<u64>)
+    needs { State, http.SseHub, Programme, Rooms, Library, Tap, MusicOrders, SpotifyInbox, Radio, Errands, std.sys.Clock } {
+    let q = Library.queue()
+    let next = 1 + added.len()
+    match what {
+        0 => { put_songs(next, 1, "next"); added.push(next) }
+        1 => { put_songs(next, 1, "last"); added.push(next) }
+        2 => { let _ = MusicOrders.give(.Next) }
+        3 => { let _ = MusicOrders.give(.Pause) }
+        4 => { let _ = MusicOrders.give(.Play) }
+        5 => { if q.now + 1 < q.rows.len() { let _ = Library.edit(.Remove(q.rows[q.now + 1 + dice % (q.rows.len() - q.now - 1)].id)); queue_changed() } }
+        6 => { if q.now + 1 < q.rows.len() { let _ = Library.edit(.Move { id: q.rows[q.now + 1 + dice % (q.rows.len() - q.now - 1)].id, to: q.now + 1 }); queue_changed() } }
+        7 => { let _ = Radio.tell(.Turn { station: ["any", "rock-fm", "soul-fm", ""][dice % 4].clone(), at: std.sys.Clock.now() }) }
+        8 => { let _ = MusicOrders.give(.Seek((dice % 40 * 1_000))) }
+        9 => { let _ = MusicOrders.give(.Back) }
+        10 => { let _ = Library.edit(.Shuffle(dice % 2 == 0)); queue_changed() }
+        11 => { let _ = Radio.tell(.Set { every: .Some(dice % 4), blend: .Some(dice % 3 > 0), level_songs: .None, level_clips: .None }) }
+        12 => s.t.net.app(0, s.t.net.there.command("{\"endpoint\":\"skip_next\"}"))
+        13 => s.t.net.app(0, s.t.net.there.command("{\"endpoint\":\"${if dice % 2 == 0 { "pause" } else { "resume" }}\"}"))
+        14 => s.t.net.app(0, s.t.net.there.command(from_app(1 + dice % 7)))
+        _ => {}
+    }
+}
+
+test "fuzz: whatever somebody does, the music goes on and every added song is heard or still to come" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 2, blend: true }), Errands.Queue, Forecast.Memory } {
+        let s = studio(24, seed)?
+        SpotifyInbox.set_takes_songs(true)
+        Radio.set_stations([RadioStation { id: "rock-fm", name: "Rock FM", clips: 30 }, RadioStation { id: "soul-fm", name: "Soul FM", clips: 30 }])
+        s.play(1_000)?
+        let _ = Radio.tell(.Turn { station: "any", at: std.sys.Clock.now() })
+        s.play(2_000)?
+        let added: Vec<u64> = []
+        let history = ""
+        for _ in 0..12 {
+            let (what, dice, wait) = (t.pick(15), t.pick(1_000), [50u64, 300, 2_000, 7_000, 15_000][t.pick(5)])
+            let taken: Vec<str> = if what == 5 { Library.queue().rows.map { r => r.item.uri.clone() } } else { [] }
+            history = "$history $what/$dice+$wait"
+            s.act(what, dice, mut added)
+            if what == 5 {
+                // Somebody took it out again, so it need not come.
+                let left = Library.queue().rows.map { r => r.item.uri.clone() }
+                added = [n for n in added if !taken.contains(link.spotify.pretend.uri(n)) || left.contains(link.spotify.pretend.uri(n)) || s.story().contains(" $n")]
+            }
+            s.play(wait)?
+            let q = Library.queue()
+            let known = q.rows.map { r => r.item.uri.clone() }
+            for n in added { assert known.contains(link.spotify.pretend.uri(n)) || s.tell("lost $n after$history") == "" }
+            // What the page calls current is what is heard, unless a new one has only just been asked for, or
+            // it was taken out when it had begun to mix.
+            if wait > 1_000 && s.t.deck.doing == .Lending && Programme.current() != 0 && q.now < q.rows.len() && s.t.deck.heard is .Some(h) && q.rows.any({ r => r.id == h.id }) {
+                assert h.id == q.rows[q.now].id || s.tell("elsewhere after$history") == ""
+            }
+        }
+        // Whatever state it is in, a press on play brings music, and it goes on for minutes.
+        let _ = MusicOrders.give(.Play)
+        let _ = Radio.tell(.Turn { station: "any", at: std.sys.Clock.now() })
+        s.play(3_000)?
+        assert Programme.current() != 0 || s.tell("dead after$history") == ""
+        s.silence = 0
+        s.quiet = 0
+        let heard = s.log.len()
+        s.play(60_000)?
+        assert (Programme.current() != 0 && s.log.len() >= heard + 2) || s.tell("stuck after$history") == ""
+        assert s.silence < 48_000 * 2 / 5 || s.tell("a hole of ${s.silence} after$history") == ""
+    }
+}
+
+priv fn ask_radio(body: str) -> http.TestReq { http.TestReq.post("/api/music/radio").host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json").body_text(body) }
+
+test "the radio is asked for and set through the page, and only where there is one" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    let setup = MusicSetup {}
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("radio")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.path()
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Groups.Memory([]), Tuner.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Errands.Queue, MusicOrders.Queue, Web("", "", "", access, page_files), MusicPages(access, setup) } {
+        let page = http.TestServer.new()?
+        assert page.call(http.TestReq.get("/api/music/radio").host("localhost")).body_text()?.contains("\"stations\":[]")
+        assert page.call(ask_radio("{\"station\":\"any\"}")).status == 409
+        // Two folders, one of which the list knows.
+        for f in ["Night Owl/a.mp3", "Night Owl/b.flac", "Night Owl/notes.txt", "Other/c.mp3"] {
+            std.sys.Fs.make_dir_all(std.path.join(root, f.split("/")[0]))?
+            std.sys.write_text(std.path.join(root, f), "x")?
+        }
+        std.sys.write_text(std.path.join(root, "stations.tsv"), "station\tname\tstyles\teras\nnight-owl\tNight Owl\tjazz:1\t.\n")?
+        let b = open_booth(root, root)
+        b.look_for_clips()
+        assert Radio.stations() == [RadioStation { id: "night-owl", name: "Night Owl", clips: 2 }, RadioStation { id: "Other", name: "Other", clips: 1 }]
+        assert page.call(ask_radio("{\"station\":\"any\"}")).status == 409
+        SpotifyInbox.set_takes_songs(true)
+        assert page.call(ask_radio("{\"station\":\"nowhere\"}")).status == 404 && page.call(ask_radio("{}")).status == 400 && page.call(ask_radio("{\"every\":51}")).status == 400
+        assert page.call(ask_radio("{\"station\":\"night-owl\"}")).status == 202 && Radio.take(0) is .Some(.Turn { station: "night-owl", .. })
+        assert page.call(ask_radio("{\"every\":0,\"blend\":true}")).status == 202
+        let .Some(n) = Radio.take(0) else { fail std.NotFound {} }
+        b.hear(n)
+        assert Radio.settings() == RadioSettings { every: 0, blend: true } && State.has_switch("music.blend", true)
+        assert std.sys.Fs.read_text(std.path.join(root, "radio-settings.json"))?.contains("\"every\":0")
+        // Nobody can have a clip played by its name.
+        assert page.call(http.TestReq.post("/api/music/play").host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json").body_text("{\"uris\":[\"clip:Night Owl/a.mp3\"]}")).status == 404
+    }
+    }
+}
+
+/// Songs of another service. The first `matched` of them have the song with the same number as their twin.
+priv fn put_foreign(count: u64, matched: u64) needs { Library } {
+    for i in 1..count + 1 {
+        let uri = "apple:track:$i"
+        let _ = Library.change([music.library.Record.of(music.library.Item { uri: uri.clone(), title: "Foreign $i", artists: "Nobody", seconds: 24, kept: true })])
+        if i <= matched { let _ = Library.change([match_record(uri, link.spotify.pretend.uri(i))]) } else if i % 2 == 0 { let _ = Library.change([music.library.Record { op: "match", uri, title: "missing" }]) }
+    }
+}
+
+test "songs of another service play as their twins, and those without one are skipped, clips or not" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 2, blend: true }), Errands.Queue, Forecast.Memory } {
+        let s = studio(24, 0)?
+        SpotifyInbox.set_takes_songs(true)
+        s.play(1_000)?
+        put_foreign(9, 3)
+        // Six in a row that cannot be played, between some that can.
+        assert Library.edit(.Replace { uris: ["apple:track:4", "apple:track:1", "apple:track:2", "apple:track:5", "apple:track:6", "apple:track:7", "apple:track:8", "apple:track:9", "apple:track:4", "apple:track:3"], first: 0 })
+        put_songs(10, 1, "last")
+        s.t.deck.obey(.Start)
+        s.until(6)?
+        assert s.story() == "1 2 * 3 10" || s.story() == "1 2 * 3 10 *"
+        assert s.silence < 48_000 * 2 / 5 && State.has_text("music.problem", "")
+        // The heard one is the one in the list, so its own count goes up.
+        assert Library.history(9).map { h => h.0.uri.clone() } == [link.spotify.pretend.uri(10), "apple:track:3", "apple:track:2", "apple:track:1"]
+        s.play(40_000)?
+        assert Programme.current() == 0 && s.t.deck.doing == .Nothing
+    }
+}
+
+test "the radio goes on past songs without a twin, and plays the others" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 2, blend: true }), Errands.Queue, Forecast.Memory } {
+        let s = studio(24, 0)?
+        SpotifyInbox.set_takes_songs(true)
+        s.play(1_000)?
+        put_foreign(5, 1)
+        let _ = Radio.tell(.Turn { station: "any", at: std.sys.Clock.now() })
+        s.play(5_000)?
+        assert s.log.len() == 1
+        let _ = Library.edit(.Next(["apple:track:2", "apple:track:3", "apple:track:1", "apple:track:4"]))
+        queue_changed()
+        s.until(8)?
+        let clips: u64 = 0
+        for t in s.log { if is_station(t) { clips += 1 } }
+        assert s.log.len() == 8 && s.story().contains(" 1") && clips >= 2 && s.silence < 48_000 * 2 / 5
+        assert Library.queue().station == "any" && State.has_text("music.problem", "")
+        // The host learns the twin, never the name it cannot play.
+        s.booth.hear(.Kept)
+        assert s.booth.host.memory.find(link.spotify.pretend.uri(1)).is_some() && s.booth.host.memory.find("apple:track:1").is_none() && s.booth.host.memory.find("apple:track:2").is_none()
+    }
+}
+
+test "an endless list goes on with clips in it, until a radio takes over" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 3, blend: true }), Errands.Queue, Forecast.Memory } {
+        let s = studio(12, 0)?
+        SpotifyInbox.set_takes_songs(true)
+        s.play(1_000)?
+        for i in 1..31u64 { let _ = Library.change([music.library.Record.of(music.library.Item { uri: link.spotify.pretend.uri(i), title: name_of(i), artists: "Nobody", seconds: 12, kept: true })]) }
+        assert Library.edit(.Endless { list: "endless-library", seed: 5 })
+        s.t.deck.obey(.Start)
+        s.until(27)?
+        assert s.log.len() >= 27 && Library.endless() == "endless-library" && s.silence < 48_000 * 2 / 5
+        let q = Library.queue()
+        assert q.rows.len() - q.now >= 8 && q.rows.len() < 110
+        let _ = Radio.tell(.Turn { station: "any", at: std.sys.Clock.now() })
+        let more = s.log.len() + 6
+        s.until(more)?
+        assert Library.endless().is_empty() && Library.queue().station == "any" && Programme.current() != 0
+    }
+}
+
+test "an episode goes on where somebody stopped, also behind a song, and remembers a pause and its end" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 0 }), Errands.Queue, Forecast.Memory } {
+        let s = studio(60, 0)?
+        SpotifyInbox.set_takes_songs(true)
+        s.play(1_000)?
+        let talk = link.spotify.pretend.talk(40)
+        let _ = Library.change([music.library.Record.of(music.library.Item { uri: talk.clone(), title: "Talk", artists: "The Show", seconds: 60 }), stop_record(talk, 20, false)])
+        put_songs(1, 1, "now")
+        let _ = Library.edit(.Add([talk.clone()]))
+        put_songs(2, 1, "last")
+        s.t.deck.obey(.Start)
+        s.play(62_000)?
+        assert State.has_text("music.artists", "The Show") && s.silence < 48_000 * 2 / 5
+        // It began at 20 seconds, not at its beginning.
+        let at = s.t.stage.place_ms()
+        assert at >= 20_000 && at < 24_000
+        let _ = MusicOrders.give(.Pause)
+        s.play(2_000)?
+        let stopped = Library.stop_in(talk)
+        assert !stopped.done && stopped.seconds.to_u64() >= at / 1000 && stopped.seconds.to_u64() <= at / 1000 + 2
+        let _ = MusicOrders.give(.Play)
+        s.play(20_000)?
+        // Someone skips to the next song and later comes back.
+        let _ = MusicOrders.give(.Next)
+        s.play(2_000)?
+        assert State.has_text("music.title", name_of(2)) && Library.stop_in(talk) != stopped
+        assert Library.edit(.Replace { uris: [talk.clone(), link.spotify.pretend.uri(2)], first: 0 })
+        let _ = Library.change([stop_record(talk, 25, false)])
+        let _ = MusicOrders.give(.Start)
+        s.play(2_000)?
+        assert s.t.stage.place_ms() >= 25_000 && s.t.stage.place_ms() < 28_000
+        s.play(38_000)?
+        assert State.has_text("music.title", name_of(2)) && Library.stop_in(talk) == music.library.Stop { seconds: 0, done: true }
+    }
+}

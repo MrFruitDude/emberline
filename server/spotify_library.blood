@@ -167,7 +167,7 @@ priv fn SpotifyAccount.store(a: SpotifyAccount) needs { std.sys.Fs } {
 }
 
 /// Asks the Web API and returns the answer's body.
-priv fn SpotifyAccount.ask(mut a: SpotifyAccount, method: str, path: str, body: str) -> str
+fn SpotifyAccount.ask(mut a: SpotifyAccount, method: str, path: str, body: str) -> str
     needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
     if std.sys.Clock.now() < a.away_until { fail .TooMuch }
     let renewed = false
@@ -203,13 +203,13 @@ priv fn SpotifyAccount.ask(mut a: SpotifyAccount, method: str, path: str, body: 
 }
 
 @derive(std.Json)
-priv struct Name { name: Option<str> }
+struct Name { name: Option<str> }
 @derive(std.Json)
-priv struct Picture { url: Option<str>, width: Option<u32> }
+struct Picture { url: Option<str>, width: Option<u32> }
 @derive(std.Json)
-priv struct Album { name: Option<str>, images: Option<Vec<Picture>> }
+struct Album { name: Option<str>, images: Option<Vec<Picture>> }
 @derive(std.Json)
-priv struct Song { uri: Option<str>, name: Option<str>, duration_ms: Option<u64>, artists: Option<Vec<Name>>, album: Option<Album> }
+struct Song { uri: Option<str>, explicit: Option<bool>, name: Option<str>, duration_ms: Option<u64>, artists: Option<Vec<Name>>, album: Option<Album> }
 /// Saved songs come as `track`, and those in a playlist as `item` since 2026.
 @derive(std.Json)
 priv struct Entry { track: Option<Song>, item: Option<Song> }
@@ -228,10 +228,10 @@ priv struct Device { id: Option<str>, name: str }
 @derive(std.Json)
 priv struct Devices { devices: Vec<Device> }
 
-priv fn tidy(t: Option<str>) -> str { link.stream.clean_text(std.bytes.of_str(t ?? ""), 300) }
+fn tidy(t: Option<str>) -> str { link.stream.clean_text(std.bytes.of_str(t ?? ""), 300) }
 
 /// A song in our own form, or `None` for what cannot be played, such as an episode or a local file.
-priv fn song_item(s: Song) -> Option<music.library.Item> {
+fn song_item(s: Song) -> Option<music.library.Item> {
     let uri = (s.uri ?? "").clone()
     if !is_spotify_uri(uri, "track") { return .None }
     let names: Vec<str> = []
@@ -244,7 +244,7 @@ priv fn song_item(s: Song) -> Option<music.library.Item> {
 }
 
 /// The smallest picture that is still sharp on a phone.
-priv fn best_picture(images: Option<Vec<Picture>>) -> str {
+fn best_picture(images: Option<Vec<Picture>>) -> str {
     let best = ""
     let size: u32 = 0
     for p in images ?? [] {
@@ -368,12 +368,23 @@ pub fn SpotifyAccount.open_list(mut a: SpotifyAccount, id: u64)
 }
 
 @derive(std.Json)
+priv struct Artist { genres: Option<Vec<str>> }
+
+/// What Spotify says about an artist's music, which may be nothing.
+fn SpotifyAccount.genres(mut a: SpotifyAccount, id: str) -> Vec<str>
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
+    if !is_spotify_uri("spotify:artist:$id", "artist") { return [] }
+    let found = std.json.decode<Artist>(a.ask("GET", "/artists/$id", "")?) catch { std.json.Bad { .. } => fail .NoAnswer, e => fail e }
+    [tidy(.Some(g.clone())) for g in found.genres ?? []]
+}
+
+@derive(std.Json)
 priv struct PlayBody { uris: Vec<str> }
 
 /// Lets Emberline's own Spotify player play these songs in this order.
 pub fn SpotifyAccount.play(mut a: SpotifyAccount, uris: Vec<str>)
     needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
-    for u in uris { if !is_spotify_uri(u, "track") { fail .NotAllowed } }
+    for u in uris { if !is_spotify_uri(u, "track") && !is_spotify_uri(u, "episode") { fail .NotAllowed } }
     // It may just have started, and then takes a few seconds to join.
     for attempt in 0..6u64 {
         if attempt > 0 { std.sys.Clock.sleep(std.time.seconds(2)) }
@@ -403,14 +414,27 @@ priv fn SpotifyAccount.tell(a: SpotifyAccount, link: str) needs { State, http.Ss
 
 /// Answers errands until the program ends.
 pub fn run_errands(account: SpotifyAccount, reach: link.stream.Reach)
-    needs { State, http.SseHub, Library, Errands, MusicOrders, SpotifyInbox, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    needs { State, http.SseHub, Library, Radio, Errands, Facts, MusicOrders, SpotifyInbox, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let a = account.clone()
     a.tell("")
     if !a.refresh.is_empty() { let _ = Errands.give(.SyncSpotify) }
+    let day: u64 = 86_400_000_000_000
+    // When to look for the next song of another service, if any is left.
+    let (_, left) = Library.next_search()
+    tell_to_match(left)
+    let match_at: Option<u64> = if left > 0 { .Some(std.sys.Clock.now() + 60 * SECOND_NS) } else { .None }
     while !std.tasks.scope_cancelled() {
         // Once a day, songs that were saved elsewhere come over.
-        let e = Errands.take(86_400_000_000_000) ?? Errand.SyncSpotify
+        let now = std.sys.Clock.now()
+        let wait = if match_at is .Some(at) { std.num.max(at, now + 1_000_000) - now } else { day }
+        let came = Errands.take(std.num.min(wait, day))
         if std.tasks.scope_cancelled() { return }
+        if came.is_none() && match_at.is_some() {
+            match_at = a.match_later()
+            continue
+        }
+        let e = came ?? Errand.SyncSpotify
+        if e is .Match || e is .SpotifySignedIn(_) { match_at = .Some(now) }
         let was = a.refresh.clone()
         a.run(e, reach)
         // The login may have ended on the way.
@@ -423,7 +447,7 @@ priv fn found(id: u64) needs { State, http.SseHub, std.sys.Clock } {
 }
 
 fn SpotifyAccount.run(mut a: SpotifyAccount, e: Errand, reach: link.stream.Reach)
-    needs { State, http.SseHub, Library, Errands, MusicOrders, SpotifyInbox, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    needs { State, http.SseHub, Library, Radio, Errands, Facts, MusicOrders, SpotifyInbox, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     match e {
         .FindStations { id, text } => {
             let items = find_stations(text, reach) catch { _ => {
@@ -454,19 +478,39 @@ fn SpotifyAccount.run(mut a: SpotifyAccount, e: Errand, reach: link.stream.Reach
         }
         .SyncSpotify => {
             if a.refresh.is_empty() { return }
+            // An account without podcasts, or an app that may not ask for them, still has its songs.
+            let _ = try a.sync_podcasts()
             match (try a.sync()) {
-                .Ok(_) => tell_changed("library")
+                .Ok(_) => { tell_changed("library"); let _ = Radio.tell(.Kept) }
                 .Err(t) => tell_problem(spotify_words(t))
             }
         }
         .OpenSpotifyList(id) => {
             match (try a.open_list(id)) {
-                .Ok(_) => tell_changed("library")
+                .Ok(_) => { tell_changed("library"); let _ = Radio.tell(.Kept) }
                 // Here "not found" is about the playlist: Spotify keeps its own ones from apps.
                 .Err(.NoDevice) => tell_problem("Spotify does not show the songs of this playlist. It can still be played as a whole")
                 .Err(t) => tell_problem(spotify_words(t))
             }
         }
+        .Genres { artist, id } => {
+            // Without an answer, the radio goes by what else it knows.
+            if a.refresh.is_empty() { return }
+            if (try a.genres(id)) is .Ok(genres) { let _ = Radio.tell(.Genres { artist: artist.clone(), genres: genres.clone() }) }
+        }
+        .OpenPodcast { uri, from } => {
+            match (try a.open_podcast(uri, from)) {
+                .Ok(data) => Facts.keep(podcast_key(uri, from), "ready", data)
+                .Err(.NoDevice) => Facts.keep(podcast_key(uri, from), "none", "")
+                .Err(t) => {
+                    tell_problem(spotify_words(t))
+                    Facts.keep(podcast_key(uri, from), "failed", "")
+                }
+            }
+            tell_changed("facts")
+        }
+        // The loop above does it.
+        .Match => {}
         .SpotifySignIn => {
             match (try a.begin()) {
                 .Ok(page) => a.tell(page)

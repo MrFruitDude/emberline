@@ -15,8 +15,14 @@ pub enum Errand {
     SyncSpotify
     /// Fetch what is in a Spotify playlist.
     OpenSpotifyList { id: u64 }
+    /// What kind of music an artist makes, by Spotify's name for them.
+    Genres { artist: str, id: str }
     /// Begin to sign in to the Spotify library.
     SpotifySignIn
+    /// Fetch fifty episodes of a podcast. They are kept with the facts.
+    OpenPodcast { uri: str, from: u64 }
+    /// There are new songs of another service to look for.
+    Match
     /// The end of a sign-in, as the address where it ended.
     SpotifySignedIn { address: str }
 }
@@ -32,21 +38,23 @@ pub shareable service Errands {
     fn answer(move a: Answer)
     /// An answer, for as long as it is one of the last few.
     fn answered(id: u64) -> Option<Answer>
+    /// Items that a page shows and that are not in the library, so that they can be played.
+    fn show(move items: Vec<music.library.Item>)
     /// Something that was found, by its name.
     fn found(uri: str) -> Option<music.library.Item>
 }
 
-struct Answers { next: u64, kept: Vec<Answer> }
+struct Answers { next: u64, kept: Vec<Answer>, pages: Vec<Vec<music.library.Item>> }
 /// Each open page may look at another one.
 priv const KEPT_ANSWERS: u64 = 4
 
-priv fn new_errands() -> std.sync.Channel<Errand> { std.sync.Channel.new(16) }
+priv fn new_errands() -> std.sync.Channel<Errand> { std.sync.Channel.new(64) }
 priv fn drop_errands(move q: std.sync.Channel<Errand>) { std.sync.Channel.release(move q) }
 
 pub layer Errands.Queue: Errands {
     let waiting: std.sync.Channel<Errand> = new_errands()
     defer drop_errands(move waiting)
-    let answers: Shared<Mutex<Answers>> = Shared.new_mutex(Answers { next: 1, kept: [] })
+    let answers: Shared<Mutex<Answers>> = Shared.new_mutex(Answers { next: 1, kept: [], pages: [] })
 
     fn give(move e: Errand) -> bool { waiting.try_send(move e).is_ok() }
     fn take(wait_ns: u64) -> Option<Errand> { waiting.recv_timeout(wait_ns).ok() }
@@ -64,8 +72,16 @@ pub layer Errands.Queue: Errands {
             Option<Answer>.None
         })
     }
+    fn show(move items: Vec<music.library.Item>) {
+        let fresh = Option.Some(move items)
+        Shared.with_mutex(answers, { mut all =>
+            if all.pages.len() >= KEPT_ANSWERS { let _ = try all.pages.remove(0) }
+            if std.mem.replace(mut fresh, .None) is .Some(x) { all.pages.push(x) }
+        })
+    }
     fn found(uri: str) -> Option<music.library.Item> {
         Shared.with_mutex(answers, { all =>
+            for p in all.pages { for i in p { if i.uri == uri { return .Some(i.clone()) } } }
             for a in all.kept { for i in a.items { if i.uri == uri { return .Some(i.clone()) } } }
             Option<music.library.Item>.None
         })

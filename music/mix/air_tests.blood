@@ -1,0 +1,177 @@
+namespace music.mix
+
+/// A melody without a beat, so that the blends are plain ones. Every item has its own pitch.
+priv fn tune(seconds: u64, pitch: f64, level: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(seconds * SAMPLE_RATE * 2)
+    for i in 0..seconds * SAMPLE_RATE {
+        let s = std.f64.sin(i.to_f64() / SAMPLE_RATE.to_f64() * pitch * 6.283185307179586).to_f32() * level
+        out.push(s)
+        out.push(s)
+    }
+    out
+}
+
+/// One item of a rehearsal: its sound, whether it is a clip, and how much of it has come.
+struct Act { number: u64, is_clip: bool, sound: Vec<f32>, at: u64 }
+
+priv fn act(number: u64, is_clip: bool, move sound: Vec<f32>) -> Act { Act { number, is_clip, sound, at: 0 } }
+
+/// Plays a programme as the player does: an item is only offered once the one before it is
+/// complete. Returns the sound, and where each item began.
+priv fn rehearse(manner: Manner, move acts: Vec<Act>, piece: u64) -> (Vec<f32>, Vec<Begins>, u64) {
+    let a = Air.new(manner)
+    let out: Vec<f32> = []
+    let began: Vec<Begins> = []
+    let (offered, most) = (0u64, 0u64)
+    for round in 0..100_000u64 {
+        if offered < acts.len() && (offered == 0 || acts[offered - 1].at == acts[offered - 1].sound.len()) {
+            a.add(acts[offered].number, acts[offered].is_clip, acts[offered].sound.len() * 500 / SAMPLE_RATE, 1.0, .None)
+            offered += 1
+        }
+        let busy = false
+        // Sound comes several times faster than it is heard.
+        for n in 0..offered * 4 {
+            let i = n % offered
+            if !a.wants(acts[i].number) || acts[i].at == acts[i].sound.len() { continue }
+            let to = std.num.min(acts[i].at + piece * 2, acts[i].sound.len())
+            a.push(acts[i].number, acts[i].sound.view_of()[acts[i].at..to])
+            acts[i].at = to
+            if to == acts[i].sound.len() { a.complete(acts[i].number); if i + 1 == acts.len() { a.finish() } }
+            busy = true
+        }
+        let before = out.len()
+        for b in a.take(4_410, mut out) { began.push(Begins { at: b.at + before / 2, ..b }) }
+        // How much had to come before anything was heard.
+        if most == 0 && out.len() > 0 { most = acts[0].at / 2 }
+        if a.is_empty() && !busy { break }
+        let _ = round
+    }
+    (out, began, most)
+}
+
+test "without blending, songs follow each other sample by sample" {
+    let acts: Vec<Act> = [act(1, false, tune(70, 220.0, 0.3)), act(2, false, tune(20, 330.0, 0.3))]
+    let want = acts[0].sound.clone()
+    want.append_copy(acts[1].sound)
+    let (out, began, _) = rehearse(Manner { blend: false }, acts, 4_410)
+    assert out == want
+    assert began == [Begins { number: 1, at: 0, skipped: 0.0, shared: 0.0 }, Begins { number: 2, at: 70 * SAMPLE_RATE, skipped: 0.0, shared: 0.0 }]
+}
+
+test "a first song is heard at once, and songs overlap once each" {
+    let (out, began, most) = rehearse(Manner {}, [act(1, false, tune(120, 220.0, 0.3)), act(2, false, tune(90, 330.0, 0.3)), act(3, false, tune(60, 262.0, 0.3))], 4_410)
+    assert most < SAMPLE_RATE
+    assert began.len() == 3 && began[1].number == 2 && began[2].number == 3
+    let seconds = out.len().to_f64() / (SAMPLE_RATE * 2).to_f64()
+    // How long the overlaps are is a matter of taste. That they are there, once each, is not.
+    let shared = began[1].shared + began[2].shared
+    assert shared > 1.0 && std.f64.abs(seconds - (270.0 - shared)) < 0.2
+    assert std.f64.abs(began[1].at.to_f64() / SAMPLE_RATE.to_f64() - (120.0 - began[1].shared)) < 0.2
+    // Never a hole.
+    for at in 0..out.len() / 8_820 {
+        let sum = 0.0f64
+        for s in out.view_of()[at * 8_820..(at + 1) * 8_820] { sum += (s * s).to_f64() }
+        assert sum / 8_820.0 > 0.01
+    }
+}
+
+test "a clip is as loud as the song, and may be shorter than a blend" {
+    let (out, began, _) = rehearse(Manner {}, [act(1, false, tune(100, 220.0, 0.2)), act(2, true, tune(20, 440.0, 0.02)), act(3, false, tune(60, 262.0, 0.2)), act(4, true, tune(1, 440.0, 0.2)), act(5, false, tune(60, 330.0, 0.2))], 4_410)
+    assert began.len() == 5
+    // In the middle of the clip.
+    let from = (began[1].at + 9 * SAMPLE_RATE) * 2
+    let top = 0.0f32
+    for s in out.view_of()[from..from + SAMPLE_RATE * 2] { top = std.f32.max(top, s) }
+    // At most four times louder than it was.
+    assert top > 0.07 && top < 0.09
+    assert out.len() / SAMPLE_RATE / 2 > 215
+}
+
+priv fn three() -> Vec<Act> { [act(1, false, tune(80, 220.0, 0.3)), act(2, true, tune(12, 440.0, 0.2)), act(3, false, tune(70, 262.0, 0.3))] }
+
+test "the size of the pieces does not change where things begin" {
+    let (_, one, _) = rehearse(Manner {}, three(), 4_410)
+    let (_, two, _) = rehearse(Manner {}, three(), 1_024)
+    assert one.len() == 3 && two.len() == 3
+    for i in 0..3u64 { assert std.num.max(one[i].at, two[i].at) - std.num.min(one[i].at, two[i].at) < 9_000 }
+}
+
+test "a clip is as loud as all of a song, and not as its last quiet seconds" {
+    for known in [true, false] {
+        let a = Air.new(Manner {})
+        let song = tune(40, 220.0, 0.2)
+        let m = Loudness.new()
+        m.push(song)
+        song.append_copy(tune(20, 220.0, 0.01))
+        a.add_song(1, 60_000, 0.5, if known { .Some((m.power() ?? 0.0) / 4.0) } else { .None })
+        a.push(1, song)
+        a.complete(1)
+        a.add_clip(2)
+        a.push(2, tune(20, 440.0, 0.4))
+        a.complete(2)
+        a.finish()
+        let out: Vec<f32> = []
+        let b = a.take(SAMPLE_RATE * 90, mut out)
+        let top = 0.0f32
+        for s in out.view_of()[(b[1].at + SAMPLE_RATE * 9) * 2..(b[1].at + SAMPLE_RATE * 10) * 2] { top = std.f32.max(top, s) }
+        assert top > 0.09 && top < 0.11
+    }
+}
+
+test "what has not begun to mix can be taken back" {
+    let a = Air.new(Manner {})
+    let (one, two, three) = (tune(60, 220.0, 0.3), tune(60, 330.0, 0.3), tune(60, 262.0, 0.3))
+    a.add_song(1, 60_000, 1.0, .None)
+    a.push(1, one)
+    a.complete(1)
+    a.add_song(2, 60_000, 1.0, .None)
+    a.push(2, two.view_of()[0..SAMPLE_RATE * 2 * 35])
+    let out: Vec<f32> = []
+    let began = a.take(SAMPLE_RATE * 30, mut out)
+    assert began.len() == 1 && a.following() == 1 && a.current() == .Some(1)
+    assert a.take_back_after(1) && a.following() == 0 && !a.has(2)
+    a.add_song(3, 60_000, 1.0, .None)
+    a.push(3, three)
+    a.complete(3)
+    a.finish()
+    let rest = a.take(SAMPLE_RATE * 200, mut out)
+    assert rest.len() == 1 && rest[0].number == 3 && a.is_empty()
+    // Nothing of the song that was taken back: it would have been longer.
+    assert out.len() / SAMPLE_RATE / 2 >= 111 && out.len() / SAMPLE_RATE / 2 <= 120
+    assert !a.take_back_after(1)
+}
+
+test "a song that comes too slowly for a good join begins all the same" {
+    let a = Air.new(Manner {})
+    a.add_song(1, 50_000, 1.0, .None)
+    a.push(1, tune(50, 220.0, 0.3))
+    a.complete(1)
+    a.add_song(2, 50_000, 1.0, .None)
+    a.push(2, tune(5, 330.0, 0.3))
+    let out: Vec<f32> = []
+    assert a.take(SAMPLE_RATE * 60, mut out).len() == 1 && a.current() == .Some(1)
+    let before = out.len()
+    a.let_go(mut out)
+    assert out.len() == before
+    assert a.take(SAMPLE_RATE, mut out).len() == 1 && a.current() == .Some(2)
+}
+
+test "when the next song is late, the end of this one is still heard" {
+    let a = Air.new(Manner {})
+    a.add_song(1, 50_000, 1.0, .None)
+    a.push(1, tune(50, 220.0, 0.3))
+    a.complete(1)
+    let out: Vec<f32> = []
+    let _ = a.take(SAMPLE_RATE * 60, mut out)
+    let before = out.len()
+    // Some is held back for a blend.
+    assert before < SAMPLE_RATE * 2 * 45
+    a.let_go(mut out)
+    assert out.len() == SAMPLE_RATE * 2 * 50
+    a.add_song(2, 50_000, 1.0, .None)
+    a.push(2, tune(50, 330.0, 0.3))
+    a.complete(2)
+    a.finish()
+    let began = a.take(SAMPLE_RATE * 60, mut out)
+    assert began.len() == 1 && a.is_empty() && out.len() >= SAMPLE_RATE * 2 * 99
+}

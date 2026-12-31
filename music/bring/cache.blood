@@ -1,0 +1,100 @@
+/// What Music Assistant only has in its cache: the songs of Apple Music's playlists, and the episodes
+/// of podcasts with the place where somebody stopped.
+namespace music.bring
+
+@derive(std.Json)
+priv struct CachedAlbum { name: Option<str> }
+@derive(std.Json)
+priv struct CachedSong {
+    item_id: str, name: Option<str>, version: Option<str>, duration: Option<f64>
+    artists: Option<Vec<Artist>>, album: Option<CachedAlbum>, external_ids: Option<Vec<Vec<str>>>, metadata: Option<Details>
+}
+@derive(std.Json)
+priv struct Resume { fully_played: Option<bool>, resume_position_ms: Option<u64> }
+@derive(std.Json)
+priv struct CachedEpisode { uri: Option<str>, resume_point: Option<Resume> }
+@derive(std.Json)
+priv struct CachedPage { items: Vec<Option<CachedEpisode>> }
+
+priv const SONGS: str = "_get_playlist_tracks_cached."
+
+/// `ID.PAGE.` of a playlist's page. After that comes when the playlist last changed.
+fn page_of(key: str) -> Option<(str, u64)> {
+    if !key.starts_with(SONGS) { return .None }
+    let rest = "${key[SONGS.len()..key.len()]}"
+    // The id has a dot itself, as in `p.abc`.
+    let first = rest.find(".") catch { _ => return .None }
+    let second = rest.find_from(".", first + 1) catch { _ => return .None }
+    let third = rest.find_from(".", second + 1) catch { _ => rest.len() }
+    let page = std.num.parse_u64("${rest[second + 1..third]}") catch { _ => return .None }
+    .Some(("${rest[0..second]}", page))
+}
+
+priv fn CachedSong.item(s: CachedSong) -> music.library.Item {
+    let version = s.version ?? ""
+    let names = (s.artists ?? []).map { a => (a.name ?? "").clone() }
+    let album = if s.album is .Some(a) { (a.name ?? "").clone() } else { "" }
+    let art = if s.metadata is .Some(m) { picture_in(m.images ?? []) } else { "" }
+    music.library.Item {
+        uri: our_name("apple_music", "track", s.item_id), title: if version.is_empty() { (s.name ?? "").clone() } else { "${s.name ?? ""} ($version)" }
+        artists: std.text.join(names, ", "), album, art, seconds: std.f64.min(std.f64.max(s.duration ?? 0.0, 0.0), 86_400.0).to_u32()
+    }
+}
+
+priv fn CachedSong.codes(s: CachedSong) -> str {
+    let out: Vec<str> = []
+    for pair in s.external_ids ?? [] { if pair.len() == 2 && pair[0] == "isrc" { out.push(pair[1].clone()) } }
+    std.text.join(out, ",")
+}
+
+/// Fills `inside` with the names of the songs of each playlist, and puts songs that are nowhere else
+/// on the shelf.
+fn read_cache(path: str, mut shelf: music.library.Shelf, mut c: Counts, uris: Map<str, str>, origins: Map<str, str>, mut inside: Map<str, Vec<str>>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    // The newest first, because a playlist that changed is there more than once.
+    let t = ask(mut db, "SELECT key, data FROM cache WHERE key LIKE '_get_playlist_tracks_cached.%' AND provider LIKE 'apple_music%' ORDER BY id DESC")?
+    let version: Map<str, str> = Map.new()
+    let pages: Map<str, Vec<(u64, Vec<str>)>> = Map.new()
+    for i in 0..t.len() {
+        let key = t.text(i, 0)
+        let .Some(p) = page_of(key) else { continue }
+        let changed = "${key[SONGS.len() + p.0.len() + "${p.1}".len() + 2..key.len()]}"
+        if (version.lookup(p.0) ?? changed) != changed { continue }
+        version.insert(p.0.clone(), changed.clone())
+        let songs = std.json.decode<Vec<CachedSong>>(t.text(i, 1)) catch { _ => { c.left_out += 1; continue } }
+        let names: Vec<str> = []
+        for s in songs {
+            let known = uris.lookup("track ${origins.lookup("track apple_music ${s.item_id}") ?? ""}")
+            if known is .Some(u) { names.push(u.clone()); continue }
+            let item = s.item()
+            if item.uri.is_empty() { continue }
+            names.push(item.uri.clone())
+            shelf.apply(music.library.Record.of(item))
+            shelf.apply(code_record(names[names.len() - 1], s.codes(), if s.metadata is .Some(m) { m.explicit } else { Option<bool>.None }))
+        }
+        let all = pages.lookup(p.0) ?? []
+        if !(all.any { x => x.0 == p.1 }) { all.push((p.1, names)) }
+        pages.insert(p.0.clone(), all)
+    }
+    pages.for_each { id, all =>
+        let sorted = all.clone()
+        sorted.sort_by { a, b => a.0.cmp(b.0) }
+        let names: Vec<str> = []
+        for x in sorted { for n in x.1 { names.push(n.clone()) } }
+        c.in_lists += names.len()
+        inside.insert(our_name("apple_music", "playlist", id), names)
+    }
+    t = ask(mut db, "SELECT data FROM cache WHERE key LIKE 'shows/%/episodes.%' AND provider LIKE 'spotify%' ORDER BY id")?
+    for i in 0..t.len() {
+        let page = std.json.decode<CachedPage>(t.text(i, 0)) catch { _ => continue }
+        for e in page.items {
+            let .Some(x) = e else { continue }
+            let .Some(r) = x.resume_point else { continue }
+            let (done, seconds) = (r.fully_played ?? false, (r.resume_position_ms ?? 0) / 1000)
+            if !done && seconds == 0 { continue }
+            shelf.apply(music.library.Record { op: "stop", uri: (x.uri ?? "").clone(), at: .Some(if done { 0 } else { std.num.min(seconds, 86_400).to_i64() }), on: .Some(done) })
+            c.stops += 1
+        }
+    }
+}

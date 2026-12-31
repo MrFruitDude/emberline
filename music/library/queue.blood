@@ -29,6 +29,17 @@ pub struct Row {
     pub item: u32
     /// Where it belongs when the queue is not shuffled.
     pub place: u32
+    /// The radio added this song, so it may take it out again. False for what a person added.
+    pub radio: bool = false
+}
+
+/// One place of a new order.
+@derive(Eq, Show)
+pub enum Placed {
+    /// The row with this number.
+    Keep { id: u64 }
+    /// A new row.
+    New { item: u32, radio: bool }
 }
 
 pub struct Queue {
@@ -38,11 +49,13 @@ pub struct Queue {
     priv is_shuffled: bool
     priv again: Repeat
     priv next_id: u64
+    /// Which radio goes on after the last song: empty for none, `any`, or the id of a station.
+    pub station: str
 }
 
-pub fn Queue.new() -> Queue { Queue { rows: [], now: 0, is_shuffled: false, again: .Off, next_id: 1 } }
+pub fn Queue.new() -> Queue { Queue { rows: [], now: 0, is_shuffled: false, again: .Off, next_id: 1, station: "" } }
 
-fn Queue.saved(items: Vec<u32>, places: Vec<u32>, now: i64, shuffled: bool, repeat: Repeat) -> Queue {
+fn Queue.saved(items: Vec<u32>, places: Vec<u32>, now: i64, shuffled: bool, repeat: Repeat, radio: Vec<u32>, station: str) -> Queue {
     let q = Queue.new()
     // Each row must have a place of its own. If not, the order they are in is the best guess.
     let taken: Vec<bool> = Vec.filled(items.len(), false)
@@ -55,8 +68,10 @@ fn Queue.saved(items: Vec<u32>, places: Vec<u32>, now: i64, shuffled: bool, repe
         q.rows.push(Row { id: q.next_id, item: items[i], place: if sound { places[i] } else { i.to_u32() } })
         q.next_id += 1
     }
+    for i in radio { if i.to_u64() < q.rows.len() { q.rows[i.to_u64()].radio = true } }
     q.is_shuffled = shuffled
     q.again = repeat
+    q.station = station.clone()
     q.set_now(now)
     q
 }
@@ -70,6 +85,9 @@ fn Queue.set_now(mut q: Queue, at: i64) { q.now = std.num.min(std.num.max(at, 0)
 
 /// The row that plays, or would play first.
 pub fn Queue.current(q: Queue) -> Option<Row> { if q.now < q.rows.len() { .Some(q.rows[q.now]) } else { .None } }
+
+/// The number of the row that plays, or 0.
+pub fn Queue.current_id(q: Queue) -> u64 { if q.current() is .Some(r) { r.id } else { 0 } }
 
 /// The row after `id` when nobody skips, without going there. Needed to prepare it in time.
 pub fn Queue.after(q: Queue, id: u64) -> Option<Row> {
@@ -87,6 +105,22 @@ priv fn Queue.index(q: Queue, id: u64) -> Option<u64> {
 /// Goes to a row. Returns whether it is there.
 pub fn Queue.go_to(mut q: Queue, id: u64) -> bool {
     let .Some(i) = q.index(id) else { return false }
+    q.now = i
+    true
+}
+
+/// The player went on to this row by itself. Somebody may just have put others in front of it, when
+/// it was too late to change what follows. Those are not skipped: they come right after it.
+pub fn Queue.go_on_to(mut q: Queue, id: u64) -> bool {
+    let .Some(i) = q.index(id) else { return false }
+    if i > q.now + 1 && q.again != .One {
+        let r = q.rows[i]
+        let at = i
+        while at > q.now + 1 { q.rows[at] = q.rows[at - 1]; at -= 1 }
+        q.rows[at] = r
+        if !q.is_shuffled { for n in 0..q.rows.len() { q.rows[n].place = n.to_u32() } }
+        i = at
+    }
     q.now = i
     true
 }
@@ -109,6 +143,7 @@ pub fn Queue.finish(mut q: Queue) { q.now = q.rows.len() }
 /// Starts over with these items, beginning with the one at `first`.
 pub fn Queue.replace(mut q: Queue, items: Vec<u32>, first: u64, seed: u64) {
     q.rows.clear()
+    q.station = ""
     q.now = 0
     q.insert(items, 0)
     q.now = std.num.min(first, q.rows.len())
@@ -177,8 +212,57 @@ pub fn Queue.move_to(mut q: Queue, id: u64, to: u64) -> bool {
 pub fn Queue.clear(mut q: Queue, keep_current: bool) {
     let row = q.current()
     q.rows.clear()
+    q.station = ""
     q.now = 0
     if keep_current && row is .Some(r) { q.rows.push(Row { id: r.id, item: r.item, place: 0 }) }
+}
+
+/// Puts the rows from position `from` on into a new order, with new ones between them. What is not in
+/// `order` leaves the queue. `was` are the numbers of those rows as the caller knows them. If they
+/// are others by now, nothing changes: somebody was quicker.
+pub fn Queue.arrange(mut q: Queue, from: u64, was: Vec<u64>, order: Vec<Placed>) -> bool {
+    if from > q.now || from + was.len() != q.rows.len() || from + order.len() > MOST_IN_LIST { return false }
+    for i in 0..was.len() { if q.rows[from + i].id != was[i] { return false } }
+    let playing = if q.now < q.rows.len() { q.rows[q.now].id } else { 0 }
+    let rows: Vec<Row> = Vec.with_capacity(from + order.len())
+    for i in 0..from { rows.push(q.rows[i]) }
+    let fresh: Vec<bool> = Vec.filled(from, false)
+    for p in order {
+        match p {
+            .Keep(id) => {
+                let .Some(i) = q.index(id) else { return false }
+                rows.push(q.rows[i])
+                fresh.push(false)
+            }
+            .New { item, radio } => {
+                rows.push(Row { id: 0, item, place: 0, radio })
+                fresh.push(true)
+            }
+        }
+    }
+    // The current row is never lost.
+    if playing != 0 && !(rows.any { r => r.id == playing }) { return false }
+    // In the unshuffled order, a new row follows the one in front of it.
+    let old = [i for i in 0..rows.len() if !fresh[i]]
+    old.sort_by { (a: u64, b: u64) -> Ordering => rows[a].place.cmp(rows[b].place) }
+    let place: u32 = 0
+    let places: Vec<u32> = Vec.filled(rows.len(), 0)
+    let lead: u64 = 0
+    while lead < rows.len() && fresh[lead] { places[lead] = place; place += 1; lead += 1 }
+    for i in old {
+        let k = i
+        places[k] = place
+        place += 1
+        while k + 1 < rows.len() && fresh[k + 1] { k += 1; places[k] = place; place += 1 }
+    }
+    let finished = q.now >= q.rows.len()
+    for i in 0..rows.len() {
+        rows[i].place = places[i]
+        if fresh[i] { rows[i].id = q.next_id; q.next_id += 1 }
+    }
+    q.rows = move rows
+    if finished { q.now = std.num.min(q.now, q.rows.len()) } else if q.index(playing) is .Some(n) { q.now = n }
+    true
 }
 
 /// Shuffles what is still to come, or puts everything back in its own order.

@@ -8,7 +8,7 @@ test "a reader who is too far behind or ahead is given the server's position" {
     let access = Access { owner: .None }
     let page_files = Page.empty()
     let zeros: [u8; 16] = [0; 16]
-    provide { std.sys.Host, State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes(zeros), http.SseHubConfig {}), SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", "", access, page_files) } {
+    provide { std.sys.Host, State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes(zeros), http.SseHubConfig {}), SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", "", access, page_files) } {
         publish(lamp(true), 1)
         let page = http.TestServer.new()?
         let _ = page.call(http.TestReq.get("/api/changes/999999").host("localhost"))
@@ -22,7 +22,7 @@ test "a reader who is too far behind or ahead is given the server's position" {
 test "the snapshot shows names and values, and repeats are not sent" {
     let access = Access { owner: .None }
     let page_files = Page.empty()
-    provide { std.sys.Host, State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", "", access, page_files) } {
+    provide { std.sys.Host, State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", "", access, page_files) } {
         publish(lamp(true), 5)
         publish(lamp(true), 9)
         let home = std.json.decode<Snapshot>(http.TestServer.new()?.call(http.TestReq.get("/api/home").host("localhost")).body_text()?)?
@@ -38,7 +38,7 @@ test "the snapshot shows names and values, and repeats are not sent" {
 test "commands need our header and a sensible value, then wait for the worker" {
     let access = Access { owner: .None }
     let page_files = Page.empty()
-    provide { std.sys.Host, State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", "", access, page_files) } {
+    provide { std.sys.Host, State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", "", access, page_files) } {
         let page = http.TestServer.new()?
         let on = r#"{"on":true}"#
         assert page.call(http.TestReq.post("/api/hue/light/l1").host("localhost").body_text(on)).status == 403
@@ -53,7 +53,7 @@ test "commands need our header and a sensible value, then wait for the worker" {
 test "a thermostat only takes a safe temperature" {
     let access = Access { owner: .None }
     let page_files = Page.empty()
-    provide { std.sys.Host, State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", "", access, page_files) } {
+    provide { std.sys.Host, State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", "", access, page_files) } {
         let page = http.TestServer.new()?
         let post = http.TestReq.post("/api/hilo/target/7").host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json")
         assert page.call(post.clone().body_text(r#"{"celsius":45}"#)).status == 400
@@ -65,7 +65,7 @@ test "a thermostat only takes a safe temperature" {
 test "only the launcher's own address is heard, and strangers cannot tell" {
     let access = Access { owner: .None }
     let page_files = Page.empty()
-    provide { std.sys.Host, State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", "", access, page_files) } {
+    provide { std.sys.Host, State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", "", access, page_files) } {
         let page = http.TestServer.new()?
         let start = r#"{"event":"start"}"#
         let wrong = page.call(http.TestReq.post("/api/webhook/guess").host("localhost").header("Content-Type", "application/json").body_text(start))
@@ -85,7 +85,7 @@ test "a room is chosen and set by name, and only librespot reports music" {
     let dir = std.r#test.TempDir.with_prefix("rooms")?
     let rooms_dir = dir.path()
     defer std.r#test.TempDir.close_quiet(move dir)
-    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", rooms_dir, access, page_files) } {
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", rooms_dir, access, page_files) } {
         publish([room_switch("Living Room", "chosen", true)], 1)
         let page = http.TestServer.new()?
         let post = http.TestReq.post("/api/room/living-room").host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json")
@@ -117,7 +117,7 @@ test "built files come small when the browser takes it, and only once" {
     std.sys.Fs.write(std.path.join(root, "app.js"), [66, 66])?
     std.sys.Fs.write(std.path.join(root, "app.js.br"), [7])?
     let page_files = load_page(root)?
-    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", "", access, page_files) } {
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", "", access, page_files) } {
         let page = http.TestServer.new()?
         let first = page.call(http.TestReq.get("/").host("localhost"))
         assert first.status == 200 && first.header("content-security-policy").is_some()
@@ -148,7 +148,7 @@ test "a group can have a space and an accent in its name" {
     let dir = std.r#test.TempDir.with_prefix("rooms")?
     let rooms_dir = dir.path()
     defer std.r#test.TempDir.close_quiet(move dir)
-    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", rooms_dir, access, page_files) } {
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("secret-name", "spotify-key", rooms_dir, access, page_files) } {
         Rooms.choose("Den", true)
         let post = http.TestReq.post("/api/group/Caf%C3%A9%20rooms").host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json")
         assert http.TestServer.new()?.call(post.body_text(r#"{"rooms":["Den"],"choose":true}"#)).status == 202

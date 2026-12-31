@@ -11,6 +11,8 @@ CREATE TABLE album_tracks(id INTEGER PRIMARY KEY, track_id INTEGER, album_id INT
 CREATE TABLE tracks(item_id INTEGER PRIMARY KEY, name TEXT, version TEXT, duration INTEGER, play_count INTEGER, last_played INTEGER, metadata json, timestamp_added INTEGER);
 CREATE TABLE radios(item_id INTEGER PRIMARY KEY, name TEXT, play_count INTEGER, last_played INTEGER, metadata json, timestamp_added INTEGER);
 CREATE TABLE playlists(item_id INTEGER PRIMARY KEY, name TEXT, timestamp_added INTEGER);
+CREATE TABLE external_id_lookup(media_type TEXT, external_id_type TEXT, external_id TEXT, item_id INTEGER);
+CREATE TABLE podcasts(item_id INTEGER PRIMARY KEY, name TEXT, publisher TEXT, metadata json, timestamp_added INTEGER);
 CREATE TABLE play_history(id INTEGER PRIMARY KEY, item_id TEXT, provider TEXT, media_type TEXT, timestamp INTEGER, name TEXT, artists json);
 INSERT INTO tracks VALUES(1,'Both','Live',100,3,50,'{"images":[{"type":"thumb","path":"https://i.example/1"}]}',10),(2,'Apple only','',200,0,0,'{}',20),(3,'Nowhere','',1,0,0,'{}',30),(4,'Seen once','',5,0,0,'{}',5);
 INSERT INTO provider_mappings VALUES('track',1,'apple_music','apple_music--a','111',1),('track',1,'spotify','spotify--b','AAA',0),('track',2,'apple_music','apple_music--a','222',1),('track',4,'spotify','spotify--b','DDD',0);
@@ -20,9 +22,20 @@ INSERT INTO track_artists VALUES(1,1),(1,2),(2,2);
 INSERT INTO albums VALUES(1,'Record','{"images":[{"path":"/local/file"},{"path":"https://i.example/a"}]}');
 INSERT INTO album_tracks VALUES(1,1,1),(2,2,1);
 INSERT INTO favorites VALUES('u1','track',1,1),('u2','track',1,1),('u1','playlist',1,1),('u1','track',2,0);
+INSERT INTO external_id_lookup VALUES('track','isrc','USAAA2600001',2),('track','isrc','USAAA2600002',2),('track','musicbrainz_recordingid','m',2);
+INSERT INTO podcasts VALUES(1,'Talks','Someone','{}',1);
+INSERT INTO provider_mappings VALUES('podcast',1,'spotify','spotify--b','SSS',1),('playlist',3,'apple_music','apple_music--a','p.L',1),('playlist',4,'apple_music','apple_music--a','p.M',1);
 INSERT INTO radios VALUES(1,'Station',2,9,'{}',1);
-INSERT INTO playlists VALUES(1,'Trip',1),(2,'Random',2);
+INSERT INTO playlists VALUES(1,'Trip',1),(2,'Random',2),(3,'Old',3),(4,'Unopened',4);
 INSERT INTO play_history VALUES(1,'1','library','track',70,'Both','[]'),(2,'111','apple_music--a','track',60,'Both','[]'),(3,'ZZZ','spotify--b','track',80,'Guest','["Three","Four"]'),(4,'x','podcast--d','podcast_episode',90,'Talk',NULL);
+"#
+
+priv const MADE_UP_CACHE: str = r#"
+CREATE TABLE cache(id INTEGER PRIMARY KEY, key TEXT, provider TEXT, data TEXT);
+INSERT INTO cache VALUES(1,'_get_playlist_tracks_cached.p.L.0.2025-01-01|2025-01-01','apple_music--a','[{"item_id":"999","name":"Gone"}]');
+INSERT INTO cache VALUES(2,'_get_playlist_tracks_cached.p.L.1.2025-02-02|2025-02-02','apple_music--a','[{"item_id":"222","name":"Apple only"}]');
+INSERT INTO cache VALUES(3,'_get_playlist_tracks_cached.p.L.0.2025-02-02|2025-02-02','apple_music--a','[{"item_id":"111","name":"Both"},{"item_id":"333","name":"New","version":"Live","duration":61.5,"artists":[{"name":"Five"}],"album":{"name":"Six"},"external_ids":[["isrc","USAAA2600003"],["other","x"]],"metadata":{"explicit":true,"images":[{"path":"https://i.example/n"}]}}]');
+INSERT INTO cache VALUES(4,'shows/SSS/episodes.limit50.offset0','spotify--b','{"items":[{"uri":"spotify:episode:e1","resume_point":{"fully_played":false,"resume_position_ms":90500}},{"uri":"spotify:episode:e2","resume_point":{"fully_played":true,"resume_position_ms":5}},{"uri":"spotify:episode:e3","resume_point":{"fully_played":false,"resume_position_ms":0}},null]}');
 "#
 
 test "a made-up library comes over whole" {
@@ -34,25 +47,45 @@ test "a made-up library comes over whole" {
         let made = try db.exec(MADE_UP)
         bsqlite.Database.close(move db)
         assert made.is_ok()
+        let cache = dir.join("cache.db")?
+        let second = bsqlite.Database.open_rw(cache)?
+        let filled = try second.exec(MADE_UP_CACHE)
+        bsqlite.Database.close(move second)
+        assert filled.is_ok()
         let before = std.sys.Fs.read(path)?
 
-        let b = bring(path, std.crypto.SipKey.from_bytes([1; 16]))?
-        assert b.counts == Counts { tracks: 3, apple: 1, stations: 1, playlists: 1, favourites: 2, plays: 3, left_out: 3 }
-        let both = b.shelf.find("spotify:track:AAA") ?? fail std.NotFound {}
+        let b = bring(path, cache, std.crypto.SipKey.from_bytes([1; 16]))?
+        assert b.counts == Counts { tracks: 3, apple: 2, stations: 1, playlists: 3, favourites: 2, plays: 3, podcasts: 1, in_lists: 3, unknown_lists: 1, stops: 2, left_out: 3 }
+        let both = b.shelf.find("apple:track:111") ?? fail std.NotFound {}
         assert both == music.library.Item {
-            uri: "spotify:track:AAA", title: "Both (Live)", artists: "One, Two", album: "Record", seconds: 100, art: "https://i.example/1",
-            favourite: true, kept: true, plays: 3, last: 50,
+            uri: "apple:track:111", title: "Both (Live)", artists: "One, Two", album: "Record", seconds: 100, art: "https://i.example/1",
+            favourite: true, kept: true, plays: 3, last: 50, gap: .Waiting,
         }
         assert (b.shelf.find("apple:track:222") ?? both).art == "https://i.example/a"
         assert !(b.shelf.find("spotify:track:DDD") ?? both).kept
-        assert b.shelf.playlists.len() == 1 && b.shelf.playlists[0].uri == "spotify:playlist:PPP" && b.shelf.playlists[0].favourite
+        assert b.shelf.playlists.len() == 3 && b.shelf.playlists[0].uri == "spotify:playlist:PPP" && b.shelf.playlists[0].favourite
         // Both plays of the same song count for one item, oldest first.
         assert b.shelf.history.map { h => h.at } == [60, 70, 80] && b.shelf.history[0].item == b.shelf.history[1].item
         assert (b.shelf.find("spotify:track:ZZZ") ?? both).artists == "Three, Four"
         assert (b.shelf.find("radio:u-u-i-d") ?? both).kind == .Station
+        // What the radio learned: songs get our names, and those that cannot be played are left out.
+        assert b.song_there("library://track/1") == .Some("spotify:track:AAA") && b.song_there("library://track/2") == .None && b.song_there("library://track/9") == .None
+        assert b.song_there("spotify--b://track/DDD") == .Some("spotify:track:DDD") && b.song_there("apple_music--a://track/1") == .None && b.song_there("?") == .None
+        assert b.radio("{}").is_none()
+        // The newest state of a playlist counts, with its pages in order.
+        assert b.shelf.playlists[1].items.map { p => b.shelf.item(p).uri.clone() } == ["apple:track:111", "apple:track:333", "apple:track:222"]
+        let new = b.shelf.find("apple:track:333") ?? both
+        assert new.title == "New (Live)" && new.artists == "Five" && new.album == "Six" && new.seconds == 61 && !new.kept && new.art == "https://i.example/n"
+        assert b.shelf.find("apple:track:999").is_none()
+        let found: Vec<str> = []
+        b.shelf.records({ r => if r.op == "code" { found.push("${r.uri} ${r.title} ${r.on == .Some(true)}") } })
+        assert found == ["apple:track:222 USAAA2600001,USAAA2600002 false", "apple:track:333 USAAA2600003 true"]
+        let show = b.shelf.podcasts()
+        assert show.len() == 1 && b.shelf.item(show[0]).uri == "spotify:show:SSS" && b.shelf.item(show[0]).artists == "Someone"
+        assert b.shelf.stop_in("spotify:episode:e1") == music.library.Stop { seconds: 90, done: false } && b.shelf.stop_in("spotify:episode:e2").done
         // The copy was only read.
         assert std.sys.Fs.read(path)? == before
         std.sys.Fs.write(path, std.bytes.of_str("not a database"))?
-        assert (try bring(path, std.crypto.SipKey.from_bytes([1; 16]))).is_err()
+        assert (try bring(path, "", std.crypto.SipKey.from_bytes([1; 16]))).is_err()
     }
 }

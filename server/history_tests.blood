@@ -92,7 +92,7 @@ test "history and the log are asked for by address" {
         let tmp = std.r#test.TempDir.with_prefix("history")?
         let dir = tmp.path()
         defer std.r#test.TempDir.close_quiet(move tmp)
-        provide { State.Memory, History.Files(dir), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("", "", "", access, page_files) } {
+        provide { State.Memory, History.Files(dir), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("", "", "", access, page_files) } {
             lamp_is(true, LATE)
             lamp_is(false, LATE + 1000)
             let page = http.TestServer.new()?

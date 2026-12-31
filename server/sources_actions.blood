@@ -1,0 +1,143 @@
+/// Lists that make themselves, lyrics, artists, podcasts, and matching songs by hand, as actions. See
+/// `actions.blood`. `sources_web.blood` does the work for both the page and this.
+namespace server
+
+priv const LONGEST: f64 = 2048.0
+
+pub fn source_actions() -> Vec<Action> {
+    [
+        Action { name: "music.autoLists", about: "Lists that make themselves: recent, most played, random, favourites, endless. Play one with music.play", effect: .Read, gives: "{id: string, name: string, about: string, items: number, endless: boolean}[]", words: "recommendations random shuffle mix recently played added" }
+        Action {
+            name: "music.autoList", about: "What is in one of autoLists(). A random one is new each time, and its seed brings it back", effect: .Read
+            args: [
+                Arg { name: "list", kind: .Text, required: true, about: "an id from autoLists()" }
+                Arg { name: "seed", kind: .Whole, most: 9007199254740991.0 }
+            ]
+            gives: "{id: string, name: string, seed: number, items: $ITEM[]}"
+        }
+        Action {
+            name: "music.lyrics", about: "The words of a song, with the seconds of each line when they are known. What plays now when uri is left out", effect: .Read, words: "text sing karaoke"
+            args: [Arg { name: "uri", kind: .Text, most: LONGEST }]
+            gives: "{timed: boolean, instrumental: boolean, lines: {at: number, text: string}[], source: string}"
+        }
+        Action {
+            name: "music.artist", about: "Who an artist is, their records, and their songs in the library", effect: .Read, words: "band singer biography albums discography"
+            args: [Arg { name: "name", kind: .Text, required: true }]
+            gives: "{name: string, about: string, about_link: string, albums: {title: string, year: number, kind: string}[], songs: $ITEM[]}"
+        }
+        Action { name: "music.podcasts", about: "The podcasts in the library", effect: .Read, gives: "$ITEM[]", words: "shows talk" }
+        Action {
+            name: "music.podcast", about: "Fifty episodes of a podcast, newest first, with where somebody stopped. Play one with music.play", effect: .Read, words: "episodes"
+            args: [
+                Arg { name: "uri", kind: .Text, most: LONGEST, required: true, about: "from podcasts()" }
+                Arg { name: "from", kind: .Whole, most: 100_000.0, about: "how many newer ones to leave out" }
+            ]
+            gives: "{title: string, about: string, more: boolean, episodes: {uri: string, title: string, about: string, date: string, seconds: number, resume: number, done: boolean, note: string}[]}"
+        }
+        Action {
+            name: "music.matchSong", about: "Says which Spotify song is the same recording as one of another service, or has it looked for again", path: "/api/music/match", route: 260, words: "apple link same"
+            args: [
+                Arg { name: "uri", kind: .Text, most: LONGEST, required: true }
+                Arg { name: "to", kind: .Text, about: "a uri from search()" }
+                Arg { name: "again", kind: .Yes }
+            ]
+        }
+        Action {
+            name: "music.markHeard", about: "Corrects where somebody stopped in an episode, or marks it as heard", path: "/api/music/heard", route: 261, words: "podcast resume progress"
+            args: [
+                Arg { name: "uri", kind: .Text, most: LONGEST, required: true }
+                Arg { name: "seconds", kind: .Whole, most: 86_400.0, about: "0 for the beginning" }
+                Arg { name: "done", kind: .Yes }
+            ]
+        }
+    ]
+}
+
+@derive(std.Json)
+priv struct TextAuto { id: str, name: str, seed: u64, items: Vec<TextItem> }
+@derive(std.Json)
+priv struct TextLyrics { timed: bool, instrumental: bool, lines: Vec<LyricLine>, source: str }
+@derive(std.Json)
+priv struct TextRelease { title: str, year: u32, kind: str }
+@derive(std.Json)
+priv struct TextArtist { name: str, about: str, about_link: str, albums: Vec<TextRelease>, songs: Vec<TextItem> }
+@derive(std.Json)
+priv struct TextTalk { uri: str, title: str, about: str, date: str, seconds: u32, resume: u32, done: bool, note: str }
+@derive(std.Json)
+priv struct TextPodcast { title: str, about: str, more: bool, episodes: Vec<TextTalk> }
+
+priv fn text_of_arg(args: std.json.Value, name: str) -> str { if args.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// How long an answer from the internet may take. An artist needs several questions, one a second.
+priv const FACT_MS: u64 = 40_000
+
+/// One look: finished, or still being found out.
+priv fn look_once(name: str, args: std.json.Value) -> Option<Done> needs { State, Library, Errands, Facts, std.sys.Clock } {
+    let uri = text_of_arg(args, "uri")
+    let (state, data) = match name {
+        "music.lyrics" => {
+            let .Some(s) = song_to_read(uri) else { return .Some(Done.refused(404, if uri.is_empty() { "nothing plays now" } else { "that is not known here" })) }
+            let a = lyrics_answer(s)
+            (a.state.clone(), std.json.encode(TextLyrics { timed: a.timed, instrumental: a.instrumental, lines: a.lines.clone(), source: a.source.clone() }))
+        }
+        "music.artist" => {
+            let who = text_of_arg(args, "name")
+            if music.match.plain(who).is_empty() { return .Some(Done.refused(400, "whose name?")) }
+            let a = artist_answer(who)
+            (if a.state == "none" { "ready" } else { a.state.clone() }, std.json.encode(TextArtist {
+                name: a.name.clone(), about: a.about.clone(), about_link: a.about_link.clone(), songs: a.songs.map { s => told_item(s) }
+                albums: a.albums.map { r => TextRelease { title: r.title.clone(), year: r.year, kind: r.kind.clone() } }
+            }))
+        }
+        _ => {
+            let .Some(a) = podcast_answer(uri, (number_of(args, "from") ?? 0.0).to_u64()) else { return .Some(Done.refused(404, "no such podcast")) }
+            (a.state.clone(), std.json.encode(TextPodcast {
+                title: a.podcast.title.clone(), about: a.podcast.about.clone(), more: a.more
+                episodes: a.items.map { x => TextTalk { uri: x.uri.clone(), title: x.title.clone(), about: x.about.clone(), date: x.date.clone(), seconds: x.seconds, resume: x.resume, done: x.done, note: x.note.clone() } }
+            }))
+        }
+    }
+    match state {
+        "ready" => .Some(Done { status: 200, data })
+        "none" => .Some(Done.refused(404, "nobody has that"))
+        "failed" => .Some(Done.refused(502, "there was no answer. Try again in a minute"))
+        _ => .None
+    }
+}
+
+priv fn read_source(name: str, args: std.json.Value) -> Done needs { State, Library, Errands, Facts, std.sys.Clock } {
+    match name {
+        "music.autoLists" => return Done { status: 200, data: std.json.encode(lists_answer().lists) }
+        "music.podcasts" => return Done { status: 200, data: std.json.encode(Library.podcasts().map { i => told_item(shown(i)) }) }
+        "music.autoList" => {
+            let seed = if number_of(args, "seed") is .Some(n) { n.to_u64() } else { fresh_seed() }
+            let .Some(a) = auto_answer(text_of_arg(args, "list"), seed) else { return Done.refused(404, "no such list") }
+            return Done { status: 200, data: std.json.encode(TextAuto { id: a.id.clone(), name: a.name.clone(), seed: a.seed, items: a.items.map { i => told_item(i) } }) }
+        }
+        _ => {}
+    }
+    let end = std.sys.Clock.now() + FACT_MS * 1_000_000
+    while true {
+        // Taken before the look, so that an answer in between still ends the wait.
+        let seq = State.snapshot().seq
+        if look_once(name, args) is .Some(d) { return d }
+        let now = std.sys.Clock.now()
+        if now >= end || std.tasks.scope_cancelled() { break }
+        State.wait(seq, (end - now) / 1_000_000 + 1)
+    }
+    Done.refused(504, "that took too long. Try again, it may be there by then")
+}
+
+pub layer Actions.Sources: Actions needs { Actions, State, http.SseHub, Library, Errands, Facts, std.sys.Clock } {
+    fn things() -> Vec<Thing> { Actions.things() }
+    fn all() -> Vec<Action> {
+        let list = Actions.all()
+        list.append_move(source_actions())
+        list
+    }
+    fn perform(name: str, target: str, args: std.json.Value) -> Done {
+        let own = source_actions()
+        let .Some(i) = find_action(own, name) else { return Actions.perform(name, target, args) }
+        if own[i].route == 0 { read_source(name, args) } else { Done.from_answer(change_source(own[i].route, args)) }
+    }
+}

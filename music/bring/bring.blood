@@ -13,19 +13,48 @@ pub struct Counts {
     pub playlists: u64 = 0
     pub favourites: u64 = 0
     pub plays: u64 = 0
-    /// What has no counterpart here: lists that Music Assistant makes up, podcasts, and songs
-    /// without a known origin.
+    pub podcasts: u64 = 0
+    /// Songs in playlists of Apple Music, and episodes that somebody began or heard.
+    pub in_lists: u64 = 0
+    /// Playlists of Apple Music whose songs are not in the cache. Opening one in Music Assistant puts
+    /// them there.
+    pub unknown_lists: u64 = 0
+    pub stops: u64 = 0
+    /// What has no counterpart here: lists that Music Assistant makes up, and songs without a known
+    /// origin.
     pub left_out: u64 = 0
 }
 
-pub struct Brought { pub shelf: music.library.Shelf, pub counts: Counts }
+pub struct Brought {
+    pub shelf: music.library.Shelf
+    pub counts: Counts
+    /// Our name for each song, by its number there.
+    pub songs: Map<str, str>
+}
 
-priv struct Table { rows: bsqlite.RowSet }
+/// Moves what the radio of Music Assistant learned about somebody's taste. `None` when the text is
+/// something else.
+pub fn Brought.radio(b: Brought, text: str) -> Option<music.radio.Memory> {
+    let .Some(m) = music.radio.Memory.load(text) else { return .None }
+    m.move_to({ id => b.song_there(id) })
+    .Some(move m)
+}
 
-priv fn ask(mut db: bsqlite.Database, sql: str) -> Table needs { std.sys.Fs } fails { bsqlite.Error } { Table { rows: db.query(sql)? } }
-priv fn Table.len(t: Table) -> u64 { t.rows.len() }
+/// Such as `library://track/12`, or `spotify--abc://track/4iV5` for a song that was only seen.
+fn Brought.song_there(b: Brought, id: str) -> Option<str> {
+    let at = id.find("://track/") catch { _ => return .None }
+    let (from, name) = ("${id[0..at]}", "${id[at + 9..id.len()]}")
+    let uri = if from == "library" { b.songs.lookup("track $name") ?? "" } else { our_name("${from.split("--")[0]}", "track", name) }
+    // Songs of other services cannot be played yet.
+    if uri.starts_with("spotify:") { .Some(uri) } else { .None }
+}
 
-priv fn Table.int(t: Table, row: u64, col: u64) -> i64 {
+struct Table { rows: bsqlite.RowSet }
+
+fn ask(mut db: bsqlite.Database, sql: str) -> Table needs { std.sys.Fs } fails { bsqlite.Error } { Table { rows: db.query(sql)? } }
+fn Table.len(t: Table) -> u64 { t.rows.len() }
+
+fn Table.int(t: Table, row: u64, col: u64) -> i64 {
     match t.rows.cell(row, col) {
         .Some(.Int(n)) => n
         _ => 0
@@ -33,7 +62,7 @@ priv fn Table.int(t: Table, row: u64, col: u64) -> i64 {
 }
 
 /// Safe text: anything that is not UTF-8 becomes a replacement sign, and control signs go.
-priv fn Table.text(t: Table, row: u64, col: u64) -> str {
+fn Table.text(t: Table, row: u64, col: u64) -> str {
     match t.rows.cell(row, col) {
         .Some(.Text(b)) => {
             let out = std.bytes.Bytes.new()
@@ -45,14 +74,26 @@ priv fn Table.text(t: Table, row: u64, col: u64) -> str {
     }
 }
 
+/// The name in Spotify of every song that Music Assistant found there, by its number.
+priv fn at_spotify(mut db: bsqlite.Database) -> Map<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<str, str> = Map.new()
+    let t = ask(mut db, "SELECT item_id, provider_item_id FROM provider_mappings WHERE media_type = 'track' AND provider_domain = 'spotify'")?
+    for i in 0..t.len() { if !out.contains("track ${t.int(i, 0)}") { out.insert("track ${t.int(i, 0)}", our_name("spotify", "track", t.text(i, 1))) } }
+    out
+}
+
 @derive(std.Json)
-priv struct Image { path: Option<str> }
+struct Image { path: Option<str> }
 @derive(std.Json)
-priv struct Details { images: Option<Vec<Image>> }
+struct Details { images: Option<Vec<Image>>, explicit: Option<bool> }
 
 priv fn picture(json: str) -> str {
     let d = std.json.decode<Details>(json) catch { _ => return "" }
-    for i in d.images ?? [] {
+    picture_in(d.images ?? [])
+}
+
+fn picture_in(images: Vec<Image>) -> str {
+    for i in images {
         let p = i.path ?? ""
         if p.starts_with("https://") && p.len() < 1_000 && !p.contains(" ") { return p.clone() }
     }
@@ -63,30 +104,32 @@ priv fn picture(json: str) -> str {
 fn our_name(domain: str, kind: str, id: str) -> str {
     if id.is_empty() || id.len() > 1_000 { return "" }
     match domain {
-        "spotify" => "spotify:$kind:$id"
+        "spotify" => "spotify:${if kind == "podcast" { "show" } else { kind.clone() }}:$id"
         "apple_music" => "apple:$kind:$id"
         "radiobrowser" if kind == "radio" => "radio:$id"
         _ => ""
     }
 }
 
-/// The best name for each item of one kind. Spotify comes first, because Emberline can play it.
+/// The best name for each item of one kind. Spotify comes first, because Emberline can play it. But
+/// what somebody keeps at another service, and Music Assistant only found in Spotify, stays what it
+/// was: Emberline looks for it by stricter rules.
 priv fn names(mut db: bsqlite.Database, kind: str, mut by_origin: Map<str, str>) -> Map<i64, (str, bool)> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: Map<i64, (str, bool)> = Map.new()
     let t = ask(mut db, "SELECT item_id, provider_domain, provider_instance, provider_item_id, in_library FROM provider_mappings WHERE media_type = '$kind'")?
-    let best: Map<i64, bool> = Map.new()
+    let best: Map<i64, u64> = Map.new()
     for i in 0..t.len() {
         let domain = t.text(i, 1)
         let id = t.text(i, 3)
         let name = our_name(domain, kind, id)
         if name.is_empty() { continue }
         let item = t.int(i, 0)
-        let mine = domain == "spotify"
+        let rank: u64 = (if t.int(i, 4) != 0 { 2 } else { 0 }) + (if domain == "spotify" { 1 } else { 0 })
         let had = out.lookup(item)
         let kept = t.int(i, 4) != 0 || (if had is .Some(h) { h.1 } else { false })
-        let take = had.is_none() || (mine && !(best.lookup(item) ?? false))
+        let take = had.is_none() || rank > (best.lookup(item) ?? 0)
         let use = if take { name.clone() } else if had is .Some(h) { h.0.clone() } else { name.clone() }
-        if take { best.insert(item, mine) }
+        if take { best.insert(item, rank) }
         out.insert(item, (use, kept))
         by_origin.insert("$kind ${t.text(i, 2)} $id", "$item")
         by_origin.insert("$kind $domain $id", "$item")
@@ -94,8 +137,9 @@ priv fn names(mut db: bsqlite.Database, kind: str, mut by_origin: Map<str, str>)
     out
 }
 
-/// `key` is for `Shelf.new`.
-pub fn bring(path: str, key: std.crypto.SipKey) -> Brought needs { std.sys.Fs } fails { bsqlite.Error } {
+/// `cache` is a copy of `cache.db`, or empty. Only that one has what is in the playlists of Apple Music,
+/// and where somebody stopped in an episode. `key` is for `Shelf.new`.
+pub fn bring(path: str, cache: str, key: std.crypto.SipKey) -> Brought needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(path)?
     defer bsqlite.Database.close(move db)
     let shelf = music.library.Shelf.new(key)
@@ -104,10 +148,18 @@ pub fn bring(path: str, key: std.crypto.SipKey) -> Brought needs { std.sys.Fs } 
     let track_names = names(mut db, "track", mut origins)?
     let radio_names = names(mut db, "radio", mut origins)?
     let list_names = names(mut db, "playlist", mut origins)?
+    let show_names = names(mut db, "podcast", mut origins)?
+    let codes: Map<i64, str> = Map.new()
 
     let loved: Set<str> = Set.new()
     let t = ask(mut db, "SELECT DISTINCT media_type, item_id FROM favorites WHERE favorite = 1")?
     for i in 0..t.len() { let _ = loved.insert("${t.text(i, 0)} ${t.int(i, 1)}") }
+
+    t = ask(mut db, "SELECT item_id, external_id FROM external_id_lookup WHERE media_type = 'track' AND external_id_type = 'isrc'")?
+    for i in 0..t.len() {
+        let id = t.int(i, 0)
+        codes.insert(id, if codes.lookup(id) is .Some(a) { "$a,${t.text(i, 1)}" } else { t.text(i, 1) })
+    }
 
     let artists: Map<i64, str> = Map.new()
     t = ask(mut db, "SELECT track_artists.track_id, artists.name FROM track_artists JOIN artists ON artists.item_id = track_artists.artist_id ORDER BY track_artists.rowid")?
@@ -136,6 +188,7 @@ pub fn bring(path: str, key: std.crypto.SipKey) -> Brought needs { std.sys.Fs } 
             seconds: std.num.clamp(t.int(i, 3), 0, 86_400).to_u32(), plays: std.num.clamp(t.int(i, 4), 0, 1_000_000).to_u32(),
             last: std.num.max(t.int(i, 5), 0), kept: n.1 || is_loved, favourite: is_loved,
         }))
+        shelf.apply(code_record(n.0, codes.lookup(id) ?? "", is_explicit(t.text(i, 6))))
         uris.insert("track $id", n.0.clone())
         c.tracks += 1
         if n.0.starts_with("apple:") { c.apple += 1 }
@@ -155,6 +208,15 @@ pub fn bring(path: str, key: std.crypto.SipKey) -> Brought needs { std.sys.Fs } 
         c.stations += 1
         if is_loved { c.favourites += 1 }
     }
+    t = ask(mut db, "SELECT item_id, name, publisher, metadata FROM podcasts ORDER BY timestamp_added, item_id")?
+    for i in 0..t.len() {
+        let .Some(n) = show_names.lookup(t.int(i, 0)) else { c.left_out += 1; continue }
+        let is_loved = loved.contains("podcast ${t.int(i, 0)}")
+        shelf.apply(music.library.Record.of(music.library.Item { uri: n.0.clone(), title: t.text(i, 1), artists: t.text(i, 2), art: picture(t.text(i, 3)), kept: n.1 || is_loved, favourite: is_loved }))
+        c.podcasts += 1
+    }
+    let inside: Map<str, Vec<str>> = Map.new()
+    if !cache.is_empty() { read_cache(cache, mut shelf, mut c, uris, origins, mut inside)? }
     // Music Assistant does not store what is in them. For Spotify's, Emberline asks Spotify.
     t = ask(mut db, "SELECT item_id, name FROM playlists ORDER BY timestamp_added, item_id")?
     for i in 0..t.len() {
@@ -162,7 +224,8 @@ pub fn bring(path: str, key: std.crypto.SipKey) -> Brought needs { std.sys.Fs } 
         let .Some(n) = list_names.lookup(id) else { c.left_out += 1; continue }
         let is_loved = loved.contains("playlist $id")
         c.playlists += 1
-        shelf.apply(music.library.Record { op: "list", id: .Some(c.playlists), title: t.text(i, 1), uri: n.0.clone(), on: .Some(is_loved) })
+        if n.0.starts_with("apple:") && !inside.contains(n.0) { c.unknown_lists += 1 }
+        shelf.apply(music.library.Record { op: "list", id: .Some(c.playlists), title: t.text(i, 1), uri: n.0.clone(), on: .Some(is_loved), uris: inside.lookup(n.0) ?? [] })
         if is_loved { c.favourites += 1 }
     }
     t = ask(mut db, "SELECT item_id, provider, media_type, timestamp, name, artists FROM play_history ORDER BY timestamp, id")?
@@ -183,11 +246,15 @@ pub fn bring(path: str, key: std.crypto.SipKey) -> Brought needs { std.sys.Fs } 
         shelf.apply(music.library.Record { op: "past", uri, at: .Some(std.num.max(t.int(i, 3), 0)) })
         c.plays += 1
     }
-    Brought { shelf, counts: c }
+    Brought { shelf, counts: c, songs: at_spotify(mut db)? }
 }
 
+fn is_explicit(json: str) -> Option<bool> { (std.json.decode<Details>(json) catch { _ => return .None }).explicit }
+
+fn code_record(uri: str, codes: str, explicit: Option<bool>) -> music.library.Record { music.library.Record { op: "code", uri: uri.clone(), title: codes.clone(), on: explicit } }
+
 @derive(std.Json)
-priv struct Artist { name: Option<str> }
+struct Artist { name: Option<str> }
 
 /// The history has artists as a list of names or of objects.
 priv fn played_by(json: str) -> str {

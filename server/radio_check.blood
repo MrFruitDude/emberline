@@ -1,0 +1,152 @@
+/// Rehearses the radio with a real account, without any sound and beside a running Emberline:
+/// `radio_check LOGIN CLIPS MEMORY MINUTES [quick] [every=N] [plain] [spotify:track:... ...]`.
+///
+/// LOGIN is the folder with `credentials.json`, CLIPS the one with a folder for each station, and MEMORY one
+/// where the radio finds and keeps what it learned. Without songs, it turns My Radio on. With songs, those
+/// come first. `quick` jumps to the last minute of each song. `plain` does not blend.
+///
+/// It plays in no room, and says what would be heard when, how long it was silent, how loud each piece was,
+/// and what it all cost. Nothing of a song is ever written down.
+namespace server.radio_check
+
+pub const NAME: str = "Emberline test"
+
+priv fn text_of(id: str) -> str needs { server.State } {
+    for i in server.State.snapshot().items {
+        if i.id != id { continue }
+        if i.text is .Some(t) { return t.clone() }
+        if i.number is .Some(n) { return "${n.to_i64()}" }
+        if i.on is .Some(on) { return if on { "yes" } else { "no" } }
+    }
+    ""
+}
+
+priv fn memory() -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") catch { _ => return "" }
+    let out = ""
+    for l in text.lines() { if l.starts_with("VmHWM:") || l.starts_with("VmRSS:") { out = "$out ${l.replace("\t", "")}" } }
+    out
+}
+
+/// How long this program has worked so far, on all its threads, in milliseconds.
+priv fn worked() -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0
+    for t in std.sys.Fs.list("/proc/self/task") catch { _ => return 0 } {
+        let text = std.sys.Fs.read_text("/proc/self/task/${t.name}/schedstat") catch { _ => continue }
+        sum += std.num.parse_u64(text.split(" ")[0]) ?? 0
+    }
+    sum / 1_000_000
+}
+
+/// Listens in place of a speaker.
+struct Ear { run: u64, next: u64, quiet: u64, longest: u64, sum: f64, count: u64, peak: i64, breaks: u64 }
+
+fn Ear.hear(mut e: Ear) needs { server.Programme, std.sys.Clock, std.sys.Stdio } {
+    let run = server.Programme.current()
+    if run == 0 { return }
+    if run != e.run { if e.run != 0 { e.breaks += 1 }; e.run = run; e.next = 0 }
+    while server.Programme.chunk(e.next) is .Some(c) {
+        // Only what is due, so that the title belongs to it.
+        if c.at > server.steady_us() { return }
+        e.next = c.number + 1
+        for i in 0..c.sound.len() / 2 {
+            let v = std.bytes.load_i16_le(c.sound, i * 2).to_i64()
+            e.sum += (v * v).to_f64()
+            e.count += 1
+            e.peak = std.num.max(e.peak, std.num.max(v, -v))
+            if v < 33 && v > -33 { e.quiet += 1; e.longest = std.num.max(e.longest, e.quiet) } else {
+                // Songs have pauses too. This says where to look.
+                if e.quiet > 28_800 { std.sys.Stdio.eprintln("         silent for ${e.quiet * 1_000 / 96_000} ms") }
+                e.quiet = 0
+            }
+        }
+    }
+}
+
+/// The level since the last time, in decibels against full scale.
+fn Ear.level(mut e: Ear) -> str {
+    let mean = e.sum / std.num.max(e.count, 1).to_f64()
+    let db = 10.0 * std.f64.log10(std.f64.max(mean, 1.0) / 1_073_741_824.0)
+    let out = "${(db * 10.0).to_i64()}/10 dB, peak ${e.peak * 100 / 32_767} %"
+    e.sum = 0.0
+    e.count = 0
+    e.peak = 0
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig } {
+    let args: Vec<str> = []
+    provide { std.sys.Host } { args = std.os.args() }
+    let (every, blend, quick) = (5u64, true, false)
+    let songs: Vec<str> = []
+    for a in args {
+        if a.starts_with("every=") { every = std.num.parse_u64(a[6..a.len()]) ?? 5 }
+        if a == "plain" { blend = false }
+        if a == "quick" { quick = true }
+        if a.starts_with("spotify:track:") { songs.push(a.clone()) }
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, server.State.Memory, http.SseHub.None, server.Programme.Memory, server.Rooms.Memory([]), server.Groups.Memory([]), server.Library.File(server.no_library()), server.Tap.Worker, server.MusicOrders.Queue, server.SpotifyInbox.Queue, server.Errands.Queue, server.Forecast.Memory, server.Radio.Desk(server.RadioSettings { every, blend }) } {
+        // Emberline runs itself to decode clips.
+        if std.sys.Env.arg(0) == .Some(link.decode.ROLE) {
+            provide { link.decode.Native } { link.decode.run_child(args) }
+            return 0
+        }
+        if args.len() < 4 {
+            std.sys.Stdio.eprintln("usage: radio_check LOGIN CLIPS MEMORY MINUTES [quick] [every=N] [plain] [spotify:track:ID ...]")
+            return 2
+        }
+        let minutes = std.num.parse_u64(args[3]) ?? 5
+        let sources = server.Sources { me: std.sys.Process.self_path()?, folder: "", loops: "", clips: args[1].clone(), reach: .Internet }
+        scope {
+            let player = fork { server.keep_player(server.own_setup(NAME, args[0])) }
+            defer std.tasks.Task.cancel(move player)
+            defer { let _ = server.SpotifyInbox.give(server.SpotifyEvent { kind: "stop" }) }
+            let deck = fork { server.keep_music(0) }
+            defer std.tasks.Task.cancel(move deck)
+            let tap = fork { server.run_tap(sources) }
+            defer std.tasks.Task.cancel(move tap)
+            defer { let _ = server.Radio.tell(.Stop) }
+            let host = fork { server.keep_radio(args[1], args[2]) }
+            defer std.tasks.Task.cancel(move host)
+            let began = server.steady_us()
+            while text_of("music.can_start_spotify") != "yes" && server.steady_us() < began + 20_000_000 { std.sys.Clock.sleep(std.time.millis(20)) }
+            std.sys.Clock.sleep(std.time.seconds(1))
+            if songs.is_empty() { let _ = server.Radio.tell(.Turn { station: "any", at: std.sys.Clock.now() }) } else {
+                for u in songs { let _ = server.Library.change([music.library.Record.of(music.library.Item { uri: u.clone() })]) }
+                let _ = server.Library.edit(.Replace { uris: songs, first: 0 })
+                let _ = server.MusicOrders.give(.Start)
+                server.queue_changed()
+            }
+            let start = server.steady_us()
+            let first = worked()
+            std.sys.Stdio.eprintln("before the first song:${memory()}")
+            let ear = Ear { run: 0, next: 0, quiet: 0, longest: 0, sum: 0.0, count: 0, peak: 0, breaks: 0 }
+            let (last, jumped) = ("", true)
+            while server.steady_us() < start + (minutes * 60_000_000).to_i64() && !std.tasks.scope_cancelled() {
+                ear.hear()
+                let source = text_of("music.source")
+                let clip = if source == "clip" && server.Library.current() is .Some(c) { " (${c.item.uri})" } else { "" }
+                let line = "${if source == "clip" { "* " } else { "" }}${text_of("music.title")}$clip${if source == "clip" { "" } else { ", ${text_of("music.artists")}" }}${if text_of("music.problem").is_empty() { "" } else { " PROBLEM ${text_of("music.problem")}" }}"
+                if line != last {
+                    if !last.is_empty() { std.sys.Stdio.eprintln("         was ${ear.level()}") }
+                    std.sys.Stdio.eprintln("${(server.steady_us() - start) / 100_000}/10 s  $line")
+                    last = line
+                    jumped = source == "clip"
+                }
+                let length = std.num.parse_u64(text_of("music.length")) ?? 0
+                // Not at once, for a jump is a break of its own.
+                if quick && !jumped && length > 90 && source != "clip" {
+                    jumped = true
+                    let _ = server.SpotifyInbox.give(server.SpotifyEvent { kind: "seek", length_ms: (length - 60) * 1_000 })
+                }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            let q = server.Library.queue()
+            std.sys.Stdio.eprintln("longest silence ${ear.longest * 1_000 / 96_000} ms, stream begun anew ${ear.breaks} times, first sound after ${text_of("music.start_ms")} ms")
+            std.sys.Stdio.eprintln("${worked() - first} ms of work in $minutes minutes, memory:${memory()}")
+            std.sys.Stdio.eprintln("still to come:")
+            for i in std.num.min(q.now + 1, q.rows.len())..q.rows.len() { std.sys.Stdio.eprintln("  ${if q.rows[i].item.kind == .Clip { "* " } else { "" }}${q.rows[i].item.title}, ${q.rows[i].item.artists}") }
+        }
+        0
+    }
+}

@@ -99,6 +99,69 @@ pub fn Memory.kept(mut m: Memory, song: Song) {
     }
 }
 
+/// Whether the listener is known to keep this song.
+pub fn Memory.keeps(m: Memory, song: Song) -> bool { m.in_library.contains(song.key()) }
+pub fn Memory.kept_songs(m: Memory) -> u64 { m.library.len() }
+
+/// All that is known of a song by its address.
+pub fn Memory.find(m: Memory, id: str) -> Option<Song> {
+    if m.library.find_index({ s => s.id == id }) is .Some(i) { return .Some(m.library[i].clone()) }
+    if m.tips.find_index({ t => t.song.id == id }) is .Some(i) { return .Some(m.tips[i].song.clone()) }
+    .None
+}
+
+/// The first of several artists in one text, such as `Somebody, Somebody Else`. Some names have a comma in them,
+/// so the longest name that is known counts.
+pub fn Memory.first_artist(m: Memory, all: str) -> str {
+    let names = all.split(", ")
+    for n in 0..names.len() - 1 {
+        let name = std.text.join(names.view_of()[0..names.len() - n].to_vec(), ", ")
+        let small = name.lower()
+        if m.artists.contains(small) || m.love.contains(small) { return name }
+    }
+    names[0].clone()
+}
+
+/// Whether anybody was asked about this artist yet.
+pub fn Memory.knows_artist(m: Memory, name: str) -> bool { m.artists.contains(name.lower()) }
+
+/// Gives songs the addresses that another player knows them by. Songs without one are left out, but
+/// what they said about the listener's taste stays. So do clips, which every player names in its own way.
+pub fn Memory.move_to(mut m: Memory, name: (str) -> Option<str>) {
+    let songs: Vec<Song> = []
+    for s in m.library { if name(s.id) is .Some(id) { songs.push(Song { id, artist_id: "", preview: "", ..s.clone() }) } }
+    m.library = songs
+    let ears: Map<str, Mix> = Map.new()
+    for i in 0..m.ears.len() { if name(m.ears.keys_view()[i]) is .Some(id) { ears.insert(id, m.ears.values_view()[i].clone()) } }
+    m.ears = ears
+    m.clip_at = Map.new()
+}
+
+/// Adds what another memory knows. Doing it twice changes nothing more. How songs are weighed stays.
+pub fn Memory.merge(mut m: Memory, other: Memory) {
+    for i in 0..other.artists.len() {
+        let name = other.artists.keys_view()[i]
+        if !(m.artists.lookup(name) ?? Mix.none()).known() { m.artists.insert(name.clone(), other.artists.values_view()[i].clone()) }
+    }
+    for i in 0..other.ears.len() { if !m.ears.contains(other.ears.keys_view()[i]) { m.ears.insert(other.ears.keys_view()[i].clone(), other.ears.values_view()[i].clone()) } }
+    for i in 0..other.love.len() {
+        let name = other.love.keys_view()[i]
+        let had = m.love.lookup(name) ?? 0.0
+        // Who disliked an artist here lately means it.
+        if had >= 0.0 { m.love.insert(name.clone(), std.f32.max(had, other.love.values_view()[i])) }
+    }
+    for s in other.library {
+        let key = s.key()
+        if m.in_library.contains(key) || m.library.len() >= MOST_LIBRARY { continue }
+        m.in_library.insert(move key)
+        m.library.push(s.clone())
+    }
+    for i in 0..other.song_at.len() {
+        let name = other.song_at.keys_view()[i]
+        m.song_at.insert(name.clone(), std.f64.max(m.song_at.lookup(name) ?? 0.0, other.song_at.values_view()[i]))
+    }
+}
+
 /// Starts to collect the taste anew. What went well or badly lately has moved the judge already.
 pub fn Memory.forget_taste(mut m: Memory) {
     m.love = Map.new()

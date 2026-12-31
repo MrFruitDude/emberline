@@ -1,9 +1,9 @@
 namespace server
 
-priv fn post(path: str, body: str) -> http.TestReq {
+fn post(path: str, body: str) -> http.TestReq {
     http.TestReq.post(path).host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json").body_text(body)
 }
-priv fn get(path: str) -> http.TestReq { http.TestReq.get(path).host("localhost") }
+fn get(path: str) -> http.TestReq { http.TestReq.get(path).host("localhost") }
 
 test "music is found, played and arranged through the page" {
     let access = Access { owner: .None }
@@ -19,7 +19,7 @@ test "music is found, played and arranged through the page" {
     std.sys.write_text(std.path.join(root, "secret.mp3"), "x")?
     let setup = MusicSetup { recordings: std.path.join(root, "tapes") }
     let library = open_library(root)?
-    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Groups.Memory([]), Tuner.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Web("", "", "", access, page_files), MusicPages(access, setup) } {
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Groups.Memory([]), Tuner.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Web("", "", "", access, page_files), MusicPages(access, setup) } {
         let page = http.TestServer.new()?
         // The rest of the interface still answers.
         assert page.call(get("/api/home")).status == 200

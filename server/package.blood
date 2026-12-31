@@ -27,7 +27,9 @@ Package {
         Dep { name: "link.spotify", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "music.ambience", caps: [] }
         Dep { name: "music.library", caps: [] }
+        Dep { name: "music.match", caps: [] }
         Dep { name: "music.mix", caps: [] }
+        Dep { name: "music.radio", caps: [] }
         Dep { name: "audio", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "mcp", source: .Blood }

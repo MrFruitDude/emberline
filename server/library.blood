@@ -7,10 +7,15 @@ namespace server
 
 /// An item in the queue, with its number there.
 @derive(Eq, Show)
-pub struct Queued { pub id: u64, pub item: music.library.Item }
+pub struct Queued {
+    pub id: u64
+    pub item: music.library.Item
+    /// The radio added it by itself.
+    pub radio: bool = false
+}
 
 @derive(Eq, Show)
-pub struct QueueView { pub rows: Vec<Queued>, pub now: u64, pub shuffled: bool, pub repeat: str }
+pub struct QueueView { pub rows: Vec<Queued>, pub now: u64, pub shuffled: bool, pub repeat: str, pub station: str = "" }
 
 @derive(Eq, Show)
 pub struct ListView { pub id: u64, pub name: str, pub uri: str, pub favourite: bool, pub items: u64 }
@@ -28,7 +33,19 @@ pub enum QueueChange {
     Skip
     Back
     Finish
+    /// The player went on to this row by itself. See `Queue.go_on_to`.
+    GoOnTo { id: u64 }
+    /// Turns a radio on or off. See `Queue.station`.
+    Station { id: str }
+    /// A new order from position `from` on. See `Queue.arrange`.
+    Arrange { from: u64, was: Vec<u64>, order: Vec<Put> }
+    /// Begins a list that goes on for ever.
+    Endless { list: str, seed: u64 }
 }
+
+/// One place of a new order: the row with this number, or else a new one.
+@derive(Eq, Show)
+pub struct Put { pub id: u64 = 0, pub uri: str = "", pub radio: bool = false }
 
 pub shareable service Library {
     /// Makes changes and stores them. False when they could not be stored: they then only last
@@ -47,6 +64,17 @@ pub shareable service Library {
     fn current() -> Option<Queued>
     /// What plays after this row ends by itself.
     fn follow(id: u64) -> Option<Queued>
+    /// A list that makes itself, and how many items it has or chooses from. See `music.library.auto_lists`.
+    fn auto(id: str, seed: u64) -> Vec<music.library.Item>
+    fn auto_len(id: str) -> u64
+    /// The shows in the library, by name.
+    fn podcasts() -> Vec<music.library.Item>
+    /// The endless list that plays, or empty.
+    fn endless() -> str
+    /// A song to look for at another service, and how many there are.
+    fn next_search() -> (Option<(music.library.Item, music.library.Search)>, u64)
+    /// Where somebody stopped in an episode, also in one that is not in the library.
+    fn stop_in(uri: str) -> music.library.Stop
 }
 
 /// The library in memory, and what is known about its file.
@@ -164,7 +192,7 @@ priv fn Drawer.view_list(d: Drawer, l: music.library.Playlist) -> ListView {
 
 priv fn Drawer.queued(d: Drawer, r: Option<music.library.Row>) -> Option<Queued> {
     let .Some(row) = r else { return .None }
-    .Some(Queued { id: row.id, item: d.shelf.item(row.item).to_owned() })
+    .Some(Queued { id: row.id, item: d.shelf.out(row.item), radio: row.radio })
 }
 
 priv fn Drawer.places(d: Drawer, uris: Vec<str>) -> Vec<u32> {
@@ -181,20 +209,44 @@ priv fn Drawer.edit(mut d: Drawer, c: QueueChange, seed: u64) -> bool needs { st
         .Replace { uris, first } => {
             let places = d.places(uris)
             done = !places.is_empty()
-            if done { d.shelf.queue.replace(places, std.num.min(first, places.len() - 1), seed) }
+            if done {
+                d.shelf.endless = ""
+                d.shelf.queue.replace(places, std.num.min(first, places.len() - 1), seed)
+                d.shelf.settle()
+                done = d.shelf.queue.current().is_some()
+            }
         }
         .Add(uris) => d.shelf.queue.add(d.places(uris))
         .Next(uris) => d.shelf.queue.add_next(d.places(uris))
         .Remove(id) => { done = d.shelf.queue.remove(id) }
         .Move { id, to } => { done = d.shelf.queue.move_to(id, to) }
-        .Clear(keep) => d.shelf.queue.clear(keep)
+        .Clear(keep) => { d.shelf.endless = ""; d.shelf.queue.clear(keep) }
         .Shuffle(on) => d.shelf.queue.shuffle(on, seed)
         .Repeat(how) => d.shelf.queue.set_repeat(music.library.Repeat.from_word(how))
         .GoTo(id) => { done = d.shelf.queue.go_to(id); whole = false }
-        .Skip => { done = d.shelf.queue.skip().is_some(); whole = false }
-        .Back => { done = d.shelf.queue.back().is_some(); whole = false }
+        .Skip => { let _ = d.shelf.queue.skip(); d.shelf.settle(); done = d.shelf.queue.current().is_some(); whole = false }
+        .Back => { d.shelf.back(); done = d.shelf.queue.current().is_some(); whole = false }
+        .Endless { list, seed: from } => { done = d.shelf.play_endless(list, from) }
         .Finish => { d.shelf.queue.finish(); whole = false }
+        .GoOnTo(id) => {
+            whole = !(d.shelf.queue.after(d.shelf.queue.current_id()) is .Some(r) && r.id == id)
+            done = d.shelf.queue.go_on_to(id)
+        }
+        .Station(id) => {
+            // A radio has songs of its own to go on with.
+            if !id.is_empty() { d.shelf.endless = "" }
+            d.shelf.queue.station = id.clone()
+        }
+        .Arrange { from, was, order } => {
+            let all: Vec<music.library.Placed> = []
+            for p in order {
+                if p.uri.is_empty() { all.push(.Keep(p.id)) } else if d.shelf.place(p.uri) is .Some(item) { all.push(.New { item, radio: p.radio }) }
+            }
+            done = d.shelf.queue.arrange(from, was, all)
+            if !done { return false }
+        }
     }
+    if d.shelf.refill(seed) { whole = true }
     let r = if whole { d.shelf.queue_record() } else { music.library.Record { op: "at", at: .Some(d.shelf.queue.now_index()) } }
     let _ = d.store([r])
     done
@@ -213,7 +265,7 @@ pub layer Library.File(move drawer: Drawer): Library needs { std.sys.Fs, std.sys
     fn search(text: str, kind: Option<music.library.Kind>, only_favourites: bool, most: u64) -> Vec<music.library.Item> {
         Shared.with_mutex(held, { d =>
             let out: Vec<music.library.Item> = []
-            for p in d.shelf.search(text, kind, only_favourites, most) { out.push(d.shelf.item(p).to_owned()) }
+            for p in d.shelf.search(text, kind, only_favourites, most) { out.push(d.shelf.out(p)) }
             out
         })
     }
@@ -228,7 +280,7 @@ pub layer Library.File(move drawer: Drawer): Library needs { std.sys.Fs, std.sys
                 .Some(i) => {
                     let l = d.shelf.playlists[i]
                     let items: Vec<music.library.Item> = []
-                    for p in l.items { items.push(d.shelf.item(p).to_owned()) }
+                    for p in l.items { items.push(d.shelf.out(p)) }
                     .Some((d.view_list(l), items))
                 }
                 .None => Option<(ListView, Vec<music.library.Item>)>.None
@@ -242,7 +294,7 @@ pub layer Library.File(move drawer: Drawer): Library needs { std.sys.Fs, std.sys
             let n = d.shelf.history.len()
             for i in 0..std.num.min(n, most) {
                 let h = d.shelf.history[n - 1 - i]
-                out.push((d.shelf.item(h.item).to_owned(), h.at))
+                out.push((d.shelf.out(h.item), h.at))
             }
             out
         })
@@ -250,20 +302,20 @@ pub layer Library.File(move drawer: Drawer): Library needs { std.sys.Fs, std.sys
     fn queue() -> QueueView {
         Shared.with_mutex(held, { d =>
             let rows: Vec<Queued> = []
-            for r in d.shelf.queue.rows() { rows.push(Queued { id: r.id, item: d.shelf.item(r.item).to_owned() }) }
-            QueueView { rows, now: d.shelf.queue.now_index().to_u64(), shuffled: d.shelf.queue.shuffled(), repeat: d.shelf.queue.repeat().word() }
+            for r in d.shelf.queue.rows() { rows.push(Queued { id: r.id, item: d.shelf.out(r.item), radio: r.radio }) }
+            QueueView { rows, now: d.shelf.queue.now_index().to_u64(), shuffled: d.shelf.queue.shuffled(), repeat: d.shelf.queue.repeat().word(), station: d.shelf.queue.station.clone() }
         })
     }
     fn edit(c: QueueChange) -> bool {
         let seed = std.sys.Clock.now()
         Shared.with_mutex(held, { mut d => d.edit(c, seed) })
     }
-    fn current() -> Option<Queued> { Shared.with_mutex(held, { d => d.queued(d.shelf.queue.current()) }) }
+    fn current() -> Option<Queued> { Shared.with_mutex(held, { mut d => d.shelf.settle(); d.queued(d.shelf.queue.current()) }) }
     fn follow(id: u64) -> Option<Queued> {
         let seed = std.sys.Clock.now()
         Shared.with_mutex(held, { mut d =>
             let first = if d.shelf.queue.rows().is_empty() { 0 } else { d.shelf.queue.rows()[0].id }
-            let row = d.shelf.queue.follow(id, seed)
+            let row = d.shelf.follow(id, seed)
             // A new round has a new order, and positions in the file must fit it.
             if row.is_some() && d.shelf.queue.rows()[0].id != first {
                 let _ = d.store([d.shelf.queue_record()])
@@ -271,4 +323,20 @@ pub layer Library.File(move drawer: Drawer): Library needs { std.sys.Fs, std.sys
             d.queued(row)
         })
     }
+    fn auto(id: str, seed: u64) -> Vec<music.library.Item> { Shared.with_mutex(held, { d =>
+            let out: Vec<music.library.Item> = []
+            for p in d.shelf.auto(id, seed) { out.push(d.shelf.out(p)) }
+            out
+        }) }
+    fn podcasts() -> Vec<music.library.Item> {
+        Shared.with_mutex(held, { d =>
+            let out: Vec<music.library.Item> = []
+            for p in d.shelf.podcasts() { out.push(d.shelf.out(p)) }
+            out
+        })
+    }
+    fn auto_len(id: str) -> u64 { Shared.with_mutex(held, { d => d.shelf.auto_len(id) }) }
+    fn endless() -> str { Shared.with_mutex(held, { d => d.shelf.endless.clone() }) }
+    fn next_search() -> (Option<(music.library.Item, music.library.Search)>, u64) { Shared.with_mutex(held, { d => d.shelf.next_search() }) }
+    fn stop_in(uri: str) -> music.library.Stop { Shared.with_mutex(held, { d => d.shelf.stop_in(uri) }) }
 }

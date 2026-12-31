@@ -1,0 +1,17 @@
+/// Small additions to the engine for episodes: they go on where somebody stopped, also when they
+/// follow a song.
+namespace link.spotify
+
+/// Like `follow`, but begins at a place in it.
+pub fn Engine.follow_from(mut e: Engine, uri: str, ms: u64) {
+    if ms == 0 { e.follow(uri, []); return }
+    e.hint = uri.clone()
+    let fresh = e.new_slot(uri, "", ms, true)
+    // What came of it already is its beginning, which nobody wants to hear again.
+    if std.mem.take(mut e.slot) is .Some(old) { e.park(old) }
+    if std.mem.take(mut e.ahead) is .Some(old) { e.park(old) }
+    e.slot = .Some(fresh)
+}
+
+/// Whether Spotify said that it has no sound for this.
+pub fn Engine.is_missing(e: Engine, uri: str) -> bool { e.unknown.contains(uri) }

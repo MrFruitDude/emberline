@@ -1,0 +1,232 @@
+/// The web interface of lists that make themselves, lyrics, artists, pictures and podcasts, and of
+/// matching songs by hand. It wraps `MusicPages` as that one wraps `Web`. See `server/music_web.md`.
+namespace server
+
+priv const FIRST_SOURCE: u32 = 250
+/// From here on, something changes.
+priv const FIRST_CHANGE: u32 = 260
+
+@derive(std.Json)
+pub struct ListLine { pub id: str, pub name: str, pub about: str, pub items: u64, pub endless: bool }
+@derive(std.Json)
+pub struct ListLines { pub lists: Vec<ListLine> }
+@derive(std.Json)
+pub struct AutoAnswer { pub id: str, pub name: str, pub about: str, pub endless: bool, pub seed: u64, pub items: Vec<Shown> }
+@derive(std.Json)
+pub struct LyricsAnswer { pub state: str, pub timed: bool, pub instrumental: bool, pub lines: Vec<LyricLine>, pub source: str }
+@derive(std.Json)
+pub struct ArtistAnswer {
+    pub state: str, pub name: str, pub about: str, pub about_link: str, pub picture: str, pub albums: Vec<Release>, pub songs: Vec<Shown>, pub source: str
+}
+@derive(std.Json)
+pub struct ArtAnswer { pub state: str, pub art: str }
+/// An item with what is only known about shows and episodes.
+@derive(std.Json)
+pub struct ShownTalk {
+    pub uri: str, pub kind: str, pub title: str, pub artists: str, pub album: str, pub seconds: u32, pub art: str, pub favourite: bool
+    pub note: str, pub resume: u32, pub done: bool, pub about: str, pub date: str
+}
+@derive(std.Json)
+pub struct PodcastsAnswer { pub podcasts: Vec<Shown> }
+@derive(std.Json)
+pub struct PodcastAnswer { pub state: str, pub podcast: ShownTalk, pub items: Vec<ShownTalk>, pub more: bool }
+
+@derive(std.Json)
+priv struct MatchWant { uri: str, to: Option<str>, again: Option<bool> }
+@derive(std.Json)
+priv struct HeardWant { uri: str, seconds: Option<u64>, done: Option<bool> }
+
+/// `access` is the same as for `Web`.
+pub layer SourcePages(access: view Access): http.Exchange needs { http.Exchange, State, http.SseHub, Library, Errands, Facts, Rooms, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        b.add(.Get, "/api/music/lists", 250)?
+        b.add(.Get, "/api/music/list/{id}", 251)?
+        b.add(.Get, "/api/music/lyrics", 252)?
+        b.add(.Get, "/api/music/artist", 253)?
+        b.add(.Get, "/api/music/art", 254)?
+        b.add(.Get, "/api/music/podcasts", 255)?
+        b.add(.Get, "/api/music/podcast", 256)?
+        for a in source_actions() { if a.route != 0 { b.add(.Post, a.path, a.route)? } }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id < FIRST_SOURCE || meta.route_id >= FIRST_SOURCE + 20 || http.unmatched_response(req).is_some() { return http.Exchange.handle(meta, mut req, body) }
+        if !is_allowed(req.header("host"), req.header("tailscale-user-login"), access.owner) {
+            return .Reply(http.Response.text(403, "this account may not use this home\n"))
+        }
+        // As in `MusicPages`: whoever looks around may soon want to hear some.
+        Rooms.expect(steady_us())
+        let answer = http.Response.empty(404)
+        if meta.route_id >= FIRST_CHANGE {
+            // As in `Web`: other websites cannot add this header.
+            if req.header("x-emberline").is_none() { return .Reply(http.Response.text(403, "missing X-Emberline header\n")) }
+            let all = source_actions()
+            let .Some(i) = all.find_index({ a => a.route == meta.route_id }) else { return .Reply(http.Response.text(404, "no such page\n")) }
+            let args = all[i].web_args(mut req) catch { http.Answered { answer } => return .Reply(answer) }
+            answer = change_source(meta.route_id, args)
+        } else { answer = source_answer(meta.route_id, req) }
+        .Reply(answer.with_header("Cache-Control", "no-store"))
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict { http.Exchange.check_head(meta, req) }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) { http.Exchange.on_close(meta, reason) }
+}
+
+priv fn refused(status: u16, why: str) -> http.Response { http.Response.text(status, "$why\n") }
+
+/// A value from the address, or an empty text.
+priv fn said(req: http.Request, name: str) -> str {
+    let all = std.bytes.to_str(req.query()) catch { _ => return "" }
+    std.url.query_param(all, name) ?? ""
+}
+
+priv const LONGEST_NAME: u64 = 400
+
+priv fn source_answer(route: u32, req: http.Request) -> http.Response needs { State, Library, Errands, Facts, std.sys.Clock } {
+    let uri = said(req, "uri")
+    let name = said(req, "name")
+    if uri.len() > 2_048 || name.len() > LONGEST_NAME { return refused(400, "that is too long") }
+    match route {
+        250 => http.Response.json(200, lists_answer())
+        251 => match auto_answer(req.param(0) ?? "", std.num.parse_u64(said(req, "seed")) ?? fresh_seed()) {
+            .Some(a) => http.Response.json(200, a)
+            .None => refused(404, "no such list")
+        }
+        252 => match song_to_read(uri) {
+            .Some(s) => http.Response.json(200, lyrics_answer(s))
+            .None => refused(404, if uri.is_empty() { "nothing plays now" } else { "that is not known here" })
+        }
+        253 => if music.match.plain(name).is_empty() { refused(400, "whose name?") } else { http.Response.json(200, artist_answer(name)) }
+        254 => match Library.find(uri) {
+            .Some(i) => http.Response.json(200, art_answer(i))
+            .None => refused(404, "that is not known here")
+        }
+        255 => http.Response.json(200, PodcastsAnswer { podcasts: Library.podcasts().map { i => shown(i) } })
+        256 => match podcast_answer(uri, std.num.parse_u64(said(req, "from")) ?? 0) {
+            .Some(a) => http.Response.json(200, a)
+            .None => refused(404, "no such podcast")
+        }
+        _ => refused(404, "no such page")
+    }
+}
+
+/// Small enough that a page can send it back as it is.
+pub fn fresh_seed() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000 % 1_000_000_007 }
+
+/// Every list that makes itself. Other sources, such as the radio, add theirs here.
+pub fn lists_answer() -> ListLines needs { Library } {
+    ListLines { lists: music.library.auto_lists().map { l => ListLine { id: l.id.clone(), name: l.name.clone(), about: l.about.clone(), items: Library.auto_len(l.id), endless: l.endless } } }
+}
+
+pub fn auto_answer(id: str, seed: u64) -> Option<AutoAnswer> needs { Library } {
+    let .Some(l) = music.library.auto_list(id) else { return .None }
+    .Some(AutoAnswer { id: l.id.clone(), name: l.name.clone(), about: l.about.clone(), endless: l.endless, seed: if l.chance { seed } else { 0 }, items: Library.auto(id, seed).map { i => shown(i) } })
+}
+
+/// The song that somebody wants to read along with, or what plays now.
+pub fn song_to_read(uri: str) -> Option<music.match.Known> needs { State, Library, Errands } {
+    if !uri.is_empty() {
+        let found = Library.find(uri)
+        if found.is_none() { found = Errands.found(uri) }
+        let .Some(i) = found else { return .None }
+        return .Some(music.match.Known { uri: "", title: i.title.clone(), artists: i.artists.clone(), album: i.album.clone(), seconds: i.seconds })
+    }
+    let k = music.match.Known { title: "", artists: "" }
+    for i in State.snapshot().items {
+        match i.id {
+            "music.title" => { k.title = (i.text ?? "").clone() }
+            "music.artists" => { k.artists = (i.text ?? "").clone() }
+            "music.length" => { k.seconds = std.f64.min(std.f64.max(i.number ?? 0.0, 0.0), 86_400.0).to_u32() }
+            _ => {}
+        }
+    }
+    if k.title.is_empty() { .None } else { .Some(k) }
+}
+
+pub fn lyrics_answer(s: music.match.Known) -> LyricsAnswer needs { Facts } {
+    // A station's jingle or an episode has nobody who sings.
+    if s.artists.is_empty() { return LyricsAnswer { state: "none", timed: false, instrumental: false, lines: [], source: "" } }
+    let f = Facts.look(.Lyrics(s.clone()))
+    let l = if f.data.is_empty() { no_lyrics() } else { std.json.decode<Lyrics>(f.data) ?? no_lyrics() }
+    LyricsAnswer { state: f.state.clone(), timed: l.timed, instrumental: l.instrumental, lines: l.lines.clone(), source: l.source.clone() }
+}
+
+pub fn artist_answer(name: str) -> ArtistAnswer needs { Library, Facts } {
+    let f = Facts.look(.Artist(name.clone()))
+    let a = if f.data.is_empty() { no_artist(name) } else { std.json.decode<ArtistFacts>(f.data) ?? no_artist(name) }
+    let songs: Vec<Shown> = []
+    for i in Library.search(name, .Some(.Track), false, 500) {
+        let theirs = false
+        for n in i.artists.split(", ") { if music.match.same_artist(n, name) { theirs = true } }
+        if theirs { songs.push(shown(i)) }
+    }
+    ArtistAnswer { state: f.state.clone(), name: a.name.clone(), about: a.about.clone(), about_link: a.about_link.clone(), picture: a.picture.clone(), albums: a.albums.clone(), songs, source: a.source.clone() }
+}
+
+pub fn art_answer(i: music.library.Item) -> ArtAnswer needs { Facts } {
+    if !i.art.is_empty() { return ArtAnswer { state: "ready", art: i.art.clone() } }
+    let f = Facts.look(.Art(i.uri.clone()))
+    ArtAnswer { state: f.state.clone(), art: if f.data.is_empty() { "" } else { (std.json.decode<ArtFound>(f.data) ?? ArtFound { art: "" }).art } }
+}
+
+/// `None` for what is no podcast, or when nobody is signed in to ask.
+pub fn podcast_answer(uri: str, from: u64) -> Option<PodcastAnswer> needs { Library, Errands, Facts } {
+    if !is_spotify_uri(uri, "show") || from > 100_000 { return .None }
+    let key = podcast_key(uri, from)
+    let (f, is_new) = Facts.peek(key)
+    let state = f.state.clone()
+    if is_new && !Errands.give(.OpenPodcast { uri: uri.clone(), from }) {
+        Facts.keep(key, "failed", "")
+        state = "failed"
+    }
+    let t = if f.data.is_empty() { no_talks() } else { std.json.decode<Talks>(f.data) ?? no_talks() }
+    let show = Library.find(uri) ?? music.library.Item { uri: uri.clone(), title: t.show.clone() }
+    let podcast = talk_shown(show, t.about, "", false)
+    let items = t.items.map { x =>
+        let i = x.item(if t.show.is_empty() { show.title } else { t.show })
+        let stop = Library.stop_in(x.uri)
+        i.resume = stop.seconds
+        i.done = stop.done
+        talk_shown(i, x.about, x.date, x.elsewhere)
+    }
+    Errands.show(t.items.map { x => x.item(if t.show.is_empty() { show.title } else { t.show }) })
+    .Some(PodcastAnswer { state, podcast, items, more: t.more })
+}
+
+priv fn no_talks() -> Talks { Talks { show: "", about: "", items: [], more: false } }
+
+priv fn talk_shown(i: music.library.Item, about: str, date: str, elsewhere: bool) -> ShownTalk {
+    let s = shown(i)
+    ShownTalk {
+        uri: s.uri.clone(), kind: s.kind.clone(), title: s.title.clone(), artists: s.artists.clone(), album: s.album.clone(), seconds: s.seconds, art: s.art.clone(), favourite: s.favourite
+        note: if elsewhere { "Spotify does not have the sound of this one" } else { s.note.clone() }, resume: s.resume, done: s.done, about: about.clone(), date: date.clone()
+    }
+}
+
+/// Does what one of the changing addresses is for. `args` have passed `check_args`.
+pub fn change_source(route: u32, args: std.json.Value) -> http.Response needs { State, http.SseHub, Library, Errands, Facts, std.sys.Clock } {
+    let text = args.encode()
+    match route {
+        260 => match_by_hand(std.json.decode<MatchWant>(text) catch { _ => return refused(400, "something is missing in that") })
+        261 => {
+            let want = std.json.decode<HeardWant>(text) catch { _ => return refused(400, "something is missing in that") }
+            if !is_spotify_uri(want.uri, "episode") { return refused(409, "only episodes are remembered") }
+            let done = want.done ?? false
+            stored([stop_record(want.uri, if done { 0 } else { std.num.min(want.seconds ?? 0, 86_400) }, done)])
+        }
+        _ => refused(404, "no such page")
+    }
+}
+
+priv fn match_by_hand(want: MatchWant) -> http.Response needs { State, http.SseHub, Library, Errands, std.sys.Clock } {
+    if !music.library.is_foreign(want.uri) { return refused(409, "only songs of another service are matched") }
+    if Library.find(want.uri).is_none() { return refused(404, "that is not known here") }
+    if want.to is .Some(to) {
+        if !is_spotify_uri(to, "track") || (Library.find(to).is_none() && Errands.found(to).is_none()) { return refused(404, "look for the song in Spotify first") }
+        return stored([match_record(want.uri, to)])
+    }
+    if want.again != .Some(true) { return refused(400, "say which song it is, or to look again") }
+    let done = stored([music.library.Record { op: "match", uri: want.uri.clone() }])
+    if Errands.give(.Match) { done } else { refused(503, "too many commands are waiting") }
+}

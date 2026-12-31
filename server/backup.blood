@@ -83,8 +83,8 @@ priv fn gather(mut g: Gathered, dir: str, within: str) needs { std.sys.Fs } fail
             if within.is_empty() && name != "history" && !name.starts_with("before-restore") { gather(mut g, dir, name)? }
             continue
         }
-        // A file that is just being written has another name for a moment.
-        if name.ends_with(".new") { continue }
+        // A file that is just being written has another name for a moment, and a cache fills itself.
+        if name.ends_with(".new") || name.ends_with(".cache") { continue }
         if e.kind != .File || std.sys.Fs.stat(path)?.len > MOST_BYTES {
             g.left_out.push(name)
             continue

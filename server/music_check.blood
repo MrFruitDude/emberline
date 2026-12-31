@@ -36,7 +36,7 @@ pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig } {
             records.push(music.library.Record.of(i))
         }
         let sources = server.Sources { me: std.sys.Process.self_path()?, folder, loops: "", reach: .Internet }
-        provide { server.State.Memory, http.SseHub.None, server.Programme.Memory, server.Rooms.Memory([]), server.Library.File(server.no_library()), server.Tap.Worker, server.MusicOrders.Queue, server.SpotifyInbox.Queue, server.Errands.Queue } {
+        provide { server.State.Memory, http.SseHub.None, server.Programme.Memory, server.Rooms.Memory([]), server.Library.File(server.no_library()), server.Tap.Worker, server.MusicOrders.Queue, server.SpotifyInbox.Queue, server.Radio.Desk(server.RadioSettings {}), server.Errands.Queue } {
             let _ = server.Library.change(records)
             let _ = server.Library.edit(.Replace { uris, first: 0 })
             scope {

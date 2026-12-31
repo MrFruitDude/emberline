@@ -195,6 +195,17 @@ pub fn Rows.advance(mut r: Rows, pressed: bool) -> bool {
     true
 }
 
+/// Goes on to this song of the list although someone just put others in front of it, which was too
+/// late. Those stay in the queue and come after it.
+pub fn Rows.pass_to(mut r: Rows, uri: str) -> bool {
+    let n = r.after()
+    if n >= r.order.len() { if r.repeat_all && !r.order.is_empty() { n = 0 } else { return false } }
+    if r.all[r.order[n].to_u64()].uri != uri { return false }
+    r.at = n
+    r.now = .Some(r.all[r.order[n].to_u64()].clone())
+    true
+}
+
 /// Goes on by hand until this song plays, if it is ahead.
 pub fn Rows.advance_to(mut r: Rows, uri: str, uid: str) -> bool {
     for _ in 0..r.queue.len() + r.order.len() {

@@ -127,3 +127,29 @@ test "librespot's login file is read, and others are not" {
 test "a puzzle too hard to be meant is not tried" {
     assert (try solve([], [1], 40)) == .Err(.Garbled)
 }
+
+// An episode as Spotify describes it, made up here.
+priv fn episode_answer(uri: str, with_sound: bool) -> Vec<u8> {
+    let w = Writer.new()
+    w.part(2, { mut kind => kind.part(3, { mut data =>
+        data.text(2, uri)
+        data.part(3, { mut any => any.part(2, { mut e =>
+            e.text(2, "First talk")
+            e.number(7, 2_400_000 << 1)
+            if with_sound { e.part(12, { mut f => f.bytes(1, [9; 20]); f.number(2, 1) }) }
+            e.part(68, { mut g => g.part(1, { mut i => i.bytes(1, [7; 20]); i.number(3, 300 << 1) }) })
+            e.part(71, { mut s => s.text(2, "The Show") })
+        }) })
+    }) })
+    Writer.done(move w)
+}
+
+test "an episode is played like a song of its show" {
+    let uri = "spotify:episode:5sWHDYs0csV6RS48xBl0tH"
+    assert song_id(uri)? == song_id("spotify:track:5sWHDYs0csV6RS48xBl0tH")?
+    assert (try song_id("spotify:episode:5sWHDYs0csV6RS48xBl0")) == .Err(.BadInput)
+    let s = read_song(episode_answer(uri, true), uri)?
+    assert s.title == "First talk" && s.artists == "The Show" && s.length_ms == 2_400_000 && s.quality == 160 && s.picture == "0707070707070707070707070707070707070707"
+    assert read_songs(episode_answer(uri, true))? == [(uri.clone(), s)]
+    assert (try read_song(episode_answer(uri, false), uri)) == .Err(.NoFile)
+}
