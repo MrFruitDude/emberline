@@ -1,0 +1,208 @@
+/// A make-believe Google speaker on this machine, for tests: it speaks Cast over TLS 1.2 like the
+/// old ones, fetches the stream it is told to play, and measures how well that keeps time.
+///
+/// `openssl s_server` does the TLS, because our own code only knows the calling side.
+namespace server.fake_receiver
+
+/// What was heard, in milliseconds. Silence and muted sound do not count.
+@derive(Copy, Show)
+pub struct Result { pub seconds: f64, pub mean: f64, pub typical: f64, pub most: f64, pub first: f64, pub stops: u64, pub least_left: f64 }
+
+priv struct Desk {
+    speaker: server.fake_speaker.Fake
+    out: std.bytes.Bytes
+    app: bool
+    stopped: bool
+    url: str
+    muted: bool
+    /// When a request will have had its effect: launching and loading take a moment.
+    launch_at: i64
+    load_at: i64
+    asked: u64
+    offs: Vec<i64>
+    sum: f64
+    first: i64
+}
+
+priv const MEDIA: str = "urn:x-cast:com.google.cast.media"
+
+priv fn Desk.say(mut d: Desk, from: str, topic: str, body: str) {
+    let m = link.cast.Message { from: from.clone(), to: "sender-emberline", topic: topic.clone(), body: body.clone() }
+    d.out.push_bytes(m.encode())
+}
+
+priv fn Desk.tell_apps(mut d: Desk, id: u64) {
+    let apps = if d.app { "[{\"appId\":\"CC1AD845\",\"sessionId\":\"s1\",\"transportId\":\"p1\",\"namespaces\":[{\"name\":\"$MEDIA\"}]}]" } else { "[]" }
+    d.say("receiver-0", "urn:x-cast:com.google.cast.receiver", "{\"type\":\"RECEIVER_STATUS\",\"requestId\":$id,\"status\":{\"applications\":$apps,\"volume\":{\"level\":0.2,\"muted\":false}}}")
+}
+
+/// `late` is how long after the last look at the clock this is, in microseconds.
+priv fn Desk.tell_media(mut d: Desk, id: u64, late: f64) {
+    let state = if d.speaker.playing { "PLAYING" } else { "BUFFERING" }
+    let at = d.speaker.position(late) / 1_000_000.0
+    d.say("p1", MEDIA, "{\"type\":\"MEDIA_STATUS\",\"requestId\":$id,\"status\":[{\"mediaSessionId\":1,\"playerState\":\"$state\",\"currentTime\":$at,\"supportedMediaCommands\":15,\"volume\":{\"level\":1,\"muted\":${d.muted}}}]}")
+}
+
+priv fn Desk.hear(mut d: Desk, m: link.cast.Message, now: i64) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(m.body))
+    let kind = c.field("type")?.as_str()?
+    let id: u64 = 0
+    if c.opt_field("requestId")? is .Some(n) { id = n.as_u64()? }
+    if kind == "PING" { d.say("receiver-0", m.topic, "{\"type\":\"PONG\"}") }
+    if m.topic == MEDIA {
+        match kind {
+            "LOAD" => {
+                d.url = c.field("media")?.field("contentId")?.as_str()?
+                d.load_at = now + 400_000
+                d.asked = id
+            }
+            "GET_STATUS" => d.tell_media(id, 0.0)
+            "SET_VOLUME" => {
+                d.muted = c.field("volume")?.field("muted")?.as_bool()?
+                d.tell_media(id, 0.0)
+            }
+            _ => {}
+        }
+    } else {
+        match kind {
+            "LAUNCH" => {
+                // The page that keeps time by itself does not run on old speakers.
+                if c.field("appId")?.as_str()? == "CC1AD845" {
+                    d.launch_at = now + 800_000
+                } else {
+                    d.say("receiver-0", m.topic, "{\"type\":\"LAUNCH_ERROR\",\"requestId\":$id,\"reason\":\"NOT_FOUND\"}")
+                }
+            }
+            "STOP" => {
+                d.app = false
+                d.stopped = true
+                d.tell_apps(id)
+            }
+            "GET_STATUS" | "SET_VOLUME" => d.tell_apps(id)
+            _ => {}
+        }
+    }
+}
+
+priv fn Desk.measure(mut d: Desk, began: i64, now: i64) {
+    let .Some(off) = d.speaker.off(0.0) else { return }
+    if d.muted { return }
+    if d.offs.is_empty() { d.first = now - began }
+    d.offs.push(off.to_i64())
+    d.sum += off
+}
+
+pub fn Desk.result(d: Desk) -> Result {
+    let sizes = d.offs.map { o => std.num.max(o, -o) }
+    std.sort.sort_by_key(mut sizes, { o => o })
+    let n = sizes.len()
+    if n == 0 { return Result { seconds: 0.0, mean: 0.0, typical: 0.0, most: 0.0, first: 0.0, stops: d.speaker.stops, least_left: 0.0 } }
+    Result { seconds: n.to_f64() * 0.1, mean: d.sum / n.to_f64() / 1_000.0, typical: sizes[n * 95 / 100].to_f64() / 1_000.0, most: sizes[n - 1].to_f64() / 1_000.0, first: d.first.to_f64() / 1_000.0, stops: d.speaker.stops, least_left: d.speaker.least / 48.0 }
+}
+
+/// The host, port and path in `http://192.0.2.1:80/path`.
+priv fn open_stream(url: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    let rest: str = "${url["http://".len()..url.len()]}"
+    let slash = rest.find("/")?
+    let addr = std.sys.SocketAddr.parse(rest[0..slash]) catch { _ => fail std.Malformed { at: 0 } }
+    let fd = std.sys.Net.connect(addr, .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("GET ${rest[slash..rest.len()]} HTTP/1.1\r\nHost: ${rest[0..slash]}\r\nRange: bytes=0-\r\nAccept-Encoding: identity;q=1, *;q=0\r\n\r\n"))?
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+/// Answers on `port` for `seconds`, or until it is told to stop. The speaker's clock is
+/// `slower` millionths slow. `on_look` gets the result so far, twice a minute.
+pub fn serve(port: u16, seconds: u64, slower: f64, on_look: (Result) -> ()) -> Result
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.NotFound, std.json.Bad, link.cast.Error } {
+    let dir = std.r#test.TempDir.with_prefix("emberline-speaker")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let key = dir.join("key.pem")?
+    let cert = dir.join("cert.pem")?
+    let make = std.sys.command("openssl")
+    make.args = ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=speaker", "-keyout", key.clone(), "-out", cert.clone()]
+    let _ = std.sys.Process.run(make)?
+    let tls = std.sys.command("openssl")
+    tls.args = ["s_server", "-accept", "127.0.0.1:$port", "-key", key.clone(), "-cert", cert.clone(), "-tls1_2", "-quiet"]
+    let child = std.sys.spawn_io(tls, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    defer std.sys.IoChild.abort(move child)
+
+    let began = server.steady_us()
+    let until = began + seconds.to_i64() * 1_000_000
+    let d = Desk { speaker: server.fake_speaker.Fake.new(began.to_f64(), slower, 11), out: std.bytes.Bytes.new(), app: false, stopped: false, url: "", muted: false, launch_at: 0, load_at: 0, asked: 0, offs: [], sum: 0.0, first: 0 }
+    let rx = std.bytes.Bytes.new()
+    while d.url.is_empty() || d.load_at != 0 {
+        if server.steady_us() > until || !d.talk(mut child, mut rx)? { return d.result() }
+    }
+    let stream = open_stream(d.url)?
+    defer std.sys.Net.close_quiet(move stream)
+    d.tell_media(d.asked, 0.0)
+
+    let body = std.bytes.Bytes.new()
+    let past_head = false
+    let was_playing = false
+    let looked = began
+    let told = began
+    while server.steady_us() < until && d.talk(mut child, mut rx)? {
+        loop {
+            let n = std.sys.Net.recv_upto(stream, mut body, 65_536) catch { _ => break }
+            if n == 0 { break }
+        }
+        if !past_head {
+            let seen: u64 = 0
+            if (try http.scan_head(body.view_of(), mut seen)) is .Ok(end) {
+                body.consume(end)
+                past_head = true
+            }
+        }
+        if past_head {
+            d.speaker.take(body.view_of())
+            body.clear()
+        }
+        let now = server.steady_us()
+        d.speaker.pass(now.to_f64())
+        if d.speaker.playing != was_playing {
+            was_playing = d.speaker.playing
+            d.tell_media(0, 0.0)
+        }
+        if now - looked >= 100_000 {
+            looked = now
+            d.measure(began, now)
+        }
+        if now - told >= 30_000_000 {
+            told = now
+            on_look(d.result())
+        }
+    }
+    d.result()
+}
+
+/// One turn of the conversation. Returns whether it goes on.
+priv fn Desk.talk(mut d: Desk, mut child: std.sys.IoChild, mut rx: std.bytes.Bytes) -> bool
+    needs { std.sys.Clock } fails { std.sys.IoError, std.json.Bad, link.cast.Error } {
+    if d.out.len() > 0 {
+        child.write_all(d.out.view_of())?
+        d.out.clear()
+    }
+    if d.stopped { return false }
+    let got = child.read_stdout_within(mut rx, 5_000_000) catch {
+        std.sys.IoError { kind, .. } if kind is .TimedOut => 1
+        e => fail e
+    }
+    if got == 0 { return false }
+    let now = server.steady_us()
+    d.speaker.pass(now.to_f64())
+    while link.cast.decode(rx.view_of())? is .Some(found) {
+        let (m, used) = found
+        rx.consume(used)
+        d.hear(m, now)?
+    }
+    if d.launch_at != 0 && now > d.launch_at {
+        d.launch_at = 0
+        d.app = true
+        d.tell_apps(0)
+    }
+    if d.load_at != 0 && now > d.load_at { d.load_at = 0 }
+    true
+}

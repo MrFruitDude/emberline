@@ -18,7 +18,7 @@ priv fn why(e: link.speaker.Ended) -> str {
 
 /// Serves one speaker after another.
 priv fn serve_place(listener: std.os.Fd)
-    needs { State, http.SseHub, Programme, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    needs { State, http.SseHub, Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     while !std.tasks.scope_cancelled() {
         let fd = std.sys.Net.accept(listener) catch {
             _ => {
@@ -34,7 +34,7 @@ priv fn serve_place(listener: std.os.Fd)
 }
 
 priv fn serve_speaker(fd: std.os.Fd)
-    needs { State, http.SseHub, Programme, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    needs { State, http.SseHub, Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let who: Option<str> = .None
     let end = run_speaker_with(fd, "Emberline", { s =>
         let now: Vec<core.Report> = [room_switch(s.name, "connected", true), room_switch(s.name, "chosen", Rooms.is_in(s.name))]
@@ -59,7 +59,7 @@ priv fn serve_speaker(fd: std.os.Fd)
 }
 
 pub fn keep_speakers()
-    needs { State, http.SseHub, Programme, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    needs { State, http.SseHub, Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(SPEAKER_PORT), .{}) catch {
         _ => {
             std.sys.Stdio.eprintln("Speakers cannot connect: port $SPEAKER_PORT is in use")
@@ -67,5 +67,11 @@ pub fn keep_speakers()
         }
     }
     defer { std.sys.Net.close(move listener) ?? () }
+    serve_speakers(listener)
+}
+
+/// Serves whoever connects to `listener` until the program ends.
+pub fn serve_speakers(listener: std.os.Fd)
+    needs { State, http.SseHub, Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     std.tasks.for_n_unordered(PLACES, PLACES, { _ => serve_place(listener) })
 }

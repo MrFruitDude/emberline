@@ -1,0 +1,151 @@
+namespace server
+
+/// What a listener next to a made-up speaker would have noticed. Times in milliseconds.
+@derive(Copy, Show)
+struct Heard { seconds: f64, mean: f64, typical: f64, most: f64, first: f64, wrong: u64, muted: u64, stops: u64, slid: u64, places: u64 }
+
+/// One change to the programme. They come with a time in milliseconds.
+@derive(Copy, Eq)
+enum Act { Pause, Resume, Skip }
+
+/// Plays the programme for `seconds` of make-believe time to a speaker whose clock is `slower`
+/// millionths slow, over a network that now and then hangs for `hang_ms`.
+fn listen(seconds: u64, slower: f64, late_us: f64, hang_ms: i64, acts: Vec<(i64, Act)>, seed: u64) -> Heard needs { Programme } {
+    let start: i64 = 5_000_000_000
+    let s = server.fake_speaker.Fake.new(start.to_f64(), slower, seed)
+    let h = Hearing.new()
+    let f = Feed.new()
+    let p = Pace.new(start.to_f64())
+    let r = Relay { token: "", peer: "", hearing: h, late_us, turn: 1, asked: 0, stalls: 0, loud: 0, stale: 0, run: 0, places: 0, slid: 0, off_us: 0.0, worst_us: 0.0 }
+    s.take(wav_start())
+    let _ = Programme.begin(start + 1_200_000)
+    let asked: i64 = 0
+    let muted = false
+    let mute_at: i64 = 0
+    let mute_to = false
+    let hung_until: i64 = 0
+    let on_way: Vec<u8> = []
+    let offs: Vec<i64> = []
+    let sum: f64 = 0.0
+    let out = Heard { seconds: 0.0, mean: 0.0, typical: 0.0, most: 0.0, first: 0.0, wrong: 0, muted: 0, stops: 0, slid: 0, places: 0 }
+    let was_playing = false
+    let done: u64 = 0
+    for step in 0..seconds * 50 {
+        let now = start + step.to_i64() * 20_000
+        s.pass(now.to_f64())
+        while done < acts.len() && now >= start + acts[done].0 * 1_000 {
+            match acts[done].1 {
+                .Pause => Programme.pause(now)
+                .Resume => { let _ = Programme.resume(now + 1_200_000) }
+                .Skip => {
+                    Programme.end()
+                    let _ = Programme.begin(now + 1_200_000)
+                }
+            }
+            done += 1
+        }
+        // The music comes from elsewhere, up to four seconds early.
+        while Programme.current() != 0 && Programme.end_at() < now + 4_000_000 { Programme.add(server.fake_speaker.test_chunk(Programme.end_at())) }
+        // The speaker says so when it runs dry or goes on.
+        if was_playing && !s.playing {
+            r.hearing.restart()
+            r.stall()
+        }
+        was_playing = s.playing
+        if step % 5 == 0 {
+            // Once in a while the network hangs, and then delivers everything at once.
+            if hang_ms > 0 && step % 3_000 == 2_000 { hung_until = now + hang_ms * 1_000 }
+            loop {
+                let g = Guide { line: r.hearing.line, late_us, stalls: r.stalls }
+                let need = p.need(g, f, now.to_f64())
+                if need == .Nothing { break }
+                let .Some(sound) = f.next(g.line, late_us, need == .Hurry) else { break }
+                on_way.append_move(move sound)
+                r.loud = f.loud
+                r.stale = std.num.max(f.stale, r.stale)
+                r.run = f.run
+            }
+            if now >= hung_until {
+                s.take(on_way)
+                on_way = []
+            }
+            let quiet = r.quiet(now, Programme.current())
+            if quiet != mute_to {
+                mute_to = quiet
+                // A command takes a moment to arrive and to work.
+                mute_at = now + 60_000
+            }
+        }
+        if now >= mute_at { muted = mute_to }
+        if s.playing && now - asked >= r.hearing.ask_again_us() {
+            asked = now
+            // Mostly quick answers, some slow ones.
+            let trip = 4_000.0 + s.chance() * 16_000.0 + if s.chance() > 0.95 { 150_000.0 } else { 0.0 }
+            let at = s.position(trip * (0.3 + 0.4 * s.chance()))
+            if r.hearing.heard(now.to_f64(), now.to_f64() + trip, at) { r.stall() }
+        }
+        if s.off(late_us) is .Some(off) {
+            if muted {
+                out.muted += 1
+            } else {
+                if offs.is_empty() { out.first = (now - start).to_f64() / 1_000.0 }
+                sum += off / 1_000.0
+                let size = std.f64.abs(off)
+                if size > 25_000.0 { out.wrong += 1 }
+                out.most = std.f64.max(out.most, size / 1_000.0)
+                offs.push(size.to_i64())
+            }
+        }
+    }
+    std.sort.sort_by_key(mut offs, { o => o })
+    out.seconds = offs.len().to_f64() / 50.0
+    out.mean = sum / offs.len().to_f64()
+    out.typical = offs[offs.len() * 95 / 100].to_f64() / 1_000.0
+    out.stops = s.stops
+    out.slid = f.slid
+    out.places = f.places
+    out
+}
+
+test "an old speaker keeps time for ten minutes, whatever its clock and delay" {
+    let cases: Vec<(f64, f64, u64)> = [(60.0, 0.0, 1), (-60.0, 0.0, 2), (15.0, 180_000.0, 3), (0.0, -40_000.0, 4)]
+    for c in cases {
+        provide { Programme.Memory } {
+            let h = listen(600, c.0, c.1, 0, [], c.2)
+            dbg(h)
+            assert h.wrong == 0 && h.stops == 0
+            assert h.typical < 12.0 && std.f64.abs(h.mean) < 6.0
+            assert h.places == 1
+            assert h.first < 8_000.0
+        }
+    }
+}
+
+test "a pause, a resume and a skip are heard at once, and nothing wrong slips out" {
+    provide { Programme.Memory } {
+        // The test sound repeats every second, so a pause that delays it by whole seconds leaves
+        // every sample due when it says.
+        let acts: Vec<(i64, Act)> = [(20_000, .Pause), (29_800, .Resume), (40_000, .Skip), (41_000, .Skip), (60_000, .Pause), (60_800, .Resume)]
+        let h = listen(120, 30.0, 0.0, 0, acts, 5)
+        dbg(h)
+        // Sound that was already on its way is muted, not heard late.
+        assert h.wrong == 0 && h.stops == 0 && h.muted > 0
+        assert h.places == 5
+        // Of 104 seconds of music, the start, two skips and a short pause cost this room a few.
+        assert h.seconds > 95.0
+    }
+}
+
+test "after the network hangs, the room comes back in time" {
+    provide { Programme.Memory } {
+        // Short ones pass unnoticed.
+        let short = listen(300, 30.0, 0.0, 1_200, [], 6)
+        dbg(short)
+        assert short.stops == 0 && short.wrong == 0 && short.places == 1
+        // Long ones make the speaker run dry. The next one then finds more in store.
+        let long = listen(300, 30.0, 0.0, 2_400, [], 7)
+        dbg(long)
+        assert long.stops >= 1 && long.stops <= 3 && long.wrong < 25
+        assert long.typical < 15.0
+    }
+}

@@ -1,68 +1,158 @@
 /// Wakes the Google speakers when music starts, and lets them go when it ends.
+///
+/// Newer speakers open a page that keeps time by itself. Older ones get a plain stream, and
+/// `Relays` steers it so that they keep time too. While the music is paused the stream goes on
+/// in silence, because starting it again would take several seconds.
+///
+/// No room waits for another. An older speaker needs about six seconds to start, and up to a
+/// second more than the others after a skip. It joins in the right place, muted until then.
+/// Waiting would make every start and every skip slower in all rooms, to please one.
 namespace server
 
 @derive(std.Json)
-pub struct CastSpeaker { pub name: str, pub addr: str }
+pub struct CastSpeaker {
+    pub name: str
+    pub addr: str
+    /// Groups made in the Google Home app listen on a port of their own.
+    pub port: u64 = 8009
+    /// "page" for speakers that keep time by themselves, "stream" for older ones. Left empty, the
+    /// page is tried first, which costs an older speaker half a minute after each restart.
+    pub kind: str = ""
+    /// How much later than it reports this speaker is really heard, in milliseconds.
+    pub late_ms: f64 = 0.0
+}
 
 @derive(std.Json)
 priv struct SavedCasts { speakers: Vec<CastSpeaker> }
 
 /// How long speakers stay ready after the music stops, so the next song starts at once.
 priv const LINGER_NS: u64 = 120_000_000_000
+/// A speaker that plays but does not say how far it is cannot keep time. This long is enough to
+/// start and find out, also after it ran dry.
+priv const TELL_NS: u64 = 60_000_000_000
 
 pub fn load_casts() -> Vec<CastSpeaker> needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
     let .Some(text) = load_private("cast.json")? else { return [] }
+    read_casts(text)?
+}
+
+pub fn read_casts(text: str) -> Vec<CastSpeaker> fails { BadConfig } {
     let saved = std.json.decode<SavedCasts>(text) catch { _ => fail BadConfig { why: "cast.json is damaged" } }
     for s in saved.speakers {
-        if (try std.sys.SocketAddr.parse("${s.addr}:${link.cast.PORT}")) is .Err(_) { fail BadConfig { why: "cast.json has a bad address for ${s.name}" } }
+        if (try std.sys.SocketAddr.parse("${s.addr}:${s.port}")) is .Err(_) { fail BadConfig { why: "cast.json has a bad address for ${s.name}" } }
+        if s.kind != "" && s.kind != "page" && s.kind != "stream" { fail BadConfig { why: "cast.json has an unknown kind for ${s.name}" } }
+        if !(std.f64.abs(s.late_ms) <= 2_000.0) { fail BadConfig { why: "cast.json has a bad delay for ${s.name}" } }
     }
     saved.speakers
 }
 
-priv fn cast_once(s: CastSpeaker) needs { State, http.SseHub, Rooms, Keyring, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { link.cast.Error } {
-    let addr = std.sys.SocketAddr.parse("${s.addr}:${link.cast.PORT}") catch { _ => fail .Unreachable }
-    let .Some(us) = link.cast.our_address(s.addr) else { fail .Unreachable }
-    let seen = Rooms.order(s.name, true).number
-    let last_wanted = std.sys.Clock.now()
-    let measured: u64 = 0
-    let total: f64 = 0.0
-    let worst: f64 = 0.0
-    defer {
-        if measured > 0 { std.sys.Stdio.eprintln("${s.name} kept time to ${total / measured.to_f64()} ms on average, $worst ms at worst") }
+/// The one place that says how much later than it reports a speaker that plays a stream is really
+/// heard, in microseconds. Positive means too late, so it gets its sound earlier. It is asked all
+/// the time, and a change takes effect while the music plays: small ones slide in unheard.
+pub fn heard_late_us(s: CastSpeaker) -> f64 { s.late_ms * 1_000.0 }
+
+/// How well a speaker kept time, from its own reports.
+priv struct Kept { measured: u64, total: f64, worst: f64 }
+
+/// Whether a speaker still has something to do, and what.
+priv struct Watch { seen: u64, last_wanted: u64, muted: bool }
+
+priv fn Watch.next(mut w: Watch, s: CastSpeaker, now: u64) -> link.cast.Order needs { Rooms } {
+    let wanted = Rooms.is_in(s.name)
+    if wanted && Rooms.music() { w.last_wanted = now }
+    let o = Rooms.order(s.name, true)
+    if !wanted || now - w.last_wanted > LINGER_NS {
+        link.cast.Order.Stop
+    } else if o.number != w.seen {
+        w.seen = o.number
+        link.cast.Order.Volume(o.percent)
+    } else {
+        link.cast.Order.Nothing
     }
-    link.cast.run(addr, "ws://$us:$SPEAKER_PORT", s.name, { news =>
+}
+
+priv fn page_once(s: CastSpeaker, port: u16) needs { State, http.SseHub, Rooms, Keyring, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { link.cast.Error } {
+    let addr = std.sys.SocketAddr.parse("${s.addr}:${s.port}") catch { _ => fail .Unreachable }
+    let .Some(us) = link.cast.our_address(s.addr) else { fail .Unreachable }
+    let w = Watch { seen: Rooms.order(s.name, true).number, last_wanted: std.sys.Clock.now(), muted: false }
+    let k = Kept { measured: 0, total: 0.0, worst: 0.0 }
+    defer {
+        if k.measured > 0 { std.sys.Stdio.eprintln("${s.name} kept time to ${k.total / k.measured.to_f64()} ms on average, ${k.worst} ms at worst") }
+    }
+    link.cast.run(addr, .Page { server: "ws://$us:$port", name: s.name.clone() }, { news =>
         match news {
             .Token(token) => { if link.speaker.read_token(token) is .Some(secret) { Keyring.expect(secret) } }
             .Volume(percent) => { if Rooms.heard_volume(s.name, percent) { publish([room_volume(s.name, percent)], unix_ms()) } }
             .Timing(off) => {
                 let ms = std.f64.abs(off)
-                measured += 1
-                total += ms
-                worst = std.num.max(worst, ms)
+                k.measured += 1
+                k.total += ms
+                k.worst = std.num.max(k.worst, ms)
             }
-            .Ended => {}
+            _ => {}
+        }
+    }, { now => w.next(s, now) })?
+}
+
+priv fn stream_once(s: CastSpeaker, port: u16) needs { State, http.SseHub, Programme, Relays, Rooms, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { link.cast.Error } {
+    let addr = std.sys.SocketAddr.parse("${s.addr}:${s.port}") catch { _ => fail .Unreachable }
+    let .Some(us) = link.cast.our_address(s.addr) else { fail .Unreachable }
+    let random = std.sys.Random.bytes(16) catch { _ => fail .Unreachable }
+    let token = std.enc.hex_str(random)
+    Relays.open(token, s.addr)
+    let playing = false
+    defer {
+        if playing { publish([room_switch(s.name, "connected", false)], unix_ms()) }
+        if Relays.account(token) is .Some(a) { if a.places > 0 { std.sys.Stdio.eprintln("${s.name} ${tell_account_of(a)}") } }
+        Relays.close(token)
+    }
+    let w = Watch { seen: Rooms.order(s.name, true).number, last_wanted: std.sys.Clock.now(), muted: false }
+    let told = std.sys.Clock.now()
+    link.cast.run(addr, .Stream { url: relay_url(us, port, token), kind: RELAY_KIND, title: "Emberline" }, { news =>
+        match news {
+            .Volume(percent) => { if Rooms.heard_volume(s.name, percent) { publish([room_volume(s.name, percent)], unix_ms()) } }
+            .Position { seconds, asked } => { if asked != 0 { Relays.heard(token, (asked / 1000).to_i64(), steady_us(), seconds * 1_000_000.0) } }
+            .Playing => {
+                if !playing {
+                    playing = true
+                    publish([room_switch(s.name, "connected", true), room_switch(s.name, "chosen", Rooms.is_in(s.name))], unix_ms())
+                }
+            }
+            .Waiting => Relays.stalled(token)
+            _ => {}
         }
     }, { now =>
-        let wanted = Rooms.is_in(s.name)
-        if wanted && Rooms.music() { last_wanted = now }
-        let o = Rooms.order(s.name, true)
-        if !wanted || now - last_wanted > LINGER_NS {
-            link.cast.Order.Stop
-        } else if o.number != seen {
-            seen = o.number
-            link.cast.Order.Volume(o.percent)
+        Relays.set_late(token, heard_late_us(s))
+        let us_now = (now / 1000).to_i64()
+        if Relays.is_sure(token) { told = now }
+        if now - told > TELL_NS {
+            std.sys.Stdio.eprintln("${s.name} does not say how much it has played, so it cannot join the others")
+            return link.cast.Order.Stop
+        }
+        let quiet = Relays.quiet(token, us_now, Programme.current())
+        if quiet != w.muted {
+            w.muted = quiet
+            link.cast.Order.Mute(quiet)
         } else {
-            link.cast.Order.Nothing
+            let o = w.next(s, now)
+            if o == .Nothing && Relays.ask(token, us_now) { link.cast.Order.Ask } else { o }
         }
     })?
 }
 
+/// A short report of a session.
+pub fn tell_account_of(a: Account) -> str {
+    let l = a.line ?? Line { zero: 0.0, slower: 0.0, sure: false }
+    "steered to ${(a.off_us / 1000.0).to_i64()} ms, at worst ${(a.worst_us / 1000.0).to_i64()} ms. Its reports jump by ${(a.jumpy_us / 1000.0).to_i64()} ms, its clock is ${(l.slower * 1_000_000.0).to_i64()} millionths slower, ${a.slid} samples were slipped in or out, it was placed ${a.places} times and ran dry ${a.stalls} times"
+}
+
 /// Looks after one Google speaker until the program stops.
-priv fn keep_cast(s: CastSpeaker)
-    needs { State, http.SseHub, Rooms, Keyring, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+priv fn keep_cast(s: CastSpeaker, port: u16)
+    needs { State, http.SseHub, Programme, Relays, Rooms, Keyring, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let failures: u64 = 0
     // Someone who sends other sound to the speaker keeps it until our music next starts.
     let taken = false
+    let streams = s.kind == "stream"
     while !std.tasks.scope_cancelled() {
         std.sys.Clock.sleep(std.time.seconds(1))
         if !Rooms.music() || !Rooms.is_in(s.name) {
@@ -71,9 +161,14 @@ priv fn keep_cast(s: CastSpeaker)
             continue
         }
         if taken || failures > 5 { continue }
-        match (try cast_once(s)) {
+        match (try { if streams { stream_once(s, port)? } else { page_once(s, port)? } }) {
             .Ok(_) => { taken = true }
             .Err(e) => {
+                if e == .Refused && !streams && s.kind.is_empty() {
+                    std.sys.Stdio.eprintln("${s.name} cannot open the player page, so it gets a plain stream. Add \"kind\": \"stream\" for it to cast.json to skip this check")
+                    streams = true
+                    continue
+                }
                 failures += 1
                 if failures == 1 { std.sys.Stdio.eprintln("${s.name}: $e") }
                 std.sys.Clock.sleep(std.time.seconds((failures * 2).to_i64()))
@@ -83,11 +178,17 @@ priv fn keep_cast(s: CastSpeaker)
 }
 
 pub fn keep_casts(list: Vec<CastSpeaker>)
-    needs { State, http.SseHub, Rooms, Keyring, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    needs { State, http.SseHub, Programme, Relays, Rooms, Keyring, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    keep_casts_on(list, SPEAKER_PORT)
+}
+
+/// The same for speakers that fetch their sound from another port.
+pub fn keep_casts_on(list: Vec<CastSpeaker>, port: u16)
+    needs { State, http.SseHub, Programme, Relays, Rooms, Keyring, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     if list.is_empty() { return }
     for s in list {
         Rooms.mark_cast(s.name)
         publish([room_switch(s.name, "chosen", Rooms.is_in(s.name))], unix_ms())
     }
-    std.tasks.for_n_unordered(list.len(), std.num.min(list.len(), 16), { i => keep_cast(list[i]) })
+    std.tasks.for_n_unordered(list.len(), std.num.min(list.len(), 16), { i => keep_cast(list[i], port) })
 }

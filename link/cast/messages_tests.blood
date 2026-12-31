@@ -53,3 +53,84 @@ test "answers heartbeats and reads timing" {
     assert t.hear(from_page("{\"type\":\"status\",\"state\":\"idle\",\"syncInfo\":{\"syncErrorMs\":null}}"))?.1 == []
     assert (try t.hear(from_speaker(RECEIVER, "{\"type\":\"LAUNCH_ERROR\",\"requestId\":2}"))) is .Err(.Refused)
 }
+
+const MEDIA_OPEN: str = "{\"type\":\"RECEIVER_STATUS\",\"requestId\":2,\"status\":{\"applications\":[{\"appId\":\"CC1AD845\",\"sessionId\":\"s1\",\"transportId\":\"p1\",\"namespaces\":[{\"name\":\"urn:x-cast:com.google.cast.media\"}]}]}}"
+
+priv fn from_media(body: str) -> Message { Message { from: "p1", to: US, topic: MEDIA, body: body.clone() } }
+
+/// A receiver's report about stream 7.
+priv fn report(request: u64, state: str, more: str) -> Message {
+    from_media("{\"type\":\"MEDIA_STATUS\",\"requestId\":$request,\"status\":[{\"mediaSessionId\":7,\"playerState\":\"$state\"$more}]}")
+}
+
+/// A conversation in which stream 7 has just been loaded.
+priv fn playing_talk() -> Talk fails { Error } {
+    let t = Talk.for_stream()
+    let _ = t.open()
+    let (launch, _) = t.hear(from_speaker(RECEIVER, "{\"type\":\"RECEIVER_STATUS\",\"requestId\":1,\"status\":{}}"))?
+    assert launch[0].body.contains("\"appId\":\"CC1AD845\"")
+    assert t.load("http://x/1", "audio/wav", "Music").is_empty()
+    let (hello, news) = t.hear(from_speaker(RECEIVER, MEDIA_OPEN))?
+    assert news == [.Opened] && hello.len() == 1 && hello[0].to == "p1"
+    let load = t.load("http://x/1", "audio/wav", "Mu\"sic")[0].clone()
+    assert load.to == "p1" && load.topic == MEDIA && load.body.contains("\"requestId\":3")
+    assert load.body.contains("\"contentId\":\"http://x/1\"") && load.body.contains("\"title\":\"Mu\\\"sic\"") && load.body.contains("\"streamType\":\"LIVE\"")
+    t
+}
+
+test "Google's own receiver loads a stream and says how much was heard" {
+    let t = playing_talk()?
+    // What played before ours ends, which is not our end.
+    assert t.hear(from_media("{\"type\":\"MEDIA_STATUS\",\"requestId\":0,\"status\":[{\"mediaSessionId\":6,\"playerState\":\"IDLE\",\"idleReason\":\"INTERRUPTED\"}]}"))?.1 == []
+    assert t.ask_position(5).is_empty()
+    assert t.hear(report(3, "BUFFERING", ",\"currentTime\":0,\"supportedMediaCommands\":15"))?.1 == [.Waiting]
+    assert t.hear(report(0, "PLAYING", ",\"currentTime\":0"))?.1 == [.Playing, .Position { seconds: 0.0, asked: 0 }]
+    let ask = t.ask_position(1_234)[0].clone()
+    assert ask.body.contains("GET_STATUS") && ask.body.contains("\"requestId\":4") && ask.body.contains("\"mediaSessionId\":7")
+    assert t.hear(report(4, "PLAYING", ",\"currentTime\":12.345"))?.1 == [.Playing, .Position { seconds: 12.345, asked: 1_234 }]
+    // An answer to an earlier question says nothing about when it was true.
+    assert t.hear(report(3, "PLAYING", ",\"currentTime\":12.5"))?.1 == [.Playing, .Position { seconds: 12.5, asked: 0 }]
+}
+
+test "a stream is muted by itself, or with the whole speaker if it must be" {
+    let t = playing_talk()?
+    let _ = t.hear(report(3, "PLAYING", ",\"supportedMediaCommands\":15"))?
+    let quiet = t.mute(true)
+    assert quiet.to == "p1" && quiet.body.contains("\"muted\":true") && quiet.body.contains("\"mediaSessionId\":7")
+    assert t.stop().len() == 1
+    let old = playing_talk()?
+    let _ = old.hear(report(3, "PLAYING", ",\"supportedMediaCommands\":3"))?
+    assert old.mute(true).to == "receiver-0"
+    // Never leave the speaker muted.
+    let bye = old.stop()
+    assert bye.len() == 2 && bye[0].body.contains("STOP") && bye[1].to == "receiver-0" && bye[1].body.contains("\"muted\":false")
+}
+
+test "whoever takes the speaker over keeps it" {
+    // A pause by voice, another sound in the same receiver, a stop, and another app.
+    for end in [
+        report(0, "PAUSED", "")
+        report(0, "IDLE", ",\"idleReason\":\"CANCELLED\"")
+        from_media("{\"type\":\"MEDIA_STATUS\",\"requestId\":0,\"status\":[{\"mediaSessionId\":8,\"playerState\":\"PLAYING\"}]}")
+        from_media("{\"type\":\"MEDIA_STATUS\",\"requestId\":0,\"status\":[]}")
+        from_speaker(RECEIVER, "{\"type\":\"RECEIVER_STATUS\",\"requestId\":0,\"status\":{}}")
+        Message { from: "p1", to: US, topic: CONNECTION, body: "{\"type\":\"CLOSE\"}" }
+    ] {
+        let t = playing_talk()?
+        let _ = t.hear(report(3, "PLAYING", ""))?
+        assert t.hear(end)?.1 == [.Ended]
+    }
+    let late = playing_talk()?
+    assert late.hear(from_media("{\"type\":\"LOAD_CANCELLED\",\"requestId\":3}"))?.1 == [.Ended]
+}
+
+test "a stream the speaker cannot play is refused, and a broken one is tried again" {
+    let refused = playing_talk()?
+    assert (try refused.hear(from_media("{\"type\":\"LOAD_FAILED\",\"requestId\":3}"))) is .Err(.Refused)
+    let t = playing_talk()?
+    let _ = t.hear(report(3, "PLAYING", ""))?
+    assert (try t.hear(report(0, "IDLE", ",\"idleReason\":\"ERROR\""))) is .Err(.Refused)
+    let cut = playing_talk()?
+    let _ = cut.hear(report(3, "PLAYING", ""))?
+    assert (try cut.hear(report(0, "IDLE", ",\"idleReason\":\"FINISHED\""))) is .Err(.Unreachable)
+}

@@ -1,0 +1,129 @@
+/// Tries out playing on an older Google speaker, without the running Emberline.
+///
+/// `cast_check play PORT PERCENT SECONDS ADDRESS [ADDRESS…]` plays two soft notes every two
+/// seconds. The first address gets the plain stream for older speakers. The others open the
+/// page that keeps time by itself, so that you can hear whether they agree. The speakers fetch
+/// the sound from PORT on this machine. Afterwards every speaker has its old volume again.
+/// Halfway, the notes pause for five seconds.
+///
+/// `cast_check fake PORT SLOWER SECONDS` is a make-believe speaker on this machine, whose clock is
+/// SLOWER millionths slow, and `cast_check drive PORT SECONDS [COUNT]` plays a test sound to it.
+/// With COUNT, there is one at PORT, one at the next port and so on. 0 shows what the rest costs.
+namespace server.cast_check
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// Makes sound up to four seconds ahead, as Spotify does.
+priv fn make_sound(until: i64, is_chime: bool, pause_at: i64)
+    needs { server.Programme, std.sys.Clock } {
+    let paused = false
+    let n: u64 = 0
+    let _ = server.Programme.begin((server.steady_us() / 1_000 + 1_200) * 1_000)
+    while server.steady_us() < until && !std.tasks.scope_cancelled() {
+        let now = server.steady_us()
+        if !paused && pause_at != 0 && now > pause_at {
+            paused = true
+            server.Programme.pause(now)
+            std.sys.Clock.sleep(std.time.seconds(5))
+            let _ = server.Programme.resume(server.steady_us() + 1_200_000)
+        }
+        while server.Programme.end_at() < server.steady_us() + 4_000_000 {
+            server.Programme.add(if is_chime { server.speaker_check.sound(n, true) } else { server.fake_speaker.test_chunk(server.Programme.end_at()) })
+            n += 1
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    server.Programme.end()
+}
+
+/// Follows one session and tells how it goes, until `until`.
+priv fn watch(addr: str, began: i64, until: i64) needs { server.Relays, std.sys.Clock, std.sys.Stdio } {
+    let steady = false
+    while !addr.is_empty() && server.steady_us() < until && !std.tasks.scope_cancelled() {
+        std.sys.Clock.sleep(std.time.millis(if steady { 5_000 } else { 100 }))
+        let .Some(a) = server.Relays.account(addr) else { continue }
+        if steady {
+            say(server.tell_account_of(a))
+        } else if a.line is .Some(l) {
+            if l.sure {
+                steady = true
+                say("Its timing is known after ${(server.steady_us() - began) / 1_000_000} seconds")
+            }
+        }
+    }
+}
+
+/// Plays to `casts` until `until`. With `percent`, first sets every speaker to that volume, and
+/// at the end back to what it was.
+priv fn perform(casts: Vec<server.CastSpeaker>, port: u16, seconds: i64, percent: Option<u64>)
+    needs { server.State, http.SseHub, server.Programme, server.Relays, server.Rooms, server.Keyring, link.noise.Curve, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let local = percent.is_none()
+    let listener = std.sys.Net.listen(if local { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.unspecified(port) }, .{})?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let began = server.steady_us()
+    let first = if casts.is_empty() { "" } else { casts[0].addr.clone() }
+    scope {
+        let serving = fork { server.serve_speakers(listener) }
+        defer std.tasks.Task.cancel(move serving)
+        server.Rooms.set_music(true)
+        let playing = fork { server.keep_casts_on(casts, port) }
+        defer std.tasks.Task.cancel(move playing)
+        let before: Vec<Option<u64>> = casts.map { _ => Option<u64>.None }
+        if percent is .Some(p) {
+            // Nothing is heard before every volume is known and low.
+            for i in 0..casts.len() {
+                while before[i].is_none() && server.steady_us() - began < 45_000_000 {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    before[i] = server.Rooms.volume(casts[i].name)
+                }
+                if before[i].is_none() {
+                    say("${casts[i].addr} does not answer")
+                    return
+                }
+                server.Rooms.set_volume(casts[i].name, p)
+            }
+            std.sys.Clock.sleep(std.time.seconds(2))
+        }
+        let from = server.steady_us()
+        let until = from + seconds * 1_000_000
+        let halfway = if local { 0 } else { from + seconds * 500_000 }
+        std.tasks.for_n_unordered(2, 2, { i => if i == 0 { make_sound(until, !local, halfway) } else { watch(first, began, until) } })
+        for i in 0..casts.len() { if before[i] is .Some(v) { server.Rooms.set_volume(casts[i].name, v) } }
+        std.sys.Clock.sleep(std.time.seconds(2))
+        for c in casts { server.Rooms.choose(c.name, false) }
+        std.sys.Clock.sleep(std.time.seconds(2))
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.Overflow, std.NotFound, std.json.Bad, link.cast.Error, server.BadConfig } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.tls.Native, link.noise.Curve, server.State.Memory, server.Programme.Memory, server.Relays.Memory, server.Rooms.Memory([]), http.SseHub.Memory(http.SseHubConfig {}) } {
+        let args = std.os.args()
+        if args.len() < 3 { return 2 }
+        let port = std.num.parse_u64(args[1])?.to_u16()
+        if args[0] == "fake" {
+            let r = server.fake_receiver.serve(port, std.num.parse_u64(args[3])?, std.num.parse_f64(args[2])?, { r => say("so far: $r") })?
+            say("heard: $r")
+            return if r.seconds > 0.0 && r.typical < 15.0 { 0 } else { 1 }
+        }
+        let dir = server.config_dir()?
+        let keys = server.open_keys(dir)?
+        provide { server.Keyring.File(move keys, move dir) } {
+            if args[0] == "drive" {
+                let count = if args.len() > 3 { std.num.min(std.num.parse_u64(args[3])?, 8) } else { 1 }
+                let fakes: Vec<server.CastSpeaker> = []
+                for i in 0..count { fakes.push(server.CastSpeaker { name: "Fake $i", addr: "127.0.0.1", port: port.to_u64() + i, kind: "stream" }) }
+                perform(fakes, port + 100, std.num.parse_u64(args[2])?.to_i64(), .None)?
+                return 0
+            }
+            if args[0] != "play" || args.len() < 5 { return 2 }
+            let casts: Vec<server.CastSpeaker> = []
+            for i in 4..args.len() {
+                casts.push(server.CastSpeaker { name: "Check ${i - 3}", addr: args[i].clone(), kind: if i == 4 { "stream" } else { "page" } })
+            }
+            // Never louder than a quiet conversation.
+            let percent = std.num.min(std.num.parse_u64(args[2])?, 30)
+            perform(casts, port, std.num.parse_u64(args[3])?.to_i64(), .Some(percent))?
+        }
+        0
+    }
+}

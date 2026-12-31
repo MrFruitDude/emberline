@@ -1,36 +1,76 @@
 /// The conversation with one Google speaker, without sockets or a clock.
+///
+/// There are two kinds. Newer speakers open a page that fetches the sound itself and keeps time
+/// with the other speakers. Older ones cannot run that page. They play a plain address with the
+/// receiver every Google speaker has built in, and say how far they are when asked.
 namespace link.cast
 
 /// The player page that Sendspin's authors run for Google speakers.
 priv const PLAYER_APP: str = "938CBF87"
 priv const PLAYER: str = "urn:x-cast:sendspin"
+/// Google's own receiver, which plays any address.
+priv const MEDIA_APP: str = "CC1AD845"
+priv const MEDIA: str = "urn:x-cast:com.google.cast.media"
 priv const CONNECTION: str = "urn:x-cast:com.google.cast.tp.connection"
 priv const HEARTBEAT: str = "urn:x-cast:com.google.cast.tp.heartbeat"
 priv const RECEIVER: str = "urn:x-cast:com.google.cast.receiver"
 priv const US: str = "sender-emberline"
 priv const SPEAKER: str = "receiver-0"
+/// The bit in a receiver's abilities that says it can mute what it plays.
+priv const CAN_MUTE: u64 = 8
 
 @derive(Eq, Show)
 pub enum News {
     /// The player page is open and gave this pairing token. Store it, then call `Talk.play`.
     Token { token: str }
+    /// Google's receiver is open. Call `Talk.load`.
+    Opened
     /// The speaker's volume, from 0 to 100.
     Volume { percent: u64 }
     /// How far the speaker is from the shared time, in milliseconds.
     Timing { off_ms: f64 }
+    /// How much of the stream has been heard. `asked` is what `Talk.ask_position` was given, or 0
+    /// when the speaker spoke up by itself.
+    Position { seconds: f64, asked: u64 }
+    /// The stream is being heard.
+    Playing
+    /// The speaker ran out of sound, or has not gathered enough to start.
+    Waiting
     /// Something else took the speaker over, or someone stopped it.
     Ended
 }
 
 pub struct Talk {
+    priv app: str
+    /// The topic on which the app is spoken to.
+    priv topic: str
     priv asked: u64
     priv launched: bool
     /// The open player page's address and session. Empty until it has opened.
     priv page: str
     priv session: str
+    /// The request that loaded our stream, and the number the speaker gave the stream.
+    priv loading: u64
+    priv url: str
+    priv media: Option<u64>
+    /// The last question about the position, and when it was asked.
+    priv question: u64
+    priv question_at: u64
+    priv playing: bool
+    priv can_mute: bool
+    /// The whole speaker is muted, not only our stream, so it must be undone at the end.
+    priv muted_all: bool
 }
 
-pub fn Talk.new() -> Talk { Talk { asked: 0, launched: false, page: "", session: "" } }
+priv fn talk_to(app: str, topic: str) -> Talk {
+    Talk { app: app.clone(), topic: topic.clone(), asked: 0, launched: false, page: "", session: "", loading: 0, url: "", media: .None, question: 0, question_at: 0, playing: false, can_mute: false, muted_all: false }
+}
+
+/// For the page that keeps time by itself.
+pub fn Talk.new() -> Talk { talk_to(PLAYER_APP, PLAYER) }
+
+/// For Google's own receiver.
+pub fn Talk.for_stream() -> Talk { talk_to(MEDIA_APP, MEDIA) }
 
 priv fn to(whom: str, topic: str, body: str) -> Message {
     Message { from: US, to: whom.clone(), topic: topic.clone(), body: body.clone() }
@@ -39,6 +79,11 @@ priv fn to(whom: str, topic: str, body: str) -> Message {
 priv fn Talk.request(mut t: Talk, kind: str, more: str) -> Message {
     t.asked += 1
     to(SPEAKER, RECEIVER, "{\"type\":\"$kind\",\"requestId\":${t.asked}$more}")
+}
+
+priv fn Talk.ask_media(mut t: Talk, kind: str, more: str) -> Message {
+    t.asked += 1
+    to(t.page, MEDIA, "{\"type\":\"$kind\",\"requestId\":${t.asked}$more}")
 }
 
 /// What to say first.
@@ -57,6 +102,36 @@ pub fn Talk.play(t: Talk, server: str, name: str) -> Vec<Message> {
     [to(t.page, PLAYER, "{\"type\":\"config\",\"serverUrl\":${std.json.encode(server)},\"playerName\":${std.json.encode(name)},\"syncDelay\":0,\"codecs\":[\"pcm\"]}")]
 }
 
+/// Has Google's receiver play an endless stream.
+pub fn Talk.load(mut t: Talk, url: str, kind: str, title: str) -> Vec<Message> {
+    if t.page.is_empty() { return [] }
+    let session = std.json.encode(t.session)
+    let what = "{\"contentId\":${std.json.encode(url)},\"contentType\":${std.json.encode(kind)},\"streamType\":\"LIVE\",\"metadata\":{\"metadataType\":0,\"title\":${std.json.encode(title)}}}"
+    let m = t.ask_media("LOAD", ",\"sessionId\":$session,\"autoplay\":true,\"media\":$what")
+    t.loading = t.asked
+    t.url = url.clone()
+    t.media = .None
+    [m]
+}
+
+/// Asks how much of the stream has been heard. `now` comes back with the answer.
+pub fn Talk.ask_position(mut t: Talk, now: u64) -> Vec<Message> {
+    let .Some(media) = t.media else { return [] }
+    let m = t.ask_media("GET_STATUS", ",\"mediaSessionId\":$media")
+    t.question = t.asked
+    t.question_at = now
+    [m]
+}
+
+/// Silences the stream at once, or lets it be heard again. The volume stays as it was.
+pub fn Talk.mute(mut t: Talk, on: bool) -> Message {
+    if t.can_mute && t.media is .Some(media) {
+        return t.ask_media("SET_VOLUME", ",\"mediaSessionId\":$media,\"volume\":{\"muted\":$on}")
+    }
+    t.muted_all = on
+    t.request("SET_VOLUME", ",\"volume\":{\"muted\":$on}")
+}
+
 pub fn Talk.set_volume(mut t: Talk, percent: u64) -> Message {
     let level = std.num.min(percent, 100).to_f64() / 100.0
     t.request("SET_VOLUME", ",\"volume\":{\"level\":$level}")
@@ -67,7 +142,9 @@ pub fn Talk.stop(mut t: Talk) -> Vec<Message> {
     if t.session.is_empty() { return [] }
     let session = std.json.encode(t.session)
     t.page = ""
-    [t.request("STOP", ",\"sessionId\":$session")]
+    let out = [t.request("STOP", ",\"sessionId\":$session")]
+    if t.muted_all { out.push(t.request("SET_VOLUME", ",\"volume\":{\"muted\":false}")) }
+    out
 }
 
 /// Takes one message, and returns what to answer and what was learned.
@@ -88,6 +165,12 @@ pub fn Talk.hear(mut t: Talk, m: Message) -> (Vec<Message>, Vec<News>) fails { E
             Error.Unreachable => fail .Unreachable
         }
         x if x == PLAYER => ([], on_page(m.body) catch { _ => fail .Garbled })
+        x if x == MEDIA && t.topic == MEDIA && m.from == t.page => ([], t.on_media(m.body) catch {
+            std.json.Bad { .. } => fail .Garbled
+            Error.Refused => fail .Refused
+            Error.Garbled => fail .Garbled
+            Error.Unreachable => fail .Unreachable
+        })
         _ => ([], [])
     }
 }
@@ -111,13 +194,70 @@ priv fn on_page(body: str) -> Vec<News> fails { std.json.Bad } {
     }
 }
 
+/// What Google's receiver says about the stream it plays.
+priv fn Talk.on_media(mut t: Talk, body: str) -> Vec<News> fails { Error, std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    let answers: u64 = 0
+    if c.opt_field("requestId")? is .Some(id) { answers = id.as_u64()? }
+    match c.field("type")?.as_str()? {
+        "MEDIA_STATUS" => {}
+        "LOAD_FAILED" => {
+            if answers == t.loading { fail Error.Refused }
+            return []
+        }
+        // Someone else's sound was asked for before ours had started.
+        "LOAD_CANCELLED" => return if answers == t.loading { [.Ended] } else { [] }
+        _ => return []
+    }
+    let list = c.field("status")?
+    let .Some(s) = list.next_elem()? else {
+        return if t.media.is_some() { [.Ended] } else { [] }
+    }
+    let media = s.field("mediaSessionId")?.as_u64()?
+    let state = s.field("playerState")?.as_str()?
+    if t.media.is_none() {
+        // Until our own stream is there, reports are about what played before it.
+        let url = ""
+        if s.opt_field("media")? is .Some(playing) { if playing.opt_field("contentId")? is .Some(u) { url = u.as_str()? } }
+        if t.loading == 0 || (answers != t.loading && url != t.url) { return [] }
+        t.media = .Some(media)
+    }
+    if t.media != .Some(media) { return if state == "IDLE" { [] } else { [.Ended] } }
+    if s.opt_field("supportedMediaCommands")? is .Some(can) { t.can_mute = can.as_u64()? & CAN_MUTE != 0 }
+    let news: Vec<News> = []
+    match state {
+        "PLAYING" => {
+            t.playing = true
+            news.push(.Playing)
+            if s.opt_field("currentTime")? is .Some(at) {
+                news.push(.Position { seconds: at.as_f64()?, asked: if answers != 0 && answers == t.question { t.question_at } else { 0 } })
+            }
+        }
+        "IDLE" => {
+            let why = ""
+            if s.opt_field("idleReason")? is .Some(r) { why = r.as_str()? }
+            match why {
+                "ERROR" => fail Error.Refused
+                // An endless stream only finishes when the connection broke.
+                "FINISHED" => fail Error.Unreachable
+                "CANCELLED" | "INTERRUPTED" => news.push(.Ended)
+                _ => {}
+            }
+        }
+        // Someone paused this room by voice or in an app. They want it quiet.
+        "PAUSED" => { if t.playing { news.push(.Ended) } }
+        _ => news.push(.Waiting)
+    }
+    news
+}
+
 priv struct App { id: str, session: str, page: str, plays: bool }
 
-priv fn read_app(a: std.json.Cursor) -> App fails { std.json.Bad } {
+priv fn read_app(a: std.json.Cursor, topic: str) -> App fails { std.json.Bad } {
     let plays = false
     if a.opt_field("namespaces")? is .Some(found) {
         let list = found
-        while list.next_elem()? is .Some(n) { if n.field("name")?.as_str()? == PLAYER { plays = true } }
+        while list.next_elem()? is .Some(n) { if n.field("name")?.as_str()? == topic { plays = true } }
     }
     App { id: a.field("appId")?.as_str()?, session: a.field("sessionId")?.as_str()?, page: a.field("transportId")?.as_str()?, plays }
 }
@@ -140,14 +280,14 @@ priv fn Talk.on_status(mut t: Talk, body: str) -> (Vec<Message>, Vec<News>) fail
     if s.opt_field("applications")? is .Some(found) {
         let list = found
         while list.next_elem()? is .Some(a) {
-            let app = read_app(a)?
-            if app.id == PLAYER_APP { ours = .Some(app) }
+            let app = read_app(a, t.topic)?
+            if app.id == t.app { ours = .Some(app) }
         }
     }
     let .Some(app) = ours else {
         if !t.launched {
             t.launched = true
-            return ([t.request("LAUNCH", ",\"appId\":\"$PLAYER_APP\"")], news)
+            return ([t.request("LAUNCH", ",\"appId\":\"${t.app}\"")], news)
         }
         // Between asking and opening, a speaker reports itself without the page.
         if !t.page.is_empty() { news.push(.Ended) }
@@ -157,7 +297,12 @@ priv fn Talk.on_status(mut t: Talk, body: str) -> (Vec<Message>, Vec<News>) fail
     if app.plays && t.page.is_empty() {
         t.page = app.page.clone()
         t.session = app.session.clone()
-        return ([to(t.page, CONNECTION, "{\"type\":\"CONNECT\"}"), to(t.page, PLAYER, "{\"type\":\"identify\"}")], news)
+        let hello = to(t.page, CONNECTION, "{\"type\":\"CONNECT\"}")
+        if t.topic == MEDIA {
+            news.push(.Opened)
+            return ([hello], news)
+        }
+        return ([hello, to(t.page, PLAYER, "{\"type\":\"identify\"}")], news)
     }
     if !t.page.is_empty() && app.page != t.page { news.push(.Ended) }
     ([], news)

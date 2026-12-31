@@ -23,7 +23,9 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
 - **Sun and weather:** sun times are calculated locally. Forecasts come from MET Norway.
 - **The page:** the front of a house, where each lamp is a window glowing in its real colour.
 - **Synchronised sound:** a test chime has played on two Google Home speakers together, within a few
-  milliseconds of each other by their own reports.
+  milliseconds of each other by their own reports. Older Google speakers cannot keep time by
+  themselves, so Emberline steers a plain stream for them. That has only run against a made-up
+  speaker so far.
 - **Music building blocks:** finding beats, matching loudness and blending songs. There is no music
   player yet.
 
@@ -38,6 +40,7 @@ Room and scene buttons are in the page but have not been tried on real lights ye
 | `link/web` | One HTTPS request at a time, including replies that stream for hours |
 | `link/hue`, `link/hilo` | One package per device family |
 | `link/noise`, `link/speaker` | The encrypted connection to synchronised speakers |
+| `link/cast` | Opens the player on Google speakers, and sets their volume |
 | `sky` | Sun times and forecasts |
 | `tvhome` | Shows a clock on displays while a TV launcher runs |
 | `music` | Audio analysis and mixing |

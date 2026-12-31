@@ -1,0 +1,113 @@
+/// A make-believe Google speaker for tests: it gathers sound, starts late, plays by a clock that
+/// runs a little wrong, stops when it runs dry, and reports its position with some error.
+///
+/// The test sound says in every sample when it is due, so the speaker can tell to a fraction of a
+/// millisecond how far off it is heard.
+namespace server.fake_speaker
+
+pub struct Fake {
+    /// How much longer its clock takes for a second than ours, as a fraction.
+    slower: f64
+    /// How much sound it wants before it starts, and with how little left it stops, in samples.
+    start_with: f64
+    stop_with: f64
+    /// Sound received and not yet heard, 4 bytes a sample.
+    waiting: std.bytes.Bytes
+    /// Samples received, and heard so far.
+    got: u64
+    dropped: u64
+    pub heard: f64
+    header: u64
+    now: f64
+    pub playing: bool
+    pub stops: u64
+    pub most: f64
+    pub least: f64
+    random: u64
+}
+
+/// `slower` in millionths.
+pub fn Fake.new(now: f64, slower: f64, seed: u64) -> Fake {
+    // 256 KiB of 48 kHz stereo less one packet, as in Chromium's Cast pipeline, and a third.
+    Fake { slower: slower / 1_000_000.0, start_with: 57_344.0, stop_with: 19_114.0, waiting: std.bytes.Bytes.new(), got: 0, dropped: 0, heard: 0.0, header: 0, now, playing: false, stops: 0, most: 0.0, least: 1.0e12, random: seed }
+}
+
+/// From 0 to 1.
+pub fn Fake.chance(mut s: Fake) -> f64 {
+    // A small generator with a fixed start, so every run is the same.
+    s.random = (s.random * 1_103_515_245 + 12_345) % 2_147_483_648
+    s.random.to_f64() / 2_147_483_648.0
+}
+
+/// Takes the body of the answer as it arrives: a WAV header of 44 bytes, then sound.
+pub fn Fake.take(mut s: Fake, bytes: [u8]) {
+    let skip = std.num.min(44 - s.header, bytes.len())
+    s.header += skip
+    s.waiting.push_bytes(bytes[skip..bytes.len()])
+    s.got = s.dropped + s.waiting.len() / 4
+}
+
+/// Lets time pass until `now`.
+pub fn Fake.pass(mut s: Fake, now: f64) {
+    let left = s.got.to_f64() - s.heard
+    if s.playing {
+        s.heard += (now - s.now) * 0.048 / (1.0 + s.slower)
+        left = s.got.to_f64() - s.heard
+        s.least = std.f64.min(s.least, left)
+        if left <= s.stop_with {
+            s.playing = false
+            s.stops += 1
+        }
+    } else if left >= s.start_with {
+        s.playing = true
+    }
+    s.most = std.f64.max(s.most, left)
+    s.now = now
+    let old = std.num.min(s.heard.to_u64() - std.num.min(s.heard.to_u64(), s.dropped), s.waiting.len() / 4)
+    s.waiting.consume(old * 4)
+    s.dropped += old
+}
+
+/// What the speaker says when asked `later` microseconds after the last `pass`, in microseconds.
+pub fn Fake.position(mut s: Fake, later: f64) -> f64 {
+    let truth = s.heard + if s.playing { later * 0.048 / (1.0 + s.slower) } else { 0.0 }
+    // The real pipeline counts in blocks of sound and looks at its clock every quarter second.
+    std.f64.max(truth / 0.048 + (s.chance() - 0.5) * 30_000.0, 0.0)
+}
+
+/// How late the sound being heard now is, in microseconds, or `None` in silence. `late_us` is how
+/// long the sound takes from the reported position to the ear.
+pub fn Fake.off(s: Fake, late_us: f64) -> Option<f64> {
+    if !s.playing || s.waiting.len() < 8 { return .None }
+    let b = s.waiting.view_of()
+    if sample(b, 2) != MARK || sample(b, 6) != MARK { return .None }
+    let part = s.heard - s.dropped.to_f64()
+    let heard = sample(b, 0) + 24_000.0 + part
+    let due = std.f64.rem_euclid((s.now + late_us) * 0.048, 48_000.0)
+    let off = due - heard
+    // The numbers start again every second.
+    if off > 24_000.0 { off -= 48_000.0 }
+    if off < -24_000.0 { off += 48_000.0 }
+    .Some(off / 0.048)
+}
+
+/// The right channel of the test sound.
+priv const MARK: f64 = 1_000.0
+
+priv fn sample(b: [u8], at: u64) -> f64 {
+    let u = b[at].to_i64() | b[at + 1].to_i64() << 8
+    (if u > 32_767 { u - 65_536 } else { u }).to_f64()
+}
+
+/// 20 ms of the test sound, due at `at`. Loud and ugly: never send it to a real speaker.
+pub fn test_chunk(at: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(server.CHUNK_BYTES)
+    // Chunks are due at whole milliseconds, which hold a whole number of samples.
+    let first = (at / 1_000 * 48) % 48_000
+    for i in 0..server.CHUNK_FRAMES.to_i64() {
+        let v = (first + i) % 48_000 - 24_000
+        out.push_u16_le((if v < 0 { v + 65_536 } else { v }).to_u16())
+        out.push_u16_le(1_000)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
