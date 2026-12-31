@@ -7,6 +7,9 @@
 ///
 /// `start_check orders COUNT` changes the volume that often while music plays.
 ///
+/// With `matched` behind any of these three, every room gets a full correction of its own, for
+/// comparing start times, dropouts, CPU time and memory with and without.
+///
 /// `start_check guests PORT SECONDS` lets the first and third of them visit an Emberline at PORT, to
 /// see what it costs to have speakers that do nothing.
 ///
@@ -109,13 +112,14 @@ priv fn rounds(count: u64)
         let _ = await_all(mut t, start, from, press, { w => w == .Heard })
         std.sys.Clock.sleep(std.time.millis(300 + (dice.roll() * 400.0).to_i64()))
 
-        let percent = 20 + n % 50
+        let percent = next_volume(n)
         from = server.pretend.Stage.count()
         press = server.steady_us()
         for i in 0..EVERYONE { server.Rooms.set_volume(NAMES[i], percent) }
         // The older one is not asked, because `fake_receiver` keeps no volume.
         server.pretend.Stage.say(server.pretend.Moment { who: 4, what: .Volume(percent), at: press, off: 0 })
-        let _ = await_all(mut t, "volume", from, press, { w => w == .Volume(percent) })
+        let matched = server.Rooms.is_matched()
+        let _ = await_all(mut t, "volume", from, press, { w => is_answer(w, percent, matched) })
         std.sys.Clock.sleep(std.time.millis(100 + (dice.roll() * 300.0).to_i64()))
 
         from = server.pretend.Stage.count()
@@ -157,6 +161,11 @@ priv fn rounds(count: u64)
     say("RESULT\tdropouts ${t.dropouts}, ${t.lost_ms} ms in all, ${t.differ} pieces differed, ${t.missing} missing")
 }
 
+/// Matched speakers each get a number of their own, and none when the step is too small for them. So
+/// the steps are wide then, and any answer counts.
+priv fn next_volume(n: u64) -> u64 needs { server.Rooms } { if server.Rooms.is_matched() { if n % 2 == 0 { 25 } else { 50 } } else { 20 + n % 50 } }
+priv fn is_answer(w: server.pretend.What, percent: u64, matched: bool) -> bool { if matched { w is .Volume { .. } } else { w == .Volume(percent) } }
+
 /// Changes the volume again and again while music plays, to find an order that was slept through.
 priv fn orders(count: u64) needs { server.pretend.Stage, server.Library, server.Rooms, server.MusicOrders, std.sys.Clock, std.sys.Stdio } {
     let t = Tally { list: [], offs: [], missing: 0, dropouts: 0, lost_ms: 0.0, differ: 0 }
@@ -167,12 +176,13 @@ priv fn orders(count: u64) needs { server.pretend.Stage, server.Library, server.
     let dice = server.pretend.Dice.new(9)
     for n in 0..count {
         std.sys.Clock.sleep(std.time.nanos((20_000_000.0 + dice.roll() * 60_000_000.0).to_u64()))
-        let percent = 20 + n % 50
+        let percent = next_volume(n)
         let from = server.pretend.Stage.count()
         press = server.steady_us()
         for i in 0..EVERYONE { server.Rooms.set_volume(NAMES[i], percent) }
         server.pretend.Stage.say(server.pretend.Moment { who: 4, what: .Volume(percent), at: press, off: 0 })
-        let _ = await_all(mut t, "volume", from, press, { w => w == .Volume(percent) })
+        let matched = server.Rooms.is_matched()
+        let _ = await_all(mut t, "volume", from, press, { w => is_answer(w, percent, matched) })
     }
     count_trouble(mut t, 0)
     for i in 0..EVERYONE - 1 {
@@ -217,6 +227,16 @@ priv fn act(dir: str, i: u64, k: Vec<server.pretend.Kind>, sound: u16, casts: (u
     }
 }
 
+/// Every room with five filters, a sum for one box and a scale, each a little different so that none
+/// shares the work of another.
+priv fn corrected() -> server.SoundBook {
+    server.SoundBook { on: true, level: -30.0, level_was: -30.0, rooms: [server.RoomSound {
+        room: NAMES[i], sides: "one", low_cut: 60.0 + 5.0 * i.to_f64()
+        curve: [server.LevelPoint { percent: p, db: 40.0 * std.f64.log10(p / 100.0) } for p in [20.0f64, 40.0, 75.0]]
+        tone: [server.ToneBand { kind: "peak", hz: 200.0 * (k + 1).to_f64(), db: -2.0, q: 0.8 } for k in 0..5u64]
+    } for i in 0..EVERYONE] }
+}
+
 priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
     let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
     defer std.sys.Net.close_quiet(move fd)
@@ -255,8 +275,9 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std
             provide { server.Keyring.File(move ring, move where) } { server.start_real.perform(t, std.num.parse_u64(args[1])?.to_u16())? }
             return 0
         }
-        if args.len() != 2 || (args[0] != "pretend" && args[0] != "steady" && args[0] != "orders") {
-            say("usage: start_check pretend ROUNDS | steady MINUTES | orders COUNT | guests PORT SECONDS | real PORT ROUNDS silent|PERCENT SPEAKER...")
+        let is_matched = args.len() == 3 && args[2] == "matched"
+        if (args.len() != 2 && !is_matched) || (args[0] != "pretend" && args[0] != "steady" && args[0] != "orders") {
+            say("usage: start_check pretend ROUNDS [matched] | steady MINUTES [matched] | orders COUNT [matched] | guests PORT SECONDS | real PORT ROUNDS silent|PERCENT SPEAKER...")
             return 2
         }
         let many = std.num.parse_u64(args[1])?
@@ -266,6 +287,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std
         let certs = dir.path()
         server.fake_receiver.make_certificate(certs)?
         let keys = server.open_keys(path)?
+        if is_matched { server.Rooms.use_sound(corrected()) }
         provide { server.Keyring.File(move keys, move path) } {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
             defer { std.sys.Net.close(move listener) ?? () }
@@ -293,6 +315,8 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std
                 let f = fork { std.tasks.for_n_unordered(6, 6, { i => act(certs, i, kinds(), sound, ports, air) }) }
                 defer std.tasks.Task.cancel(move f)
                 std.sys.Clock.sleep(std.time.seconds(3))
+                let before = server.Programme.shaped()
+                defer { if is_matched { say("${server.Programme.shaped() - before} pieces were corrected") } }
                 if args[0] == "steady" { steady(many) } else if args[0] == "orders" { orders(many) } else { rounds(many) }
             }
         }
