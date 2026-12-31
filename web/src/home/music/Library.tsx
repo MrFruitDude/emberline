@@ -26,7 +26,8 @@ const BUTTON_ROW =
   'flex min-h-[60px] w-full items-center gap-3 rounded-lg py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-foreground';
 
 export function Library({ home, where, go, onSignIn }: { home: Home; where: Where; go: (to: Partial<Where>) => void; onSignIn: () => void }) {
-  const account = m.libraryAccount(home);
+  const account = m.songStart(home);
+  const signedIn = m.libraryAccount(home) === 'ready';
   if (where.playlist !== null) return <Playlist home={home} id={where.playlist} back={() => go({ playlist: null })} />;
   const { place } = where;
   const hint = HINT[place];
@@ -65,7 +66,7 @@ export function Library({ home, where, go, onSignIn }: { home: Home; where: Wher
       )}
       <div className="mt-3">
         {place === 'Playlists' && <Playlists home={home} text={where.text} open={(playlist) => go({ playlist })} />}
-        {place === 'Songs' && <Found home={home} query="kind=track" text={where.text} account={account} onSignIn={onSignIn} elsewhere={account === 'ready' ? 'spotify' : undefined} spotify />}
+        {place === 'Songs' && <Found home={home} query="kind=track" text={where.text} account={account} onSignIn={onSignIn} elsewhere={signedIn ? 'spotify' : undefined} spotify />}
         {place === 'Favourites' && <Found home={home} query="favourites=1" text={where.text} account={account} onSignIn={onSignIn} spotify />}
         {place === 'Radio' && <Found home={home} query="kind=station" text={where.text} account={account} onSignIn={onSignIn} elsewhere="stations" />}
         {place === 'Recordings' && <Browse place="recordings" path={where.path} go={go} account={account} />}
@@ -208,7 +209,7 @@ interface PlaylistAnswer {
 }
 
 function Playlist({ home, id, back }: { home: Home; id: number; back: () => void }) {
-  const account = m.libraryAccount(home);
+  const account = m.songStart(home);
   const { data, failed } = useFetched<PlaylistAnswer>(`/api/music/playlist/${id}`, m.val(home, 'music.library'));
   const [name, setName] = useState<string | null>(null);
   const can = data?.items.filter((i) => !m.blocked(i.uri, account)) ?? [];
@@ -264,7 +265,7 @@ function Playlist({ home, id, back }: { home: Home; id: number; back: () => void
           {data.items.length ? (
             <Items items={data.items} account={account} playlist={data.spotify ? undefined : { id, uris: data.items.map((i) => i.uri) }} />
           ) : (
-            <Note>{!data.spotify ? 'This playlist is empty.' : account === 'ready' ? 'Its songs are on their way from Spotify.' : 'Its songs are not here. For now, start this playlist in the Spotify app.'}</Note>
+            <Note>{!data.spotify ? 'This playlist is empty.' : m.libraryAccount(home) === 'ready' ? 'Its songs are on their way from Spotify.' : 'Its songs are not here. For now, start this playlist in the Spotify app.'}</Note>
           )}
           {!data.spotify && (
             <div className="mt-5 flex justify-between border-t border-border pt-2">

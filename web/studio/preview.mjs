@@ -31,7 +31,7 @@ const day = 86400e3, at = (h, m) => { const d = new Date(); d.setHours(h, m, 0, 
 put("sun.up", "Sun is up", false); put("sun.rise", "Next sunrise", at(7, 33)); put("sun.set", "Next sunset", at(16, 18));
 [["Kitchen", true, 46], ["Den TV", true, 38], ["Office", false, 30], ["Bedroom display", true, 22], ["Soundbar", false, 40]].forEach(([name, on, volume]) => {
   const k = `room.${name.toLowerCase().replaceAll(" ", "-")}`;
-  put(`${k}.chosen`, name, on); put(`${k}.connected`, name, true); put(`${k}.volume`, name, volume);
+  put(`${k}.chosen`, name, on); put(`${k}.connected`, name, name !== "Soundbar"); put(`${k}.volume`, name, name === "Soundbar" ? null : volume);
 });
 put("music.account", "Spotify", mood === "signin" ? "none" : "ready"); put("music.sign_in", "Sign-in page", "");
 if (mood === "join") { put("join.nursery.waiting", "Nursery speaker", true); put("join.nursery.code", "Code", "4182"); }
@@ -75,7 +75,7 @@ let rowId = 0, look = 0, changes = 1;
 const looks = new Map();
 const rows = uris => uris.map(uri => ({ id: ++rowId, item: shelf.get(uri) }));
 queue.rows = rows(local === "ready" ? songs.filter(s => s.uri.startsWith("spotify")).slice(0, 9).map(s => s.uri) : [stations[0].uri, recordings[1].uri]);
-put("music.library_account", "Spotify library", local); put("music.library_sign_in", "Sign-in page", "");
+put("music.library_account", "Spotify library", "ready"); put("music.can_start_spotify", "Starts Spotify songs", local === "ready"); put("music.library_sign_in", "Sign-in page", "");
 put("music.queue", "Queue", 1); put("music.library", "Library", 1); put("music.found", "Search", 0);
 put("music.shuffle", "Shuffle", false); put("music.repeat", "Repeat", "off"); put("music.crossfade", "Crossfade", 0); put("music.problem", "Problem", "");
 function heard(playing) {
@@ -140,6 +140,24 @@ function musicAnswer(path, ask) {
 }
 const cover = n => { const h = n * 47 % 360, r = 90 + n * 31 % 120; return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400"><rect width="400" height="400" fill="hsl(${h} 38% 26%)"/><circle cx="${120 + n * 53 % 190}" cy="${130 + n * 29 % 170}" r="${r}" fill="hsl(${(h + 34) % 360} 72% 62%)"/><path d="M0 ${250 + n * 17 % 90}Q200 ${190 + n * 23 % 120} 400 ${270 + n * 11 % 70}V400H0z" fill="hsl(${(h + 190) % 360} 34% 17%)"/></svg>`; };
 
+const tune = { stage: "idle", why: "", seconds: 0, reference: "", clipped: false, applied: false, can_undo: false, rooms: [] };
+put("tune.stage", "Timing", "idle");
+let tuneTimers = [];
+function stage(to, more = {}) { Object.assign(tune, { stage: to }, more); change("tune.stage", to); }
+function tuneCommand(what, b, size) {
+  if (!what) {
+    if (!(b.rooms?.length >= 2)) return false;
+    Object.assign(tune, { why: "", reference: b.reference, applied: false, rooms: b.rooms.map((room, i) => ({ room, name: home.get(`room.${room}.chosen`).name, heard: i !== 3, late_ms: i === 3 ? null : [0, 146.4, -2.1, 0, 38][i] ?? 12, confidence: 9, spread_ms: 1, delay_ms: 0, next_ms: 0 })) });
+    stage("waking");
+    tuneTimers = [setTimeout(() => stage("playing", { seconds: 2 }), 700), setTimeout(() => stage("waiting"), 2700)];
+  } else if (what === "stop") { tuneTimers.forEach(clearTimeout); stage("failed", { why: "stopped" }); }
+  else if (what === "recording") { if (tune.stage !== "waiting" || size < 40_000) return false; stage("working"); setTimeout(() => stage("done"), 200); }
+  else if (what === "apply") Object.assign(tune, { applied: true, can_undo: true });
+  else if (what === "undo") stage("idle", { applied: false, can_undo: false, rooms: [] });
+  else return false;
+  return true;
+}
+
 let seq = 1;
 const open = new Set();
 function change(id, value) {
@@ -163,6 +181,7 @@ function command(path, b) {
     if (!g && "x" in b) { change(`hue.${c}.mirek`, null); change(`hue.${c}.color_x`, b.x); change(`hue.${c}.color_y`, b.y); }
   } else if (kind === "hilo") change(`hilo.${c}.target`, b.celsius);
   else if (kind === "room") { if ("on" in b) change(`room.${a}.chosen`, b.on); if ("volume" in b) change(`room.${a}.volume`, b.volume); }
+  else if (kind === "tune") return tuneCommand(a, b);
   else if (kind === "music") return musicCommand(a, b);
   else if (kind === "group") {
     const id = decodeURIComponent(a).toLowerCase().replace(/[^a-z0-9]+/g, "-"), key = `group.${id}.rooms`;
@@ -193,14 +212,23 @@ createServer(async (q, r) => {
   if (path.startsWith("/art/")) { r.setHeader("Content-Type", "image/svg+xml"); return r.end(cover(parseInt(path.slice(5)))); }
   if (q.method === "GET" && path.startsWith("/api/music/")) return r.end(JSON.stringify(musicAnswer(path, ask) ?? null));
   if (q.method === "GET" && path === "/api/list") return r.end(JSON.stringify(shopping));
+  if (q.method === "GET" && path === "/api/tune") return r.end(JSON.stringify(tune));
   if (path === "/api/rules") return r.end(JSON.stringify(rules));
   if (path === "/api/log") return r.end(JSON.stringify(log.filter(t => t.at_ms < Number(ask.get("before") ?? Infinity)).slice(0, Number(ask.get("limit") ?? 50))));
   if (path.startsWith("/api/history/")) return r.end(JSON.stringify(past(path, Number(ask.get("from")), Number(ask.get("to")))));
   if (path === "/api/forecast") return r.end(JSON.stringify(forecast));
   if (path.startsWith("/api/changes/")) { r.writeHead(200, { "Content-Type": "text/event-stream" }); r.write(":\n\n"); open.add(r); q.on("close", () => open.delete(r)); return; }
   if (q.method === "POST") {
-    let text = "";
-    for await (const d of q) text += d;
+    const parts = [];
+    for await (const d of q) parts.push(d);
+    const body = Buffer.concat(parts);
+    if (path.startsWith("/api/tune/recording/")) {
+      const loud = Math.max(0, ...new Int16Array(body.buffer.slice(body.byteOffset, body.byteOffset + (body.length & ~1))).subarray(0, 100_000));
+      console.log(path, body.length, "bytes, loudest", loud);
+      r.statusCode = tuneCommand("recording", {}, body.length) ? 202 : 409;
+      return r.end();
+    }
+    const text = body.toString();
     console.log(path, text);
     if (path === "/api/music/look") {
       const b = JSON.parse(text), id = ++look;

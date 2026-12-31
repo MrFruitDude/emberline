@@ -1,13 +1,22 @@
+import { readdirSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
 // Emberline serves these files itself, so their names never change. It sends an ETag with each,
 // and a browser asks whether its copy is still good.
+/** Which turntable pictures of the station there are, so the page never asks for a missing one. */
+const turns = readdirSync(new URL('../page/things', import.meta.url))
+  .map((name) => /^turn-(.+)\.avif$/.exec(name)?.[1])
+  .filter(Boolean)
+  .join(' ');
+
 export default defineConfig({
+  define: { __TURNS__: JSON.stringify(turns) },
   plugins: [react(), tailwindcss()],
   resolve: { alias: { '@': new URL('./src', import.meta.url).pathname } },
-  publicDir: false,
+  // Files that keep their form: the microphone's worklet has to be a script by itself.
+  publicDir: 'public',
   build: {
     target: 'es2022',
     outDir: '../page',

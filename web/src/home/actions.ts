@@ -98,3 +98,17 @@ export async function look(place: 'stations' | 'spotify', text: string): Promise
   }
   return null;
 }
+
+/** Sends a measurement's sound. Answers what went wrong, or nothing. */
+export async function sendRecording(rate: number, pcm: Int16Array<ArrayBuffer>): Promise<string> {
+  try {
+    const r = await fetch(`/api/tune/recording/${rate}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-Emberline': '1' },
+      body: pcm,
+    });
+    return r.ok ? '' : `The recording was refused: ${(await r.text()).trim() || r.status}`;
+  } catch {
+    return 'The recording could not be sent. Check that this phone is on your Tailscale network.';
+  }
+}
