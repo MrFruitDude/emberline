@@ -1,0 +1,232 @@
+/// Plays on AirPlay speakers while there is music, and lets them go when it ends.
+namespace server
+
+@derive(std.Json)
+pub struct AirplaySpeaker {
+    /// The room it plays in.
+    pub name: str
+    /// Its hardware number, or the name it announces. Empty means the same as `name`.
+    pub speaker: str = ""
+    /// Such as `192.0.2.10:7000`, for a speaker that cannot be found by name.
+    pub addr: str = ""
+    /// `classic` or `modern` to try only that generation of the protocol. Empty tries what fits.
+    pub way: str = ""
+}
+
+@derive(std.Json)
+priv struct SavedAirplay { speakers: Vec<AirplaySpeaker> }
+
+@derive(std.Json)
+pub struct AirplayPairing { pub speaker: str, pub pairing: link.airplay.Pairing }
+
+@derive(std.Json)
+priv struct SavedPairings { speakers: Vec<AirplayPairing> }
+
+pub fn load_airplay() -> Vec<AirplaySpeaker> needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let .Some(text) = load_private("airplay.json")? else { return [] }
+    let saved = std.json.decode<SavedAirplay>(text) catch { _ => fail BadConfig { why: "airplay.json is damaged" } }
+    for s in saved.speakers {
+        if !s.addr.is_empty() && (try std.sys.SocketAddr.parse(s.addr)) is .Err(_) { fail BadConfig { why: "airplay.json has a bad address for ${s.name}" } }
+        if !s.way.is_empty() && way_named(s.way).is_none() { fail BadConfig { why: "airplay.json has an unknown way for ${s.name}" } }
+    }
+    saved.speakers
+}
+
+pub fn way_named(text: str) -> Option<link.airplay.Way> {
+    match text { "classic" => .Some(.Classic), "modern" => .Some(.Modern), _ => .None }
+}
+
+/// The speakers we paired with by typing in a code.
+pub fn load_pairings() -> Vec<AirplayPairing> needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let .Some(text) = load_private("airplay-keys.json")? else { return [] }
+    (std.json.decode<SavedPairings>(text) catch { _ => fail BadConfig { why: "airplay-keys.json is damaged" } }).speakers
+}
+
+pub fn save_pairings(dir: str, list: Vec<AirplayPairing>) -> bool needs { std.sys.Fs } {
+    (try save_private_in(dir, "airplay-keys.json", std.json.encode(SavedPairings { speakers: list.clone() }))).is_ok()
+}
+
+/// How long to look for speakers on the network. Most answer at once.
+priv const LOOK_NS: u64 = 3_000_000_000
+
+/// Finds one speaker by its hardware number or name.
+pub fn find_airplay(who: str) -> Option<link.airplay.Speaker>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    // Complete once both of its announcements are in, because each tells only a part.
+    let found = link.mdns.find(link.airplay.KINDS, LOOK_NS, { list => list.filter({ s => link.airplay.is_from(s, who) }).len() >= 2 }) catch { _ => return .None }
+    found.retain({ s => link.airplay.is_from(s, who) })
+    for s in link.airplay.speakers(found) { return .Some(s.clone()) }
+    .None
+}
+
+/// Where one speaker is in the programme.
+pub struct AirFeed { priv run: u64, priv next: u64, priv shift: i64 }
+
+pub fn AirFeed.new() -> AirFeed { AirFeed { run: 0, next: 0, shift: 0 } }
+
+/// Speakers need this long to take in the first sound.
+priv const LATE_US: i64 = 300_000
+
+/// The next sound for a speaker that sends everything up to `until` now. `wanted` is the programme
+/// to play, or 0. `shift` is added to the time of every chunk, for a room that is heard early or
+/// late.
+pub fn AirFeed.take(mut f: AirFeed, wanted: u64, shift: i64, until: i64) -> link.airplay.Sound needs { CdRate, std.sys.Clock } {
+    if wanted != f.run || (shift != f.shift && wanted != 0) {
+        f.run = wanted
+        f.shift = shift
+        f.next = 0
+        return .Cut
+    }
+    if f.run == 0 { return .None }
+    loop {
+        let .Some(c) = CdRate.chunk(f.run, f.next) else { return .None }
+        let at = c.at + f.shift
+        if at > until { return .None }
+        f.next = c.number + 1
+        // A speaker that joins late skips what it can no longer play in time.
+        if at - steady_us() < LATE_US { continue }
+        return .Piece { at, pcm: c.sound.clone() }
+    }
+}
+
+/// What to add to the time of every chunk for this room, in microseconds. The one place where a
+/// room's delay setting joins.
+priv fn airplay_shift(_room: str) -> i64 { 0 }
+
+priv fn trouble(e: link.airplay.Error) -> str {
+    match e {
+        .Unreachable => "it cannot be reached"
+        .Garbled => "it answered something that makes no sense"
+        .Refused(status) => "it refused, with status $status"
+        .NeedsCode => "it shows a code first. Run airplay_check pair for it once"
+        .NeedsPassword => "it wants a password, which Emberline does not support yet"
+        .NotTrusted => "it no longer trusts Emberline. Pair with it again"
+    }
+}
+
+/// Plays on one speaker until the music has ended, the room is switched off, or it fails.
+/// `was_ready` tells whether it got as far as playing.
+priv fn airplay_once(room: str, addr: std.sys.SocketAddr, plan: link.airplay.Plan, seen_order: u64, mut was_ready: bool)
+    needs { State, http.SseHub, Programme, CdRate, Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { link.airplay.Error } {
+    let feed = AirFeed.new()
+    let seen = seen_order
+    let last_wanted = std.sys.Clock.now()
+    let lost: u64 = 0
+    let sent: u64 = 0
+    defer { if lost > 0 { std.sys.Stdio.eprintln("$room missed $lost packets and got $sent of them again") } }
+    link.airplay.run(addr, plan, { news =>
+        match news {
+            .Ready => {
+                was_ready = true
+                std.sys.Stdio.eprintln("Playing on $room over AirPlay")
+                publish([room_switch(room, "connected", true)], unix_ms())
+            }
+            .Volume(percent) => { if Rooms.heard_volume(room, percent) { publish([room_volume(room, percent)], unix_ms()) } }
+            .Lost { asked, sent: again } => {
+                lost = asked
+                sent = again
+            }
+            .Step(_) => {}
+        }
+    }, { now =>
+        let wanted = Rooms.is_in(room)
+        if wanted && Rooms.music() { last_wanted = now }
+        let o = Rooms.order(room, false)
+        if !wanted || now - last_wanted > LINGER_NS {
+            link.airplay.Order.Stop
+        } else if o.number != seen {
+            seen = o.number
+            link.airplay.Order.Volume(o.percent)
+        } else {
+            link.airplay.Order.Nothing
+        }
+    }, { until => feed.take(if Rooms.is_in(room) { Programme.current() } else { 0 }, airplay_shift(room), until) })?
+}
+
+/// How long to wait before looking again for a speaker that is not there.
+priv const LOOK_AGAIN_NS: u64 = 30_000_000_000
+
+/// Looks after one speaker until the program stops.
+priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
+    needs { State, http.SseHub, Programme, CdRate, Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    let who = if s.speaker.is_empty() { s.name.clone() } else { s.speaker.clone() }
+    let failures: u64 = 0
+    let try_at: u64 = 0
+    // Someone who sends other sound to the speaker keeps it until our music next starts.
+    let taken = false
+    let lost_it = false
+    let worked: Option<link.airplay.Way> = way_named(s.way)
+    while !std.tasks.scope_cancelled() {
+        std.sys.Clock.sleep(std.time.millis(500))
+        if !Rooms.music() || !Rooms.is_in(s.name) {
+            taken = false
+            lost_it = false
+            failures = 0
+            try_at = 0
+            continue
+        }
+        if taken || failures > 5 || std.sys.Clock.now() < try_at { continue }
+        let addr = std.sys.SocketAddr.parse(s.addr) ?? std.sys.SocketAddr.unspecified(0)
+        let ways: Vec<link.airplay.Way> = [.Classic, .Modern]
+        let codec = link.airplay.Codec.Alac
+        let precise = true
+        let known: Option<link.airplay.Pairing> = .None
+        if s.addr.is_empty() {
+            let .Some(found) = find_airplay(who) else {
+                try_at = std.sys.Clock.now() + LOOK_AGAIN_NS
+                continue
+            }
+            if lost_it && found.is_busy() {
+                taken = true
+                std.sys.Stdio.eprintln("${s.name} plays something else now")
+                continue
+            }
+            addr = found.addr
+            ways = found.ways()
+            codec = found.codec()
+            precise = found.has_precise_clock()
+            for p in pairings { if std.text.eq_ignore_ascii_case(p.speaker, found.id) { known = .Some(p.pairing.clone()) } }
+            if known.is_none() && found.lock() != .Open {
+                std.sys.Stdio.eprintln("${s.name}: ${trouble(if found.lock() == .Code { .NeedsCode } else { .NeedsPassword })}")
+                failures = 6
+                continue
+            }
+        }
+        if worked is .Some(w) { ways = [w] }
+        if known.is_some() { ways = [.Modern] }
+        let result: Result<(), link.airplay.Error> = .Err(.Unreachable)
+        let ready = false
+        for way in ways {
+            let o = Rooms.order(s.name, false)
+            let plan = link.airplay.Plan { way, codec, precise, known: known.clone(), volume: if o.number > 0 { .Some(o.percent) } else { .None } }
+            result = try airplay_once(s.name, addr, plan, o.number, mut ready)
+            if ready { worked = .Some(way) }
+            // Only a speaker that said no is worth asking in the other way.
+            if ready || result.is_ok() || result == .Err(.Unreachable) { break }
+        }
+        if ready { publish([room_switch(s.name, "connected", false)], unix_ms()) }
+        match result {
+            .Ok(_) => { failures = 0 }
+            .Err(e) => {
+                if ready { failures = 0 }
+                failures += 1
+                lost_it = ready
+                if failures == 1 { std.sys.Stdio.eprintln("${s.name}: ${trouble(e)}") }
+                try_at = std.sys.Clock.now() + failures * 3_000_000_000
+            }
+        }
+    }
+}
+
+pub fn keep_airplay(list: Vec<AirplaySpeaker>, pairings: Vec<AirplayPairing>)
+    needs { State, http.SseHub, Programme, CdRate, Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    if list.is_empty() { return }
+    for s in list {
+        // Makes the room known, so that groups such as "All speakers" can count it in.
+        Rooms.choose(s.name, Rooms.is_in(s.name))
+        publish([room_switch(s.name, "chosen", Rooms.is_in(s.name))], unix_ms())
+    }
+    // One more place, for the clock they may share.
+    let places = std.num.min(list.len(), 16) + 1
+    std.tasks.for_n_unordered(list.len() + 1, places, { i => if i == 0 { link.airplay.keep_clock() } else { keep_airplay_speaker(list[i - 1], pairings) } })
+}

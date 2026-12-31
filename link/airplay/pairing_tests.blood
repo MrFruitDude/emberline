@@ -1,0 +1,66 @@
+namespace link.airplay
+
+priv fn hex(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let _ = out.push_hex_decoded(text) ?? 0
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn count_from(first: u8, n: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n { out.push(first + i) }
+    out
+}
+
+/// The speaker's number for the salt 0 to 15, code 3939 and secret 100 to 131. This and the
+/// answers below come from a separate calculation with Python's own large numbers.
+const THEIRS: str = "afe9b4c9f363670b56445f4e0834b70d9332232cac3d5bd1575351327e270a51a235321166a38dfe0659b02066f70cda049fa68c6abc68fa1487a4abd0c909d9f8fc395e9974326f142a1c4908daa308f886dbfd46807fe2a3f8214142091e63506b71b1e5fe0513e914e9eebc0de4a7f6bac9bb26d0dc02649ec7b7756b9720f28a1545ec7a096230729607df7274993d5727bd6c3d2e11a56be9d204f0e458735f2288e8ea773022bdd42d9bfdbb7c1ee5db4a974f2089b429a5bdd48050120fcfc08de4aa244df16eab7444090ced7e03213967f8886ed36949d6d2ecc29154690f386e70ffa148df86dadc2c56ac00b5cff374c7727e9fc77ec19446839dd702f08c9ca53e6e567fd1a3b5b15b969c5233a813082c1a0fc35f8d1fee4dff92bf82b86c2657e4a726f6710bd25982a6beceb920cf8b54b2befe3181ad09eb04f3634d980d74c3706ac6cd61d5f786f48f03353ae9af0db614b23486d97ec8eacc1d3c17d75fd23a58776bbba8e2312c1be132abb03691bc8156ce666972ce"
+
+test "the code exchange gives the same keys as a separate calculation" {
+    let c = CodeProof.new(count_from(1, 32))
+    let reply = c.answer(parts([(STATE, [2]), (SALT, count_from(0, 16)), (KEY, hex(THEIRS))]), "3939")?
+    assert part(reply, STATE) == .Some([3])
+    assert std.enc.hex_str(std.crypto.sha256(part(reply, KEY) ?? [])) == "7f03c7c69567e4cfd421ffecf9e7eacfb0ba31682b66736d3eb58133c8b76ece"
+    assert std.enc.hex_str(c.shared) == "c44c1eab87eb4ff5803d222a315498d63d99b916d5d85e2c1401faec2712628e2aaaaf3558da6929825c0b7fe48d415dcbab6c777fcdce903d53a4dd3de728a4"
+    assert std.enc.hex_str(part(reply, PROOF) ?? []) == "d1173995d90262e382ebe0120551abaa46b78550bb88281a8ff09173ce6cd01611086d768ac8383e410ea736e4f9ae55dfc4b66121877b1747bc348c41b1bc53"
+    let right = hex("b0adda69fda1890903bf4cc18fe26ca53ee0ba0d2d9f9383dafccbec9c63ee8a66c8501970146dbf109a636d2cf8254530cc63eec2dd5bf68591349ebe32ba49")
+    c.check(parts([(STATE, [4]), (PROOF, right.clone())]))?
+    right[63] = right[63] ^ 1
+    assert (try c.check(parts([(STATE, [4]), (PROOF, right)]))) == .Err(.NotTrusted)
+    assert (try c.check(parts([(STATE, [4]), (ERROR, [2])]))) == .Err(.NotTrusted)
+}
+
+test "numbers that would give the secret away are refused" {
+    let c = CodeProof.new(count_from(1, 32))
+    let zeros: Vec<u8> = Vec.filled(384, 0)
+    assert (try c.answer(parts([(STATE, [2]), (SALT, [1]), (KEY, zeros)]), "3939")) == .Err(.Garbled)
+    assert (try c.answer(parts([(STATE, [2]), (SALT, [1]), (KEY, hex(PRIME))]), "3939")) == .Err(.Garbled)
+}
+
+test "long parts are split and joined again" {
+    let long: Vec<u8> = Vec.filled(600, 7)
+    let whole = parts([(STATE, [2]), (KEY, long.clone()), (SALT, [])])
+    assert whole.len() == 3 + 600 + 6 + 2
+    assert part(whole, KEY) == .Some(long) && part(whole, SALT) == .Some([]) && part(whole, PROOF).is_none()
+    assert part([3, 9, 1], KEY).is_none()
+}
+
+test "the encrypted connection survives any split, and refuses a changed byte" {
+    let secret = count_from(0, 64)
+    let (us, _) = command_lanes(secret)
+    let plain: Vec<u8> = Vec.filled(2500, 65)
+    let sent = std.bytes.Bytes.new()
+    us.seal(plain, mut sent)?
+    assert sent.len() == 2500 + 3 * 18
+    let speaker = command_lanes(secret).0
+    let got = std.bytes.Bytes.new()
+    let waiting = std.bytes.Bytes.new()
+    for b in sent.view_of() {
+        waiting.push_byte(b)
+        speaker.open(mut waiting, mut got)?
+    }
+    assert got.view_of() == plain.view_of() && waiting.is_empty()
+    sent.set(5, sent.byte(5) ^ 1)
+    let again = command_lanes(secret).0
+    assert (try again.open(mut sent, mut got)) is .Err(.Garbled)
+}

@@ -145,10 +145,13 @@ priv const START_US: i64 = 1_200_000
 priv const AHEAD_US: i64 = 4_000_000
 priv const SECOND_NS: u64 = 1_000_000_000
 
+/// Spotify answers a song that was started here within seconds.
+priv const OURS_US: i64 = 20_000_000
+
 @derive(Copy, Eq, Show)
 priv enum Mode { Quiet, Playing, Paused }
 
-struct Player { mode: Mode, smooth: Smoother, natural: bool, song: Option<SpotifyEvent> = .None, held: bool = false }
+struct Player { mode: Mode, smooth: Smoother, natural: bool, song: Option<SpotifyEvent> = .None, held: bool = false, ours_until: i64 = 0 }
 
 /// Tells the page about the song, but not while another source is heard.
 priv fn tell_song(p: Player) needs { State, http.SseHub, Programme, std.sys.Clock } {
@@ -171,7 +174,12 @@ priv fn on_event(mut p: Player, e: SpotifyEvent) -> bool needs { State, http.Sse
     match e.kind {
         // Someone picked the group in the app, so everyone plays. Rooms can still be switched off
         // on the page, until the next time.
-        "session_connected" => bring_in(.None)
+        "session_connected" => {
+            // A song started on Emberline's own page plays in the rooms that are chosen there.
+            if steady_us() > p.ours_until { bring_in(.None) }
+            p.ours_until = 0
+        }
+        "from_here" => { p.ours_until = steady_us() + OURS_US }
         "go" if p.mode != .Paused => {}
         "playing" | "go" => {
             p.held = false

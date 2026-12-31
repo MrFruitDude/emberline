@@ -1,0 +1,68 @@
+/// How a speaker learns what our clock says, and which sample must be heard when.
+namespace link.airplay
+
+pub const RATE: u64 = 44_100
+/// The 1900-based clock these messages use needs a plausible start. Only differences matter.
+priv const EPOCH_S: u64 = 3_900_000_000
+
+/// Seconds in the upper half and their fraction in the lower, for microseconds on our clock.
+pub fn stamp(us: i64) -> u64 {
+    let n = std.num.max(us, 0).to_u64()
+    (EPOCH_S + n / 1_000_000) << 32 | ((n % 1_000_000) << 32) / 1_000_000
+}
+
+/// `samples` later, or earlier when negative. Exact to a billionth of a second.
+fn stamp_after(at: u64, samples: i64) -> u64 {
+    let n = (if samples < 0 { -samples } else { samples }).to_u64()
+    let span = (n / RATE) << 32 | ((n % RATE) << 32) / RATE
+    if samples < 0 { at - span } else { at + span }
+}
+
+/// Answers a speaker that asks what time it is, or `None` if it asked something else.
+fn time_answer(question: [u8], arrived_us: i64, now_us: i64) -> Option<Vec<u8>> {
+    if question.len() < 32 || question[1] & 127 != 82 { return .None }
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_bytes([0x80, 0xd3, question[2], question[3], 0, 0, 0, 0])
+    // Their own sending time, so they can tell how long the trip took.
+    out.push_bytes(question[24..32])
+    out.push_u64_be(stamp(arrived_us))
+    out.push_u64_be(stamp(now_us))
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Asks a speaker for its time. We ignore the answer. It opens the way through our own firewall
+/// for the speaker's questions.
+fn time_question(now_us: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_bytes([0x80, 0xd2, 0, 7, 0, 0, 0, 0])
+    out.push_u64_be(0)
+    out.push_u64_be(0)
+    out.push_u64_be(stamp(now_us))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Ties sample numbers to our clock: sample `sample` is heard at `at_us`.
+@derive(Copy, Eq, Show)
+pub struct Anchor { pub sample: u32, pub at_us: i64 }
+
+/// How many samples after the anchor are heard by `us`.
+fn Anchor.passed(a: Anchor, us: i64) -> i64 { std.i64.div_floor((us - a.at_us) * RATE.to_i64(), 1_000_000) }
+
+/// Sample numbers go round after 2^32.
+fn step(sample: u32, by: i64) -> u32 { ((sample.to_i64() + by) & 0xffff_ffff).to_u32() }
+
+/// How far ahead of the sound being heard a speaker is told to expect packets, as iTunes does.
+priv const DISTANCE: i64 = 77_175
+
+/// Says which sample is due right now. A speaker plays each sample `extra` samples after it is due,
+/// because of its own output, so everything is due that much earlier. `first` starts a new count.
+fn sync(a: Anchor, now_us: i64, extra: i64, first: bool) -> Vec<u8> {
+    let passed = a.passed(now_us)
+    let due = step(a.sample, passed + extra)
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_bytes([if first { 0x90 } else { 0x80 }, 0xd4, 0, 7])
+    out.push_u32_be(due)
+    out.push_u64_be(stamp_after(stamp(a.at_us), passed))
+    out.push_u32_be(step(due, DISTANCE))
+    std.bytes.Bytes.into_vec(move out)
+}

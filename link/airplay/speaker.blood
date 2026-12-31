@@ -1,0 +1,121 @@
+/// What a speaker says about itself when it announces itself on the network.
+namespace link.airplay
+
+pub const KINDS: Vec<str> = ["_airplay._tcp", "_raop._tcp"]
+
+/// The two generations of the protocol. Many speakers understand both.
+@derive(Copy, Eq, Show)
+pub enum Way { Classic, Modern }
+
+/// What stands between us and a speaker.
+@derive(Copy, Eq, Show)
+pub enum Lock {
+    Open
+    Password
+    /// A code that it shows on its screen, once.
+    Code
+}
+
+@derive(Eq, Show)
+pub struct Speaker {
+    pub name: str
+    /// Its hardware number, which stays the same when its name or address changes.
+    pub id: str
+    pub addr: std.sys.SocketAddr
+    pub model: str
+    pub features: u64
+    pub flags: u64
+    /// Whether it still announces the first generation.
+    pub classic: bool
+    /// The numbers of the sound formats and encryptions it takes, as it lists them.
+    pub codecs: str
+    pub ciphers: str
+    pub password: bool
+}
+
+// Numbered features, from the Unofficial AirPlay Specification.
+priv const PAIRS_LIKE_HOMEKIT: u64 = 1 << 38 | 1 << 46 | 1 << 48
+priv const PRECISE_CLOCK: u64 = 1 << 41
+priv const WANTS_CODE: u64 = 1 << 3 | 1 << 9
+priv const WANTS_PASSWORD: u64 = 1 << 7
+priv const PLAYS_ALREADY: u64 = 1 << 17
+
+priv fn hex_number(text: str) -> u64 {
+    let t = "${text.trim()}"
+    if !t.starts_with("0x") { return std.num.parse_u64(t) ?? 0 }
+    std.num.parse_u64_radix("${t[2..t.len()]}", 16) ?? 0
+}
+
+/// Features come as one number, or as its lower and upper half.
+fn read_features(text: str) -> u64 {
+    let halves = text.split(",")
+    let low = hex_number(halves[0])
+    if halves.len() < 2 { low } else { (low & 0xffff_ffff) | (hex_number(halves[1]) & 0xffff_ffff) << 32 }
+}
+
+priv fn lists(numbers: str, one: str) -> bool { numbers.split(",").any({ n => n.trim() == one }) }
+
+/// Whether an announcement comes from the speaker with this name or hardware number.
+pub fn is_from(s: link.mdns.Service, who: str) -> bool {
+    if s.kind == "_airplay._tcp" { return s.name == who || std.text.eq_ignore_ascii_case((s.fact("deviceid") ?? "").replace(":", ""), who) }
+    let at = s.name.find("@") catch { _ => return false }
+    s.name[at + 1..s.name.len()] == who || std.text.eq_ignore_ascii_case("${s.name[0..at]}", who)
+}
+
+/// Joins what each device announces under both kinds into one speaker.
+pub fn speakers(found: Vec<link.mdns.Service>) -> Vec<Speaker> {
+    let out: Vec<Speaker> = []
+    for s in found {
+        if s.kind != "_raop._tcp" { continue }
+        // Named like `001122334455@Kitchen`.
+        let at = s.name.find("@") catch { _ => continue }
+        out.push(Speaker {
+            name: "${s.name[at + 1..s.name.len()]}", id: "${s.name[0..at]}", addr: s.addr, model: s.fact("am") ?? ""
+            features: read_features(s.fact("ft") ?? ""), flags: hex_number(s.fact("sf") ?? "")
+            classic: true, codecs: s.fact("cn") ?? "", ciphers: s.fact("et") ?? "", password: s.fact("pw") == .Some("true")
+        })
+    }
+    for s in found {
+        if s.kind != "_airplay._tcp" { continue }
+        let id = (s.fact("deviceid") ?? "").replace(":", "")
+        let known = false
+        for o in mut out {
+            if std.text.eq_ignore_ascii_case(o.id, id) || o.name == s.name {
+                known = true
+                o.features |= read_features(s.fact("features") ?? "")
+                o.flags |= hex_number(s.fact("flags") ?? "")
+            }
+        }
+        if known { continue }
+        out.push(Speaker {
+            name: s.name.clone(), id, addr: s.addr, model: s.fact("model") ?? ""
+            features: read_features(s.fact("features") ?? ""), flags: hex_number(s.fact("flags") ?? "")
+            classic: false, codecs: "", ciphers: "", password: s.fact("pw") == .Some("true")
+        })
+    }
+    out
+}
+
+pub fn Speaker.lock(s: Speaker) -> Lock {
+    if s.password || s.flags & WANTS_PASSWORD != 0 { .Password } else if s.flags & WANTS_CODE != 0 { .Code } else { .Open }
+}
+
+/// Whether it can follow Apple's more exact clock, which Emberline does not offer.
+pub fn Speaker.has_precise_clock(s: Speaker) -> bool { s.features & PRECISE_CLOCK != 0 }
+
+/// Whether it says that something is playing on it. Not every speaker says so.
+pub fn Speaker.is_busy(s: Speaker) -> bool { s.flags & PLAYS_ALREADY != 0 }
+
+/// The ways worth trying, the simplest first.
+pub fn Speaker.ways(s: Speaker) -> Vec<Way> {
+    let out: Vec<Way> = []
+    // Number 0 stands for no encryption. Speakers that show a code want the second generation.
+    if s.classic && s.lock() == .Open && (s.ciphers.is_empty() || lists(s.ciphers, "0")) { out.push(.Classic) }
+    if s.features & PAIRS_LIKE_HOMEKIT != 0 { out.push(.Modern) }
+    out
+}
+
+/// Number 1 stands for Apple Lossless and 0 for plain samples.
+pub fn Speaker.codec(s: Speaker) -> Codec {
+    if s.codecs.is_empty() || lists(s.codecs, "1") || !lists(s.codecs, "0") { .Alac } else { .Plain }
+}

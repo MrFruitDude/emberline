@@ -1,0 +1,206 @@
+/// Reads and writes the messages devices announce themselves with. No sockets and no clock.
+namespace link.mdns
+
+/// One thing a device offers, such as playing sound over AirPlay.
+@derive(Eq, Show)
+pub struct Service {
+    /// Such as `_airplay._tcp`.
+    pub kind: str
+    /// What the device calls itself.
+    pub name: str
+    pub addr: std.sys.SocketAddr
+    /// The device's own notes, such as its model. Names are in lower case.
+    pub facts: Vec<(str, str)>
+}
+
+pub fn Service.fact(s: Service, name: str) -> Option<str> {
+    for f in s.facts { if f.0 == name { return .Some(f.1.clone()) } }
+    .None
+}
+
+priv const A: u16 = 1
+priv const PTR: u16 = 12
+priv const TXT: u16 = 16
+priv const SRV: u16 = 33
+/// More than a home has. Whatever comes after is dropped.
+priv const MOST: u64 = 256
+
+priv struct Place { name: str, host: str, port: u16 }
+priv struct Notes { name: str, facts: Vec<(str, str)> }
+priv struct Offer { kind: str, label: str, name: str }
+
+/// Everything heard so far. Devices may spread their answer over several messages.
+pub struct Heard {
+    priv offers: Vec<Offer>
+    priv places: Vec<Place>
+    priv notes: Vec<Notes>
+    priv hosts: Vec<(str, std.sys.Ipv4Addr)>
+}
+
+pub fn Heard.new() -> Heard { Heard { offers: [], places: [], notes: [], hosts: [] } }
+
+priv struct Name { first: str, whole: str }
+
+/// Reads a name, which may continue at an earlier place in the message.
+priv fn take_name(m: [u8], mut at: u64) -> Name fails { std.Malformed } {
+    let whole = std.bytes.Bytes.new()
+    let first = ""
+    let pos = at
+    let jumped = false
+    let limit = m.len()
+    while true {
+        if pos >= limit { fail std.Malformed { at: pos } }
+        let n = m[pos].to_u64()
+        if n == 0 {
+            if !jumped { at = pos + 1 }
+            break
+        }
+        if n >= 192 {
+            if pos + 1 >= limit { fail std.Malformed { at: pos } }
+            let to = (n & 63) << 8 | m[pos + 1].to_u64()
+            // Only ever backwards, so a hostile message cannot make this run in circles.
+            if to >= pos || to >= limit { fail std.Malformed { at: pos } }
+            if !jumped { at = pos + 2 }
+            jumped = true
+            limit = pos
+            pos = to
+            continue
+        }
+        if n > 63 || pos + 1 + n > limit || whole.len() + n > 255 { fail std.Malformed { at: pos } }
+        let label = m[pos + 1..pos + 1 + n]
+        if whole.len() == 0 { first = std.bytes.to_str(label)? } else { whole.push_byte('.') }
+        whole.push_bytes(label)
+        pos += 1 + n
+    }
+    // Names are the same in upper and lower case.
+    Name { first, whole: std.text.ascii_lower_str(whole.to_str()?) }
+}
+
+priv fn u16_at(m: [u8], at: u64) -> u16 fails { std.Malformed } {
+    if at + 2 > m.len() { fail std.Malformed { at } }
+    m[at].to_u16() << 8 | m[at + 1].to_u16()
+}
+
+priv fn read_facts(b: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let n = b[at].to_u64()
+        at += 1
+        if at + n > b.len() { break }
+        // A note that is not text means nothing to us.
+        let text = std.bytes.to_str(b[at..at + n]) ?? ""
+        at += n
+        let eq = text.find("=") catch { _ => continue }
+        out.push((std.text.ascii_lower_str("${text[0..eq]}"), "${text[eq + 1..text.len()]}"))
+    }
+    out
+}
+
+/// Takes in one message. Damaged ones are used as far as they make sense.
+pub fn Heard.hear(mut h: Heard, m: [u8]) { h.read(m) catch { std.Malformed { .. } => return } }
+
+priv fn Heard.read(mut h: Heard, m: [u8]) fails { std.Malformed } {
+    // Only answers. Other programs' questions arrive here too.
+    if m.len() < 12 || m[2] < 128 { return }
+    let at: u64 = 12
+    for _ in 0..u16_at(m, 4)? {
+        let _ = take_name(m, mut at)?
+        at += 4
+    }
+    let records = u16_at(m, 6)?.to_u64() + u16_at(m, 8)?.to_u64() + u16_at(m, 10)?.to_u64()
+    for _ in 0..records {
+        let n = take_name(m, mut at)?
+        let kind = u16_at(m, at)?
+        let gone = u16_at(m, at + 4)? == 0 && u16_at(m, at + 6)? == 0
+        let len = u16_at(m, at + 8)?.to_u64()
+        at += 10
+        if at + len > m.len() { fail std.Malformed { at } }
+        let body = at
+        at += len
+        // A device that leaves says so by giving its records no time to live.
+        if gone { continue }
+        match kind {
+            PTR => {
+                let to = take_name(m, mut body)?
+                let known = h.offers.any({ o => o.name == to.whole })
+                if !known && h.offers.len() < MOST && n.whole.ends_with(".local") {
+                    h.offers.push(Offer { kind: "${n.whole[0..n.whole.len() - 6]}", label: to.first, name: to.whole })
+                }
+            }
+            SRV => {
+                let port = u16_at(m, body + 4)?
+                body += 6
+                let host = take_name(m, mut body)?
+                h.places.retain({ p => p.name != n.whole })
+                if h.places.len() < MOST { h.places.push(Place { name: n.whole, host: host.whole, port }) }
+            }
+            TXT => {
+                h.notes.retain({ p => p.name != n.whole })
+                if h.notes.len() < MOST { h.notes.push(Notes { name: n.whole, facts: read_facts(m[body..body + len]) }) }
+            }
+            A => {
+                if len != 4 { continue }
+                let ip = std.sys.Ipv4Addr.from_octets([m[body], m[body + 1], m[body + 2], m[body + 3]])
+                h.hosts.retain({ p => p.0 != n.whole })
+                if h.hosts.len() < MOST { h.hosts.push((n.whole, ip)) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn Heard.place(h: Heard, name: str) -> Option<std.sys.SocketAddr> {
+    for p in h.places {
+        if p.name != name { continue }
+        for a in h.hosts { if a.0 == p.host { return .Some(std.sys.SocketAddr.v4(a.1, p.port)) } }
+    }
+    .None
+}
+
+/// The devices whose address is known.
+pub fn Heard.services(h: Heard) -> Vec<Service> {
+    let out: Vec<Service> = []
+    for o in h.offers {
+        let .Some(addr) = h.place(o.name) else { continue }
+        let facts: Vec<(str, str)> = []
+        for n in h.notes { if n.name == o.name { facts = n.facts.clone() } }
+        out.push(Service { kind: o.kind.clone(), name: o.label.clone(), addr, facts })
+    }
+    out
+}
+
+/// What is still missing, as names and record types to ask for.
+fn Heard.missing(h: Heard) -> Vec<(str, u16)> {
+    let out: Vec<(str, u16)> = []
+    for o in h.offers {
+        if !h.notes.any({ n => n.name == o.name }) { out.push((o.name.clone(), TXT)) }
+        let host: Option<str> = .None
+        for p in h.places { if p.name == o.name { host = .Some(p.host.clone()) } }
+        match host {
+            .None => out.push((o.name.clone(), SRV))
+            .Some(n) => { if !h.hosts.any({ a => a.0 == n }) { out.push((n, A)) } }
+        }
+    }
+    out.truncate(16)
+    out
+}
+
+/// A question to every device, with a name and record type for each thing we want to know.
+fn question(about: Vec<(str, u16)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for n in [0u16, 0, about.len().to_u16(), 0, 0, 0] { out.push_u16_be(n) }
+    for q in about {
+        for label in q.0.split(".") {
+            out.push_byte(std.num.min(label.len(), 63).to_u8())
+            out.push_bytes(std.bytes.of_str(label).view_of()[0..std.num.min(label.len(), 63)])
+        }
+        out.push_byte(0)
+        out.push_u16_be(q.1)
+        out.push_u16_be(1)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Asks who offers these kinds of service.
+pub fn ask(kinds: Vec<str>) -> Vec<u8> { question(kinds.map { k => ("$k.local", PTR) }) }

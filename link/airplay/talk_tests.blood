@@ -1,0 +1,147 @@
+namespace link.airplay
+
+test "a message waits until it is whole" {
+    let text = std.bytes.of_str("RTSP/1.0 200 OK\r\nCSeq: 4\r\nTransport: RTP/AVP/UDP;unicast;mode=record;server_port=53561;control_port=63379;timing_port=0\r\nContent-Length: 3\r\n\r\nabcRTSP")
+    let (m, used) = read_message(text)? ?? fail std.NotFound {}
+    assert used == text.len() - 4 && m.status() == 200 && m.body == std.bytes.of_str("abc")
+    let ports = m.note("transport") ?? ""
+    assert port_in(ports, "server_port") == .Some(53_561) && port_in(ports, "control_port") == .Some(63_379)
+    assert port_in(ports, "timing_port").is_none() && port_in(ports, "port").is_none()
+    for cut in 0..used { assert read_message(text.view_of()[0..cut])?.is_none() }
+    assert (try read_message(std.bytes.of_str("RTSP/1.0 200 OK\r\nContent-Length: 99999999\r\n\r\n"))) is .Err(.Garbled)
+}
+
+test "requests are numbered" {
+    let a = Asker { place: "rtsp://192.0.2.1/7", us: "0011223344556677", count: 0 }
+    let one = std.bytes.to_str(a.request("RECORD", "", [("Session", "1")], "", []))?
+    assert one.starts_with("RECORD rtsp://192.0.2.1/7 RTSP/1.0\r\nCSeq: 1\r\n") && one.ends_with("\r\nSession: 1\r\n\r\n")
+    let two = std.bytes.to_str(a.request("POST", "/feedback", [], "text/parameters", [65, 66]))?
+    assert two.starts_with("POST /feedback RTSP/1.0\r\nCSeq: 2\r\n") && two.ends_with("Content-Length: 2\r\n\r\nAB")
+}
+
+test "the slider and a speaker's loudness agree" {
+    assert loudness(0) == -144.0 && loudness(100) == 0.0 && loudness(50) == -15.0
+    for n in 0..101u64 { assert slider(loudness(n)) == n }
+    assert slider(3.0) == 100 && slider(-30.0) == 0
+}
+
+test "tells the time as in the specification's example" {
+    // From the Unofficial AirPlay Specification: the answer repeats the question's own time.
+    let question = hex("80d20007000000000000000000000000000000000000000083c117ccafba9b32")
+    let answer = time_answer(question, 1_500_000, 1_750_000) ?? fail std.NotFound {}
+    let want = hex("80d300070000000083c117ccafba9b32")
+    want.append_move(hex("e875470180000000"))
+    want.append_move(hex("e8754701c0000000"))
+    assert answer == want
+    assert time_answer(hex("80d30007"), 0, 0).is_none()
+}
+
+test "ties samples to the clock exactly" {
+    let a = Anchor { sample: 0xffff_ff00, at_us: 10_000_000 }
+    // Half a second later, sample 22050 after the anchor is due. The count goes round.
+    let s = sync(a, 10_500_000, 0, true)
+    assert s.view_of()[0..4] == [0x90, 0xd4, 0, 7]
+    assert s.view_of()[4..8] == [0, 0, 0x55, 0x22]
+    assert std.enc.hex_str(s.view_of()[8..16]) == std.enc.hex_str(hex("e875470a80000000"))
+    // 22050 - 256 + 77175.
+    assert s.view_of()[16..20] == [0, 1, 0x82, 0x99]
+    // Before the anchor it counts back.
+    assert sync(a, 9_000_000, 0, false).view_of()[4..8] == [0xff, 0xff, 0x52, 0xbc]
+    // A speaker that adds a quarter of a second gets everything that much earlier.
+    assert sync(a, 10_250_000, 11_025, false).view_of()[4..8] == s.view_of()[4..8]
+}
+
+priv fn tone(frames: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..frames * 2 {
+        let v = i * 7_919 % 65_536
+        out.push((v & 255).to_u8())
+        out.push((v >> 8).to_u8())
+    }
+    out
+}
+
+test "packets carry the sound in the published layout" {
+    let p = Packer.new(.Plain, .None, 0x01020304, 65_535, 0xffff_ffff)
+    p.add(tone(FRAMES + 10))
+    let first = p.next()? ?? fail std.NotFound {}
+    assert p.packet(first)[0..12] == [0x80, 0xe0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 2, 3, 4]
+    assert p.packet(first).len() == 12 + 1408 && p.packet(first)[14] == (7_919u64 >> 8).to_u8() && p.packet(first)[15] == (7_919u64 & 255).to_u8()
+    assert p.next()?.is_none() && p.waiting() == 10
+    p.add(tone(FRAMES))
+    let second = p.next()? ?? fail std.NotFound {}
+    assert p.packet(second)[0..8] == [0x80, 0x60, 0, 0, 0, 0, 1, 0x5f]
+}
+
+/// `n` bits, starting at bit `at`.
+priv fn bits(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + n { v = v << 1 | (b[i / 8] >> (7 - i % 8).to_u8() & 1).to_u64() }
+    v
+}
+
+test "an ALAC packet holds every bit of the sound" {
+    let p = Packer.new(.Alac, .None, 0, 0, 0)
+    let pcm = tone(FRAMES)
+    p.add(pcm)
+    let b = p.packet(p.next()? ?? fail std.NotFound {})[12..1424].to_vec()
+    assert bits(b, 0, 23) == 0b001_0000_000000000000_0_00_1
+    for i in 0..FRAMES * 2 { assert bits(b, 23 + i * 16, 16) == pcm[i * 2].to_u64() | pcm[i * 2 + 1].to_u64() << 8 }
+    assert bits(b, 23 + 11_264, 3) == 7
+}
+
+test "a missed packet is sent again just as it was, encrypted or not" {
+    for key in [Option<[u8; 32]>.None, .Some(fixed32(count_from(0, 32))?)] {
+        let p = Packer.new(.Alac, key, 9, 65_534, 0)
+        let sent: Vec<Vec<u8>> = []
+        for n in 0..KEPT + 5 {
+            p.add(tone(FRAMES))
+            sent.push(p.packet(p.next()? ?? fail std.NotFound {}).to_vec())
+        }
+        // As a real receiver sends it: number 509 and the next two, asked for in request 7.
+        let again = p.again([0x80, 0xd5, 0, 7, 1, 0xfd, 0, 3])
+        assert again.len() == 3
+        assert again[0].view_of()[0..4] == [0x80, 0xd6, 0, 7]
+        assert again[0].view_of()[4..again[0].len()] == sent[511].view_of()
+        assert p.again([0x80, 0xd5, 0, 7, 0, 0, 0, 0, 1, 0xfd, 0, 3]) == again
+        // The first is too old and the last is not made yet.
+        assert p.again([0x80, 0xd5, 0, 7, 0xff, 0xfe, 0, 1]).is_empty()
+        assert p.again([0x80, 0xd5, 0, 7, 2, 3, 0, 1]).is_empty()
+        assert p.again([0x80, 0xd5, 0]).is_empty()
+    }
+}
+
+test "an encrypted packet opens with its own header and number" {
+    let key = fixed32(count_from(0, 32))?
+    let p = Packer.new(.Plain, .Some(key), 9, 5, 6)
+    p.add(tone(FRAMES))
+    let b = p.packet(p.next()? ?? fail std.NotFound {}).to_vec()
+    assert b.len() == 12 + 1408 + 16 + 8
+    let nonce: [u8; 12] = [0; 12]
+    let v = b.view_of()
+    for i in 0..8u64 { nonce[4 + i] = v[b.len() - 8 + i] }
+    let out = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(key, nonce, v[4..12], v[12..b.len() - 8], mut out)?
+    assert out.len() == 1408
+}
+
+priv fn announced(kind: str, name: str, facts: Vec<(str, str)>) -> link.mdns.Service {
+    link.mdns.Service { kind: kind.clone(), name: name.clone(), addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]), 7000), facts: facts.clone() }
+}
+
+test "knows from an announcement how a speaker can be reached" {
+    let list = speakers([
+        announced("_airplay._tcp", "Bar", [("deviceid", "00:11:22:33:44:55"), ("features", "0xC05F8A00,0x1C340"), ("flags", "0x4")])
+        announced("_raop._tcp", "001122334455@Bar", [("et", "0"), ("cn", "0,1"), ("ft", "0xC05F8A00,0x1C340"), ("sf", "0x4")])
+        announced("_raop._tcp", "00112233445A@Desk", [("et", "0,3,5"), ("cn", "0,1,2,3"), ("ft", "0x4A7FCFD5,0x38174FDE"), ("sf", "0x204")])
+        announced("_raop._tcp", "00112233445B@Tablet", [("et", "0,3,5"), ("cn", "0,2,3"), ("ft", "0x5A7FFEF7,0x400"), ("sf", "0x4"), ("pw", "false")])
+        announced("_raop._tcp", "00112233445C@Locked", [("et", "0"), ("pw", "true")])
+        announced("_airplay._tcp", "New", [("deviceid", "00:11:22:33:44:5D"), ("features", "0x0,0x10000")])
+    ])
+    assert list.len() == 5
+    assert list[0].name == "Bar" && list[0].ways() == [.Classic, .Modern] && list[0].codec() == .Alac && list[0].has_precise_clock()
+    assert list[1].lock() == .Code && list[1].ways() == [.Modern]
+    assert list[2].ways() == [.Classic] && list[2].codec() == .Plain && list[2].lock() == .Open
+    assert list[3].lock() == .Password && list[3].ways().is_empty()
+    assert list[4].id == "00112233445D" && list[4].ways() == [.Modern]
+}
