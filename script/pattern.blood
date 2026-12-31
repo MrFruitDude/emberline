@@ -269,7 +269,11 @@ priv fn Maker.write(mut m: Maker, part: u32) fails { BadPattern } {
 priv fn both(first: u64, second: u64, swapped: bool) -> Step { if swapped { .Both { a: second.to_u32(), b: first.to_u32() } } else { .Both { a: first.to_u32(), b: second.to_u32() } } }
 
 pub fn Matcher.new(source: str, flags: str) -> Matcher fails { BadPattern } {
-    for i in 0..flags.len() { if !"gimsuy".contains(flags[i..i + 1]) { fail BadPattern { why: "\"$flags\" are not flags of a pattern" } } }
+    for i in 0..flags.len() {
+        // Byte by byte: a flag may be any letter that someone typed.
+        let b = flags.byte(i)
+        if b != 'g' && b != 'i' && b != 'm' && b != 's' && b != 'u' && b != 'y' { fail BadPattern { why: "\"$flags\" are not flags of a pattern" } }
+    }
     if source.len() > 500 { fail BadPattern { why: "the pattern is too long" } }
     let m = Maker { c: chars_of(source).list, at: 0, parts: [], classes: [], any_case: flags.contains("i"), deep: 0, has_groups: false, steps: [] }
     let root = m.either()?

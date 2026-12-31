@@ -220,6 +220,34 @@ test "nothing a script does can go on or grow without end" {
     }
 }
 
+/// Values at the edges of what numbers, dates and texts can be.
+priv const EDGES: [str; 34] = [
+    "0", "-0", "-1", "0.5", "1e15", "-1e15", "1e18", "1e19", "-1e19", "9007199254740993", "1e300", "-1e300", "1e-300", "NaN", "Infinity", "-Infinity", "8.9e12", "9e12", "-8.9e12", "1e13", "2.5e14",
+    "''", "'é'", "'😀'", "'9999-12-31'", "'9999-12-31T23:59:59Z'", "'0000-01-01'", "'2255-01-01'", "'1700-01-01T00:00:00+23:59'", "'2026-13-45'", "'123é-01-01'", "[]", "{}", "null",
+]
+/// `X` and `Y` stand for two of them.
+priv const USES: [str; 46] = [
+    "new Date(X).getHours()", "new Date(X).toISOString()", "String(new Date(X))", "new Date(X, Y).getTime()", "new Date(2026, 1, X, Y).getDay()", "new Date(0).setHours(X, Y)", "Date.parse(X)", "const d = new Date(X); d.setHours(Y); d.toString()",
+    "new Date(X).getTimezoneOffset()", "new Date(X).getMilliseconds()", "[new Date(X)]", "Number(X).toFixed(Y)", "(0 + Number(X)).toString()", "`$${X}$${Y}`", "'aé😀b'.slice(X, Y)", "'aé😀b'.substring(X, Y)", "'aé😀b'.at(X)", "'aé😀b'.charAt(X)", "'aé😀b'[X]",
+    "'ab'.repeat(X)", "'é'.padStart(X, Y)", "'é'.padEnd(Y, X)", "[1, 2, 3].slice(X, Y)", "[1, 2, 3].splice(X, Y, 9)", "[1, 2, 3].at(X)", "[1, 2, 3][X]", "[1, 2, 3].with(X, Y)", "[1, 2, 3].fill(0, X, Y)", "[[1]].flat(X)", "const a = [1]; a[X] = Y; a",
+    "Array.from({length: X})", "new Array(X)", "Math.round(X) + Math.pow(X, Y) + Math.trunc(X)", "X % Y", "X ** Y", "parseInt(X)", "parseFloat(X)", "Number(X)", "JSON.stringify([X, Y])", "JSON.parse(String(X))", "new RegExp(X, Y)", "'aéb'.split(X)", "'aéb'.replace(X, Y)",
+    "'aéb'.indexOf(X)", "home.sleep(X)", "home.waitFor(() => 1, X)",
+]
+
+test "no value at the edge brings the program down" {
+    provide { Outside.Empty } {
+        for use in USES { for x in EDGES { for y in EDGES {
+            let source = use.replace("X", "($x)").replace("Y", "($y)")
+            let _ = answer(source)
+            // Without a second value, once is enough.
+            if !use.contains("Y") { break }
+        } } }
+        assert answer("new Date(1e13).getTime()") == "null"
+        assert answer("/a/é.test('a')") == "1: \"é\" are not flags of a pattern"
+        assert answer("`$${/\\d+/g} $${new Date(0)}`") == "\"/\\\\d+/g 1970-01-01T00:00:00Z\""
+    }
+}
+
 test "a script that nests or runs on too long is not even started" {
     provide { Outside.Empty } {
         let deep = "(".repeat(5000)

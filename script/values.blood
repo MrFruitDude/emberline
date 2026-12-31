@@ -316,9 +316,12 @@ fn to_text(mut r: Run, v: Value) -> str needs { Outside } fails { Halt } {
                     return std.text.join(parts, ",")
                 }
             }
+            if v is .Cell(at) {
+                if r.shape(at) is .Pattern(p) { return "/${r.matchers[p.to_u64()].source}/${r.matchers[p.to_u64()].flags}" }
+                if r.shape(at) is .Date(ms) { return iso(ms) }
+            }
             let (s, _) = to_json(mut r, v, 4_096)?
-            // A date's JSON is a text in quotes.
-            if s.len() >= 2 && s.starts_with("\"") { s[1..s.len() - 1].clone() } else { s }
+            s
         }
     }
 }

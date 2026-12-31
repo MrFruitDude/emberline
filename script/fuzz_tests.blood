@@ -50,9 +50,9 @@ test "fuzz: any bytes" (seed: u64, mut random: std.Tape) {
 }
 
 priv const NAMES: [str; 6] = ["a", "b", "c", "f", "o", "s"]
-priv const VALUES: [str; 20] = [
+priv const VALUES: [str; 30] = [
     "0", "1", "-1", "0.5", "1e300", "NaN", "Infinity", "null", "undefined", "true", "''", "'ab'", "'é😀x'", "[]", "[1, 2, 3]", "['b', 'a']", "{}", "{a: 1, b: [2]}",
-    "new Date(1e12)", "new Map([[1, 2]])",
+    "new Date(1e12)", "new Map([[1, 2]])", "1e13", "-1e19", "8.9e12", "9007199254740993", "'9999-12-31'", "new Date(8.9e12)", "/é+|a/gi", "'😀é'", "[[1, [2]], 'é']", "'2026-12-30T10:00:00Z'",
 ]
 priv const SIGNS_BETWEEN: [str; 19] = ["+", "-", "*", "/", "%", "**", "===", "!==", "==", "<", ">", "<=", ">=", "&&", "||", "??", " in ", " instanceof ", "!="]
 priv const CALLS: [str; 76] = [
@@ -70,7 +70,7 @@ priv const BUILT: [str; 30] = [
 
 /// A random expression that is mostly correct, so that it reaches far into the interpreter.
 priv fn expression(mut random: std.Tape, deep: u64) -> str {
-    if deep == 0 { return if random.pick(3) == 0 { NAMES[random.pick(6)].clone() } else { VALUES[random.pick(20)].clone() } }
+    if deep == 0 { return if random.pick(3) == 0 { NAMES[random.pick(6)].clone() } else { VALUES[random.pick(30)].clone() } }
     let d = deep - 1
     let a = expression(mut random, d)
     match random.pick(15) {

@@ -306,9 +306,7 @@ fn make(mut r: Run, name: str, args: Vec<Value>) -> Value needs { Outside } fail
                 while n.len() < 6 { n.push(if n.len() == 2 { 1.0 } else { 0.0 }) }
                 ms = from_local(n[0], n[1], n[2], (n[3] * 60.0 + n[4]) * 60.0 + n[5])
             }
-            // Beyond these years the calendar functions do not go.
-            if !(std.f64.abs(ms) < 2.5e14) { ms = std.f64.NAN }
-            r.cell(.Date(ms), [], [])
+            r.cell(.Date(in_reach(ms)), [], [])
         }
         "Map" | "Set" => {
             let v = r.cell(if name == "Map" { Shape.Map } else { Shape.Set }, [], [])
@@ -344,12 +342,24 @@ fn make(mut r: Run, name: str, args: Vec<Value>) -> Value needs { Outside } fail
 
 priv const DAY_MS: f64 = 86400000.0
 
+/// Moments are counted in nanoseconds, which only reach from 1684 to 2255. Others are no date.
+fn in_reach(ms: f64) -> f64 { if std.f64.abs(ms) < 9.0e12 { std.f64.trunc(ms) } else { std.f64.NAN } }
+
 /// A moment from a text such as `2026-01-31` or `2026-01-31T08:00:00Z`, or NaN.
 fn read_date(s: str) -> f64 {
     let text = s.trim()
+    if !has_near_year(text) { return std.f64.NAN }
     if text.len() == 10 { return if (try std.time.parse_date(text)) is .Ok(d) { std.time.days_from_civil(d).to_f64() * DAY_MS } else { std.f64.NAN } }
     let t = std.time.parse_rfc3339(text) catch { _ => return std.f64.NAN }
     (t.ns / 1_000_000).to_f64()
+}
+
+/// Whether the year of a written date can be counted in nanoseconds.
+fn has_near_year(text: str) -> bool {
+    if text.len() < 5 { return false }
+    for i in 0..4u64 { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    let year = std.num.parse_u64(text[0..4]) ?? 0
+    year >= 1700 && year <= 2250 && text.byte(4) == '-'
 }
 
 fn civil(ms: f64) -> std.time.DateTime { std.time.utc(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }) }
@@ -364,7 +374,8 @@ fn iso(ms: f64) -> str {
 fn from_local(year: f64, month: f64, day: f64, seconds: f64) -> f64 needs { Outside } {
     if !(year >= 1970.0 && year < 9000.0 && month >= 0.0 && month < 12.0 && std.f64.abs(day) < 100000.0 && std.f64.abs(seconds) < 1.0e10) { return std.f64.NAN }
     let start = std.time.date(year.to_i32(), std.time.Month.check((month.to_i64() + 1).to_u8()) ?? 1, 1) catch { _ => return std.f64.NAN }
-    let ms = (std.time.days_from_civil(start).to_f64() + day - 1.0) * DAY_MS + seconds * 1000.0
+    let ms = in_reach((std.time.days_from_civil(start).to_f64() + day - 1.0) * DAY_MS + seconds * 1000.0)
+    if std.f64.is_nan(ms) { return ms }
     ms - Outside.offset_ms(ms.to_i64()).to_f64()
 }
 
@@ -382,7 +393,7 @@ fn date_method(mut r: Run, at: u32, ms: f64, word: str, args: Vec<Value>) -> Val
         let h = to_number(r, arg(args, 0))?
         let m = if args.len() > 1 { to_number(r, args[1])? } else { d.time.minute.to_f64() }
         let s = if args.len() > 2 { to_number(r, args[2])? } else { d.time.second.to_f64() }
-        let fresh = from_local(d.date.year.to_f64(), d.date.month.to_f64() - 1.0, d.date.day.to_f64(), (h * 60.0 + m) * 60.0 + s)
+        let fresh = in_reach(from_local(d.date.year.to_f64(), d.date.month.to_f64() - 1.0, d.date.day.to_f64(), (h * 60.0 + m) * 60.0 + s))
         r.cells[at.to_u64()].shape = .Date(fresh)
         return .Num(fresh)
     }
