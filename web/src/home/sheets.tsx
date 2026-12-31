@@ -14,6 +14,7 @@ import { BackupSheet, LogSheet, RulesSheet, ShoppingSheet, useRules } from './ho
 import { LampSheet } from './LampSheet';
 import { Past } from './Past';
 import { STAGE } from './pieces';
+import { SensorSheet } from './SensorSheet';
 import { JoinSheet, Rooms, SpeakerSheet } from './speakers';
 import { WeatherSheet } from './WeatherSheet';
 import type { Open } from './App';
@@ -55,6 +56,10 @@ function Content({ open, home, onOpen }: { open: Open; home: Home; onOpen: (o: O
     case 'speaker': {
       const s = m.speakers(home).find((x) => x.id === open.id);
       return s ? <SpeakerSheet home={home} speaker={s} song={m.song(home)} /> : <Gone />;
+    }
+    case 'sensor': {
+      const s = m.sensors(home).find((x) => x.name === open.id);
+      return s ? <SensorSheet sensor={s} /> : <Gone />;
     }
     case 'thermostat': {
       const t = m.thermostats(home).find((x) => x.id === open.id);

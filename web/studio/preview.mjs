@@ -65,11 +65,12 @@ const rules = mood === "signin" ? [] : [
   { id: "broken", rule: fullRule({ name: "Too hot", at: "08:00", then: [{ thermostat: 2, celsius: 45 }] }), on: true, next_ms: null, problem: "celsius must be from 5 to 30" },
 ];
 put("list.rules", "Rules", 1);
-put("hue.sensor.motion", "Hallway sensor", false);
+put("hue.sensor.motion", "Hallway sensor", false); put("hue.warmth.temperature", "Hallway sensor", 19.4); put("hue.cell.battery", "Hallway sensor", 81);
 for (const r of rules) if (!r.problem) { put(`rule.${r.id}.on`, r.rule.name, r.on); put(`rule.${r.id}.ran`, r.rule.name, ""); }
 const told = ["Reading lamp, Hallway and Bookshelf turned on", "Scene Evening chosen", "Rule Evening ran", "Living room set to 21 \u00b0C", "Music started", "Hallway sensor saw movement", "The sun set", "Porch out of reach", "Studio set to 20 \u00b0C", "Bedside left turned off", "The sun rose", "Rule Night ran"];
 const log = Array.from({ length: 60 }, (_, i) => ({ at_ms: Date.now() - 600e3 - i * 47 * 60e3, text: told[i % told.length], ids: [["hue.lamp0.on"], ["hue.scene0.scene"], ["rule.evening.ran"], ["hilo.2.target"], ["music.playing"], ["hue.sensor.motion"], ["sun.up"], ["hue.lamp9.on"], ["hilo.4.target"], ["hue.lamp5.on"], ["sun.up"], ["rule.night.ran"]][i % told.length] }));
 const PAST = [
+  [/\.motion$/, (h, i) => ({ on: h > 7 && h < 23 && i % 7 < 2 })],
   [/\.on$/, (h, i) => ({ on: h >= 17.5 || h < .5 || (h > 7 && h < 8.5) })],
   [/\.brightness$/, h => ({ number: h >= 21 || h < 1 ? 28 : h > 17 ? 72 : 100 })],
   [/\.target$/, h => ({ number: h > 6 && h < 22 ? 21 : 18 })],

@@ -33,6 +33,7 @@ const VIEWS = {
   group: [tap("#room-group0 button")],
   thermostat: [tap("#heat-2 button")],
   "thermostat-history": [tap("#heat-2 button"), down(900)],
+  sensor: [tap("#sensor-hallway-sensor button")],
   power: [tap("#power button")],
   weather: [tap("#weather")],
   "weather-history": [tap("#weather"), down(900)],

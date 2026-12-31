@@ -160,6 +160,49 @@ export const lampState = (l: Lamp) =>
 /** How strongly its picture glows. Even a dimmed lamp is plainly on. */
 export const lampLight = (l: Lamp) => (l.on ? 0.62 + (0.38 * (l.level ?? 100)) / 100 : 0);
 
+// ---- sensors and buttons of the light bridge
+
+export interface Sensor {
+  /** The device's name also joins what it measures, because each reading has an id of its own. */
+  name: string;
+  motion: { id: string; on: boolean | null } | null;
+  temperature: { id: string; now: number | null } | null;
+  battery: number | null;
+  button: string | null;
+  reachable: boolean;
+}
+
+export function sensors(h: View): Sensor[] {
+  const all = new Map<string, Sensor>();
+  for (const [key, item] of h.items) {
+    const [family, id, what] = key.split('.');
+    if (family !== 'hue' || item.name.startsWith('hue.') || !['motion', 'temperature', 'button', 'battery'].includes(what)) continue;
+    const s = all.get(item.name) ?? { name: item.name, motion: null, temperature: null, battery: null, button: null, reachable: false };
+    if (what === 'motion') s.motion = { id, on: flag(h, key) };
+    if (what === 'temperature') s.temperature = { id, now: num(h, key) };
+    if (what === 'battery') s.battery = num(h, key);
+    if (what === 'button') s.button = text(h, key) ?? s.button;
+    if (val(h, key) !== null) s.reachable = true;
+    all.set(item.name, s);
+  }
+  return [...all.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+}
+
+export function sensorState(s: Sensor) {
+  if (!s.reachable) return 'Out of reach';
+  // The bridge adds the moment of the press, in UTC.
+  const pressed = s.button?.split(' ')[1];
+  return [
+    s.motion && s.motion.on !== null && (s.motion.on ? 'Sees movement' : 'No movement'),
+    s.temperature && s.temperature.now !== null && degrees(s.temperature.now),
+    pressed && !Number.isNaN(Date.parse(pressed)) && `Pressed ${dayName(pressed).toLowerCase()} at ${clock(pressed)}`,
+    s.battery !== null && `battery ${Math.round(s.battery)}%`,
+  ]
+    .filter(Boolean)
+    .join(', ')
+    .replace(/^./, (c) => c.toUpperCase());
+}
+
 // ---- music
 
 export type SpeakerKind = 'speaker' | 'display' | 'tv' | 'soundbar';
@@ -476,10 +519,9 @@ export interface Episode extends MusicItem {
 export function radio(h: View) {
   const station = text(h, 'music.radio');
   return {
-    known: station !== null,
     /** Empty while it is off, and `any` for My Radio. */
     station: station ?? '',
-    /** The station whose clips are on now. */
+    /** The station whose clip was heard last. */
     onAir: text(h, 'music.on_air') ?? '',
     every: num(h, 'music.clip_every'),
     blend: flag(h, 'music.blend'),

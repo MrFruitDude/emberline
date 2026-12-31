@@ -4,27 +4,18 @@ import { Fold } from '@/components/bits';
 import { Button } from '@/components/obsidian/button';
 import { Switch } from '@/components/Switch';
 import type { Home } from '@/lib/home';
-import { useFetched } from '@/lib/useFetched';
 import { cn } from '@/lib/utils';
 import * as act from '../actions';
 import { CHIP } from '../GroupChips';
 import * as m from '../model';
 import { Stepper } from '../Stepper';
+import { useRadio } from './useRadio';
 
-export interface RadioAnswer {
-  stations: { id: string; name: string; clips: number }[];
-  station: string;
-  every: number;
-  blend: boolean;
-  level_clips?: boolean;
-  level_songs?: boolean;
-}
-export const useRadio = (home: Home) => useFetched<RadioAnswer>(m.radio(home).known ? '/api/music/radio' : null, m.radio(home).station);
 
 export function RadioCard({ home }: { home: Home }) {
-  const { data } = useRadio(home);
+  const data = useRadio();
   const radio = m.radio(home);
-  if (!data?.stations.length) return null;
+  if (!data) return null;
   const on = radio.station !== '';
   const mine = radio.station === 'any';
   const chosen = data.stations.find((s) => s.id === radio.station);
@@ -69,7 +60,7 @@ export function RadioCard({ home }: { home: Home }) {
 /** How one song leads to the next, for everything that plays. */
 export function Between({ home }: { home: Home }) {
   const now = m.nowPlaying(home);
-  const { data } = useRadio(home);
+  const data = useRadio();
   const radio = m.radio(home);
   const row = 'flex min-h-13 items-center justify-between gap-3 border-t border-border';
   const every = radio.every ?? data?.every ?? 0;
@@ -82,7 +73,7 @@ export function Between({ home }: { home: Home }) {
           <div className="mt-4 grid grid-cols-1">
             <div className="border-t border-border py-3">
               <p className="mb-1 text-[15px] font-medium">Clips of the radio</p>
-              <Stepper label="Songs between clips" value={every} step={1} min={0} max={20} say={(n) => (n === 0 ? 'None' : n === 1 ? 'After every song' : `After every ${n} songs`)} onChange={(n) => void act.setRadio({ every: n })} />
+              <Stepper label="Songs between clips" value={every} step={1} min={0} max={50} say={(n) => (n === 0 ? 'None' : n === 1 ? 'After every song' : `After every ${n} songs`)} onChange={(n) => void act.setRadio({ every: n })} />
             </div>
             <div className={row}>
               <span className="text-[15px]">Blend songs from Spotify, keeping voices apart</span>
@@ -90,14 +81,12 @@ export function Between({ home }: { home: Home }) {
             </div>
             <div className={row}>
               <span className="text-[15px]">Clips as loud as the song before</span>
-              <Switch on={radio.levelClips ?? data.level_clips ?? false} onChange={(level_clips) => void act.setRadio({ level_clips })} label="Clips as loud as the song before" className="-mr-1.5" />
+              <Switch on={radio.levelClips ?? data.level_clips} onChange={(level_clips) => void act.setRadio({ level_clips })} label="Clips as loud as the song before" className="-mr-1.5" />
             </div>
-            {data.level_songs !== undefined && (
-              <div className={row}>
-                <span className="text-[15px]">All songs equally loud</span>
-                <Switch on={radio.levelSongs ?? data.level_songs} onChange={(level_songs) => void act.setRadio({ level_songs })} label="All songs equally loud" className="-mr-1.5" />
-              </div>
-            )}
+                <div className={row}>
+              <span className="text-[15px]">All songs equally loud</span>
+              <Switch on={radio.levelSongs ?? data.level_songs} onChange={(level_songs) => void act.setRadio({ level_songs })} label="All songs equally loud" className="-mr-1.5" />
+            </div>
           </div>
         )}
       </Fold>

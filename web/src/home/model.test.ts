@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Item, Value } from '@/lib/home';
-import { blocked, byDay, canPlayList, challenge, dayName, duration, ember, groups, heardFor, hueOf, inOrder, lamps, nowPlaying, pastedList, power, scenes, spotifyLink, screenColour, sentence, songsHidden, songStart, speakerKind, speakers, spells, tuneResult, tuneWhy, val, xyOf } from './model';
+import { blocked, byDay, canPlayList, challenge, dayName, duration, ember, groups, heardFor, hueOf, inOrder, lamps, nowPlaying, pastedList, power, scenes, spotifyLink, screenColour, sensors, sensorState, sentence, songsHidden, songStart, speakerKind, speakers, spells, tuneResult, tuneWhy, val, xyOf } from './model';
 
 const home = (all: Record<string, [string, Value]>, asked: Record<string, Value> = {}) => ({
   items: new Map(Object.entries(all).map(([id, [name, value]]): [string, Item] => [id, { id, name, value }])),
@@ -181,4 +181,9 @@ test('the forecast is told by days, without what has passed', () => {
   const hour = (day: number, h: number, temperature: number, symbol: string, rain = 0) => ({ time: new Date(2027, 0, day, h).toISOString(), temperature, symbol, rain });
   const days = byDay([hour(5, 20, -20, 'fog'), hour(5, 22, -4, 'snow', 0.5), hour(5, 23, -5, 'snow', 0.5), hour(6, 0, -6, 'cloudy'), hour(6, 1, -8, 'cloudy'), hour(6, 2, -7, 'fog')], now);
   expect(days).toEqual([{ day: 'Today', sky: 'Snow', low: -5, high: -4, wet: 1 }, { day: 'Tomorrow', sky: 'Cloudy', low: -8, high: -6, wet: 0 }]);
+});
+
+test('a sensor is one thing, although each of its readings has an id of its own', () => {
+  const h = home({ 'hue.m1.motion': ['Hall sensor', true], 'hue.t1.temperature': ['Hall sensor', 20.25], 'hue.p1.battery': ['Hall sensor', 64], 'hue.b1.button': ['Dimmer', null], 'hue.l1.on': ['Desk', true] });
+  expect(sensors(h).map((s) => [s.name, sensorState(s)])).toEqual([['Dimmer', 'Out of reach'], ['Hall sensor', 'Sees movement, 20.3\u00B0, battery 64%']]);
 });

@@ -388,6 +388,19 @@ try {
   ok("and with a finger", Number(await get(station, "aria-valuenow")) > 90, await get(station, "aria-valuenow"));
   const idle = await p.run(`new Promise(done => { let frames = 0, timers = 0; const raf = requestAnimationFrame, st = setTimeout, si = setInterval; window.requestAnimationFrame = f => { frames++; return raf(f); }; window.setTimeout = (...a) => { timers++; return st(...a); }; window.setInterval = (...a) => { timers++; return si(...a); }; st(() => done([frames, timers, document.getAnimations().length]), 3000); })`);
   ok("an idle page asks for no frames, timers or animations", idle.every(n => n === 0), idle.join());
+  await p.tap("#sensor-hallway-sensor button");
+  ok("a sensor shows its readings together", (await text("dialog")).includes("No movement, 19.4\u00B0, battery 81%") && (await p.run(`document.querySelectorAll("dialog [role=slider]").length`)) === 2);
+  await p.tap("dialog [aria-label=Close]");
+  // Its live connection is the one thing an open page keeps.
+  const hide = hidden => p.run(`Object.defineProperty(document, "hidden", { value: ${hidden}, configurable: true }); document.dispatchEvent(new Event("visibilitychange"))`);
+  await p.run(`window.shut = 0; { const c = EventSource.prototype.close; EventSource.prototype.close = function () { shut++; c.call(this); }; }`);
+  await hide(true);
+  await wait(300);
+  ok("a hidden page lets go of its connection, and says nothing about it", (await p.run("shut")) === 1 && !(await text("[role=status].fixed")), await text("[role=status].fixed"));
+  const reads = p.loaded.length;
+  await hide(false);
+  await wait(500);
+  ok("and reads everything afresh when it is seen again", p.loaded.slice(reads).some(l => l.url.endsWith("/api/home")));
   ok("no errors", p.problems.length === 0, p.problems.join("\n"));
   const ours = p.loaded.filter(l => !l.url.startsWith(s.url) && !l.url.startsWith("data:")).map(l => l.url);
   ok("nothing comes from elsewhere", ours.length === 0, ours.join());
