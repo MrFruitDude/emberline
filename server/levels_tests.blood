@@ -1,0 +1,359 @@
+namespace server
+
+/// A made-up speaker: its own scale, its own number of steps, and how loud it is.
+struct MadeUpBox { name: str, kind: u64, loud: f64, steps: u64, percent: u64 }
+
+fn MadeUpBox.db(b: MadeUpBox, percent: u64) -> f64 {
+    let p = std.f64.max(percent.to_f64(), 0.5)
+    b.loud + match b.kind {
+        0 => 0.5 * (p - 100.0)
+        1 => 40.0 * std.f64.log10(p / 100.0)
+        _ => 28.0 * std.f64.log10(p / 100.0)
+    }
+}
+
+/// How loud its room is, with what is taken out of the sound.
+fn MadeUpBox.heard(b: MadeUpBox) -> f64 needs { Rooms } { b.db(b.percent) + Rooms.version(b.name).gain }
+
+/// Does what it was asked, and says so.
+fn MadeUpBox.obey(mut b: MadeUpBox) -> bool needs { Rooms } {
+    let .Some(p) = Rooms.new_volume(b.name, false) else { return false }
+    b.percent = (p * b.steps + 50) / 100 * 100 / b.steps
+    let _ = Rooms.heard_volume(b.name, b.percent)
+    true
+}
+
+fn made_up_boxes() -> Vec<MadeUpBox> {
+    [
+        MadeUpBox { name: "Kitchen", kind: 0, loud: 0.0, steps: 100, percent: 40 }
+        MadeUpBox { name: "Living Room", kind: 1, loud: 14.0, steps: 100, percent: 30 }
+        MadeUpBox { name: "Desk", kind: 2, loud: -3.0, steps: 100, percent: 50 }
+    ]
+}
+
+fn made_up_book(all: Vec<MadeUpBox>) -> SoundBook {
+    SoundBook { rooms: [RoomSound { room: b.name.clone(), curve: [LevelPoint { percent: p.to_f64(), db: b.db(p) } for p in [20u64, 40, 75]] } for b in all] }
+}
+
+/// Lets time pass until every room is where it should be. Returns the largest rise in one step.
+fn settle_boxes(mut all: Vec<MadeUpBox>, from: i64) -> f64 needs { Rooms } {
+    let now = from
+    let most = 0.0f64
+    for _ in 0..400 {
+        for b in mut all {
+            let was = b.db(b.percent)
+            if b.obey() { most = std.f64.max(most, b.db(b.percent) - was) }
+        }
+        let wait = Rooms.glide(now)
+        if wait == 0 && !all.any({ b => Rooms.order(b.name, false).percent != b.percent && Rooms.order(b.name, false).number > 0 && b.steps == 100 }) { break }
+        now += std.num.max(wait, 1)
+    }
+    most
+}
+
+fn distance(all: Vec<MadeUpBox>) -> f64 needs { Rooms } {
+    let (low, high) = (std.f64.MAX, std.f64.MIN)
+    for b in all {
+        low = std.f64.min(low, b.heard())
+        high = std.f64.max(high, b.heard())
+    }
+    high - low
+}
+
+fn greet(all: Vec<MadeUpBox>) needs { Rooms } { for b in all { let _ = Rooms.heard_volume(b.name, b.percent) } }
+
+test "matched rooms are equally loud at every level, and nothing gets louder than before" {
+    let all = made_up_boxes()
+    provide { Rooms.Memory([]) } {
+        greet(all)
+        assert distance(all) > 8.0
+        Rooms.use_sound(made_up_book(all))
+        // Knowing more changes nothing yet.
+        for b in all { assert Rooms.volume(b.name) == .Some(b.percent) && !Rooms.is_matched() }
+        Rooms.match_rooms(true)
+        assert settle_boxes(mut all, 1) < 6.0
+        assert distance(all) < 1.0
+        for v in [100u64, 80, 60, 40, 25, 12, 70] {
+            let said = Rooms.set_all(v)
+            assert said.all({ s => s.1 == v }) && Rooms.loudest() == .Some(v)
+            assert settle_boxes(mut all, 1) < 6.0
+            assert distance(all) < 1.3
+            for b in all { assert b.percent <= 100 && b.db(b.percent) <= -3.0 + 0.6 }
+        }
+    }
+}
+
+test "a trim stays when all rooms change together" {
+    let all = made_up_boxes()
+    provide { Rooms.Memory([]) } {
+        greet(all)
+        Rooms.use_sound(made_up_book(all))
+        Rooms.match_rooms(true)
+        let _ = Rooms.set_all(60)
+        Rooms.set_trim("Desk", -5.0)
+        for v in [60u64, 35, 80] {
+            let _ = Rooms.set_all(v)
+            let _ = settle_boxes(mut all, 1)
+            assert std.f64.abs(all[0].heard() - all[2].heard() - 5.0) < 1.0
+        }
+        Rooms.set_trim("Desk", 0.0)
+        let _ = settle_boxes(mut all, 1)
+        assert distance(all) < 1.0
+    }
+}
+
+test "a hand at the speaker or a voice becomes the trim, and our own orders do not" {
+    let all = made_up_boxes()
+    provide { Rooms.Memory([]) } {
+        greet(all)
+        Rooms.use_sound(made_up_book(all))
+        Rooms.match_rooms(true)
+        let _ = Rooms.set_all(50)
+        let _ = settle_boxes(mut all, 1)
+        for r in Rooms.sound().rooms { assert r.trim == 0.0 }
+        // Turned up by 20 at the speaker.
+        all[0].percent += 20
+        assert Rooms.heard_volume("Kitchen", all[0].percent)
+        assert std.f64.abs(Rooms.sound().rooms[0].trim - 10.0) < 0.6
+        // Nobody fights it.
+        assert Rooms.new_volume("Kitchen", false).is_none() && Rooms.glide(1) == 0
+        let _ = Rooms.set_all(40)
+        let _ = settle_boxes(mut all, 1)
+        assert std.f64.abs(all[0].heard() - all[1].heard() - 10.0) < 1.0
+        // Silenced at the speaker: it stays silent until somebody turns it up.
+        all[1].percent = 0
+        let _ = Rooms.heard_volume("Living Room", 0)
+        let _ = Rooms.set_all(60)
+        let _ = settle_boxes(mut all, 1)
+        assert all[1].percent == 0 && Rooms.volume("Living Room") == .Some(0)
+        Rooms.set_volume("Living Room", 60)
+        let _ = settle_boxes(mut all, 1)
+        assert std.f64.abs(all[1].heard() - all[2].heard()) < 1.0
+    }
+}
+
+test "late and early answers of a speaker are never taken for a person" {
+    let all = made_up_boxes()
+    provide { Rooms.Memory([]) } {
+        greet(all)
+        Rooms.use_sound(made_up_book(all))
+        Rooms.match_rooms(true)
+        let _ = settle_boxes(mut all, 1)
+        let was = all[0].percent
+        let _ = Rooms.set_all(20)
+        // Not even given out yet, and it says what it had.
+        let _ = Rooms.heard_volume("Kitchen", was)
+        let first = Rooms.new_volume("Kitchen", false) ?? 0
+        let _ = Rooms.heard_volume("Kitchen", was)
+        let _ = Rooms.set_all(30)
+        let second = Rooms.new_volume("Kitchen", false) ?? 0
+        assert first != second
+        for p in [first, second, second] { let _ = Rooms.heard_volume("Kitchen", p) }
+        assert Rooms.sound().rooms[0].trim == 0.0
+    }
+}
+
+test "a speaker with fifteen steps is asked no more than twice and comes as near as it can" {
+    let all = made_up_boxes()
+    all[1].steps = 15
+    provide { Rooms.Memory([]) } {
+        greet(all)
+        Rooms.use_sound(made_up_book(all))
+        Rooms.match_rooms(true)
+        let _ = Rooms.set_all(70)
+        let _ = settle_boxes(mut all, 1)
+        for _ in 0..3 {
+            let _ = Rooms.glide(1)
+            let _ = all[1].obey()
+        }
+        let n = Rooms.order("Living Room", false).number
+        for i in 1..20i64 {
+            let _ = Rooms.glide(i)
+            let _ = all[1].obey()
+        }
+        assert Rooms.order("Living Room", false).number == n
+        assert std.f64.abs(all[1].heard() - all[0].heard()) < 1.0
+        assert Rooms.sound().rooms[1].trim == 0.0
+    }
+}
+
+test "the speaker's own limit and the night hold, matched or not" {
+    let all = made_up_boxes()
+    provide { Rooms.Memory([]) } {
+        greet(all)
+        let b = made_up_book(all)
+        b.rooms[0].most = 45
+        b.night = .Some(30)
+        Rooms.use_sound(b)
+        Rooms.set_volume("Kitchen", 90)
+        assert Rooms.order("Kitchen", false).percent == 45
+        Rooms.set_night(true)
+        assert Rooms.order("Kitchen", false).percent == 30 && Rooms.order("Desk", false).percent == 30
+        // It was softer than that already.
+        assert Rooms.order("Living Room", false).number == 0
+        Rooms.set_night(false)
+        let _ = settle_boxes(mut all, 1)
+        assert all[0].percent == 30
+        Rooms.match_rooms(true)
+        let _ = Rooms.set_all(90)
+        let _ = settle_boxes(mut all, 1)
+        assert all[0].percent <= 45 && all[2].percent > 60
+        Rooms.set_night(true)
+        let _ = settle_boxes(mut all, 1)
+        let loud = all[2].heard()
+        assert Rooms.volume("Desk") == .Some(30) && loud < -37.0
+        Rooms.set_trim("Desk", 12.0)
+        let _ = settle_boxes(mut all, 1)
+        assert all[2].heard() <= loud + 0.6
+    }
+}
+
+test "switching between before and after brings back the old volumes, and what the level moved" {
+    let all = made_up_boxes()
+    let old: Vec<u64> = [b.percent for b in all]
+    provide { Rooms.Memory([]) } {
+        greet(all)
+        Rooms.use_sound(made_up_book(all))
+        for _ in 0..3 {
+            Rooms.match_rooms(true)
+            let _ = settle_boxes(mut all, 1)
+            assert distance(all) < 1.0
+            Rooms.match_rooms(false)
+            let _ = settle_boxes(mut all, 1)
+            for i in 0..3u64 { assert all[i].percent == old[i] }
+        }
+        Rooms.match_rooms(true)
+        let _ = settle_boxes(mut all, 1)
+        let quiet = all[1].heard()
+        let _ = Rooms.set_all((Rooms.loudest() ?? 0) - 20)
+        Rooms.match_rooms(false)
+        let _ = settle_boxes(mut all, 1)
+        assert all[0].percent < old[0] && all[2].percent < old[2] && quiet > all[1].heard() - 14.0
+    }
+}
+
+test "a room nobody measured moves along by as much" {
+    let all = made_up_boxes()
+    provide { Rooms.Memory([]) } {
+        greet(all)
+        let _ = Rooms.heard_volume("Attic", 44)
+        Rooms.use_sound(made_up_book(all))
+        Rooms.match_rooms(true)
+        assert Rooms.volume("Attic") == .Some(44)
+        let now = Rooms.loudest() ?? 0
+        let _ = Rooms.set_all(now - 12)
+        let less = Rooms.volume("Attic") ?? 0
+        assert less < 44 && less > 20
+        let _ = Rooms.set_all(now)
+        assert (Rooms.volume("Attic") ?? 0) >= 43 && (Rooms.volume("Attic") ?? 0) <= 45
+    }
+}
+
+test "a version that makes a room softer raises its speaker only once that is heard" {
+    let all = made_up_boxes()
+    provide { Rooms.Memory([]) } {
+        greet(all)
+        for b in all { Rooms.set_sounds(b.name, true) }
+        let b = made_up_book(all)
+        b.rooms[2].sound = Vec.filled(acoustic.tone.BANDS, 0.0f64)
+        b.rooms[2].tone = [ToneBand { kind: "peak", hz: 1_000.0, db: -8.0, q: 0.3 }]
+        Rooms.use_sound(b)
+        assert Rooms.version("Desk").is_plain()
+        Rooms.match_rooms(true)
+        assert !Rooms.version("Desk").is_plain()
+        for b in mut all { let _ = b.obey() }
+        let first = Rooms.glide(1)
+        let wait = first
+        let now: i64 = 1
+        while wait > 0 && wait < 1_000_000 {
+            for b in mut all { let _ = b.obey() }
+            now += wait
+            wait = Rooms.glide(now)
+        }
+        for b in mut all { let _ = b.obey() }
+        // Even without the version, as it is on its way.
+        assert distance(all) < 1.0 && wait > 5_000_000
+        let before = all[2].percent
+        now += wait
+        while wait > 0 {
+            wait = Rooms.glide(now)
+            for b in mut all { let _ = b.obey() }
+            now += std.num.max(wait, 1)
+        }
+        let v = Rooms.version("Desk")
+        let by = acoustic.tone.change_by(v, Vec.filled(acoustic.tone.BANDS, 0.0f64))
+        assert by < -3.0 && all[2].percent > before
+        assert std.f64.abs(all[2].db(all[2].percent) + by - all[0].heard()) < 1.0
+    }
+}
+
+test "the bass goes to who has it, and comes back when that one is silent" {
+    provide { Rooms.Memory([]) } {
+        let point: Vec<LevelPoint> = [LevelPoint { percent: 30.0, db: -20.0 }]
+        Rooms.use_sound(SoundBook { areas: [["Desk", "Living Room"]], rooms: [
+            RoomSound { room: "Desk", curve: point.clone(), low_end: 120.0 }
+            RoomSound { room: "Living Room", curve: point.clone(), low_end: 45.0 }
+            RoomSound { room: "Attic", curve: point.clone(), low_end: 120.0 }
+        ] })
+        Rooms.match_rooms(true)
+        assert Rooms.version("Desk").low_cut == 0.0
+        Rooms.set_sounds("Living Room", true)
+        assert Rooms.version("Desk").low_cut == 180.0
+        assert Rooms.version("Attic").is_plain() && Rooms.version("Living Room").is_plain()
+        Rooms.set_sounds("Living Room", false)
+        // A skip is not the end of it.
+        assert Rooms.glide(1) > 0 && Rooms.version("Desk").low_cut == 180.0
+        Rooms.set_sounds("Living Room", true)
+        let _ = Rooms.glide(20_000_000)
+        assert Rooms.version("Desk").low_cut == 180.0
+        Rooms.set_sounds("Living Room", false)
+        let _ = Rooms.glide(20_000_001)
+        let _ = Rooms.glide(36_000_000)
+        assert Rooms.version("Desk").is_plain()
+    }
+}
+
+test "quiet listening lifts the bass a little, and loud listening not at all" {
+    provide { Rooms.Memory([]) } {
+        let r = RoomSound { room: "Desk", curve: [LevelPoint { percent: 20.0, db: -40.0 }, LevelPoint { percent: 50.0, db: -25.0 }] }
+        Rooms.use_sound(SoundBook { pressure: .Some(90.0), rooms: [r] })
+        let _ = Rooms.heard_volume("Desk", 50)
+        Rooms.match_rooms(true)
+        let last = 99.0f64
+        for v in [5u64, 20, 40, 60, 80, 100] {
+            let _ = Rooms.set_all(v)
+            let lift = Rooms.version("Desk").lift
+            assert lift <= last && lift <= music.shape.MOST_LIFT
+            last = lift
+        }
+        assert last == 0.0
+    }
+}
+
+test "no correction makes a speaker louder than it could be before" {
+    provide { Rooms.Memory([]) } {
+        let sound: Vec<f64> = Vec.filled(acoustic.tone.BANDS, 0.0f64)
+        Rooms.use_sound(SoundBook { rooms: [RoomSound { room: "Desk", sound, curve: [LevelPoint { percent: 30.0, db: -20.0 }], tone: [ToneBand { kind: "peak", hz: 900.0, db: 4.0, q: 0.3 }, ToneBand { kind: "low", hz: 200.0, db: 4.0, q: 0.7 }] }] })
+        let _ = Rooms.heard_volume("Desk", 100)
+        Rooms.match_rooms(true)
+        let v = Rooms.version("Desk")
+        assert !v.is_plain() && acoustic.tone.change_by(v, Vec.filled(acoustic.tone.BANDS, 0.0f64)) < 0.01
+    }
+}
+
+test "a speaker that is taken out leaves nothing to another one of the same name" {
+    let all = made_up_boxes()
+    provide { Rooms.Memory([]) } {
+        greet(all)
+        let b = made_up_book(all)
+        b.areas = [["Kitchen", "Desk"]]
+        Rooms.use_sound(b)
+        Rooms.match_rooms(true)
+        Rooms.remove("Desk")
+        assert !Rooms.sound().rooms.any({ r => r.room == "Desk" }) && Rooms.sound().areas.is_empty() && Rooms.take_sound_change()
+        Rooms.settle("Desk", true, false)
+        let _ = Rooms.heard_volume("Desk", 33)
+        assert Rooms.volume("Desk") == .Some(33) && Rooms.version("Desk").is_plain()
+        assert Rooms.is_matched()
+    }
+}

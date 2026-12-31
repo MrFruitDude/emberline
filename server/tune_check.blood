@@ -1,7 +1,12 @@
 /// Does what the page does, with any microphone: starts a measurement on the Emberline that runs on
 /// this machine, records it, sends the recording and prints the result.
 ///
-/// `tune_check rooms=ROOM,ROOM [apply] [reference=ROOM] -- COMMAND...`
+/// `tune_check rooms=ROOM,ROOM [whole] [more] [apply] [reference=ROOM] -- COMMAND...`
+/// `tune_check show` prints how the rooms are matched, and `on`, `off` and `undo` do what the page's
+/// buttons do.
+///
+/// With `whole` it measures loudness and tone too. `more` goes on from another place in the home, and
+/// what was heard before still counts.
 ///
 /// COMMAND must write what the microphone hears to its output, as raw 48 kHz 16-bit mono, until it is
 /// ended. For a microphone on this machine: `arecord -q -t raw -f S16_LE -r 48000 -c 1`. For one on a
@@ -72,28 +77,57 @@ priv fn listen(mut child: std.sys.PipeChild, order: server.TuneOrder)
             "playing" => {}
             "waiting" => {
                 let whole = std.num.min(sound.len() / 2 * 2, server.MOST_SOUND)
-                return send("/api/tune/recording/48000", sound.view_of()[0..whole])?
+                send("/api/tune/recording/48000", sound.view_of()[0..whole])?
+                // Speakers that were too faint play once more.
+                if order.whole != .Some(true) { return }
+                sound.clear()
+                while look()?.stage == "waiting" { std.sys.Clock.sleep(std.time.millis(50)) }
             }
-            "failed" => fail Trouble { why: "it failed: ${t.why}" }
+            "done" if asked => return
+            "failed" if asked => fail Trouble { why: "it failed: ${t.why}" }
             // Nothing from before it started is needed.
             _ => sound.clear()
         }
     }
 }
 
+/// How each room is matched, a line for each.
+priv fn show() needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, Trouble } {
+    let r = ask("GET", "/api/sound", [])?
+    let t = std.json.decode<server.SoundTold>(r.body) catch { _ => fail Trouble { why: "Emberline answered ${r.status}: ${r.body}" } }
+    std.sys.Stdio.eprintln(if t.on { "The rooms are matched." } else { "The rooms are not matched." })
+    for x in t.rooms {
+        std.sys.Stdio.eprintln(if x.measured { "${x.name}: ${if x.on { "matched" } else { "left out" }}, trim ${x.trim} dB, plays from ${x.low_end} Hz, ${x.sides}, at most ${x.most}%\n  as it is  ${x.sound}\n  corrected ${x.after}" } else { "${x.name}: not measured" })
+    }
+}
+
 priv fn run(args: Vec<str>) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Trouble } {
+    if args.len() == 1 {
+        match args[0] {
+            "show" => return show()?
+            "on" | "off" => {
+                send("/api/sound", std.bytes.of_str("{\"on\":${args[0] == "on"}}"))?
+                return show()?
+            }
+            "undo" => {
+                send("/api/tune/undo", [])?
+                return show()?
+            }
+            _ => {}
+        }
+    }
     let order = server.TuneOrder { rooms: .None, reference: .None }
     let apply = false
     let words: Vec<str> = []
     let ours = true
     for a in args {
-        if !ours { words.push(a.clone()) } else if a == "--" { ours = false } else if a == "apply" { apply = true } else if a.starts_with("reference=") {
+        if !ours { words.push(a.clone()) } else if a == "--" { ours = false } else if a == "apply" { apply = true } else if a == "whole" { order.whole = .Some(true) } else if a == "more" { order.more = .Some(true) } else if a.starts_with("reference=") {
             order.reference = .Some("${a[10..a.len()]}")
         } else if a.starts_with("rooms=") {
             order.rooms = .Some("${a[6..a.len()]}".split(","))
         } else { fail Trouble { why: "unknown word: $a" } }
     }
-    if words.is_empty() || order.rooms.is_none() { fail Trouble { why: "usage: tune_check rooms=ROOM,ROOM [apply] [reference=ROOM] -- COMMAND..." } }
+    if words.is_empty() || order.rooms.is_none() { fail Trouble { why: "usage: tune_check rooms=ROOM,ROOM [whole] [more] [apply] [reference=ROOM] -- COMMAND..." } }
     let cmd = std.sys.command(words[0])
     for w in words.view_of()[1..words.len()] { std.sys.arg(mut cmd, w) }
     let child = std.sys.spawn_stdin(cmd)?
@@ -110,6 +144,9 @@ priv fn run(args: Vec<str>) needs { std.sys.Net, std.sys.Process, std.sys.Clock,
     for r in t.rooms {
         std.sys.Stdio.eprintln(if r.late_ms is .Some(ms) { "${r.name}: $ms ms after ${t.reference}, sure to ${r.confidence}. Delay ${r.delay_ms} ms, better ${r.next_ms} ms" } else { "${r.name}: not heard" })
     }
+    if t.whole { for r in t.rooms {
+        std.sys.Stdio.eprintln("${r.name}: heard ${r.sound}${if r.louder_db is .Some(db) { ", $db dB against the average" } else { "" }}${if r.tone { ", tone clear" } else { "" }}")
+    } }
     if t.stage != "done" { fail Trouble { why: "it failed: ${t.why}" } }
     if apply {
         send("/api/tune/apply", [])?

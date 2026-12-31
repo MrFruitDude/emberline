@@ -1,0 +1,6 @@
+/// `music.shape`: makes one room's own version of the sound: broad filters, a sum for speakers with one
+/// box, and a limiter so that nothing clips. No I/O, and no delay.
+Package {
+    name: "music.shape"
+    caps: []
+}

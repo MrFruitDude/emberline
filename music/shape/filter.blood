@@ -1,0 +1,83 @@
+/// The filters. All are of second order: they turn the phase little, so a room with a filter and one
+/// without still add up when both are heard at the same place.
+namespace music.shape
+
+/// Samples a second, on both sides.
+pub const RATE: f64 = 48_000.0
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Around one frequency.
+    Peak
+    /// Everything below it.
+    Low
+    /// Everything above it.
+    High
+}
+
+/// One broad correction. `q` is how narrow it is: 0.7 spans about two octaves.
+@derive(Copy, Eq, Show)
+pub struct Band { pub kind: Kind, pub hz: f64, pub db: f64, pub q: f64 }
+
+/// What a filter multiplies by, already divided by its `a0`.
+@derive(Copy)
+struct Biquad { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64 }
+
+pub fn from_db(db: f64) -> f64 { std.f64.pow(10.0, db / 20.0) }
+
+/// After Robert Bristow-Johnson's "Cookbook formulae for audio equalizer biquad filter coefficients".
+fn Band.biquad(b: Band) -> Biquad {
+    let a = std.f64.pow(10.0, b.db / 40.0)
+    let (s, c) = std.f64.sin_cos(std.f64.TAU * b.hz / RATE)
+    let alpha = s / (2.0 * b.q)
+    match b.kind {
+        .Peak => {
+            let a0 = 1.0 + alpha / a
+            Biquad { b0: (1.0 + alpha * a) / a0, b1: -2.0 * c / a0, b2: (1.0 - alpha * a) / a0, a1: -2.0 * c / a0, a2: (1.0 - alpha / a) / a0 }
+        }
+        .Low => {
+            let r = 2.0 * std.f64.sqrt(a) * alpha
+            let a0 = a + 1.0 + (a - 1.0) * c + r
+            Biquad {
+                b0: a * (a + 1.0 - (a - 1.0) * c + r) / a0
+                b1: 2.0 * a * (a - 1.0 - (a + 1.0) * c) / a0
+                b2: a * (a + 1.0 - (a - 1.0) * c - r) / a0
+                a1: -2.0 * (a - 1.0 + (a + 1.0) * c) / a0
+                a2: (a + 1.0 + (a - 1.0) * c - r) / a0
+            }
+        }
+        .High => {
+            let r = 2.0 * std.f64.sqrt(a) * alpha
+            let a0 = a + 1.0 - (a - 1.0) * c + r
+            Biquad {
+                b0: a * (a + 1.0 + (a - 1.0) * c + r) / a0
+                b1: -2.0 * a * (a - 1.0 + (a + 1.0) * c) / a0
+                b2: a * (a + 1.0 + (a - 1.0) * c - r) / a0
+                a1: 2.0 * (a - 1.0 - (a + 1.0) * c) / a0
+                a2: (a + 1.0 - (a - 1.0) * c - r) / a0
+            }
+        }
+    }
+}
+
+/// Takes away what lies below `hz`, 12 dB for each octave. A steeper one would turn the phase by half a
+/// wave there, and cancel the same notes from a bigger speaker next to it.
+fn low_cut(hz: f64) -> Biquad {
+    let (s, c) = std.f64.sin_cos(std.f64.TAU * hz / RATE)
+    let alpha = s / std.f64.sqrt(2.0)
+    let a0 = 1.0 + alpha
+    Biquad { b0: (1.0 + c) / 2.0 / a0, b1: -(1.0 + c) / a0, b2: (1.0 + c) / 2.0 / a0, a1: -2.0 * c / a0, a2: (1.0 - alpha) / a0 }
+}
+
+/// How much it changes the level at `hz`, in decibels.
+fn Biquad.db_at(q: Biquad, hz: f64) -> f64 {
+    let w = std.f64.TAU * hz / RATE
+    let (s1, c1) = std.f64.sin_cos(w)
+    let (s2, c2) = std.f64.sin_cos(2.0 * w)
+    let up = std.f64.hypot(q.b0 + q.b1 * c1 + q.b2 * c2, q.b1 * s1 + q.b2 * s2)
+    let down = std.f64.hypot(1.0 + q.a1 * c1 + q.a2 * c2, q.a1 * s1 + q.a2 * s2)
+    20.0 * std.f64.log10(up / down + 1.0e-12)
+}
+
+/// Whether it dies away by itself: both of its poles lie inside the unit circle.
+fn Biquad.is_stable(q: Biquad) -> bool { std.f64.abs(q.a2) < 1.0 && std.f64.abs(q.a1) < 1.0 + q.a2 }

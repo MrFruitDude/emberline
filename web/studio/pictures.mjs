@@ -14,6 +14,9 @@ await mkdir(folder, { recursive: true });
 const tap = css => p => p.tap(css);
 const press = words => async p => { await p.run(`[...document.querySelectorAll("dialog button, dialog summary, dialog label")].find(e => e.textContent.trim().startsWith(${JSON.stringify(words)}))?.setAttribute("data-shot", "")`); await p.tap("[data-shot]"); await p.run(`document.querySelector("[data-shot]")?.removeAttribute("data-shot")`); };
 const down = n => p => p.run(`document.querySelector("dialog .overflow-y-auto").scrollTop = ${n}`).then(() => wait(200));
+const tick = n => async p => { const css = `dialog li:nth-child(${n}) [role=checkbox]`; if (await p.run(`document.querySelector(${JSON.stringify(css)})?.getAttribute("aria-checked") === "false"`)) await p.tap(css); };
+/** Leads to the choice of rooms, whatever was measured or plays. */
+const quiet = async p => { for (const words of ["Measure again", "Pause the music"]) if (await p.run(`[...document.querySelectorAll("dialog button")].some(b => b.textContent === ${JSON.stringify(words)})`)) await press(words)(p); };
 /** The home remembers from picture to picture what was switched on. */
 const radioOn = async p => { if (await p.run(`!!document.querySelector("dialog [aria-label='Play My Radio']")`)) await p.tap("dialog [aria-label='Play My Radio']"); };
 /** Each view, and the touches that lead to it. */
@@ -46,6 +49,13 @@ const VIEWS = {
   "find-tv": [tap("#find button"), () => wait(2200), tap("[data-found=google-aaa2]")],
   "find-code": [tap("#find button"), () => wait(2200), tap("[data-found=airplay-334455667788]"), press("Add"), () => wait(2200)],
   "find-wrong": [tap("#find button"), () => wait(2200), tap("[data-found=airplay-334455667788]"), press("Add"), () => wait(2200), tap("#speaker-code"), p => p.call("Input.insertText", { text: "1111" }), press("Finish"), () => wait(2200)],
+  "sound-choose": [tap("#tune button"), quiet, tick(1), tick(2), tick(3)],
+  "sound-listening": [tap("#tune button"), quiet, tick(1), tick(2), tick(3), press("Match loudness"), () => wait(700)],
+  "sound-heard": [tap("#tune button"), quiet, tick(1), tick(2), tick(3), press("Match loudness"), () => wait(6500)],
+  "sound-matched": [tap("#tune button"), quiet, tick(1), tick(2), tick(3), press("Match loudness"), () => wait(6500), press("Match them"), () => wait(600)],
+  "sound-later": [tap("#tune button")],
+  "sound-later-2": [tap("#tune button"), press("Loudest at night"), press("Fuller sound"), down(900)],
+  "speaker-sound": [tap("#speaker-kitchen button"), press("Sound"), down(420)],
   radio: [tap("#open-music"), tap("#tab-Library")],
   "radio-on": [tap("#open-music"), tap("#tab-Library"), radioOn],
   "radio-queue": [tap("#open-music"), tap("#tab-Library"), radioOn, tap("#tab-Queue")],

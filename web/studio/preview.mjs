@@ -212,17 +212,51 @@ const cover = n => { const h = n * 47 % 360, r = 90 + n * 31 % 120; return `<svg
 const tune = { stage: "idle", why: "", seconds: 0, reference: "", clipped: false, applied: false, can_undo: false, rooms: [] };
 put("tune.stage", "Timing", "idle");
 let tuneTimers = [];
+// Rooms as a phone might hear them: how loud, how dull, and from which band on they play at all.
+const HEARD = [[-11, -.5, 4], [6, .1, 0], [2, .45, 3], [-3, .3, 2]];
+const roomSound = new Map();
+let sounding = null;
+const shape = (i, n) => Array.from({ length: 26 }, (_, b) => HEARD[i % 4][0] - 40 - Math.max(0, HEARD[i % 4][2] - b) * 6 + (b - 12) * HEARD[i % 4][1] * n + 2.6 * n * Math.sin(b * (.7 + i * .23) + i * 2));
+const soundOf = (id) => roomSound.get(id) ?? { on: true, measured: false, trim: 0, most: 100, sides: "both", sound: [], after: [], low_end: 0 };
+const soundTold = () => ({ on: home.get("sound.on")?.on === true, can_undo: tune.can_undo, areas: roomSound.areas ?? [], rooms: rooms().map(r => ({ id: r.id.split(".")[1], name: r.name, ...soundOf(r.id.split(".")[1]) })) });
+function soundCommand(b) {
+  for (const k of ["on", "quiet", "night"]) if (k in b) { if (!home.has(`sound.${k}`)) put(`sound.${k}`, "Sound", null); change(`sound.${k}`, b[k]); }
+  if (b.areas) roomSound.areas = b.areas;
+  return true;
+}
+function roomSoundCommand(id, b) {
+  const r = { ...soundOf(id) };
+  if ("matched" in b) r.on = b.matched;
+  for (const k of ["trim", "most", "sides"]) if (k in b) { r[k] = b[k]; if (!home.has(`room.${id}.${k}`)) put(`room.${id}.${k}`, home.get(`room.${id}.chosen`).name, null); change(`room.${id}.${k}`, b[k]); }
+  roomSound.set(id, r);
+  return true;
+}
 function stage(to, more = {}) { Object.assign(tune, { stage: to }, more); change("tune.stage", to); }
 function tuneCommand(what, b, size) {
   if (!what) {
-    if (!(b.rooms?.length >= 2)) return false;
+    if (!(b.rooms?.length >= (b.more ? 1 : 2))) return false;
+    sounding = b.whole ? { take: 1, names: b.rooms } : null;
+    if (b.whole) {
+      const before = b.more ? tune.rooms.filter(r => r.sound === "good") : [];
+      Object.assign(tune, { why: "", reference: b.reference, applied: false, whole: true, take: 1, near: [b.rooms.slice(0, 2)], rooms: [...before, ...b.rooms.map((room, i) => ({ room, name: home.get(`room.${room}.chosen`).name, heard: true, late_ms: [0, 46.4, -2.1, 12][i], delay_ms: 0, next_ms: 0, tone: true, sound: i === 2 && !b.more ? "far" : "good", louder_db: i === 2 && !b.more ? null : [-6.2, 11.4, 1, -3][i] }))] });
+      stage("waking");
+      tuneTimers = [setTimeout(() => stage("playing", { seconds: 2 }), 700), setTimeout(() => stage("waiting"), 2700)];
+      return true;
+    }
+    tune.whole = false;
     Object.assign(tune, { why: "", reference: b.reference, applied: false, rooms: b.rooms.map((room, i) => ({ room, name: home.get(`room.${room}.chosen`).name, heard: i !== 3, late_ms: i === 3 ? null : [0, 146.4, -2.1, 0, 38][i] ?? 12, confidence: 9, spread_ms: 1, delay_ms: 0, next_ms: 0 })) });
     stage("waking");
     tuneTimers = [setTimeout(() => stage("playing", { seconds: 2 }), 700), setTimeout(() => stage("waiting"), 2700)];
   } else if (what === "stop") { tuneTimers.forEach(clearTimeout); stage("failed", { why: "stopped" }); }
-  else if (what === "recording") { if (tune.stage !== "waiting" || size < 40_000) return false; stage("working"); setTimeout(() => stage("done"), 200); }
-  else if (what === "apply") Object.assign(tune, { applied: true, can_undo: true });
-  else if (what === "undo") stage("idle", { applied: false, can_undo: false, rooms: [] });
+  else if (what === "recording") { if (tune.stage !== "waiting" || size < 40_000) return false; stage("working");
+    // The faint ones play once more.
+    if (sounding?.take === 1 && sounding.names.length > 1) { sounding.take = 2; tuneTimers = [setTimeout(() => stage("playing", { seconds: 1.5, take: 2 }), 300), setTimeout(() => stage("waiting"), 1800)]; }
+    else setTimeout(() => stage("done"), 200); }
+  else if (what === "apply") {
+    Object.assign(tune, { applied: true, can_undo: true });
+    if (tune.whole) { tune.rooms.forEach((r, i) => { if (r.sound === "good") roomSound.set(r.room, { ...soundOf(r.room), measured: true, sound: shape(i, 1), after: shape(i, .38), low_end: [125, 50, 100, 80][i] }); }); for (const [k, v] of [["ready", true], ["quiet", true], ["night", 100], ["on", true]]) { if (!home.has(`sound.${k}`)) put(`sound.${k}`, "Sound", null); change(`sound.${k}`, v); } }
+  }
+  else if (what === "undo") { if (tune.whole) { roomSound.clear(); change("sound.on", false); change("sound.ready", false); } stage("idle", { applied: false, can_undo: false, rooms: [] }); }
   else return false;
   return true;
 }
@@ -255,6 +289,8 @@ function command(path, b) {
   else if (kind === "volume") { const on = rooms().filter(r => r.on).map(r => r.id.replace("chosen", "volume")).filter(v => home.get(v).number !== undefined), top = Math.max(...on.map(v => home.get(v).number)); for (const v of on) change(v, Math.round(home.get(v).number * b.percent / top)); }
   else if (kind === "backup") { change("backup.running", true); setTimeout(() => { kept.unshift({ time: new Date().toISOString(), bytes: 1_262_000 }); change("backup.running", false); change("backup.good", true); change("backup.last", kept[0].time); }, 900); }
   else if (kind === "room" && c === "remove") { for (const w of ["chosen", "connected", "volume", "delay"]) if (home.has(`room.${a}.${w}`)) change(`room.${a}.${w}`, null); for (const f of nearby) if (f.here === home.get(`room.${a}.chosen`).name) f.here = ""; home.delete(`room.${a}.chosen`); change("group.all-speakers.rooms", rooms().map(r => r.name).join(", ")); }
+  else if (kind === "room" && c === "sound") return roomSoundCommand(a, b);
+  else if (kind === "sound") return soundCommand(b);
   else if (kind === "room") {
     if (b.name) { if (rooms().some(r => r.name.toLowerCase() === b.name.toLowerCase() && r.id !== `room.${a}.chosen`)) return `another room is called "${b.name}"`; if (!own.has(a)) own.set(a, home.get(`room.${a}.chosen`).name); for (const i of home.values()) if (i.id.startsWith(`room.${a}.`)) i.name = b.name; reload(); }
     if ("delay" in b) { if (!home.has(`room.${a}.delay`)) put(`room.${a}.delay`, home.get(`room.${a}.chosen`).name, 0); change(`room.${a}.delay`, b.delay); }
@@ -307,6 +343,7 @@ createServer(async (q, r) => {
   if (q.method === "GET" && path.startsWith("/api/music/")) return r.end(JSON.stringify(musicAnswer(path, ask) ?? null));
   if (q.method === "GET" && path === "/api/list") return r.end(JSON.stringify(shopping));
   if (q.method === "GET" && path === "/api/tune") return r.end(JSON.stringify(tune));
+  if (q.method === "GET" && path === "/api/sound") return r.end(JSON.stringify(soundTold()));
   if (q.method === "GET" && path === "/api/speakers") return r.end(JSON.stringify(speakers()));
   if (q.method === "GET" && path === "/api/speakers/found") return r.end(JSON.stringify({ looking: home.get("speakers.look")?.text === "looking", looked, found: looked ? nearby : [] }));
   if (q.method === "GET" && path === "/api/backups") return r.end(JSON.stringify({ folder: "/home/you/.config/emberline-backups", opens: true, files: 14, kept }));

@@ -128,13 +128,43 @@ pub shareable service Rooms {
     fn leave(id: u64)
     /// Lets everybody look again, for a change that is kept elsewhere.
     fn nudge()
+
+    // One volume that means the same everywhere. See `levels.blood`. While the rooms are matched, all
+    // volumes above are the ones people see, and only `heard_volume`, `new_volume` and `order` speak of
+    // the speaker's own.
+
+    /// What is known and wanted for the sound of the rooms.
+    fn sound() -> SoundBook
+    fn use_sound(b: SoundBook)
+    /// Whether that changed by itself since the last call, for storing.
+    fn take_sound_change() -> bool
+    /// Begins or ends matching. Nothing gets louder by it at once.
+    fn match_rooms(on: bool)
+    /// Whether any room is matched now.
+    fn is_matched() -> bool
+    fn set_trim(name: str, db: f64)
+    /// Between ten and eight, no room is louder than the book allows.
+    fn set_night(on: bool)
+    /// The room's own version of the sound.
+    fn version(name: str) -> music.shape.Version
+    /// Whether sound goes out to this room's speaker.
+    fn set_sounds(name: str, on: bool)
+    /// For a measurement: volumes stay as they are set here, in the speaker's own percent, until this
+    /// is over.
+    fn hold_volumes(on: bool)
+    fn set_own_volume(name: str, percent: u64)
+    fn own_volume(name: str) -> Option<u64>
+    /// Whether it is a Google speaker. Nearly all of those are one box.
+    fn is_cast(name: str) -> bool
+    /// The next step of volumes that rise slowly. Returns in how many microseconds to call again, or 0.
+    fn glide(now: i64) -> i64
 }
 
 /// A room that is shown under another name than its speaker gave it.
 @derive(std.Json, Eq, Show)
 pub struct RoomName { pub room: str, pub name: str }
 
-struct Plan { apart: Vec<str>, stays: Vec<(str, u64)>, places: Vec<(str, str, u64)>, moved: Vec<str>, seen: Vec<(str, str)>, names: Vec<RoomName>, gone: Vec<str>, porch: Porch, music: bool, rooms: Vec<Room>, delays: Vec<RoomDelay>, turns: Turns, only: Option<Vec<str>>, expected: i64, signs: std.VecDeque<RoomSign>, kept: Vec<(str, SteadyTold)> }
+struct Plan { apart: Vec<str>, stays: Vec<(str, u64)>, places: Vec<(str, str, u64)>, moved: Vec<str>, seen: Vec<(str, str)>, names: Vec<RoomName>, gone: Vec<str>, porch: Porch, music: bool, rooms: Vec<Room>, delays: Vec<RoomDelay>, turns: Turns, only: Option<Vec<str>>, expected: i64, signs: std.VecDeque<RoomSign>, kept: Vec<(str, SteadyTold)>, levels: Levels, held: bool }
 
 priv fn Plan.room(mut p: Plan, name: str) -> u64 {
     for i in 0..p.rooms.len() { if p.rooms[i].name == name { return i } }
@@ -158,6 +188,7 @@ priv fn Plan.find(p: Plan, text: str) -> Option<str> {
 }
 
 priv fn Plan.loudest(p: Plan) -> Option<u64> {
+    if p.levels.is_on() { return .Some(p.levels.level()) }
     let top: Option<u64> = .None
     for r in p.rooms {
         if r.left_out || p.gone.contains(r.name) { continue }
@@ -167,17 +198,34 @@ priv fn Plan.loudest(p: Plan) -> Option<u64> {
 }
 
 priv fn Plan.ask(mut p: Plan, i: u64, percent: u64) {
-    let v = std.num.min(percent, 100)
+    let v = p.levels.capped(p.rooms[i].name, std.num.min(percent, 100))
     p.rooms[i].order = VolumeOrder { number: p.rooms[i].order.number + 1, percent: v }
     p.rooms[i].volume = .Some(v)
+    p.levels.ordered(p.rooms[i].name, v)
 }
+
+/// Gives every matched room the next order it needs.
+priv fn Plan.settle_levels(mut p: Plan, may_step: bool) {
+    if p.held { return }
+    if p.levels.is_on() {
+        for i in 0..p.rooms.len() {
+            if p.gone.contains(p.rooms[i].name) { continue }
+            let at = p.levels.room(p.rooms[i].name)
+            if p.levels.next_order(at, may_step) is .Some(percent) { p.ask(i, percent) }
+        }
+    }
+    p.levels.refine()
+}
+
+/// What people see as this room's volume.
+priv fn Plan.seen(p: Plan, i: u64) -> Option<u64> { if p.levels.is_matched(p.rooms[i].name) { p.levels.volume(p.rooms[i].name) } else { p.rooms[i].volume } }
 
 priv fn us(ms: f64) -> i64 { std.f64.round(ms * 1000.0).to_i64() }
 
 priv fn Plan.held_back(p: Plan) -> i64 { held_back(p.delays.map { d => us(d.ms) }) }
 
 priv fn new_plan(left_out: Vec<str>) -> Shared<Mutex<Plan>> {
-    let p = Plan { apart: [], stays: [], places: [], moved: [], seen: [], names: [], gone: [], porch: Porch.new(), music: false, rooms: [], delays: [], turns: Turns.none(), only: .None, expected: 0, signs: std.VecDeque.new(), kept: [] }
+    let p = Plan { apart: [], stays: [], places: [], moved: [], seen: [], names: [], gone: [], porch: Porch.new(), music: false, rooms: [], delays: [], turns: Turns.none(), only: .None, expected: 0, signs: std.VecDeque.new(), kept: [], levels: Levels.new(), held: false }
     for n in left_out {
         let i = p.room(n)
         p.rooms[i].left_out = true
@@ -235,6 +283,7 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
             if !p.gone.contains(name) { p.gone.push(name.clone()) }
             p.names.retain { n => n.room != name }
             p.delays.retain { d => d.name != name }
+            p.levels.forget(name)
             p.rooms.retain { r => r.name != name }
             p.apart.retain { n => n != name }
             p.places.retain { x => x.0 != name }
@@ -321,23 +370,47 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
         })
     }
     fn heard_volume(name: str, percent: u64) -> bool {
-        Shared.with_mutex(plan, { mut p =>
+        let (is_new, by_hand) = Shared.with_mutex(plan, { mut p =>
             let i = p.room(name)
             let is_new = p.rooms[i].volume != .Some(percent)
+            // What happens during a measurement is not what somebody wants for the room.
+            let waits = p.held || p.rooms[i].order.number != p.rooms[i].done
             p.rooms[i].volume = .Some(percent)
-            is_new
+            p.levels.heard(name, percent, waits)
+            p.levels.refine()
+            (is_new, is_new && p.levels.is_on() && p.levels.is_changed())
         })
+        if by_hand { ring(ears, false) }
+        is_new
     }
     fn set_volume(name: str, percent: u64) {
         Shared.with_mutex(plan, { mut p =>
             let i = p.room(name)
-            p.ask(i, percent)
+            if p.levels.is_matched(name) {
+                p.levels.set_volume(name, percent)
+                p.settle_levels(false)
+            } else {
+                p.ask(i, percent)
+            }
         })
         ring(ears, false)
     }
     fn set_all(percent: u64) -> Vec<(str, u64)> {
         let all = Shared.with_mutex(plan, { mut p =>
             let out: Vec<(str, u64)> = []
+            if p.levels.is_on() {
+                let by = p.levels.set_level(percent)
+                for i in 0..p.rooms.len() {
+                    if p.rooms[i].left_out || p.gone.contains(p.rooms[i].name) || p.levels.is_matched(p.rooms[i].name) { continue }
+                    if p.rooms[i].volume is .Some(v) { p.ask(i, p.levels.moved(p.rooms[i].name, v, by)) }
+                }
+                p.settle_levels(false)
+                for i in 0..p.rooms.len() {
+                    if p.rooms[i].left_out || p.gone.contains(p.rooms[i].name) { continue }
+                    if p.seen(i) is .Some(v) { out.push((p.rooms[i].name.clone(), v)) }
+                }
+                return out
+            }
             let top = p.loudest() ?? 0
             for i in 0..p.rooms.len() {
                 if p.rooms[i].left_out || p.gone.contains(p.rooms[i].name) { continue }
@@ -352,7 +425,7 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
     }
     fn volume(name: str) -> Option<u64> {
         Shared.with_mutex(plan, { p =>
-            for r in p.rooms { if r.name == name { return r.volume } }
+            for i in 0..p.rooms.len() { if p.rooms[i].name == name { return p.seen(i) } }
             Option<u64>.None
         })
     }
@@ -426,6 +499,92 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
     fn listen(move c: Caller) -> u64 { hear_from(ears, move c) }
     fn leave(id: u64) { Shared.with_mutex(ears, { mut e => e.remove(id) }) }
     fn nudge() { ring(ears, false) }
+    fn sound() -> SoundBook { Shared.with_mutex(plan, { p => p.levels.book() }) }
+    fn use_sound(b: SoundBook) {
+        Shared.with_mutex(plan, { mut p =>
+            p.levels.use_book(b)
+            p.settle_levels(false)
+        })
+        ring(ears, false)
+    }
+    fn take_sound_change() -> bool { Shared.with_mutex(plan, { mut p => p.levels.take_changed() }) }
+    fn match_rooms(on: bool) {
+        Shared.with_mutex(plan, { mut p =>
+            if on {
+                p.levels.switch_on(p.rooms.filter({ r => !r.left_out && !p.gone.contains(r.name) }).map { r => r.name.clone() })
+                p.settle_levels(false)
+            } else {
+                for x in p.levels.switch_off() {
+                    let i = p.room(x.0)
+                    p.ask(i, x.1)
+                }
+                p.levels.refine()
+            }
+        })
+        ring(ears, false)
+    }
+    fn is_matched() -> bool { Shared.with_mutex(plan, { p => p.levels.is_on() }) }
+    fn hold_volumes(on: bool) {
+        Shared.with_mutex(plan, { mut p =>
+            p.held = on
+            p.settle_levels(false)
+        })
+        ring(ears, false)
+    }
+    fn set_own_volume(name: str, percent: u64) {
+        Shared.with_mutex(plan, { mut p =>
+            let i = p.room(name)
+            p.ask(i, percent)
+        })
+        ring(ears, false)
+    }
+    fn own_volume(name: str) -> Option<u64> {
+        Shared.with_mutex(plan, { p =>
+            for r in p.rooms { if r.name == name { return r.volume } }
+            Option<u64>.None
+        })
+    }
+    fn is_cast(name: str) -> bool { Shared.with_mutex(plan, { p => p.rooms.any { r => r.name == name && r.by_cast } }) }
+    fn set_trim(name: str, db: f64) {
+        Shared.with_mutex(plan, { mut p =>
+            p.levels.set_trim(name, db)
+            p.settle_levels(false)
+        })
+        ring(ears, false)
+    }
+    fn set_night(on: bool) {
+        Shared.with_mutex(plan, { mut p =>
+            p.levels.set_night(on)
+            p.settle_levels(false)
+            for i in 0..p.rooms.len() {
+                // Softer when the night begins. In the morning nothing gets louder by itself.
+                if !p.levels.is_matched(p.rooms[i].name) && p.rooms[i].volume is .Some(v) && p.levels.capped(p.rooms[i].name, v) < v { p.ask(i, v) }
+            }
+        })
+        ring(ears, false)
+    }
+    // Rooms are measured as they are.
+    fn version(name: str) -> music.shape.Version { Shared.with_mutex(plan, { p => if p.turns.run != 0 { music.shape.Version.plain() } else { p.levels.version(name) } }) }
+    fn set_sounds(name: str, on: bool) {
+        Shared.with_mutex(plan, { mut p =>
+            p.levels.set_sounds(name, on)
+            p.settle_levels(false)
+        })
+        ring(ears, false)
+    }
+    fn glide(now: i64) -> i64 {
+        let (next, moved) = Shared.with_mutex(plan, { mut p =>
+            let later = p.levels.catch_up(now)
+            let before: u64 = 0
+            for r in p.rooms { before += r.order.number }
+            p.settle_levels(p.levels.may_step(now))
+            let after: u64 = 0
+            for r in p.rooms { after += r.order.number }
+            (if p.levels.is_gliding() { GLIDE_US } else if later > now { later - now } else { 0 }, after != before)
+        })
+        if moved { ring(ears, false) }
+        next
+    }
 }
 
 /// A name as part of an address: lower case, with dashes for everything unusual.

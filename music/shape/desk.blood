@@ -1,0 +1,153 @@
+/// Hands every room its own version of each chunk, and makes no version twice.
+///
+/// Rooms read the programme at their own pace, some of them seconds further ahead than others. A
+/// `Line` makes one version for one such place, and rooms with equal versions at about the same place
+/// share it. When a room's version changes, it fades from the old to the new one.
+namespace music.shape
+
+/// A change takes this many chunks, 0.2 s.
+pub const FADE: u64 = 10
+/// A line that begins in the middle first runs over the chunks before it, so that its filters have
+/// settled and it joins without a click.
+priv const WARM: u64 = 8
+/// How far back a room may go and read again.
+priv const AGAIN: u64 = 3
+/// A room may ask for the last few chunks again. When rooms share a line, one may be half a second
+/// behind the other, and then some.
+priv const KEPT: u64 = 6
+priv const KEPT_SHARED: u64 = 48
+/// A line goes when the rooms have asked for so many chunks without it.
+priv const FORGET: u64 = 3_000
+priv const MOST_LINES: u64 = 32
+
+priv struct Line {
+    version: Version
+    chain: Chain
+    /// The chunk it makes next.
+    next: u64
+    /// The last ones it made, ending before `next`.
+    kept: std.VecDeque<Vec<u8>>
+    who: str
+    is_shared: bool
+    used: u64
+}
+
+/// What one room hears.
+priv struct View {
+    who: str
+    now: Version
+    before: Version
+    /// The first chunk of the fade from `before` to `now`.
+    from: u64
+    /// After the last chunk that it was given.
+    next: u64
+}
+
+pub struct Desk { priv run: u64, priv lines: Vec<Line>, priv views: Vec<View>, priv count: u64, priv made: u64 }
+
+pub fn Desk.new() -> Desk { Desk { run: 0, lines: [], views: [], count: 0, made: 0 } }
+
+/// Forgets all sound.
+pub fn Desk.clear(mut d: Desk) {
+    d.lines = []
+    d.views = []
+}
+
+/// How many chunks were made since the start, for measuring.
+pub fn Desk.made(d: Desk) -> u64 { d.made }
+
+/// Whether chunk `number` is anything but the plain programme for this room.
+pub fn Desk.is_shaped(d: Desk, who: str, want: Version, run: u64, number: u64) -> bool {
+    if !want.is_plain() { return true }
+    if run > d.run { return false }
+    for v in d.views { if v.who == who { return !v.now.is_plain() || (number < v.from + FADE && !v.before.is_plain()) } }
+    false
+}
+
+/// The version of chunk `number` for the room `who`, which wants `want`. Rooms that want the plain
+/// programme, and are not still fading to it, get `None` and use the chunk as it is.
+///
+/// `get` gives a chunk of the programme, or `None` when it is not there (any more).
+pub fn Desk.chunk(mut d: Desk, who: str, want: Version, run: u64, number: u64, get: (u64) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if run > d.run {
+        d.run = run
+        // New sound begins, so nobody hears a change. Each room starts with what it wants.
+        d.clear()
+    }
+    let found: Option<u64> = .None
+    for i in 0..d.views.len() { if d.views[i].who == who { found = .Some(i) } }
+    let i = match found {
+        .Some(at) => at
+        // Plain rooms are remembered too, or their first correction would come as a jump.
+        .None => {
+            d.views.push(View { who: who.clone(), now: want.clone(), before: want.clone(), from: 0, next: number })
+            d.views.len() - 1
+        }
+    }
+    // One change at a time. The next one waits until the fade is over, also for a room that may read its
+    // last chunks once more.
+    let ahead = std.num.max(number, d.views[i].next)
+    if d.views[i].now != want && (number >= d.views[i].from + FADE + AGAIN || d.views[i].now == d.views[i].before) {
+        d.views[i].before = d.views[i].now.clone()
+        d.views[i].now = want.clone()
+        d.views[i].from = ahead
+    }
+    d.views[i].next = std.num.max(d.views[i].next, number + 1)
+    if d.views[i].now.is_plain() && (number >= d.views[i].from + FADE || d.views[i].before.is_plain()) { return .None }
+    let (now, before, from) = (d.views[i].now.clone(), d.views[i].before.clone(), d.views[i].from)
+    if now == before || number >= from + FADE {
+        if now.is_plain() { return .None }
+        return d.version(who, now, number, get)
+    }
+    if number < from {
+        if before.is_plain() { return .None }
+        return d.version(who, before, number, get)
+    }
+    let .Some(old) = d.version(who, before, number, get) else { return .None }
+    let .Some(new) = d.version(who, now, number, get) else { return .None }
+    .Some(fade(old, new, number - from, FADE))
+}
+
+priv fn Desk.version(mut d: Desk, who: str, v: Version, number: u64, get: (u64) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if v.is_plain() { return get(number) }
+    d.count += 1
+    let now = d.count
+    d.lines.retain { l => l.used + FORGET > now }
+    let at: Option<u64> = .None
+    for i in 0..d.lines.len() {
+        let l = d.lines[i].next
+        if d.lines[i].version == v && number <= l && number + d.lines[i].kept.len() >= l { at = .Some(i) }
+    }
+    if at.is_none() {
+        // The first chunk of a programme has nothing before it.
+        let first = if number > WARM { number - WARM } else { 0 }
+        let chain = Chain.new(v)
+        for n in first..number {
+            let .Some(x) = get(n) else { continue }
+            let _ = chain.run(x, get(n + 1) ?? [])
+            d.made += 1
+        }
+        if d.lines.len() >= MOST_LINES {
+            let oldest: u64 = 0
+            for i in 1..d.lines.len() { if d.lines[i].used < d.lines[oldest].used { oldest = i } }
+            let _ = try d.lines.swap_remove(oldest)
+        }
+        d.lines.push(Line { version: v.clone(), chain: move chain, next: number, kept: std.VecDeque.new(), who: who.clone(), is_shared: false, used: now })
+        at = .Some(d.lines.len() - 1)
+    }
+    let i = at ?? 0
+    d.lines[i].used = now
+    if d.lines[i].who != who { d.lines[i].is_shared = true }
+    let back = d.lines[i].next - number
+    if back > 0 {
+        let .Some(ready) = d.lines[i].kept.get(d.lines[i].kept.len() - back) else { return .None }
+        return .Some(ready.to_owned())
+    }
+    let .Some(x) = get(number) else { return .None }
+    let out = d.lines[i].chain.run(x, get(number + 1) ?? [])
+    d.made += 1
+    d.lines[i].next += 1
+    d.lines[i].kept.push_back(out.clone())
+    if d.lines[i].kept.len() > (if d.lines[i].is_shared { KEPT_SHARED } else { KEPT }) { let _ = d.lines[i].kept.pop_front() }
+    .Some(out)
+}

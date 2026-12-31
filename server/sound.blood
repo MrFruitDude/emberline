@@ -1,0 +1,144 @@
+/// Keeps what is known about the sound of each room, and lets volumes rise slowly. The rules are in
+/// `levels.blood`, and people change them through `sound_actions.blood`.
+namespace server
+
+/// `before` is what undo returns to. `put_back` are the speakers' own volumes while they are measured,
+/// so that they come back even if Emberline stops in the middle.
+@derive(std.Json, Eq, Show)
+pub struct SavedSound {
+    pub now: SoundBook
+    @std.Json(omit_empty)
+    pub before: Option<SoundBook> = .None
+    pub put_back: Vec<OwnVolume> = []
+    /// The rooms were put in time in the same go, so undoing the timing undoes this too.
+    pub with_timing: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OwnVolume { pub room: str, pub percent: u64 }
+
+priv const SOUND_FILE: str = "sound.json"
+
+priv fn is_near(x: f64, low: f64, high: f64) -> bool { x >= low && x <= high }
+
+/// Whether everything in it is possible. A file may have been written by hand.
+pub fn SoundBook.is_sane(b: SoundBook) -> bool {
+    if !is_near(b.level, -200.0, 200.0) || !is_near(b.level_was, -200.0, 200.0) || !is_near(b.pressure ?? 90.0, 0.0, 200.0) || (b.night ?? 0) > 100 { return false }
+    for i in 0..b.rooms.len() {
+        let r = b.rooms.get_view(i) ?? return false
+        if !is_near(r.trim, -60.0, 60.0) || r.most > 100 || sides_named(r.sides).is_none() || !is_near(r.low_cut, 0.0, 1_000.0) || !is_near(r.low_end, 0.0, 2_000.0) { return false }
+        if !r.sound.is_empty() && r.sound.len() != acoustic.tone.BANDS { return false }
+        if r.sound.any({ x => !is_near(x, -200.0, 200.0) }) || r.curve.any({ p => !is_near(p.percent, 0.0, 100.0) || !is_near(p.db, -300.0, 300.0) }) { return false }
+        for k in 0..i { if b.rooms[k].room == r.room { return false } }
+    }
+    true
+}
+
+pub fn read_sound(text: str) -> SavedSound fails { BadConfig } {
+    let saved = std.json.decode<SavedSound>(text) catch { _ => fail BadConfig { why: "sound.json is damaged" } }
+    if !saved.now.is_sane() { fail BadConfig { why: "sound.json holds an impossible value" } }
+    saved
+}
+
+pub fn load_sound() -> SavedSound needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let .Some(text) = load_private(SOUND_FILE)? else { return SavedSound { now: SoundBook {} } }
+    read_sound(text)?
+}
+
+pub fn saved_sound(dir: str) -> SavedSound needs { std.sys.Fs } {
+    let none = SavedSound { now: SoundBook {} }
+    let .Some(text) = read_private_in(dir, SOUND_FILE) else { return none }
+    read_sound(text) catch { _ => none }
+}
+
+pub fn save_sound(dir: str, s: SavedSound) -> bool needs { std.sys.Fs } { (try save_private_in(dir, SOUND_FILE, std.json.encode(s))).is_ok() }
+
+/// Stores what is so now, and leaves the rest of the file as it is.
+pub fn store_sound(dir: str) -> bool needs { Rooms, std.sys.Fs } {
+    let s = saved_sound(dir)
+    s.now = Rooms.sound()
+    save_sound(dir, s)
+}
+
+/// Takes up what was stored. Speakers that were being measured when Emberline stopped get their own
+/// volume back.
+pub fn begin_sound(s: SavedSound) needs { Rooms } {
+    Rooms.use_sound(s.now)
+    if !s.now.on { for v in s.put_back { Rooms.set_volume(v.room, v.percent) } }
+}
+
+/// Hands at the speaker and the shared level may change often. They are stored this long after the last
+/// change.
+priv const WRITE_US: i64 = 5_000_000
+
+/// From `at_ms` until the next time that the night begins or ends, in microseconds.
+fn until_night_turns(at_ms: i64) -> i64 needs { std.sys.Clock } {
+    let day: i64 = 86_400_000
+    let now = (at_ms + zone_offset_ms(at_ms)) % day
+    let (morning, evening) = (8 * 3_600_000i64, 22 * 3_600_000i64)
+    let left = if now < morning { morning - now } else if now < evening { evening - now } else { day + morning - now }
+    (left + 500) * 1_000
+}
+
+/// What people and agents get to know, apart from the volumes.
+priv fn sound_reports() -> Vec<core.Report> needs { Rooms } {
+    let b = Rooms.sound()
+    let out: Vec<core.Report> = [
+        core.Report { id: "sound.on", name: .Some("Matched speakers"), value: .Switch(b.on && Rooms.is_matched()) }
+        core.Report { id: "sound.ready", name: .Some("Speakers are measured"), value: .Switch(b.rooms.any { r => r.is_measured() }) }
+        core.Report { id: "sound.quiet", name: .Some("Fuller sound when quiet"), value: .Switch(b.quiet) }
+        core.Report { id: "sound.night", name: .Some("Loudest at night"), value: .Number((b.night ?? 100).to_f64()) }
+    ]
+    if Rooms.is_matched() { out.push(core.Report { id: "sound.level", name: .Some("Volume of all matched rooms"), value: .Number((Rooms.loudest() ?? 0).to_f64()) }) }
+    for name in Rooms.known() {
+        let r = RoomSound { room: name.clone() }
+        for x in b.rooms { if x.room == name { r = x.clone() } }
+        let id = "room.${slug(name)}"
+        out.push(core.Report { id: "$id.matched", name: .Some(name.clone()), value: .Switch(b.on && r.on && r.is_measured()) })
+        out.push(core.Report { id: "$id.trim", name: .Some(name.clone()), value: .Number(std.f64.round(r.trim * 10.0) / 10.0) })
+        out.push(core.Report { id: "$id.most", name: .Some(name.clone()), value: .Number(r.most.to_f64()) })
+        out.push(core.Report { id: "$id.sides", name: .Some(name.clone()), value: .Text(r.sides.clone()) })
+        if r.is_measured() && b.on && r.on { if Rooms.volume(name) is .Some(v) { out.push(room_volume(name, v)) } }
+    }
+    out
+}
+
+/// Looks after all that until the program stops. It sleeps while nothing changes.
+pub fn keep_sound(dir: str) needs { State, http.SseHub, Rooms, std.sys.Fs, std.sys.Clock } {
+    let nap = Nap.new()
+    defer Nap.close(move nap)
+    let ear = Rooms.listen(nap.door())
+    defer Rooms.leave(ear)
+    let told: Vec<core.Report> = []
+    let night = false
+    let store_at: i64 = 0
+    defer { if store_at != 0 { let _ = store_sound(dir) } }
+    while !std.tasks.scope_cancelled() {
+        let wait: i64 = 3_600_000_000
+        // Without a limit for the night there is nothing to wake up for.
+        let limit = Rooms.sound().night.is_some()
+        let dark = limit && is_night(unix_ms())
+        if dark != night {
+            night = dark
+            Rooms.set_night(dark)
+        }
+        if limit { wait = std.num.min(wait, until_night_turns(unix_ms())) }
+        let next = Rooms.glide(steady_us())
+        if next > 0 { wait = std.num.min(wait, next) }
+        let now = sound_reports()
+        let news = now.filter { r => !told.contains(r) }
+        if !news.is_empty() { publish(news, unix_ms()) }
+        told = move now
+        if Rooms.take_sound_change() { store_at = steady_us() + WRITE_US }
+        if store_at != 0 {
+            let left = store_at - steady_us()
+            if left <= 0 {
+                store_at = 0
+                let _ = store_sound(dir)
+            } else {
+                wait = std.num.min(wait, left)
+            }
+        }
+        nap.take(std.num.max(wait, 1_000).to_u64() * 1_000)
+    }
+}

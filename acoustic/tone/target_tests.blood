@@ -1,0 +1,75 @@
+namespace acoustic.tone
+
+priv fn box(low: u64, tilt: f64) -> Voice { Voice { sound: [(if b < low { -7.0 * (low - b).to_f64() } else { 0.0 }) + tilt * (b.to_f64() - 13.0) - 40.0 for b in 0..BANDS], is_clear: Vec.filled(BANDS, true) } }
+
+priv fn apart(a: Vec<f64>, b: Vec<f64>, from: u64) -> f64 {
+    let d: Vec<f64> = [a[i] - b[i] for i in from..BANDS - 1]
+    let (mean, sum) = (0.0f64, 0.0f64)
+    for x in d { mean += x / d.len().to_f64() }
+    for x in d { sum += (x - mean) * (x - mean) / d.len().to_f64() }
+    std.f64.sqrt(sum)
+}
+
+priv fn after(v: Voice, c: Correction) -> Vec<f64> {
+    let s = music.shape.Version { tone: c.tone.clone(), low_cut: c.low_cut }.settled()
+    [v.sound[b] + s.db_at(CENTRES[b]) for b in 0..BANDS]
+}
+
+test "a bright and a dull speaker meet, with few filters and little boost" {
+    let all: Vec<Voice> = [box(4, 0.5), box(4, -0.5)]
+    let c = corrections(all)
+    assert apart(after(all[0], c[0]), after(all[1], c[1]), 6) < 0.4 * apart(all[0].sound, all[1].sound, 6)
+    for x in c {
+        assert x.tone.len() <= 4
+        for b in x.tone { assert b.db <= 4.0 && b.db >= -9.0 && (b.hz <= 300.0 || b.q <= 1.4) }
+    }
+}
+
+test "nobody asks a small box for bass" {
+    let small = box(7, 0.0)
+    let c = corrections([small.clone(), box(0, 0.0)])
+    assert c[0].low_end >= 160.0 && c[1].low_end == 50.0 && c[0].low_cut > 100.0 && c[1].low_cut == 0.0
+    let v = music.shape.Version { tone: c[0].tone.clone(), low_cut: c[0].low_cut }.settled()
+    for hz in [50.0f64, 80.0, 120.0] { assert v.db_at(hz) < 1.0 }
+}
+
+test "a speaker that was not heard clearly keeps its own tone" {
+    let noisy = box(4, 0.6)
+    for b in 8..14u64 { noisy.is_clear[b] = false }
+    let c = corrections([noisy, box(4, 0.0)])
+    assert c[0].tone.is_empty() && c[0].low_cut == 0.0
+}
+
+test "one narrow dip is left alone, for it is the room at this one spot" {
+    let v = box(2, 0.0)
+    v.sound[12] = v.sound[12] - 9.0
+    assert corrections([v])[0].tone == corrections([box(2, 0.0)])[0].tone
+}
+
+test "every speaker plays three rushes and a sweep, and each new volume has silence before it" {
+    for n in 1..=12u64 {
+        let s = Script.new(Vec.filled(n, 1.0f64))
+        let counts: Vec<u64> = Vec.filled(n * 4, 0u64)
+        let last: Option<u64> = .None
+        for t in 0..s.length {
+            match s.cue(t) {
+                .Rush { who, round } => {
+                    assert s.round(t) == round
+                    counts[who * 4 + round] = counts[who * 4 + round] + 1
+                    last = .Some(t)
+                }
+                .Sweep { who, .. } => {
+                    assert s.round(t) == MIDDLE
+                    counts[who * 4 + 3] = counts[who * 4 + 3] + 1
+                    last = .Some(t)
+                }
+                .Silence => {}
+            }
+            if t > 0 && s.round(t) != s.round(t - 1) { for g in 0..GAP { assert s.cue(t + g) == .Silence } }
+        }
+        for i in 0..counts.len() { assert counts[i] == (if i % 4 == 3 { SWEEP_TURNS } else { 1 }) }
+        assert last == .Some(s.length - 1)
+        // Within what the server takes.
+        assert s.length.to_f64() * acoustic.TURN_SECONDS < 100.0
+    }
+}

@@ -1,0 +1,204 @@
+/// Hears how loud a speaker is and how it sounds, from one recording.
+///
+/// The speaker plays a known sound. Dividing what was recorded by what was played leaves the answer of
+/// the speaker, the room and the microphone to a single click. That answer comes at a known moment and
+/// is over soon, so noise, which is everywhere, can be measured beside it and taken off.
+namespace acoustic.tone
+
+/// The sweep: a soft whistle from the lowest note to a high one. It gives every octave the same time,
+/// so low notes get as much as they need. What a speaker distorts arrives before the answer, and is
+/// left out by that.
+pub const SWEEP_SECONDS: f64 = 2.5
+priv const SWEEP_LOW: f64 = 40.0
+/// Nothing above this, for cats and dogs hear what people do not. So the last band is not measured.
+priv const SWEEP_HIGH: f64 = 16_000.0
+priv const SWEEP_FADE: f64 = 0.06
+
+/// The sweep at any rate, with peaks at 1.
+pub fn sweep(rate: u32) -> Vec<f32> {
+    let r = rate.to_f64()
+    let n = (SWEEP_SECONDS * r).to_u64()
+    let k = std.f64.ln(SWEEP_HIGH / SWEEP_LOW)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / r
+        let turns = SWEEP_LOW * SWEEP_SECONDS / k * (std.f64.exp(t / SWEEP_SECONDS * k) - 1.0)
+        let edge = std.f64.min(t, SWEEP_SECONDS - t) / SWEEP_FADE
+        let g = if edge < 1.0 { 0.5 - 0.5 * std.f64.cos(std.f64.PI * edge) } else { 1.0 }
+        out.push((g * std.f64.sin(std.f64.TAU * turns)).to_f32())
+    }
+    out
+}
+
+/// A recording of one channel, as samples from -1 to 1.
+pub struct Tape { pub rate: u32, pub x: Vec<f32> }
+
+/// From 16-bit little-endian samples.
+pub fn Tape.new(pcm: [u8], rate: u32) -> Tape { Tape { rate, x: [std.bytes.load_i16_le(pcm, i * 2).to_f32() / 32_768.0 for i in 0..pcm.len() / 2] } }
+
+/// How a known sound arrived: for each band the level against what was played, and how far that is
+/// above the noise, both in decibels. A band that was not played has no level.
+pub struct Answer { pub level: Vec<f64>, pub clear: Vec<f64> }
+
+/// Below this, noise makes up a part of what is measured that cannot be taken off well.
+pub const CLEAR_DB: f64 = 6.0
+/// The same for tone. Voices come and go, so what was measured beside an answer may be less than what
+/// was in it.
+pub const CLEAR_TONE_DB: f64 = 12.0
+pub fn Answer.is_clear(a: Answer, band: u64) -> bool { a.clear[band] >= CLEAR_DB }
+
+/// The direct sound and what the room adds to it, as far as it belongs to the tone.
+priv const BEFORE: f64 = 0.004
+
+/// A moment beside an answer when only noise is left, for the bands from `first` to `last`. `share` is
+/// how much of the played sound finds noise on the tape there.
+@derive(Copy)
+pub struct Quiet { pub at: f64, pub first: u64, pub last: u64, pub share: f64 }
+
+/// What was heard of `played`, which began at second `at` of the recording. The tape is read from
+/// `lead` seconds before that until `room` seconds after it. `length` is how much of the answer counts.
+pub fn Tape.answer(t: Tape, played: [f32], at: f64, length: f64, quiet: [Quiet], lead: f64, room: f64) -> Answer {
+    let r = t.rate.to_f64()
+    let n: u64 = 1_024
+    while n.to_f64() < (lead + room + played.len().to_f64() / r) * r || n < played.len() * 5 / 4 { n *= 2 }
+    let out = Answer { level: Vec.filled(BANDS, SILENT_DB), clear: Vec.filled(BANDS, SILENT_DB) }
+    let start = std.f64.round((at - lead) * r).to_i64()
+    let xr: Vec<f32> = Vec.filled(n, 0.0f32)
+    let xi: Vec<f32> = Vec.filled(n, 0.0f32)
+    for i in 0..played.len() { xr[i] = played[i] }
+    audio.fft_radix2_inplace(mut xr, mut xi, n)
+    let yr: Vec<f32> = Vec.filled(n, 0.0f32)
+    let yi: Vec<f32> = Vec.filled(n, 0.0f32)
+    let size = ((lead + room) * r).to_i64()
+    let soft = (std.f64.min(0.02, lead / 3.0) * r).to_i64()
+    for i in 0..std.num.min(size, n.to_i64()) {
+        let k = start + i
+        if k < 0 || k >= t.x.len().to_i64() { continue }
+        let edge = std.num.min(i, size - 1 - i)
+        let g = if edge < soft { edge.to_f32() / soft.to_f32() } else { 1.0f32 }
+        yr[i.to_u64()] = t.x[k.to_u64()] * g
+    }
+    audio.fft_radix2_inplace(mut yr, mut yi, n)
+    let most = 0.0f64
+    let power: Vec<f64> = Vec.filled(n / 2 + 1, 0.0f64)
+    for k in 0..=n / 2 {
+        power[k] = (xr[k] * xr[k] + xi[k] * xi[k]).to_f64()
+        most = std.f64.max(most, power[k])
+    }
+    // Nothing is said about notes that were hardly played.
+    let least = most * 1.0e-7
+    for k in 0..n {
+        let p = power[if k <= n / 2 { k } else { n - k }]
+        let (a, b, c, d) = (yr[k].to_f64(), yi[k].to_f64(), xr[k].to_f64(), xi[k].to_f64())
+        let g = if p > least { 1.0 / p } else { 0.0 }
+        yr[k] = ((a * c + b * d) * g).to_f32()
+        yi[k] = ((b * c - a * d) * g).to_f32()
+    }
+    audio.ifft_radix2_inplace(mut yr, mut yi, n)
+    let heard = cut(yr, r, lead, length)
+    // The most and the average of what was found beside it.
+    let noise: Vec<f64> = Vec.filled(BANDS, 0.0f64)
+    let usual: Vec<f64> = Vec.filled(BANDS, 0.0f64)
+    let count: Vec<f64> = Vec.filled(BANDS, 0.0f64)
+    for q in quiet {
+        let one = cut(yr, r, lead + q.at, length)
+        for b in q.first..=q.last {
+            noise[b] = std.f64.max(noise[b], one[b] / q.share)
+            usual[b] = usual[b] + one[b] / q.share
+            count[b] = count[b] + 1.0
+        }
+    }
+    for b in 0..BANDS {
+        let (low, high) = edges(b)
+        // Only bands that were played from edge to edge.
+        let (first, last) = ((low / r * n.to_f64()).to_u64(), (high / r * n.to_f64()).to_u64())
+        if last >= n / 2 || power[first] <= least * 100.0 || power[last] <= least * 100.0 { continue }
+        out.clear[b] = decibels(heard[b] / (noise[b] + 1.0e-30))
+        out.level[b] = decibels(std.f64.max(heard[b] - usual[b] / std.f64.max(count[b], 1.0), heard[b] * 0.05))
+    }
+    out
+}
+
+/// The average power in each band of `length` seconds of an answer, `at` seconds after its beginning.
+priv fn cut(x: Vec<f32>, r: f64, at: f64, length: f64) -> Vec<f64> {
+    let n: u64 = 1_024
+    let size = ((length + BEFORE) * r).to_u64()
+    while n < size { n *= 2 }
+    let re: Vec<f32> = Vec.filled(n, 0.0f32)
+    let im: Vec<f32> = Vec.filled(n, 0.0f32)
+    // What came before the start is at the end, for the answer goes in a circle.
+    let first = ((at - BEFORE) * r).to_i64()
+    let from = (if first < 0 { first + x.len().to_i64() } else { first }).to_u64()
+    let (rise, fall) = ((BEFORE * 0.5 * r).to_u64(), (length * 0.4 * r).to_u64())
+    for i in 0..size {
+        let g = if i < rise { i.to_f64() / rise.to_f64() } else if i + fall > size { 0.5 - 0.5 * std.f64.cos(std.f64.PI * (size - i).to_f64() / fall.to_f64()) } else { 1.0 }
+        re[i] = x[(from + i) % x.len()] * g.to_f32()
+    }
+    audio.fft_radix2_inplace(mut re, mut im, n)
+    let out: Vec<f64> = []
+    for b in 0..BANDS {
+        let (low, high) = edges(b)
+        let first = std.num.max(std.f64.ceil(low / r * n.to_f64()).to_u64(), 1)
+        let last = std.num.min(std.num.max((high / r * n.to_f64()).to_u64(), first), n / 2 - 1)
+        let sum = 0.0f64
+        for k in first..=last { sum += (re[k] * re[k] + im[k] * im[k]).to_f64() }
+        out.push(sum / (last - first + 1).to_f64())
+    }
+    out
+}
+
+/// Low notes come first in a sweep, so the noise after them is on the tape, and for high ones the noise
+/// before them. Closer to the answer lies what the speaker distorts. Four moments each, because voices
+/// come and go.
+priv const SWEEP_QUIET: [Quiet; 8] = [
+    Quiet { at: 0.6, first: 0, last: 12, share: 1.0 }, Quiet { at: 0.9, first: 0, last: 12, share: 1.0 }, Quiet { at: 1.2, first: 0, last: 12, share: 1.0 }, Quiet { at: 1.5, first: 0, last: 12, share: 1.0 }
+    Quiet { at: -1.0, first: 13, last: 25, share: 1.0 }, Quiet { at: -1.2, first: 13, last: 25, share: 1.0 }, Quiet { at: -1.4, first: 13, last: 25, share: 1.0 }, Quiet { at: -1.6, first: 13, last: 25, share: 1.0 }
+]
+
+/// The sweep of one speaker. Nothing else plays for `SWEEP_TURN` seconds.
+pub const SWEEP_TURN: f64 = 3.2
+pub fn Tape.sweep_at(t: Tape, at: f64, length: f64) -> Answer {
+    t.answer(sweep(t.rate), at, length, SWEEP_QUIET, 0.4, 3.1)
+}
+
+/// The soft rush that also tells the time (see `acoustic.signal`), played once from second `at` on.
+/// It has no low and no high notes, but says how loud the speaker is at this volume. Only what was
+/// played and heard in the stretch `alone` counts, in seconds from `at`.
+pub fn Tape.rush_at(t: Tape, voice: u64, at: f64, alone: (f64, f64)) -> Answer {
+    let given = acoustic.signal(voice)
+    let to = audio.MonoResampler.new(acoustic.SOUND_RATE, t.rate)
+    let small: Vec<f32> = Vec.filled((given.len().to_f64() * t.rate.to_f64() / acoustic.SOUND_RATE.to_f64()).to_u64() + 64, 0.0f32)
+    let done = to.process(given.view_of(), mut small.slice_mut(0, small.len()))
+    let r = t.rate.to_f64()
+    let (first, last) = ((alone.0 * r).to_u64(), std.num.min((std.f64.max(alone.1 - 0.09, 0.0) * r).to_u64(), done.written))
+    // Too little of it is left to say anything.
+    if last < first + (0.25 * r).to_u64() { return Answer { level: Vec.filled(BANDS, SILENT_DB), clear: Vec.filled(BANDS, SILENT_DB) } }
+    let soft = (0.01 * r).to_u64()
+    let part: Vec<f32> = [small[i] * std.f32.min(std.f32.min((i - first).to_f32(), (last - 1 - i).to_f32()) / soft.to_f32(), 1.0f32) for i in first..last]
+    let long = part.len().to_f64() / r
+    t.answer(part, at + alone.0, 0.09, [Quiet { at: -0.13, first: 0, last: BANDS - 1, share: (long - 0.13) / long }, Quiet { at: 0.16, first: 0, last: BANDS - 1, share: (long - 0.16) / long }], 0.012, long + 0.09)
+}
+
+/// The bands that both sounds have, where small speakers are at their best.
+priv const FROM: u64 = 12
+priv const TO: u64 = 19
+
+/// The level where voices are, over the bands that are clear in this answer. `None` if too few are.
+pub fn Answer.voice_level(a: Answer) -> Option<f64> {
+    let (sum, count) = (0.0f64, 0u64)
+    for b in FROM..=TO { if a.is_clear(b) {
+        sum += a.level[b]
+        count += 1
+    } }
+    if count < 5 { .None } else { .Some(sum / count.to_f64()) }
+}
+
+/// By how much the second answer is louder than the first, over the bands that are clear in both.
+pub fn louder(a: Answer, b: Answer) -> Option<f64> {
+    let all: Vec<f64> = []
+    for k in FROM..=TO { if a.is_clear(k) && b.is_clear(k) { all.push(b.level[k] - a.level[k]) } }
+    if all.len() < 5 { return .None }
+    // The middle one, so that a voice in one band does not count.
+    all.sort_by { (x: f64, y: f64) -> std.Ordering => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+    .Some(all[all.len() / 2])
+}

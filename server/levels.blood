@@ -1,0 +1,530 @@
+/// One volume that means the same in every room.
+///
+/// Each measured speaker has a curve from its own percent to decibels at the place where people
+/// listen. All rooms share one level in decibels, and a room may be a bit louder or softer than that:
+/// its trim, which stays. What people see is a number from 0 to 100. The top is what the weakest
+/// measured speaker can do, so rooms match over the whole range, and none gets louder than it could
+/// before.
+///
+/// The volume is set in the speaker itself, never in the sound, because sound is on its way for up to
+/// eight seconds and a volume has to act at once. Only what belongs to a room's version of the sound
+/// (see `shaper.blood`) comes that late. So when a version makes a room softer, its speaker is turned
+/// up only once that is heard, and when it makes a room louder, the speaker is turned down first.
+namespace server
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct LevelPoint { pub percent: f64, pub db: f64 }
+
+/// `kind` is `peak`, `low` or `high`.
+@derive(std.Json, Eq, Show)
+pub struct ToneBand { pub kind: str, pub hz: f64, pub db: f64, pub q: f64 }
+
+/// What is known and wanted for one room.
+@derive(std.Json, Eq, Show)
+pub struct RoomSound {
+    pub room: str
+    /// Whether it is matched, once it is measured.
+    pub on: bool = true
+    /// How much louder than the others it is meant to be, in decibels.
+    pub trim: f64 = 0.0
+    /// The highest volume that Emberline gives its speaker, in the speaker's own percent.
+    pub most: u64 = 100
+    /// `both`, `one`, `left` or `right`.
+    pub sides: str = "both"
+    pub curve: Vec<LevelPoint> = []
+    /// How it sounds in thirds of an octave from 50 Hz up, in decibels.
+    pub sound: Vec<f64> = []
+    pub tone: Vec<ToneBand> = []
+    pub low_cut: f64 = 0.0
+    /// The lowest note it plays well, in hertz. 0 is not known.
+    pub low_end: f64 = 0.0
+    /// Its speaker's own volume just before the rooms were matched.
+    @std.Json(omit_empty)
+    pub was: Option<u64> = .None
+    /// The same when Emberline last heard of it.
+    @std.Json(omit_empty)
+    pub last: Option<u64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SoundBook {
+    pub on: bool = false
+    /// The shared level in decibels, and what it was when the rooms were matched.
+    pub level: f64 = -30.0
+    pub level_was: f64 = -30.0
+    /// Rooms that hear each other, as people confirmed.
+    pub areas: Vec<Vec<str>> = []
+    /// From 22:00 to 08:00 no room is louder than this, from 0 to 100 as people see it.
+    @std.Json(omit_empty)
+    pub night: Option<u64> = .None
+    /// Lifts the lowest and highest notes when it is quiet.
+    pub quiet: bool = true
+    /// Roughly what 0 decibels are here as sound pressure. A telephone is not calibrated, so this may
+    /// be 6 dB off, and it is only used for `quiet`.
+    @std.Json(omit_empty)
+    pub pressure: Option<f64> = .None
+    pub rooms: Vec<RoomSound> = []
+}
+
+/// What changes all the time and is not stored.
+struct LiveRoom {
+    curve: acoustic.tone.Curve
+    /// The speaker's own percent.
+    now: Option<u64>
+    /// Orders that it has not confirmed yet, and what it had before the first of them.
+    asked: Vec<u64>
+    before: Option<u64>
+    /// The last order. A speaker with few steps answers something near it, and asking again would not help.
+    given: Option<u64>
+    /// For the percent it should have, the one to ask for, because it answered something softer.
+    reach: Option<(u64, u64)>
+    /// It is on its way to this percent, a step at a time.
+    goal: Option<u64>
+    /// Somebody turned it down to nothing at the speaker. It stays so until somebody turns it up.
+    muted: bool
+    /// Its sound goes out, or did until a moment ago.
+    sounds: bool
+    /// It has stopped. From `quiet_at` on, which is 0 until that is decided, it counts as silent.
+    stops: bool
+    quiet_at: i64
+    version: music.shape.Version
+    /// What one step of its volume is too much, taken out of the sound: 0 or a little below.
+    fine: f64
+    /// By how much its version makes it louder, as far as that is heard already.
+    change: f64
+    /// What that will be, and from when on. 0 is not decided yet.
+    next_change: Option<f64>
+    next_at: i64
+}
+
+pub struct Levels { priv book: SoundBook, priv live: Vec<LiveRoom>, priv night: bool, priv changed: bool, priv stepped: i64 }
+
+/// Between the numbers people see and decibels: half a decibel for each percent, and below 10 % ever
+/// more, down to silence.
+priv const A_PERCENT: f64 = 0.5
+priv const FAINT: f64 = 10.0
+/// Up by more than this at once would startle. The rest follows in steps.
+priv const STEP_DB: f64 = 4.0
+/// Being this far off is not heard.
+priv const COARSE_DB: f64 = 0.6
+/// Answers may differ from what was asked by this much: some speakers have only fifteen steps.
+priv const NEAR: u64 = 4
+/// A skip or a short pause does not hand the bass back and forth.
+priv const PAUSE_US: i64 = 15_000_000
+/// Sound that is on its way when a version changes: at most this long.
+priv const ON_ITS_WAY_US: i64 = 9_500_000
+/// Trims beyond this are for the hand at the speaker only.
+pub const MOST_TRIM: f64 = 12.0
+priv const WIDEST_TRIM: f64 = 40.0
+
+pub fn Levels.new() -> Levels { Levels { book: SoundBook {}, live: [], night: false, changed: false, stepped: 0 } }
+
+priv fn LiveRoom.new(r: RoomSound) -> LiveRoom {
+    LiveRoom { curve: acoustic.tone.Curve.fit([acoustic.tone.Point { percent: p.percent, db: p.db } for p in r.curve]), now: r.last, asked: [], before: .None, given: .None, reach: .None, goal: .None, muted: false, sounds: false, stops: false, quiet_at: 0, version: music.shape.Version.plain(), fine: 0.0, change: 0.0, next_change: .None, next_at: 0 }
+}
+
+/// The place of a room in the book, which gets a page for it if there is none.
+fn Levels.room(mut l: Levels, name: str) -> u64 {
+    for i in 0..l.book.rooms.len() { if l.book.rooms[i].room == name { return i } }
+    let r = RoomSound { room: name.clone() }
+    l.live.push(LiveRoom.new(r))
+    l.book.rooms.push(move r)
+    l.book.rooms.len() - 1
+}
+
+priv fn Levels.find(l: Levels, name: str) -> Option<u64> { l.book.rooms.find_index { r => r.room == name } }
+
+fn RoomSound.is_measured(r: RoomSound) -> bool { !r.curve.is_empty() }
+priv fn Levels.is_matched_at(l: Levels, i: u64) -> bool { l.book.on && l.book.rooms[i].on && l.book.rooms[i].is_measured() }
+fn Levels.is_matched(l: Levels, name: str) -> bool { if l.find(name) is .Some(i) { l.is_matched_at(i) } else { false } }
+fn Levels.is_on(l: Levels) -> bool { l.book.on && l.book.rooms.any { r => r.on && r.is_measured() } }
+
+/// The loudest level that every matched room can reach.
+priv fn Levels.top(l: Levels) -> f64 {
+    let top = std.f64.MAX
+    for i in 0..l.book.rooms.len() {
+        if !l.book.rooms[i].on || !l.book.rooms[i].is_measured() { continue }
+        // What it will be once its version is heard.
+        top = std.f64.min(top, l.live[i].curve.db(100.0) + (l.live[i].next_change ?? l.live[i].change))
+    }
+    if top == std.f64.MAX { 0.0 } else { top }
+}
+
+fn Levels.shown(l: Levels, db: f64) -> f64 {
+    let v = 100.0 + (db - l.top()) / A_PERCENT
+    let n = if v >= FAINT { v } else { FAINT * std.f64.pow(10.0, (v - FAINT) * A_PERCENT / 20.0) }
+    std.f64.clamp(n, 0.0, 100.0)
+}
+
+priv fn Levels.level_of(l: Levels, shown: f64) -> f64 {
+    let v = std.f64.clamp(shown, 0.0, 100.0)
+    if v < 0.01 { return acoustic.tone.SILENT_DB }
+    let straight = if v >= FAINT { v } else { FAINT + 20.0 * std.f64.log10(v / FAINT) / A_PERCENT }
+    l.top() + (straight - 100.0) * A_PERCENT
+}
+
+/// The level a room is meant to have, within its limits.
+priv fn Levels.wanted(l: Levels, i: u64) -> f64 {
+    let db = l.book.level + l.book.rooms[i].trim
+    if l.night { if l.book.night is .Some(n) { db = std.f64.min(db, l.level_of(n.to_f64())) } }
+    std.f64.min(db, l.live[i].curve.db(l.book.rooms[i].most.to_f64()) + l.live[i].change)
+}
+
+/// The speaker's own percent for that.
+priv fn Levels.percent_for(l: Levels, i: u64) -> u64 {
+    if l.live[i].muted { return 0 }
+    let db = l.wanted(i) - l.live[i].change
+    let p = l.live[i].curve.percent(db)
+    // Soft is not off.
+    let near = std.num.max(std.f64.round(p).to_u64(), if p > 0.0 { 1 } else { 0 })
+    // Far down, one percent can be 3 dB. Then it gets the step above, and `fine` does the rest.
+    if near.to_f64() < p && db - l.live[i].curve.db(near.to_f64()) > COARSE_DB { near += 1 }
+    std.num.min(near, l.book.rooms[i].most)
+}
+
+/// What Emberline may give a speaker that is not matched.
+fn Levels.capped(l: Levels, name: str, percent: u64) -> u64 {
+    let most: u64 = 100
+    if l.find(name) is .Some(i) { most = l.book.rooms[i].most }
+    if l.night && !l.is_matched(name) { most = std.num.min(most, l.book.night ?? 100) }
+    std.num.min(percent, most)
+}
+
+/// The volume that people see for a matched room.
+fn Levels.volume(l: Levels, name: str) -> Option<u64> {
+    let i = l.find(name) ?? return .None
+    if l.live[i].now.is_none() && l.live[i].goal.is_none() && l.live[i].asked.is_empty() { return .None }
+    .Some(if l.live[i].muted { 0 } else { std.f64.round(l.shown(l.wanted(i))).to_u64() })
+}
+
+fn Levels.level(l: Levels) -> u64 { std.f64.round(l.shown(std.f64.min(l.book.level, l.top()))).to_u64() }
+
+/// Moves the shared level. Returns by how many decibels.
+fn Levels.set_level(mut l: Levels, shown: u64) -> f64 {
+    let was = l.book.level
+    l.book.level = l.level_of(shown.to_f64())
+    l.changed = true
+    l.refresh()
+    l.book.level - was
+}
+
+/// Somebody wants this one room at a certain volume.
+fn Levels.set_volume(mut l: Levels, name: str, shown: u64) {
+    let i = l.room(name)
+    l.live[i].muted = shown == 0
+    if shown > 0 { l.book.rooms[i].trim = std.f64.clamp(l.level_of(shown.to_f64()) - l.book.level, -WIDEST_TRIM, WIDEST_TRIM) }
+    l.changed = true
+    l.refresh()
+}
+
+fn Levels.set_trim(mut l: Levels, name: str, db: f64) {
+    let i = l.room(name)
+    l.book.rooms[i].trim = std.f64.clamp(db, -MOST_TRIM, MOST_TRIM)
+    if l.live[i].muted { l.live[i].muted = false }
+    l.changed = true
+    l.refresh()
+}
+
+/// Looks how far each speaker is above what it should be, now that it can come no nearer.
+fn Levels.refine(mut l: Levels) {
+    for i in 0..l.live.len() {
+        let over = 0.0f64
+        if l.is_matched_at(i) && !l.live[i].muted && l.live[i].goal.is_none() {
+            let has = if l.live[i].asked.is_empty() { l.live[i].now } else { l.live[i].given }
+            if has is .Some(p) && p > 0 { over = l.live[i].curve.db(p.to_f64()) + l.live[i].change - l.wanted(i) }
+        }
+        l.live[i].fine = if over > COARSE_DB { -std.f64.min(std.f64.round(over * 2.0) / 2.0, STEP_DB) } else { 0.0 }
+    }
+}
+
+/// The next percent for a matched room, or `None` when it has what it should have. Far up goes in
+/// steps, and `goal` remembers the rest. A rise that has begun goes on only when it `may_step`.
+fn Levels.next_order(mut l: Levels, i: u64, may_step: bool) -> Option<u64> {
+    if !l.is_matched_at(i) { return .None }
+    let to = l.percent_for(i)
+    if l.live[i].reach is .Some(r) { if r.0 == to { to = r.1 } else { l.live[i].reach = .None } }
+    let now = if l.live[i].given.is_some() { l.live[i].given } else { l.live[i].now }
+    let rises = l.live[i].goal.is_some()
+    l.live[i].goal = .None
+    let give = to
+    if now is .Some(p) {
+        if p == to { return .None }
+        if rises && p < to && !may_step {
+            l.live[i].goal = .Some(to)
+            return .None
+        }
+        // As good as it gets, when one step of the speaker is more than what is missing.
+        let far = l.live[i].curve.db(to.to_f64()) - l.live[i].curve.db(std.num.max(p, 1).to_f64())
+        if far > STEP_DB {
+            let part = l.live[i].curve.percent(l.live[i].curve.db(std.num.max(p, 1).to_f64()) + STEP_DB)
+            give = std.num.clamp(part.to_u64(), std.num.min(p + 1, to), to)
+            if give < to { l.live[i].goal = .Some(to) }
+        }
+    }
+    .Some(give)
+}
+
+/// An order went out.
+fn Levels.ordered(mut l: Levels, name: str, percent: u64) {
+    let i = l.room(name)
+    if l.live[i].asked.is_empty() { l.live[i].before = l.live[i].now }
+    l.live[i].asked.push(percent)
+    l.live[i].given = .Some(percent)
+    if l.live[i].asked.len() > 32 { let _ = l.live[i].asked.remove(0) ?? 0 }
+}
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// The speaker says what volume it has. `waits` is whether an order for it has not gone out yet: then
+/// this is only how it was before.
+fn Levels.heard(mut l: Levels, name: str, percent: u64, waits: bool) {
+    let i = l.room(name)
+    let known = l.live[i].now
+    let last = l.live[i].asked.len()
+    let ours: Option<u64> = .None
+    for k in 0..last { if apart(l.live[i].asked[k], percent) <= NEAR { ours = .Some(k) } }
+    if last > 0 && ours.is_none() && l.live[i].before == .Some(percent) { return }
+    l.live[i].now = .Some(percent)
+    if l.book.rooms[i].last != .Some(percent) {
+        l.book.rooms[i].last = .Some(percent)
+        l.changed = true
+    }
+    if waits { return }
+    if ours is .Some(k) {
+        // What was asked before that will not be answered any more.
+        let left = l.live[i].asked.view_of()[k + 1..last].to_vec()
+        l.live[i].asked = left.clone()
+        l.live[i].before = .Some(percent)
+        let asked = l.live[i].given ?? percent
+        // Its steps are wide, and it took the one below. The one above can be made softer, but not this one louder.
+        if left.is_empty() && l.is_matched_at(i) && l.live[i].goal.is_none() && l.live[i].reach.is_none() && percent > 0 && percent < asked && l.live[i].curve.db(asked.to_f64()) - l.live[i].curve.db(percent.to_f64()) > 2.0 * COARSE_DB {
+            l.live[i].reach = .Some((l.percent_for(i), std.num.min(2 * asked - percent + 1, l.book.rooms[i].most)))
+        }
+        return
+    }
+    l.live[i].asked = []
+    l.live[i].goal = .None
+    l.live[i].given = .None
+    if known == .Some(percent) || !l.is_matched_at(i) { return }
+    // A hand at the speaker, or a voice. That is how this person wants the room.
+    l.live[i].muted = percent == 0
+    if percent > 0 { l.book.rooms[i].trim = std.f64.clamp(l.live[i].curve.db(percent.to_f64()) + l.live[i].change - l.book.level, -WIDEST_TRIM, WIDEST_TRIM) }
+    l.refresh()
+}
+
+/// How often a volume that rises slowly takes its next step.
+pub const GLIDE_US: i64 = 150_000
+
+/// Whether it is time for the next step.
+fn Levels.may_step(mut l: Levels, now: i64) -> bool {
+    if now - l.stepped < GLIDE_US && now >= l.stepped { return false }
+    l.stepped = now
+    true
+}
+
+/// Whether some room is still on its way to its volume.
+fn Levels.is_gliding(l: Levels) -> bool { for r in l.live { if r.goal.is_some() { return true } }; false }
+
+/// Whether the speaker of `r` is one whose sound a person can hear now.
+fn Levels.set_sounds(mut l: Levels, name: str, on: bool) {
+    let i = l.room(name)
+    l.live[i].stops = !on && l.live[i].sounds
+    l.live[i].quiet_at = 0
+    if !on || l.live[i].sounds { return }
+    l.live[i].sounds = true
+    l.refresh()
+}
+
+fn Levels.set_night(mut l: Levels, on: bool) { l.night = on }
+
+/// Versions whose effect is heard by now. Returns when to look again, or 0.
+fn Levels.catch_up(mut l: Levels, now: i64) -> i64 {
+    let next: i64 = 0
+    for i in 0..l.live.len() {
+        if !l.live[i].stops { continue }
+        if l.live[i].quiet_at == 0 { l.live[i].quiet_at = now + PAUSE_US }
+        if now >= l.live[i].quiet_at {
+            l.live[i].stops = false
+            l.live[i].sounds = false
+            l.refresh()
+        } else {
+            next = if next == 0 { l.live[i].quiet_at } else { std.num.min(next, l.live[i].quiet_at) }
+        }
+    }
+    for i in 0..l.live.len() {
+        let .Some(c) = l.live[i].next_change else { continue }
+        if l.live[i].next_at == 0 { l.live[i].next_at = now + ON_ITS_WAY_US }
+        if now >= l.live[i].next_at || !l.live[i].sounds {
+            l.live[i].change = c
+            l.live[i].next_change = .None
+        } else {
+            next = if next == 0 { l.live[i].next_at } else { std.num.min(next, l.live[i].next_at) }
+        }
+    }
+    next
+}
+
+/// Works out every room's version anew.
+fn Levels.refresh(mut l: Levels) {
+    for i in 0..l.live.len() {
+        let v = l.version_for(i)
+        let c = if l.book.rooms[i].sound.len() == acoustic.tone.BANDS { acoustic.tone.change_by(v, l.book.rooms[i].sound) } else { v.gain }
+        // A correction never makes a speaker louder than it could be before.
+        if c > 0.0 {
+            v.gain -= c
+            c = 0.0
+        }
+        if v == l.live[i].version { continue }
+        l.live[i].version = move v
+        l.live[i].next_change = .None
+        l.live[i].next_at = 0
+        if c >= l.live[i].change || !l.live[i].sounds { l.live[i].change = c } else { l.live[i].next_change = .Some(c) }
+    }
+}
+
+fn Levels.version(l: Levels, name: str) -> music.shape.Version {
+    let i = l.find(name) ?? return music.shape.Version.plain()
+    let v = l.live[i].version.clone()
+    v.gain += l.live[i].fine
+    v
+}
+
+pub fn sides_named(text: str) -> Option<music.shape.Sides> {
+    match text { "both" => .Some(.Both), "one" => .Some(.One), "left" => .Some(.Left), "right" => .Some(.Right), _ => .None }
+}
+
+/// Music at a pressure where the ear needs no help, in decibels.
+priv const PLENTY: f64 = 72.0
+/// By the equal-loudness contours of ISO 226, deep notes lose about 0.3 dB more than voices for each
+/// decibel down. Half of that sounds right to most people, and it never goes far.
+priv const A_LIFT: f64 = 0.16
+
+/// What belongs to its speaker alone, whatever the volume and the other rooms.
+pub fn RoomSound.shape(r: RoomSound) -> music.shape.Version {
+    let v = music.shape.Version { sides: sides_named(r.sides) ?? .Both, low_cut: r.low_cut }
+    for b in r.tone { v.tone.push(music.shape.Band { kind: if b.kind == "low" { .Low } else if b.kind == "high" { .High } else { .Peak }, hz: b.hz, db: b.db, q: b.q }) }
+    v
+}
+
+priv fn Levels.version_for(l: Levels, i: u64) -> music.shape.Version {
+    let r = l.book.rooms.get_view(i) ?? return music.shape.Version.plain()
+    if !l.is_matched_at(i) { return music.shape.Version.plain() }
+    let v = r.shape()
+    if l.bass_is_elsewhere(i) { v.low_cut = std.f64.max(v.low_cut, std.f64.clamp(r.low_end * 1.5, 100.0, 180.0)) }
+    if l.book.quiet { if l.book.pressure is .Some(p) {
+        // In whole decibels, so that a small change of volume does not make a new version. Only what is
+        // loud at the speaker's own limit counts, which `wanted` knows.
+        let miss = PLENTY - (l.book.level + r.trim + p)
+        v.lift = std.f64.clamp(std.f64.round(miss * A_LIFT), 0.0, music.shape.MOST_LIFT)
+    } }
+    v.settled()
+}
+
+/// Whether a speaker that plays much lower stands within earshot and sounds now.
+priv fn Levels.bass_is_elsewhere(l: Levels, i: u64) -> bool {
+    let low = l.book.rooms[i].low_end
+    if low <= 0.0 { return false }
+    for area in l.book.areas {
+        if !area.contains(l.book.rooms[i].room) { continue }
+        for k in 0..l.book.rooms.len() {
+            if k == i || !l.live[k].sounds || !area.contains(l.book.rooms[k].room) { continue }
+            let other = l.book.rooms[k].low_end
+            if other > 0.0 && other < low * 0.7 { return true }
+        }
+    }
+    false
+}
+
+/// Takes another book, whole. Volumes that are known stay known.
+fn Levels.use_book(mut l: Levels, b: SoundBook) {
+    let old: Vec<(str, Option<u64>, bool)> = [(l.book.rooms[i].room.clone(), l.live[i].now, l.live[i].sounds) for i in 0..l.live.len()]
+    // What people hear now, by the versions that are on their way.
+    let changes: Vec<(str, f64, music.shape.Version)> = [(l.book.rooms[i].room.clone(), l.live[i].change, l.live[i].version.clone()) for i in 0..l.live.len()]
+    l.book = b.clone()
+    l.live = [LiveRoom.new(r) for r in b.rooms]
+    for i in 0..l.live.len() {
+        for o in old { if o.0 == b.rooms[i].room {
+            if o.1.is_some() { l.live[i].now = o.1 }
+            l.live[i].sounds = o.2
+        } }
+        for c in changes { if c.0 == b.rooms[i].room {
+            l.live[i].change = c.1
+            l.live[i].version = c.2.clone()
+        } }
+    }
+    for o in old { if o.1.is_some() || o.2 {
+        let i = l.room(o.0)
+        l.live[i].now = o.1
+        l.live[i].sounds = o.2
+    } }
+    l.refresh()
+}
+
+/// A room was taken out. If its name is used again, that is another speaker.
+fn Levels.forget(mut l: Levels, name: str) {
+    let i = l.find(name) ?? return
+    let _ = try l.book.rooms.remove(i)
+    let _ = try l.live.remove(i)
+    for a in mut l.book.areas { a.retain { n => n != name } }
+    l.book.areas.retain { a => a.len() > 1 }
+    l.changed = true
+    l.refresh()
+}
+
+/// What the book says now.
+fn Levels.book(l: Levels) -> SoundBook { l.book.clone() }
+
+fn Levels.is_changed(l: Levels) -> bool { l.changed }
+fn Levels.take_changed(mut l: Levels) -> bool { std.mem.replace(mut l.changed, false) }
+
+/// Begins to match. The shared level becomes the average of what `playing` rooms have now, so the
+/// whole stays as loud as it was. Rooms that were matched until a moment ago still know their volumes
+/// from before that.
+fn Levels.switch_on(mut l: Levels, playing: Vec<str>) {
+    if l.book.on { return }
+    let again = l.book.rooms.any { r => r.was.is_some() }
+    let moved = if again { l.book.level - l.book.level_was } else { 0.0 }
+    let (sum, count) = (0.0f64, 0.0f64)
+    for i in 0..l.live.len() {
+        let .Some(p) = l.live[i].now else { continue }
+        if l.book.rooms[i].was.is_none() { l.book.rooms[i].was = .Some(p) }
+        if p == 0 || !l.book.rooms[i].on || !l.book.rooms[i].is_measured() || !playing.contains(l.book.rooms[i].room) { continue }
+        sum += l.live[i].curve.db(p.to_f64()) - l.book.rooms[i].trim
+        count += 1.0
+    }
+    l.book.on = true
+    l.refresh()
+    l.book.level = std.f64.min(if count > 0.0 { sum / count } else { l.level_of(40.0) }, l.top())
+    l.book.level_was = l.book.level - moved
+    l.changed = true
+    l.refresh()
+}
+
+/// Ends it. Returns the speakers' own volumes as they were before, moved by as much as the shared
+/// level has moved since.
+fn Levels.switch_off(mut l: Levels) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    if !l.book.on { return out }
+    let by = l.book.level - l.book.level_was
+    for i in 0..l.live.len() {
+        l.live[i].goal = .None
+        l.live[i].asked = []
+        if !l.is_matched_at(i) { continue }
+        let .Some(p) = l.book.rooms[i].was else { continue }
+        let to = if p == 0 || l.live[i].muted { 0.0 } else { l.live[i].curve.percent(l.live[i].curve.db(p.to_f64()) + by) }
+        out.push((l.book.rooms[i].room.clone(), std.num.min(std.f64.round(to).to_u64(), l.book.rooms[i].most)))
+    }
+    for r in mut l.book.rooms { r.was = .None }
+    l.book.on = false
+    l.changed = true
+    l.refresh()
+    out
+}
+
+/// Where the speaker of a room that is not matched goes when all move by this many decibels.
+fn Levels.moved(l: Levels, name: str, percent: u64, by: f64) -> u64 {
+    if percent == 0 { return 0 }
+    let usual = acoustic.tone.Curve.usual()
+    let c = if l.find(name) is .Some(i) { if l.book.rooms[i].is_measured() { l.live[i].curve.percent(l.live[i].curve.db(percent.to_f64()) + by) } else { usual.percent(usual.db(percent.to_f64()) + by) } } else { usual.percent(usual.db(percent.to_f64()) + by) }
+    std.f64.round(c).to_u64()
+}

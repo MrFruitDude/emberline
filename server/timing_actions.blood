@@ -18,14 +18,16 @@ pub fn timing_actions() -> Vec<Action> {
             args: [
                 Arg { name: "rooms", kind: .Texts, required: true, about: "names of at least two rooms. Others are left alone" }
                 Arg { name: "reference", kind: .Text, about: "the room that stays as it is" }
+                Arg { name: "whole", kind: .Yes, about: "also measures how loud each room is and how it sounds. Volumes change meanwhile and come back" }
+                Arg { name: "more", kind: .Yes, about: "goes on from another place in the home, and keeps what was heard before" }
             ]
         }
-        Action { name: "timing.apply", about: "Uses the delays that were measured", path: "/api/tune/apply", route: 23 }
-        Action { name: "timing.undo", about: "Goes back to the delays before that", path: "/api/tune/undo", route: 24 }
+        Action { name: "timing.apply", about: "Uses what was measured: the delays, and after a whole measurement also loudness and tone", sounds: true, path: "/api/tune/apply", route: 23 }
+        Action { name: "timing.undo", about: "Goes back to how it was before that", sounds: true, path: "/api/tune/undo", route: 24 }
         Action { name: "timing.stop", about: "Ends a measurement", path: "/api/tune/stop", route: 25 }
         Action {
             name: "timing.result", about: "The last measurement", effect: .Read
-            gives: "{stage: string, why: string, reference: string, applied: boolean, can_undo: boolean, rooms: {name: string, heard: boolean, late_ms: number, confidence: number, delay_ms: number, next_ms: number}[]}"
+            gives: "{stage: string, why: string, reference: string, applied: boolean, can_undo: boolean, rooms: {name: string, heard: boolean, late_ms: number, confidence: number, delay_ms: number, next_ms: number, sound: string, louder_db: number, tone: boolean}[]}"
         }
     ]
 }

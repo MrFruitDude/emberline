@@ -1,0 +1,291 @@
+/// The whole measurement: when each room is heard, how loud it is at each volume, and how it sounds.
+///
+/// The speakers play what `acoustic.tone.Script` says. Their own volumes change between its rounds and
+/// come back afterwards, whatever happens. Speakers that were too faint play once more, stronger. The
+/// page may then measure again from another place, for rooms behind closed doors. Each room counts
+/// where it was heard best, and nothing changes until somebody says so.
+namespace server
+
+/// One speaker, heard from one place.
+pub struct SoundTake {
+    pub room: str
+    pub place: u64
+    pub heard: acoustic.tone.SpeakerHeard
+    /// The volumes that its speaker really had in the three rounds.
+    pub volumes: Vec<f64>
+    pub verdict: str
+}
+
+/// Whether it is heard through a wall: its highs are gone, which no speaker does by itself.
+fn is_far(sound: Vec<f64>) -> bool {
+    let mean = 0.0f64
+    for b in 9..14u64 { mean += sound[b] / 5.0 }
+    for b in 20..23u64 { mean -= sound[b] / 3.0 }
+    mean > 16.0
+}
+
+/// How far a room could be used, in one word.
+fn judge_take(h: acoustic.tone.SpeakerHeard, volumes: Vec<f64>) -> str {
+    match h.verdict() {
+        .Unheard => "unheard"
+        .Changed => "changed"
+        .Faint => "faint"
+        .Good => {
+            // It was told to be louder, and was not.
+            let (low, high) = (h.steps[0], h.steps[1])
+            let rise = (high ?? 0.0) - (low ?? 0.0)
+            let asked = (if high.is_some() { volumes[1] } else { volumes[2] }) - (if low.is_some() { volumes[0] } else { volumes[2] })
+            if asked < 8.0 || rise < 2.0 { "stuck" } else if is_far(h.sound) { "far" } else { "good" }
+        }
+    }
+}
+
+/// The volumes for the rounds, for a speaker that may not go beyond `most`.
+fn round_volumes(plan: [u64], most: u64) -> Vec<u64> {
+    let top = plan[1]
+    [if most >= top { v } else { std.num.max(v * most / top, 1) } for v in plan]
+}
+
+/// The volumes for the second take, for a speaker that somebody has set to `own` percent. It may be too
+/// faint only because it is behind a door, and then it is not faint for whoever is there. So its sweep
+/// is never louder than music at the volume that it has anyway, or at 40 %.
+fn second_volumes(own: Option<u64>) -> Vec<u64> {
+    let middle = std.num.clamp(own ?? 0, acoustic.tone.VOLUMES[acoustic.tone.MIDDLE], acoustic.tone.HIGHER[acoustic.tone.MIDDLE])
+    [std.num.min(acoustic.tone.HIGHER[0], middle * 2 / 3), acoustic.tone.HIGHER[1], middle]
+}
+
+priv fn most_for(name: str) -> u64 needs { Rooms, std.sys.Clock } {
+    let b = Rooms.sound()
+    let most: u64 = 100
+    for r in b.rooms { if r.room == name { most = r.most } }
+    if b.night is .Some(n) { if is_night(unix_ms()) { most = std.num.min(most, n) } }
+    std.num.max(most, 5)
+}
+
+/// What is heard in one chunk of the script.
+priv fn script_chunk(s: acoustic.tone.Script, signals: [Vec<f32>], sweep: Vec<f32>, chunk: u64) -> Vec<u8> {
+    let each = turn_chunks()
+    let turn = chunk / each
+    let cue = if turn < SETTLE { acoustic.tone.Cue.Silence } else { s.cue(turn - SETTLE) }
+    let from = chunk % each * CHUNK_FRAMES
+    let out = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    for i in 0..CHUNK_FRAMES {
+        let v = match cue {
+            .Rush { who, round } if from + i < signals[who].len() => signals[who][from + i].to_f64() * acoustic.tone.RUSH[round] * s.gains[who]
+            .Sweep { who, part } if part * each * CHUNK_FRAMES + from + i < sweep.len() => sweep[part * each * CHUNK_FRAMES + from + i].to_f64() * acoustic.tone.SWEEP * s.gains[who]
+            _ => 0.0
+        }
+        let bits = (std.f64.clamp(std.f64.round(v * 32_767.0), -32_767.0, 32_767.0).to_i64() & 65_535).to_u16()
+        out.push_u16_le(bits)
+        out.push_u16_le(bits)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Follows the script once. Returns what was heard, or `None` when it failed, which is then shown.
+priv fn play_script(mut t: Tuning, names: Vec<str>, gain: f64, plans: Vec<Vec<u64>>) -> Option<(acoustic.tone.RunHeard, Vec<Vec<f64>>)>
+    needs { State, http.SseHub, Tuner, Programme, Rooms, std.sys.Clock } {
+    let s = acoustic.tone.Script.new(Vec.filled(names.len(), gain))
+    let signals: Vec<Vec<f32>> = [acoustic.signal(v) for v in 0..names.len()]
+    let sweep = acoustic.tone.sweep(48_000)
+    let volumes: Vec<Vec<u64>> = [round_volumes(plans[v], most_for(names[v])) for v in 0..names.len()]
+    let turns: Vec<Option<str>> = [Option<str>.None for _ in 0..SETTLE]
+    for n in 0..s.length {
+        turns.push(match s.cue(n) { .Rush { who, .. } | .Sweep { who, .. } => .Some(names[who].clone()), .Silence => Option<str>.None })
+    }
+    let slowest = slowest_shift(names)
+    let a_turn = turn_chunks().to_i64() * CHUNK_US
+    let length = READY_US + (SETTLE + s.length).to_i64() * a_turn + slowest + TAIL_US
+    t.seconds = length.to_f64() / 1.0e6
+    let now: Option<u64> = .None
+    let had: Vec<Vec<f64>> = [[v.to_f64() for v in list] for list in volumes]
+    let done = play_plan(mut t, turns, length, { chunk => script_chunk(s, signals, sweep, chunk) }, { us =>
+        // The slowest room has to be silent before the volumes change.
+        let at = us - slowest - FOLLOWS_US
+        let turn = if at < 0 { 0 } else { (at / a_turn).to_u64() }
+        let round = s.round(if turn > SETTLE { turn - SETTLE } else { 0 })
+        if now == .Some(round) { return }
+        // What they really had until now, by their own word.
+        if now is .Some(old) { for v in 0..names.len() { if Rooms.own_volume(names[v]) is .Some(p) { had[v][old] = p.to_f64() } } }
+        now = .Some(round)
+        for v in 0..names.len() { Rooms.set_own_volume(names[v], volumes[v][round]) }
+    })
+    if !done { return .None }
+    if now is .Some(old) { for v in 0..names.len() { if Rooms.own_volume(names[v]) is .Some(p) { had[v][old] = p.to_f64() } } }
+    let .Some(sound) = wait_for_sound() else {
+        show_stage(failed(t, if Tuner.is_stopped() || std.tasks.scope_cancelled() { "stopped" } else { "late" }))
+        return .None
+    }
+    t.stage = "working"
+    show_stage(t)
+    let heard = try s.read(sound.pcm, sound.rate)
+    sound.wipe()
+    match move heard {
+        .Err(e) => {
+            show_stage(failed(t, if e == .Silent { "silent" } else { "short" }))
+            .None
+        }
+        .Ok(h) => .Some((h, had))
+    }
+}
+
+/// An echo of the last sound may still be in the room.
+priv const FOLLOWS_US: i64 = 150_000
+
+priv fn own_volumes(names: Vec<str>) -> Vec<OwnVolume> needs { Rooms } {
+    let out: Vec<OwnVolume> = []
+    for n in names { if Rooms.own_volume(n) is .Some(p) { out.push(OwnVolume { room: n.clone(), percent: p }) } }
+    out
+}
+
+priv fn volume_in(own: Vec<OwnVolume>, name: str) -> Option<u64> { for v in own { if v.room == name { return .Some(v.percent) } }; .None }
+
+/// Gives the speakers their own volumes back.
+priv fn put_back(own: Vec<OwnVolume>, dir: str) needs { Rooms, std.sys.Fs } {
+    for v in own { Rooms.set_own_volume(v.room, v.percent) }
+    Rooms.hold_volumes(false)
+    let s = saved_sound(dir)
+    s.put_back = []
+    let _ = save_sound(dir, s)
+}
+
+/// Measures everything, from start to finish.
+fn run_whole(o: TuneOrder, dir: str) needs { State, http.SseHub, Tuner, Programme, Rooms, std.sys.Fs, std.sys.Clock } {
+    // The result shows only once every speaker has its own volume again.
+    if measure_whole(o, dir) is .Some(done) { show_stage(done) }
+}
+
+/// The result, or `None` when it failed, which is shown already.
+priv fn measure_whole(o: TuneOrder, dir: str) -> Option<Tuning> needs { State, http.SseHub, Tuner, Programme, Rooms, std.sys.Fs, std.sys.Clock } {
+    let before = if o.more == .Some(true) { Tuner.takes() } else { [] }
+    let place: u64 = 1
+    for x in before { place = std.num.max(place, x.place + 1) }
+    let t = Tuning { stage: "waking", can_undo: Tuner.view().can_undo, whole: true, places: place }
+    if Programme.current() != 0 { show_stage(failed(t, "music")); return .None }
+    show_stage(t)
+    defer let_go()
+    let .Some(names) = wake_rooms(mut t, o, if place > 1 { 1 } else { 2 }) else { return .None }
+    // From here on the volumes are ours, and they go back on every way out.
+    let own = own_volumes(names)
+    let kept = saved_sound(dir)
+    kept.now = Rooms.sound()
+    kept.put_back = own.clone()
+    let _ = save_sound(dir, kept)
+    Rooms.hold_volumes(true)
+    defer put_back(own, dir)
+    let .Some((first, volumes)) = play_script(mut t, names, 1.0, names.map { _ => acoustic.tone.VOLUMES.to_vec() }) else { return .None }
+    let takes: Vec<SoundTake> = []
+    for v in 0..names.len() { takes.push(SoundTake { room: names[v].clone(), place, heard: first.speakers[v].clone(), volumes: volumes[v].clone(), verdict: judge_take(first.speakers[v], volumes[v]) }) }
+    if takes.all({ x => x.verdict == "changed" }) { show_stage(failed(t, "changed")); return .None }
+    // Whoever was too faint gets a second chance, unless nobody was heard.
+    let weak: Vec<str> = []
+    for x in takes { if x.verdict == "faint" || x.verdict == "unheard" { weak.push(x.room.clone()) } }
+    if !weak.is_empty() && weak.len() < names.len() {
+        t.take = 2
+        Rooms.only(.Some(weak.clone()))
+        Rooms.set_music(true)
+        let .Some((again, higher)) = play_script(mut t, weak, acoustic.tone.STRONGER, weak.map { n => second_volumes(volume_in(own, n)) }) else { return .None }
+        for k in 0..weak.len() { for i in 0..takes.len() {
+            if takes[i].room != weak[k] || again.speakers[k].verdict() == .Unheard { continue }
+            // When it is heard counts from the first take, where the others are.
+            let time = takes[i].heard.time
+            takes[i].heard = again.speakers[k].clone()
+            takes[i].heard.time = time
+            takes[i].volumes = higher[k].clone()
+            takes[i].verdict = judge_take(again.speakers[k], higher[k])
+        } }
+    }
+    let m = acoustic.Measured { speakers: first.speakers.map { h => h.time }, drift_ppm: first.drift_ppm, clipped: first.clipped }
+    let done = judge(t, names, m, o.reference)
+    // The timing may be unclear while loudness and tone are not.
+    if done.stage == "failed" && takes.any({ x => x.verdict == "good" }) {
+        let why = done.why.clone()
+        done = t.clone()
+        if why != "unheard" && place == 1 { show_stage(failed(t, why)); return .None }
+        done.stage = "done"
+        done.clipped = first.clipped > 0.001
+    }
+    let all: Vec<SoundTake> = before
+    all.append_move(takes)
+    tell_takes(mut done, all, place, own)
+    if done.stage == "done" { Tuner.keep_takes(move all) }
+    .Some(done)
+}
+
+/// The take that counts for each room: the good one where it was loudest.
+fn best_takes(all: Vec<SoundTake>) -> Vec<SoundTake> {
+    let out: Vec<SoundTake> = []
+    for x in all {
+        if x.verdict != "good" { continue }
+        let at = out.find_index { y => y.room == x.room }
+        match at {
+            .None => out.push(x.clone())
+            .Some(i) => { if acoustic.tone.loudness(x.heard.sound) > acoustic.tone.loudness(out[i].heard.sound) { out[i] = x.clone() } }
+        }
+    }
+    out
+}
+
+fn SoundTake.curve(x: SoundTake) -> acoustic.tone.Curve { acoustic.tone.Curve.fit(x.heard.points(x.volumes)) }
+
+/// Puts into the result how loud each room is and how well it was heard.
+fn tell_takes(mut t: Tuning, all: Vec<SoundTake>, place: u64, own: Vec<OwnVolume>) {
+    let best = best_takes(all)
+    let loud: Vec<(str, f64)> = []
+    for x in best {
+        for v in own { if v.room == x.room && v.percent > 0 { loud.push((x.room.clone(), x.curve().db(v.percent.to_f64()))) } }
+    }
+    let mean = 0.0f64
+    for l in loud { mean += l.1 / loud.len().to_f64() }
+    for r in mut t.rooms {
+        for x in all { if x.room == r.name && (x.place == place || x.verdict == "good") { r.sound = x.verdict.clone() } }
+        for x in best { if x.room == r.name { r.tone = acoustic.tone.Voice { sound: x.heard.sound.clone(), is_clear: x.heard.is_clear.clone() }.is_known() } }
+        if loud.len() > 1 { for l in loud { if l.0 == r.name { r.louder_db = .Some(std.f64.round((l.1 - mean) * 10.0) / 10.0) } } }
+    }
+    // Rooms that were heard well from one place.
+    let near: Vec<str> = []
+    for x in all { if x.place == place && x.verdict == "good" { near.push(slug(x.room)) } }
+    if near.len() > 1 { t.near = [near] }
+}
+
+/// What a telephone's recording says about sound pressure: usual ones make full scale of about 120 dB,
+/// and music is 13 dB below full scale on average.
+priv const PRESSURE: f64 = 107.0
+
+/// The settings that these takes lead to. Trims, limits and areas stay as they are.
+fn book_from(all: Vec<SoundTake>, old: SoundBook, is_box: (str) -> bool) -> SoundBook {
+    let b = old.clone()
+    b.pressure = .Some(PRESSURE)
+    let best = best_takes(all)
+    let fixed = acoustic.tone.corrections([acoustic.tone.Voice { sound: x.heard.sound.clone(), is_clear: x.heard.is_clear.clone() } for x in best])
+    for k in 0..best.len() {
+        let x = best.get_view(k) ?? continue
+        let r = RoomSound { room: x.room.clone() }
+        for o in b.rooms { if o.room == x.room { r = o.clone() } }
+        // Asked only once. Whoever changed it knows better.
+        if r.curve.is_empty() && r.sides == "both" && is_box(x.room) { r.sides = "one" }
+        r.curve = [LevelPoint { percent: p.percent, db: std.f64.round(p.db * 100.0) / 100.0 } for p in x.heard.points(x.volumes)]
+        r.sound = [std.f64.round(s * 10.0) / 10.0 for s in x.heard.sound]
+        r.tone = [ToneBand { kind: match f.kind { .Peak => "peak", .Low => "low", .High => "high" }, hz: f.hz, db: f.db, q: f.q } for f in fixed[k].tone]
+        r.low_cut = fixed[k].low_cut
+        r.low_end = fixed[k].low_end
+        b.rooms.retain { o => o.room != r.room }
+        b.rooms.push(move r)
+    }
+    b
+}
+
+/// Begins to use what was heard. Returns why not, or nothing.
+fn use_takes(all: Vec<SoundTake>, dir: str) -> str needs { Rooms, std.sys.Fs } {
+    if best_takes(all).len() < 1 { return "no room was heard well enough" }
+    let old = Rooms.sound()
+    let book = book_from(all, old, { name => Rooms.is_cast(name) })
+    // New curves have another zero, so the shared level is worked out afresh from what the rooms have now.
+    book.on = false
+    if !save_sound(dir, SavedSound { now: book.clone(), before: .Some(old), with_timing: true }) { return "the sound could not be stored" }
+    Rooms.use_sound(book)
+    Rooms.match_rooms(true)
+    let s = saved_sound(dir)
+    s.now = Rooms.sound()
+    if save_sound(dir, s) { "" } else { "the sound could not be stored" }
+}

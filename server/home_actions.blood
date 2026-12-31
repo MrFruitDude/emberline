@@ -55,6 +55,10 @@ pub fn home_things() -> Vec<Thing> {
                 Field { name: "connected", from: "connected", kind: .Yes, about: "Speakers that are only woken for music are not, until then" }
                 Field { name: "with_all", from: "with_all", kind: .Yes, about: "Whether it is part of \"$EVERYONE\"" }
                 Field { name: "delay", from: "delay", about: "Milliseconds it plays later than others, so that all are heard at once" }
+                Field { name: "matched", from: "matched", kind: .Yes, about: "Whether its volume is on the scale that all matched rooms share. See home.sound" }
+                Field { name: "trim", from: "trim", about: "Decibels louder or softer than the other matched rooms" }
+                Field { name: "most", from: "most", about: "The highest volume its speaker is given" }
+                Field { name: "sides", from: "sides", kind: .Text, about: "both, one, left or right" }
             ]
         }
         Thing {

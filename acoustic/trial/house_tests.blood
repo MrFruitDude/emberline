@@ -1,0 +1,42 @@
+/// Small made-up houses. `trial house` and `trial match` make many large ones.
+namespace acoustic.trial
+
+priv fn few() -> Vec<Box> {
+    let all = usual_house(4)
+    [(all.get_view(i) ?? continue).to_owned() for i in [0u64, 3, 4]]
+}
+
+priv fn verdicts(p: Phone) -> Vec<acoustic.tone.Verdict> fails { acoustic.Unusable } {
+    let (got, _) = read_house(few(), p, 11)?
+    got.speakers.map { h => h.verdict() }
+}
+
+test "different speakers end up equally loud and closer in tone, by what is true" {
+    let m = Match.new()
+    match_house(few(), Phone {}, 11, mut m)?
+    assert m.runs == 1 && m.toned == 3
+    assert m.loud_before[0] > 8.0
+    // At the weakest one's loudest, and 12 and 24 dB below that.
+    for x in m.loud_after { assert x < 2.0 }
+    assert m.tone_after[0] < m.tone_before[0] * 0.8
+    for b in m.boosts { assert b < 3.1 }
+}
+
+test "a telephone that evens out loudness is found out" { assert verdicts(Phone { levels: true })?.contains(.Changed) }
+
+test "a telephone that takes away noise is found out" { assert !verdicts(Phone { cleans: true })?.all({ v => v == .Good }) }
+
+test "a telephone that was carried away is found out" { assert verdicts(Phone { moved_db: -8.0 })?.contains(.Changed) }
+
+test "in far too much noise, what claims to be good is also true" {
+    let boxes = few()
+    let (got, volumes) = read_house(boxes, Phone { noise: 72.0, kind: .Voices }, 11)?
+    let good: u64 = 0
+    for v in 0..boxes.len() {
+        if got.speakers[v].verdict() != .Good { continue }
+        good += 1
+        let b = boxes.get_view(v) ?? continue
+        for k in 0..3u64 { if got.speakers[v].steps[k] is .Some(s) { assert std.f64.abs(s - b.scale.db(volumes[v][k].to_f64()) + b.scale.db(volumes[v][2].to_f64())) < 1.5 } }
+    }
+    assert good < boxes.len()
+}

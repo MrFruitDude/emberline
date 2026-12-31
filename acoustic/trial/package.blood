@@ -6,6 +6,8 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
     deps: [
         Dep { name: "acoustic", caps: [] }
+        Dep { name: "acoustic.tone", caps: [] }
+        Dep { name: "music.shape", caps: [] }
         Dep { name: "audio", source: .Blood }
     ]
 }
