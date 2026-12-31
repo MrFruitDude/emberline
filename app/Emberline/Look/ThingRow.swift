@@ -9,8 +9,12 @@ struct ThingRow<Picture: View, Aside: View>: View {
     @ViewBuilder var picture: Picture
     @ViewBuilder var aside: Aside
 
+    @Environment(\.dynamicTypeSize) private var type
+
     var body: some View {
-        HStack(spacing: 14) {
+        // Very large words need the whole width.
+        let layout = type.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(HStackLayout(spacing: 14))
+        layout {
             picture.opacity(dim ? 0.45 : 1)
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).font(.subheadline.weight(.medium)).foregroundStyle(.ink)

@@ -26,6 +26,7 @@ struct IconButton: View {
                 .labelStyle(.iconOnly)
                 .contentTransition(.symbolEffect(.replace))
                 .foregroundStyle(ink.opacity(enabled ? 1 : 0.3))
+                .dynamicTypeSize(...DynamicTypeSize.xLarge)
                 .frame(width: size, height: size)
                 .background(ground, in: .circle)
                 .contentShape(.rect)

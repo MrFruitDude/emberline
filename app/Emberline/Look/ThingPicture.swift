@@ -32,7 +32,6 @@ struct ThingPicture: View {
         .frame(width: width, height: width)
         .animation(still ? nil : Look.light, value: light)
         .animation(still ? nil : Look.light, value: colour)
-        .accessibilityHidden(true)
     }
 
     @ViewBuilder

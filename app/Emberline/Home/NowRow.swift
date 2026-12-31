@@ -5,8 +5,11 @@ struct NowRow: View {
     var song: Face.Song
     var store: HomeStore
 
+    @Environment(\.dynamicTypeSize) private var type
+
     var body: some View {
-        HStack(spacing: 14) {
+        let layout = type.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 14))
+        layout {
             Button { store.sheet = song.title.isEmpty ? .page("library") : .now } label: {
                 HStack(spacing: 14) {
                     if !song.title.isEmpty { Cover(art: song.art, home: store.address).frame(width: 64, height: 64) }
@@ -25,13 +28,14 @@ struct NowRow: View {
             }
             .accessibilityIdentifier("open-music")
             if !song.title.isEmpty {
-                IconButton(song.playing ? "Pause" : "Play", icon: song.playing ? "pause.fill" : "play.fill", size: 46, ink: .ground, ground: .ink) {
-                    store.ask(.init(order: "music", word: song.playing ? "pause" : "play"))
+                HStack(spacing: 14) {
+                    IconButton(song.playing ? "Pause" : "Play", icon: song.playing ? "pause.fill" : "play.fill", size: 46, ink: .ground, ground: .ink) {
+                        store.ask(.init(order: "music", word: song.playing ? "pause" : "play"))
+                    }
+                    IconButton("Next", icon: "forward.end.fill") { store.ask(.init(order: "music", word: "next")) }
+                        .disabled(!song.canSkip)
                 }
                 .font(.title3)
-                IconButton("Next", icon: "forward.end.fill") { store.ask(.init(order: "music", word: "next")) }
-                    .font(.title3)
-                    .disabled(!song.canSkip)
             }
         }
         .buttonStyle(Press())

@@ -46,7 +46,7 @@ struct PageCard: View {
         (() => {
           // The page's policy refuses other people's style elements, and rightly so. This is no element.
           const style = new CSSStyleSheet();
-          style.replaceSync(`body { visibility: hidden } dialog.sheet { visibility: visible }
+          style.replaceSync(`header, main { display: none !important }
             dialog.sheet > div:nth-of-type(1) { display: none !important }
             dialog.sheet > div:nth-of-type(2) { inset: 0 !important; max-width: none !important; max-height: none !important; width: 100% !important; height: 100% !important; border-radius: 0 !important; box-shadow: none !important }`);
           document.adoptedStyleSheets = [...document.adoptedStyleSheets, style];
