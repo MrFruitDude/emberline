@@ -453,13 +453,39 @@ export function ember(link: Home['link'], all: Speaker[]) {
 
 export interface MusicItem {
   uri: string;
-  kind: 'track' | 'station' | 'recording' | 'ambient';
+  kind: 'track' | 'station' | 'recording' | 'ambient' | 'episode' | 'podcast' | 'clip';
   title: string;
   artists: string;
   album: string;
   seconds: number;
   art: string;
   favourite: boolean;
+  /** Why it cannot be played, in a few words. Empty when it can, and missing on an older server. */
+  note?: string;
+  /** Where somebody stopped in an episode, in seconds, and whether they heard it to its end. */
+  resume?: number;
+  done?: boolean;
+}
+export interface Episode extends MusicItem {
+  about?: string;
+  date?: string;
+}
+
+// ---- the home's own radio
+
+export function radio(h: View) {
+  const station = text(h, 'music.radio');
+  return {
+    known: station !== null,
+    /** Empty while it is off, and `any` for My Radio. */
+    station: station ?? '',
+    /** The station whose clips are on now. */
+    onAir: text(h, 'music.on_air') ?? '',
+    every: num(h, 'music.clip_every'),
+    blend: flag(h, 'music.blend'),
+    levelClips: flag(h, 'music.level_clips'),
+    levelSongs: flag(h, 'music.level_songs'),
+  };
 }
 
 export type LibraryAccount = 'none' | 'signed_out' | 'waiting' | 'ready';
@@ -472,21 +498,29 @@ export const songStart = (h: View): LibraryAccount => {
   return account === 'ready' && flag(h, 'music.can_start_spotify') !== true ? 'none' : account;
 };
 
-/** Why an item cannot be started here, or `null` when it can. */
-export function blocked(uri: string, account: LibraryAccount): 'apple' | 'spotify' | null {
-  if (uri.startsWith('apple:')) return 'apple';
-  return uri.startsWith('spotify:') && account !== 'ready' ? 'spotify' : null;
+/** Why an item cannot be started here, or `null` when it can. Songs of another service say so in their
+ * `note`. An older server has none, and cannot play them at all. */
+export function blocked(i: Pick<MusicItem, 'uri' | 'note'>, account: LibraryAccount): 'apple' | 'spotify' | null {
+  if (i.uri.startsWith('apple:')) return i.note === '' && account === 'ready' ? null : 'apple';
+  if (i.note) return 'apple';
+  return i.uri.startsWith('spotify:') && account !== 'ready' ? 'spotify' : null;
 }
+
+/** The names in an item's artists. */
+export const artistsOf = (i: { artists: string }) => i.artists.split(', ').filter(Boolean);
+/** Whether songs of another service are looked for in Spotify. */
+export const canMatch = (h: View) => h.items.has('music.facts');
+export const toMatch = (h: View) => num(h, 'music.to_match') ?? 0;
 
 /** Where a playlist lives. Empty for one made here. */
 export type PlaylistHome = 'spotify' | 'apple' | '';
-export const canPlayList = (from: PlaylistHome, start: LibraryAccount) => from === '' || (from === 'spotify' && start === 'ready');
+export const canPlayList = (from: PlaylistHome, start: LibraryAccount, matches = false) => from === '' || (start === 'ready' && (from === 'spotify' || matches));
 
 /** Playlists that can be played come first, then favourites, then the ones made here. */
-export const inOrder = <T extends { from: PlaylistHome; favourite: boolean }>(all: T[], start: LibraryAccount) =>
+export const inOrder = <T extends { from: PlaylistHome; favourite: boolean }>(all: T[], start: LibraryAccount, matches = false) =>
   [...all].sort(
     (a, b) =>
-      Number(canPlayList(b.from, start)) - Number(canPlayList(a.from, start)) ||
+      Number(canPlayList(b.from, start, matches)) - Number(canPlayList(a.from, start, matches)) ||
       Number(b.favourite) - Number(a.favourite) ||
       Number(a.from !== '') - Number(b.from !== '')
   );
@@ -518,7 +552,9 @@ export function nowPlaying(h: View) {
   const title = playing === null ? '' : song || station;
   return {
     title: title || null,
-    about: [artists, song && station ? station : ''].filter(Boolean).join(', '),
+    about: source === 'clip' ? 'Between songs' : [artists, song && station ? station : ''].filter(Boolean).join(', '),
+    artists: source === 'clip' ? '' : artists,
+    canSeek: source === 'recording' || source === 'episode',
     art: text(h, 'music.art') ?? '',
     source,
     playing: playing === true,

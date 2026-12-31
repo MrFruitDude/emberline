@@ -54,7 +54,7 @@ export default function MusicSheet({ home, rooms, onSignIn }: { home: Home; room
       title="Music"
       bar={bar}
       // Each place starts at its top.
-      viewKey={`${tab} ${where.place} ${where.playlist} ${where.path}`}
+      viewKey={`${tab} ${where.place} ${where.playlist} ${where.path} ${where.artist} ${where.list} ${where.podcast}`}
       footer={
         tab !== 'Playing' &&
         now.title && (
@@ -75,7 +75,7 @@ export default function MusicSheet({ home, rooms, onSignIn }: { home: Home; room
       }
     >
       <div id="music-place" role="tabpanel" aria-labelledby={`tab-${tab}`} className="pt-4">
-        {tab === 'Playing' && <Playing home={home} onRooms={() => setTab('Rooms')} />}
+        {tab === 'Playing' && <Playing home={home} onRooms={() => setTab('Rooms')} onArtist={(artist) => { setWhere({ ...where, artist }); setTab('Library'); }} />}
         {tab === 'Queue' && <Queue home={home} />}
         {tab === 'Library' && <Library home={home} where={where} go={(to) => setWhere((w) => ({ ...w, ...to }))} onSignIn={onSignIn} />}
         {tab === 'Rooms' && rooms}

@@ -6,6 +6,7 @@
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { more } from "./preview_music.mjs";
 
 const root = join(import.meta.dirname, "../../page");
 const port = Number(process.argv[2] ?? 8150), mood = process.argv[3] ?? "playing";
@@ -92,7 +93,7 @@ const ambient = ["Rain", "Ocean", "Brown noise", "Fan"].map(n => music(`ambient:
 const recordings = ["Grandmother's stories", "Piano, March"].map(n => music(`file:${n}.m4a`, "recording", n));
 const playlists = Array.from({ length: 516 }, (_, i) => ({ id: i + 1, name: i < 2 ? ["Dinner", "Sunday"][i] : `${pick(WORDS_B, i)} ${pick(["mix", "nights", "drive", "sessions", "favourites"], i >> 1)} ${i}`, favourite: i === 1 || i === 7, spotify: i > 1, from: i < 2 ? "" : i % 9 === 4 ? "apple" : "spotify", uris: i % 11 === 5 ? [] : songs.slice(i, i + 12 + i % 20).map(s => s.uri) }));
 Object.assign(playlists[515], { name: "Made by Spotify", from: "spotify", hidden: true, uris: [] });
-Object.assign(playlists[4], { name: "Old Apple favourites", from: "apple", uris: [] });
+Object.assign(playlists[4], { name: "Old Apple favourites", from: "apple", uris: songs.filter(s => s.uri.startsWith("apple")).slice(0, 14).map(s => s.uri) });
 playlists[0].uris = [songs[3], stations[1], recordings[1], songs[0]].map(s => s.uri);
 const shelf = new Map([...songs, ...stations, ...ambient, ...recordings].map(i => [i.uri, i]));
 const queue = { rows: [], now: 0, shuffled: false, repeat: "off" };
@@ -110,7 +111,12 @@ function heard(playing) {
 }
 if (mood !== "signin") for (const [id, v] of Object.entries(heard(playing))) put(id, id, v);
 
+// An older server knows nothing of these, as in the quiet home.
+const extra = local === "ready" ? more({ songs, music, shelf, put, change: (id, v) => change(id, v), home, heard, queue, playlists }) : null;
 function musicCommand(what, b) {
+  const done = extra?.command(what, b);
+  if (done !== undefined) return done;
+  if (what === "control" && b.op === "stop") { for (const [id, v] of Object.entries({ "music.playing": null, "music.title": "", "music.station": "" })) change(id, v); return true; }
   const tell = playing => { for (const [id, v] of Object.entries(heard(playing))) change(id, v); };
   const touched = what => change(`music.${what}`, ++changes);
   if (what === "control") {
@@ -137,7 +143,7 @@ function musicCommand(what, b) {
     }
     if (b.address) shelf.set(`stream:${b.address}`, music(`stream:${b.address}`, "station", new URL(b.address).host));
     const uris = b.uris ?? [`stream:${b.address}`];
-    if (uris.some(u => u.startsWith("apple:") || (u.startsWith("spotify:") && local !== "ready"))) return false;
+    if (uris.some(u => (u.startsWith("apple:") && shelf.get(u).note !== "") || (u.startsWith("spotify:") && local !== "ready"))) return false;
     if (b.when === "next") queue.rows.splice(queue.now + 1, 0, ...rows(uris)); else if (b.when === "last") queue.rows.push(...rows(uris));
     else { queue.rows = rows(uris); queue.now = b.first ?? 0; tell(true); }
     touched("queue");
@@ -157,6 +163,8 @@ function musicCommand(what, b) {
 }
 function musicAnswer(path, ask) {
   const [place, id] = path.split("/").slice(3);
+  const found = extra?.answer(place, id, ask);
+  if (found !== undefined) return found;
   if (place === "library") {
     const words = (ask.get("text") ?? "").toLowerCase(), kind = ask.get("kind");
     const items = [...shelf.values()].filter(i => (!kind || i.kind === kind) && (!ask.get("favourites") || i.favourite) && `${i.title} ${i.artists}`.toLowerCase().includes(words)).slice(0, 500);
@@ -288,6 +296,7 @@ createServer(async (q, r) => {
     console.log(path, text);
     if (path === "/api/music/look") {
       const b = JSON.parse(text), id = ++look;
+      if (b.place === "spotify") { looks.set(id, { items: songs.filter(s => s.uri.startsWith("spotify")).slice(20, 24), folders: [], problem: "" }); setTimeout(() => change("music.found", id), 300); r.statusCode = 202; return r.end(JSON.stringify({ look: id })); }
       looks.set(id, { items: [`${b.text} FM`, `Radio ${b.text}`].map((t, i) => { const s = music(`stream:https://far.example/${id}/${i}`, "station", t); shelf.set(s.uri, s); return s; }), folders: [], problem: "" });
       setTimeout(() => change("music.found", id), 300);
       r.statusCode = 202;

@@ -14,8 +14,8 @@ import { cn } from '@/lib/utils';
 import * as act from './actions';
 import { GroupChips } from './GroupChips';
 import * as m from './model';
-import { Stepper } from './RuleSheet';
 import { Measure, STAGE } from './pieces';
+import { Stepper } from './Stepper';
 
 interface Told {
   rooms: { id: string; name: string; own_name: string; way: string; off_ms?: number | null; worst_ms?: number | null; seconds_ago?: number | null }[];

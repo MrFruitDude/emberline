@@ -5,7 +5,14 @@ import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { browser, wait } from "./look.mjs";
 
-const serve = async (port, mood) => { const c = spawn("node", [join(import.meta.dirname, "preview.mjs"), port, mood], { stdio: ["ignore", "pipe", "inherit"] }); let log = ""; c.stdout.on("data", d => { log += d; }); while (!log) await wait(50); return { url: `http://localhost:${port}/`, get log() { return log; }, stop: () => c.kill() }; };
+const spawned = async (cmd, args, env = {}) => { const c = spawn(cmd, args, { stdio: ["ignore", "pipe", "inherit"], cwd: join(import.meta.dirname, ".."), env: { ...process.env, ...env } }); let log = ""; c.stdout.on("data", d => { log += d; }); while (!log) await wait(50); return { get log() { return log; }, stop: () => c.kill() }; };
+// With DEV=1 it checks the source through the development server, so nothing has to be built.
+const serve = async (port, mood) => {
+  const home = await spawned("node", ["studio/preview.mjs", port, mood]);
+  const dev = process.env.DEV && await spawned("node_modules/.bin/vite", ["--port", String(port + 100), "--strictPort"], { HOME_PORT: port });
+  if (dev) { await wait(1000); await fetch(`http://localhost:${port + 100}/src/main.tsx`); await wait(500); }
+  return { url: `http://localhost:${dev ? port + 100 : port}/`, get log() { return home.log; }, stop: () => { home.stop(); if (dev) dev.stop(); } };
+};
 let bad = 0;
 const ok = (what, yes, more = "") => { if (!yes) bad++; console.log(`${yes ? "ok  " : "FAIL"} ${what}${yes ? "" : ` ${more}`}`); };
 const b = await browser();
@@ -15,7 +22,7 @@ const helpers = (p) => ({
   text: (css) => p.run(`document.querySelector(${JSON.stringify(css)})?.textContent ?? null`),
   get: (css, name) => p.run(`document.querySelector(${JSON.stringify(css)})?.getAttribute(${JSON.stringify(name)}) ?? null`),
   isOpen: () => p.run(`document.querySelector("dialog.sheet")?.open ?? false`),
-  press: async (words) => { await p.run(`[...document.querySelectorAll("dialog button, dialog a")].find(e => e.textContent.trim() === ${JSON.stringify(words)})?.setAttribute("data-check", "")`); await p.tap("[data-check]"); await p.run(`document.querySelector("[data-check]")?.removeAttribute("data-check")`); },
+  press: async (words) => { await p.run(`[...document.querySelectorAll("dialog button, dialog a, dialog label, dialog summary")].find(e => e.textContent.trim() === ${JSON.stringify(words)} || (e.tagName === "SUMMARY" && e.textContent.startsWith(${JSON.stringify(words)})))?.setAttribute("data-check", "")`); if (!(await p.run(`!!document.querySelector("[data-check]")`))) throw new Error(`there is no "${words}" to press`); await p.tap("[data-check]"); await p.run(`document.querySelector("[data-check]")?.removeAttribute("data-check")`); },
 });
 try {
   const [s, p] = await open("playing");
@@ -41,6 +48,11 @@ try {
   await p.key("ArrowLeft", "ArrowLeft", 37);
   await wait(500);
   ok("and the arrow keys", s.log.includes(`"percent":${before - 1}}`));
+  await p.run(`document.querySelector("dialog input[aria-label='Warm to cold']").focus()`);
+  await p.key("ArrowRight", "ArrowRight", 39);
+  await wait(400);
+  ok("its white can be made colder", s.log.includes(`/api/hue/light/lamp0 {"on":true,"mirek":408}`), s.log.match(/mirek.*/)?.[0]);
+  await press("Colour");
   await p.tap("dialog [aria-label=Teal]");
   ok("a colour is sent", s.log.includes(`{"on":true,"x":0.18,"y":0.34}`));
   await p.key("Escape", "Escape", 27);
@@ -82,15 +94,14 @@ try {
   ok("arrow keys move between tabs", await p.run(`document.activeElement.id === "tab-Library"`));
   const list = () => p.run(`[...document.querySelectorAll("#music-place li")].length`);
   ok("all playlists are there", (await list()) === 516, String(await list()));
-  ok("playlists that cannot be played come last", await p.run(`(() => { const from = [...document.querySelectorAll("#music-place li")].map(e => e.dataset.from), first = from.indexOf("apple"); return first > 400 && from.slice(first).every(f => f === "apple"); })()`));
   const openList = async (words) => { await p.tap("dialog input"); await p.run(`document.querySelector("dialog input").select()`); await p.call("Input.insertText", { text: words }); await wait(400); await p.tap("#music-place li button"); await wait(500); };
   await openList("old apple");
-  ok("an Apple Music playlist says what it is", (await text("#music-place")).includes("This playlist is from Apple Music. Emberline cannot play Apple Music yet.") && !(await text("#music-place")).includes("on their way"));
+  ok("an Apple Music playlist plays what was found in Spotify", /Play the \d+ that can play here/.test(await text("#music-place")), await text("#music-place"));
   await press("Playlists");
   await openList("made by");
   ok("a playlist that hides its songs says so in the sheet", (await text("#music-place")).includes("Spotify does not show the songs of this playlist."));
   await press("Play");
-  ok("and plays as a whole", s.log.includes(`/api/music/play {"playlist":516}`) && (await text("#mini-player")).includes("First of the list"));
+  ok("and plays as a whole", s.log.includes(`/api/music/play {"playlist":516,"when":"now"}`) && (await text("#mini-player")).includes("First of the list"));
   await p.tap("#tab-Queue");
   ok("then our own queue is not shown as what comes next", (await text("#music-place")).startsWith("Spotify leads this music.") && (await list()) === 0);
   await p.tap("#tab-Library");
@@ -102,20 +113,26 @@ try {
   ok("and can be found by name", (await list()) === 1);
   await p.tap("#music-place li button");
   ok("a playlist says how many of its songs can play here", /Play the \d+ that can play here/.test(await text("#music-place")));
-  ok("a song that is only on Apple Music has no button that fails", await p.run(`(() => { const e = document.querySelector("#music-place li[data-blocked=apple]"); return e.textContent.includes("Apple Music only, cannot play") && !e.querySelector("a, [aria-label^=Play]"); })()`));
+  ok("a song that is only on Apple Music has no button that fails", await p.run(`(() => { const e = document.querySelector("#music-place [data-blocked=apple]"); return /Not on Spotify|Not looked for yet|Only another version/.test(e.textContent) && !e.querySelector("a, [aria-label^=Play]"); })()`));
   const sundays = await p.run(`[...document.querySelectorAll("dialog button")].map(b => b.textContent).find(t => t.startsWith("Play the"))`);
   await press(sundays);
-  ok("it plays only what can play", s.log.includes(`/api/music/play {"uris":["spotify:track:`) && !/music\/play .*apple:/.test(s.log));
+  ok("it plays only what can play", (s.log.match(/music\/play \{"uris":\[(.*?)\]/)?.[1].split(",").length ?? 0) === Number(sundays.match(/\d+/)[0]));
+  await press("Playlists");
+  await openList("dinner");
+  await p.run(`document.querySelector("#music-place [aria-label^=Move]").focus()`);
+  await p.key("ArrowDown", "ArrowDown", 40);
+  await wait(400);
+  ok("the songs of a playlist can be put in another order", /music\/playlist \{"id":1,"uris":\["stream:https:\/\/radio.example\/1",/.test(s.log), s.log.match(/music\/playlist .*/)?.[0]);
   await press("Playlists");
   await press("Songs");
   await p.tap("dialog input");
   await p.call("Input.insertText", { text: "kite" });
   await wait(500);
-  ok("songs are found by artist", await p.run(`[...document.querySelectorAll("#music-place li")].every(e => e.textContent.includes("Kite Season") || e.dataset.blocked)`));
-  await p.tap("#music-place li:not([data-blocked]) [aria-label^=More]");
+  ok("songs are found by artist", await p.run(`[...document.querySelectorAll("#music-place li")].every(e => e.textContent.includes("Kite Season") || e.querySelector("[data-blocked]"))`));
+  await p.tap("#music-place div:not([data-blocked]) > div > [aria-label^=More]");
   await press("Play next");
-  ok("a song can come next", /music\/play \{"uris":\["spotify:track:made\d+up"\],"when":"next"\}/.test(s.log));
-  await press("Radio");
+  ok("a song can come next", /music\/play \{"uris":\["(spotify:track:made\d+up|apple:track:\d+)"\],"when":"next"\}/.test(s.log));
+  await press("Stations");
   await p.tap("dialog input");
   await p.call("Input.insertText", { text: "Fjord" });
   await wait(300);
@@ -124,8 +141,34 @@ try {
   ok("radio is searched everywhere when asked", s.log.includes(`/api/music/look {"place":"stations","text":"Fjord"}`) && (await text("#music-place")).includes("Fjord FM"));
   await p.tap("#music-place [aria-label='Play Fjord FM']");
   ok("a station plays", (await text("#mini-player")).includes("Fjord FM"));
+  await press("Lists");
+  await p.tap("#music-place li:nth-child(5) button");
+  await wait(400);
+  const shownFirst = await get("#music-place li [aria-label^=Play]", "aria-label");
+  await press("Play");
+  ok("a list that makes itself plays what it shows", s.log.includes(`/api/music/play {"list":"random-songs","seed":412}`) && shownFirst.includes(await text("#mini-player span span")), shownFirst);
+  await press("Lists");
+  await press("Podcasts");
+  await p.tap("#music-place li button");
+  await wait(400);
+  ok("an episode says how much is left", (await text("#music-place")).includes("15:21 left"));
+  await p.tap("#music-place li:nth-child(2) [aria-label^=More]");
+  await press("Mark as heard");
+  await wait(500);
+  ok("and can be marked as heard", s.log.includes(`/api/music/heard {"uri":"spotify:episode:e1","done":true}`) && !(await text("#music-place")).includes("15:21 left"));
+  await press("Show older ones");
+  await wait(400);
+  ok("older ones follow", (await list()) === 70, String(await list()));
+  await press("Podcasts");
   await press("Songs");
-  await p.tap("#music-place li:not([data-blocked]) [aria-label^=Play]");
+  await wait(300);
+  await p.tap("#music-place [data-blocked=apple] [aria-label^=More]");
+  await press("Find it in Spotify");
+  await wait(800);
+  await p.tap("#music-place li li button");
+  ok("somebody can say which song it is", /music\/match \{"uri":"apple:track:\d+","to":"spotify:track:made\d+up"\}/.test(s.log));
+  await wait(400);
+  await p.tap("#music-place div:not([data-blocked]) > div > [aria-label^=Play]");
   await p.tap("#tab-Queue");
   const order = () => p.run(`[...document.querySelectorAll("#music-place li [aria-label^=Play]")].slice(0, 3).map(e => e.getAttribute("aria-label"))`);
   const [row1, row2, row3] = await order();
@@ -136,6 +179,33 @@ try {
   await p.key("ArrowUp", "ArrowUp", 38);
   await wait(500);
   ok("and moved with the keyboard", (await order())[1] === row1);
+  await p.tap("#mini-player");
+  await p.tap("#music-place [aria-label=Lyrics]");
+  await wait(1200);
+  const sung = () => p.run(`document.querySelector("#music-place [aria-current]")?.textContent ?? null`);
+  const line1 = await sung();
+  await wait(8600);
+  ok("the lyrics follow the song", line1 && (await sung()) !== line1, `${line1} / ${await sung()}`);
+  await p.tap("#music-place [aria-label=Lyrics]");
+  await p.tap("#music-place [aria-label^=About]");
+  await wait(1200);
+  ok("an artist has a page, with where the text is from", (await get("#music-place a", "href")).includes("wikipedia.org") && (await text("#music-place")).includes("Albums and singles"));
+  await press("Back");
+  await press("Playlists");
+  ok("My Radio comes first in the library", (await text("#radio-title")) === "My Radio" && (await p.run(`document.querySelector("#music-place").firstElementChild.id`)) === "radio");
+  await p.tap("dialog [aria-label='Play My Radio']");
+  await wait(400);
+  ok("one touch starts it", s.log.includes(`/api/music/radio {"station":"any"}`) && (await text("#radio")).includes("On now, with Harbour FM"));
+  await p.tap("dialog [data-station=neon]");
+  ok("a station can be chosen", s.log.includes(`/api/music/radio {"station":"neon"}`) && (await text("#radio-title")) === "Neon City");
+  await p.tap("#tab-Queue");
+  ok("the queue tells clips and the radio's songs apart", (await text("#music-place")).includes("Clip of Harbour FM") && (await text("#music-place")).includes("from the radio"));
+  await press("Between songs");
+  await p.tap("dialog [aria-label='Songs between clips: more']");
+  ok("how often clips come can be set", s.log.includes(`/api/music/radio {"every":6}`));
+  await p.tap("#tab-Library");
+  await p.tap("#radio [aria-label^='Turn the radio off']");
+  ok("and the radio ends without ending the music", s.log.includes(`/api/music/radio {"station":""}`) && (await get("dialog [aria-label=Pause]", "aria-label")) === "Pause");
   await p.tap("#mini-player");
   await p.tap("#music-place [aria-label=Pause]");
   ok("music pauses", s.log.includes(`/api/music/control {"op":"pause"}`) && (await get("#music-place [aria-label=Play]", "aria-label")) === "Play");
@@ -271,7 +341,7 @@ try {
   await p.tap("#tune button");
   if (await p.run(`[...document.querySelectorAll("dialog button")].some(b => b.textContent === "Pause the music")`)) await press("Pause the music");
   const boxes = () => p.run(`[...document.querySelectorAll("dialog [role=checkbox]")].map(e => e.getAttribute("aria-checked"))`);
-  ok("no room is ticked beforehand", (await boxes()).length === 4 && (await boxes()).every(c => c === "false"));
+  ok("no room is ticked beforehand", (await boxes()).length === 4 && (await boxes()).every(c => c === "false"), `${await boxes()} in ${await text("dialog")}`);
   await p.run(`window.asked = 0; { const m = navigator.mediaDevices, real = m.getUserMedia.bind(m); m.getUserMedia = c => { asked++; window.wanted = c.audio; return real(c).then(s => (window.stream = s)); }; }`);
   for (const n of [2, 3]) await p.tap(`dialog li:nth-child(${n}) [role=checkbox]`);
   ok("nothing listens before Start", (await p.run("asked")) === 0 && !s.log.includes("/api/tune"));
@@ -319,7 +389,7 @@ try {
   const idle = await p.run(`new Promise(done => { let frames = 0, timers = 0; const raf = requestAnimationFrame, st = setTimeout, si = setInterval; window.requestAnimationFrame = f => { frames++; return raf(f); }; window.setTimeout = (...a) => { timers++; return st(...a); }; window.setInterval = (...a) => { timers++; return si(...a); }; st(() => done([frames, timers, document.getAnimations().length]), 3000); })`);
   ok("an idle page asks for no frames, timers or animations", idle.every(n => n === 0), idle.join());
   ok("no errors", p.problems.length === 0, p.problems.join("\n"));
-  const ours = p.loaded.filter(l => !l.url.startsWith(s.url)).map(l => l.url);
+  const ours = p.loaded.filter(l => !l.url.startsWith(s.url) && !l.url.startsWith("data:")).map(l => l.url);
   ok("nothing comes from elsewhere", ours.length === 0, ours.join());
 
   const [s2, q] = await open("signin");
@@ -349,7 +419,7 @@ try {
 
   const [, l] = await open("lost");
   await wait(200);
-  ok("a lost home says so", (await l.run(`document.querySelector("[role=status]").textContent`)).startsWith("No connection"));
+  ok("a lost home says so", (await l.run(`document.querySelector("[role=status]").textContent`)).startsWith(process.env.DEV ? "The server had a problem" : "No connection"));
 
   const [s5, f] = await open("quiet");
   const first = f.loaded.filter(l => !/turn-|sheets/.test(l.url));
@@ -361,8 +431,8 @@ try {
   await f.tap("#open-music");
   await f.tap("#tab-Library");
   await four.press("Songs");
-  ok("without the sign-in, the page says where Spotify songs start", (await four.text("#music-place")).includes("For now, songs from Spotify start in the Spotify app.") && (await four.get("#music-place li[data-blocked=spotify] a", "href"))?.startsWith("https://open.spotify.com/track/"));
-  ok("and offers no button that fails", (await f.run(`document.querySelectorAll("#music-place li[data-blocked] [aria-label^=Play]").length`)) === 0);
+  ok("without the sign-in, the page says where Spotify songs start", (await four.text("#music-place")).includes("For now, songs from Spotify start in the Spotify app.") && (await four.get("#music-place [data-blocked=spotify] a", "href"))?.startsWith("https://open.spotify.com/track/"));
+  ok("and offers no button that fails", (await f.run(`document.querySelectorAll("#music-place [data-blocked] [aria-label^=Play]").length`)) === 0);
   ok("no errors", f.problems.length === 0, f.problems.join("\n"));
 } finally { await b.close(); for (const s of servers) s.stop(); }
 process.exit(bad ? 1 : 0);

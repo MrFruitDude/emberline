@@ -105,10 +105,14 @@ test('days have the names people use', () => {
 });
 
 test('songs that cannot start here are known by their address', () => {
-  expect(blocked('apple:track:1', 'ready')).toBe('apple');
-  expect(blocked('spotify:track:1', 'none')).toBe('spotify');
-  expect(blocked('spotify:track:1', 'ready')).toBeNull();
-  expect(blocked('stream:https://radio.example/a', 'none')).toBeNull();
+  expect(blocked({ uri: 'apple:track:1' }, 'ready')).toBe('apple');
+  // Found in Spotify, still looked for, and found while nobody is signed in.
+  expect(blocked({ uri: 'apple:track:1', note: '' }, 'ready')).toBeNull();
+  expect(blocked({ uri: 'apple:track:1', note: 'Not looked for yet' }, 'ready')).toBe('apple');
+  expect(blocked({ uri: 'apple:track:1', note: '' }, 'none')).toBe('apple');
+  expect(blocked({ uri: 'spotify:track:1' }, 'none')).toBe('spotify');
+  expect(blocked({ uri: 'spotify:track:1' }, 'ready')).toBeNull();
+  expect(blocked({ uri: 'stream:https://radio.example/a' }, 'none')).toBeNull();
   const ready = { 'music.library_account': ['', 'ready'] } satisfies Record<string, [string, Value]>;
   expect(songStart(home(ready))).toBe('none');
   expect(songStart(home({ ...ready, 'music.can_start_spotify': ['', true] }))).toBe('ready');

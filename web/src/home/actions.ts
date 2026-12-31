@@ -96,8 +96,26 @@ export async function play(what: { uris: string[]; first?: number } | { address:
   if (done && when !== 'now') say(when === 'next' ? 'Plays next' : 'Added to the queue');
   return done;
 }
-/** A whole playlist by its number, for one whose songs are not known here. */
-export const playList = (id: number) => send('/api/music/play', { playlist: id });
+/** A whole playlist by its number. */
+export async function playList(id: number, when: 'now' | 'last' = 'now') {
+  if ((await send('/api/music/play', { playlist: id, when })) && when === 'last') say('Added to the queue');
+}
+/** A list that makes itself. The seed brings back the random one that somebody looks at. */
+export const playSelf = (list: string, seed: number, first?: number) => send('/api/music/play', { list, seed, ...(first === undefined ? {} : { first }) });
+/** `any` is My Radio, which changes its stations by itself. Nothing turns the radio off. */
+export const playRadio = (station: string) => send('/api/music/radio', { station }, [['music.radio', station]]);
+export function setRadio(want: { every?: number; blend?: boolean; level_clips?: boolean; level_songs?: boolean }) {
+  const hopes: Hope[] = [];
+  if (want.every !== undefined) hopes.push(['music.clip_every', want.every]);
+  if (want.blend !== undefined) hopes.push(['music.blend', want.blend]);
+  if (want.level_clips !== undefined) hopes.push(['music.level_clips', want.level_clips]);
+  if (want.level_songs !== undefined) hopes.push(['music.level_songs', want.level_songs]);
+  return send('/api/music/radio', want, hopes);
+}
+export const stop = () => send('/api/music/control', { op: 'stop' });
+/** Settles which Spotify song stands for one of another service, or looks once more. */
+export const match = (uri: string, to?: string) => send('/api/music/match', to ? { uri, to } : { uri, again: true });
+export const heard = (uri: string, done: boolean) => send('/api/music/heard', done ? { uri, done } : { uri, seconds: 0 });
 export const love = (what: { uri: string } | { playlist: number }, on: boolean) => send('/api/music/favourite', { ...what, on });
 export const keep = (uri: string, on: boolean) => send('/api/music/keep', { uri, on });
 export const changePlaylist = (order: { id?: number; name?: string; add?: string[]; uris?: string[]; remove?: true }) =>

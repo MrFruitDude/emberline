@@ -1,4 +1,4 @@
-import { readdirSync } from 'node:fs';
+import { readdirSync, rmSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
@@ -13,7 +13,19 @@ const turns = readdirSync(new URL('../page/things', import.meta.url))
 
 export default defineConfig({
   define: { __TURNS__: JSON.stringify(turns) },
-  plugins: [react(), tailwindcss()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    {
+      name: 'clear-old-files',
+      apply: 'build',
+      // Pieces get other names as the page grows, and Emberline would go on serving the old ones.
+      buildStart() {
+        const page = new URL('../page/', import.meta.url);
+        for (const name of readdirSync(page)) if (/\.(js|css|html)(\.br)?$/.test(name)) rmSync(new URL(name, page));
+      },
+    },
+  ],
   resolve: { alias: { '@': new URL('./src', import.meta.url).pathname } },
   // Files that keep their form: the microphone's worklet has to be a script by itself.
   publicDir: 'public',
@@ -32,5 +44,5 @@ export default defineConfig({
       },
     },
   },
-  server: { proxy: { '/api': 'http://localhost:8150', '/things': 'http://localhost:8150', '/art': 'http://localhost:8150' } },
+  server: { proxy: Object.fromEntries(['/api', '/things', '/art'].map((p) => [p, `http://localhost:${process.env.HOME_PORT ?? 8150}`])) },
 });
