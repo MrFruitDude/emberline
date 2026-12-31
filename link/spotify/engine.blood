@@ -110,6 +110,7 @@ priv struct Slot {
     part_jump: u64 = 0
     begun: bool = false
     over: bool = false
+    has_bytes: bool = false
     /// Since when it has had nothing to give.
     dry_since: u64 = 0
     times: Times
@@ -1094,6 +1095,7 @@ priv fn Engine.song_failed(mut e: Engine, why: Problem) {
 /// Asks for all that a song still needs, as much at the same time as possible. Returns true once
 /// nothing is missing for its first sound but bytes.
 priv fn Engine.supply(mut e: Engine, mut s: Slot, eager: bool) {
+    if s.has_bytes && s.times.first_byte == 0 { s.times.first_byte = e.now }
     let .Some(p) = e.pass.clone() else { return }
     if s.track.is_none() {
         let song: Option<Song> = if e.songs.get_view(s.uri) is .Some(x) { .Some(x.to_owned()) } else { .None }
@@ -1165,7 +1167,7 @@ priv fn Engine.on_part(mut e: Engine, id: u64, serial: u64, jump: u64, status: u
             let good = trouble.is_none() && status == 206
             if good && jump == t.jumps {
                 if t.size.is_none() { t.size = whole_size(headers) }
-                if s.times.first_byte == 0 && !bytes.is_empty() { s.times.first_byte = e.now }
+                if !bytes.is_empty() { s.has_bytes = true }
                 t.take(std.mem.take(mut bytes))
             }
             if done || !good {
@@ -1338,3 +1340,6 @@ pub fn Engine.told(mut e: Engine, playing: bool, ms: u64) {
 
 /// The login to keep, once Spotify has accepted the one given.
 pub fn Engine.login_to_keep(e: Engine) -> Option<str> { if e.who is .Some(w) { .Some(w.to_keep()) } else { .None } }
+
+/// Whether the last sound of the current song has been given out.
+pub fn Engine.is_complete(e: Engine) -> bool { if e.slot is .Some(s) { s.over } else { false } }

@@ -461,6 +461,8 @@ priv fn Net.later(mut n: Net, at: u64, move e: Event) {
 
 /// When a request to this server gets there, given the connections that are open.
 priv fn Net.line(mut n: Net, host: str) -> u64 {
+    // One that has rested for so long has been closed.
+    n.lines.retain { l => l.1 + 170_000_000_000 > n.now }
     let here: u64 = 0
     let best: Option<u64> = .None
     for i in 0..n.lines.len() {
