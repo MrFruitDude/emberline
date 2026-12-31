@@ -462,6 +462,8 @@ fn SpotifyAccount.run(mut a: SpotifyAccount, e: Errand, reach: link.stream.Reach
         .OpenSpotifyList(id) => {
             match (try a.open_list(id)) {
                 .Ok(_) => tell_changed("library")
+                // Here "not found" is about the playlist: Spotify keeps its own ones from apps.
+                .Err(.NoDevice) => tell_problem("Spotify does not show the songs of this playlist. It can still be played as a whole")
                 .Err(t) => tell_problem(spotify_words(t))
             }
         }
