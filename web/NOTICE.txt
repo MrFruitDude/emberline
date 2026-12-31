@@ -1,0 +1,46 @@
+Emberline's web page contains and builds on the following work. Everything listed is used under
+the licence named with it.
+
+ObsidianUI, MIT, Copyright (c) Atharvsinh
+  https://github.com/Atharvsinh-codez/ObsidianUI
+  Button, Skeleton and the bars of the weather strip.
+
+CLI Proxy API Management Center, MIT, Copyright (c) 2026 Router-For.ME
+  https://github.com/router-for-me/Cli-Proxy-API-Management-Center
+  through its fork https://github.com/MrFruitDude/cliproxy-panel
+  Colours, type, rows, switch and the behaviour of the sheet.
+
+React and React DOM, MIT, Copyright (c) Meta Platforms, Inc. and affiliates
+Motion, MIT, Copyright (c) 2024 Motion B.V.
+NumberFlow, MIT, Copyright (c) 2024 Maxwell Barvian
+Radix UI Slot, MIT, Copyright (c) 2022 WorkOS
+Class Variance Authority, Apache 2.0, Copyright Joe Bell
+clsx, MIT, Copyright (c) Luke Edwards
+tailwind-merge, MIT, Copyright (c) 2021 Dany Castillo
+Tailwind CSS, MIT, Copyright (c) Tailwind Labs, Inc.
+Lucide, ISC, Copyright (c) 2026 Lucide Icons and Contributors
+
+Inter, SIL Open Font License 1.1, Copyright 2016 The Inter Project Authors
+  https://github.com/rsms/inter
+Geist Mono, SIL Open Font License 1.1, Copyright 2024 The Geist Project Authors
+  https://github.com/vercel/geist-font
+
+The full text of the other licences: https://www.apache.org/licenses/LICENSE-2.0 (Apache 2.0),
+https://openfontlicense.org (SIL Open Font License) and https://lucide.dev/license (ISC).
+
+The MIT licence
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or
+substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
+OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
