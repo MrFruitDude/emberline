@@ -5,9 +5,10 @@
 /// measured, and is never written anywhere. Only the delays are kept.
 namespace server
 
-/// The longest recording that is taken, in seconds and bytes. Twelve rooms need 35 seconds.
-priv const LONGEST_S: u64 = 60
-pub const MOST_SOUND: u64 = 4_500_000
+/// The longest recording that is taken, in seconds and bytes. Twelve rooms need 35 seconds for their
+/// timing, and 85 with their loudness and tone.
+priv const LONGEST_S: u64 = 110
+pub const MOST_SOUND: u64 = 10_600_000
 priv const MOST_ROOMS: u64 = 12
 /// From "start recording" to the first sound. Speakers and the page both need a moment.
 priv const READY_US: i64 = 1_500_000
@@ -39,13 +40,22 @@ pub struct TunedRoom {
     /// The delay it plays with now, and the one that would correct it.
     pub delay_ms: f64 = 0.0
     pub next_ms: f64 = 0.0
+    /// How well its loudness and tone were heard, when they were measured too: good, unheard, faint,
+    /// changed, far or stuck. See `tune_sound.blood`.
+    pub sound: str = ""
+    /// How much louder it is than the average of the rooms, at the volumes they have, in decibels.
+    @std.Json(omit_empty)
+    pub louder_db: Option<f64> = .None
+    /// Whether its tone can be corrected.
+    pub tone: bool = false
 }
 
 /// What the page shows. `stage` is one of: idle, waking, playing, waiting, working, done, failed.
 @derive(std.Json, Eq, Show)
 pub struct Tuning {
     pub stage: str = "idle"
-    /// Why it failed, as one word: rooms, asleep, music, stopped, late, short, silent, unheard, unsteady.
+    /// Why it failed, as one word: rooms, asleep, music, stopped, late,
+    /// short, silent, unheard, unsteady, changed.
     pub why: str = ""
     /// How long the page should record, from "playing" on.
     pub seconds: f64 = 0.0
@@ -55,6 +65,14 @@ pub struct Tuning {
     /// The proposed delays are in use.
     pub applied: bool = false
     pub can_undo: bool = false
+    /// Loudness and tone are measured as well.
+    pub whole: bool = false
+    /// 2 while speakers that were too faint play once more. The page then records again.
+    pub take: u64 = 1
+    /// At how many places the telephone has listened so far.
+    pub places: u64 = 0
+    /// Rooms that seem to hear each other, by their short names. A person decides.
+    pub near: Vec<Vec<str>> = []
 }
 
 @derive(std.Json, Eq, Show)
@@ -64,12 +82,16 @@ pub struct TuneOrder {
     pub rooms: Option<Vec<str>>
     /// The room that stays as it is.
     pub reference: Option<str>
+    /// Also measures loudness and tone.
+    pub whole: Option<bool> = .None
+    /// The telephone is at another place now. What was heard before still counts.
+    pub more: Option<bool> = .None
 }
 
 pub struct Recording { pub rate: u32, pub pcm: Vec<u8> }
 
 /// Overwrites the sound, so that it is not left behind in freed memory.
-priv fn Recording.wipe(mut r: Recording) {
+fn Recording.wipe(mut r: Recording) {
     for i in 0..r.pcm.len() { r.pcm[i] = 0 }
     r.pcm.clear()
 }
@@ -88,9 +110,12 @@ pub shareable service Tuner {
     fn take_sound(wait_ns: u64) -> Option<Recording>
     /// Whether a recording is in memory here.
     fn holds_sound() -> bool
+    /// What the speakers sounded like, from every place since the last fresh start.
+    fn takes() -> Vec<SoundTake>
+    fn keep_takes(move list: Vec<SoundTake>)
 }
 
-struct TuneDesk { view: Tuning, stopped: bool, sound: Option<Recording> }
+struct TuneDesk { takes: Vec<SoundTake>, view: Tuning, stopped: bool, sound: Option<Recording> }
 
 priv fn drop_sound(mut d: TuneDesk) {
     let old: Option<Recording> = .None
@@ -106,7 +131,7 @@ priv fn drop_tune_bell(move q: std.sync.Channel<bool>) { std.sync.Channel.releas
 priv fn is_busy(stage: str) -> bool { stage != "idle" && stage != "done" && stage != "failed" }
 
 pub layer Tuner.Memory: Tuner {
-    let desk: Shared<Mutex<TuneDesk>> = Shared.new_mutex(TuneDesk { view: Tuning {}, stopped: false, sound: .None })
+    let desk: Shared<Mutex<TuneDesk>> = Shared.new_mutex(TuneDesk { takes: [], view: Tuning {}, stopped: false, sound: .None })
     let orders: std.sync.Channel<TuneOrder> = new_tune_orders()
     defer drop_tune_orders(move orders)
     /// Rings when a recording arrives.
@@ -161,6 +186,11 @@ pub layer Tuner.Memory: Tuner {
         out
     }
     fn holds_sound() -> bool { Shared.with_mutex(desk, { d => d.sound.is_some() }) }
+    fn takes() -> Vec<SoundTake> { Shared.with_mutex(desk, { d => d.takes.clone() }) }
+    fn keep_takes(move list: Vec<SoundTake>) {
+        let fresh = move list
+        Shared.with_mutex(desk, { mut d => std.mem.swap(mut d.takes, mut fresh) })
+    }
 }
 
 priv fn show_stage(t: Tuning) needs { State, http.SseHub, Tuner, std.sys.Clock } {
@@ -222,25 +252,22 @@ priv fn let_go() needs { State, Programme, Rooms } {
     Rooms.only(.None)
 }
 
-/// Runs one measurement from start to finish.
-priv fn run_tuning(o: TuneOrder)
+/// Wakes the named rooms and nobody else. Returns those with a speaker, by name, or `None` when that
+/// failed, which is then shown. Fewer than `least` are not enough. Whoever calls this lets go again.
+fn wake_rooms(mut t: Tuning, o: TuneOrder, least: u64) -> Option<Vec<str>>
     needs { State, http.SseHub, Tuner, Programme, Rooms, std.sys.Clock } {
-    let t = Tuning { stage: "waking", can_undo: Tuner.view().can_undo }
-    if Programme.current() != 0 { return show_stage(failed(t, "music")) }
-    show_stage(t)
     let rooms = rooms_to_tune(o)
-    if rooms.len() < 2 || rooms.len() > MOST_ROOMS { return show_stage(failed(t, "rooms")) }
+    if rooms.len() < least || rooms.len() > MOST_ROOMS { show_stage(failed(t, "rooms")); return .None }
     // Before anything is woken.
     Rooms.only(.Some(rooms.map { r => r.0.clone() }))
     Rooms.set_music(true)
-    defer let_go()
     let began = steady_us()
     let ready = began
     while (rooms.any({ r => !r.1 }) && steady_us() - began < WAKE_US) || steady_us() < ready {
         // One of them is still asleep, so whenever the last one comes, it needs its time.
         if steady_us() - began < WAKE_US && rooms.any({ r => !r.1 }) { ready = steady_us() + CLOCK_US }
-        if Tuner.is_stopped() || std.tasks.scope_cancelled() { return show_stage(failed(t, "stopped")) }
-        if Programme.current() != 0 { return show_stage(failed(t, "music")) }
+        if Tuner.is_stopped() || std.tasks.scope_cancelled() { show_stage(failed(t, "stopped")); return .None }
+        if Programme.current() != 0 { show_stage(failed(t, "music")); return .None }
         std.sys.Clock.sleep(std.time.millis(250))
         rooms = rooms_to_tune(o)
     }
@@ -251,11 +278,21 @@ priv fn run_tuning(o: TuneOrder)
         t.rooms.push(TunedRoom { room: slug(r.0), name: r.0.clone(), delay_ms: delay, next_ms: delay })
         if r.1 { names.push(r.0.clone()) }
     }
-    if rooms.len() < 2 || rooms.len() > MOST_ROOMS { return show_stage(failed(t, "rooms")) }
-    if names.len() < 2 { return show_stage(failed(t, "asleep")) }
+    if rooms.len() < least || rooms.len() > MOST_ROOMS { show_stage(failed(t, "rooms")); return .None }
+    if names.len() < least { show_stage(failed(t, "asleep")); return .None }
+    .Some(names)
+}
+
+/// Runs one measurement from start to finish.
+priv fn run_tuning(o: TuneOrder)
+    needs { State, http.SseHub, Tuner, Programme, Rooms, std.sys.Clock } {
+    let t = Tuning { stage: "waking", can_undo: Tuner.view().can_undo }
+    if Programme.current() != 0 { return show_stage(failed(t, "music")) }
+    show_stage(t)
+    defer let_go()
+    let .Some(names) = wake_rooms(mut t, o, 2) else { return }
     let p = acoustic.plan(names.len())
-    let slowest: i64 = 0
-    for n in names { slowest = std.num.max(slowest, Rooms.shift(n)) }
+    let slowest = slowest_shift(names)
     let length = READY_US + ((SETTLE + p.length) * turn_chunks()).to_i64() * CHUNK_US + slowest + TAIL_US
     t.seconds = length.to_f64() / 1.0e6
     if !play_turns(mut t, p, names, length) { return }
@@ -273,18 +310,32 @@ priv fn run_tuning(o: TuneOrder)
     }
 }
 
+fn slowest_shift(names: Vec<str>) -> i64 needs { Rooms } {
+    let slowest: i64 = 0
+    for n in names { slowest = std.num.max(slowest, Rooms.shift(n)) }
+    slowest
+}
+
 /// Lets the rooms take their turns. Returns false if that was cut short, which is then shown.
 priv fn play_turns(mut t: Tuning, p: acoustic.Plan, names: Vec<str>, length: i64) -> bool
     needs { State, http.SseHub, Tuner, Programme, Rooms, std.sys.Clock } {
     let signals: Vec<Vec<f32>> = [acoustic.signal(v) for v in 0..names.len()]
+    let turns: Vec<Option<str>> = [Option<str>.None for _ in 0..SETTLE]
+    for n in 0..p.length { turns.push(if p.speaker(n) is .Some(v) { .Some(names[v].clone()) } else { Option<str>.None }) }
+    play_plan(mut t, turns, length, { chunk => turn_chunk(p, signals, chunk) }, { _ => () })
+}
+
+/// Plays a programme in which rooms take turns, `sound` giving each chunk, and shows how it goes.
+/// `meanwhile` is called about ten times a second with the time since the first chunk was heard, in
+/// microseconds. Returns false if it was cut short.
+fn play_plan(mut t: Tuning, turns: Vec<Option<str>>, length: i64, sound: (u64) -> Vec<u8>, meanwhile: (i64) -> ()) -> bool
+    needs { State, http.SseHub, Tuner, Programme, Rooms, std.sys.Clock } {
     t.stage = "playing"
     show_stage(t)
     let began = steady_us()
     let start = began + READY_US
     let run = Programme.begin(start)
-    let turns: Vec<Option<str>> = [Option<str>.None for _ in 0..SETTLE]
-    for n in 0..p.length { turns.push(if p.speaker(n) is .Some(v) { .Some(names[v].clone()) } else { Option<str>.None }) }
-    Rooms.take_turns(Turns { run, each: turn_chunks(), rooms: turns })
+    Rooms.take_turns(Turns { run, each: turn_chunks(), rooms: turns.clone() })
     let sent: u64 = 0
     let why = ""
     let end = began + length
@@ -294,9 +345,10 @@ priv fn play_turns(mut t: Tuning, p: acoustic.Plan, names: Vec<str>, length: i64
         if !why.is_empty() { break }
         // A few seconds ahead, like music, and silence to the very end so that nothing is cut off.
         while Programme.end_at() < std.num.min(steady_us() + 4_000_000, end) {
-            Programme.add(turn_chunk(p, signals, sent))
+            Programme.add(sound(sent))
             sent += 1
         }
+        meanwhile(steady_us() - start)
         std.sys.Clock.sleep(std.time.millis(100))
     }
     if why != "music" {
@@ -355,10 +407,10 @@ fn judge(before: Tuning, names: Vec<str>, m: acoustic.Measured, wish: Option<str
 }
 
 /// Waits for someone to start a measurement, again and again, until the program stops.
-pub fn keep_tuning() needs { State, http.SseHub, Tuner, Programme, Rooms, std.sys.Clock } {
+pub fn keep_tuning(dir: str) needs { State, http.SseHub, Tuner, Programme, Rooms, std.sys.Fs, std.sys.Clock } {
     while !std.tasks.scope_cancelled() {
         let .Some(o) = Tuner.next() else { return }
-        run_tuning(o)
+        if o.whole == .Some(true) { run_whole(o, dir) } else { run_tuning(o) }
     }
 }
 
@@ -425,7 +477,8 @@ pub fn tuning_now(dir: str) -> Tuning needs { Tuner, Rooms, std.sys.Fs } {
     let t = Tuner.view()
     // Rooms are measured under their first names, and shown under the ones that people gave them.
     for i in 0..t.rooms.len() { t.rooms[i].name = Rooms.called(t.rooms[i].name) }
-    t.can_undo = saved_before(dir).is_some()
+    let s = saved_sound(dir)
+    t.can_undo = saved_before(dir).is_some() || (s.with_timing && s.before.is_some())
     t
 }
 
@@ -434,7 +487,8 @@ pub fn change_tuning(route: u32, o: TuneOrder, dir: str) -> http.Response
     needs { State, http.SseHub, Tuner, Rooms, std.sys.Fs, std.sys.Clock } {
     match route {
         21 => {
-            if (o.rooms ?? []).len() < 2 { return http.Response.text(400, "name at least two rooms\n") }
+            let least: u64 = if o.whole == .Some(true) && o.more == .Some(true) { 1 } else { 2 }
+            if (o.rooms ?? []).len() < least { return http.Response.text(400, "name at least two rooms\n") }
             if is_music_on() { return http.Response.text(409, "pause the music first\n") }
             if !Tuner.start(o.clone()) { return http.Response.text(409, "a measurement is already running\n") }
             http.Response.empty(202)
@@ -445,14 +499,29 @@ pub fn change_tuning(route: u32, o: TuneOrder, dir: str) -> http.Response
             let old = Rooms.delays()
             let next = with_tuned(old, t)
             if spread(next) > WIDEST_MS { return http.Response.text(409, "the rooms are too far apart to be corrected\n") }
+            if t.whole {
+                let why = use_takes(Tuner.takes(), dir)
+                if !why.is_empty() { return http.Response.text(409, "$why\n") }
+            } else {
+                // This correction is undone by itself, and what was matched before stays.
+                let s = saved_sound(dir)
+                if s.with_timing {
+                    s.with_timing = false
+                    let _ = save_sound(dir, s)
+                }
+            }
             if !use_delays(SavedDelays { now: next, before: .Some(old) }, dir) { return http.Response.text(500, "the timing could not be stored\n") }
             t.applied = true
             Tuner.show(t)
             http.Response.empty(202)
         }
         24 => {
-            let .Some(old) = saved_before(dir) else { return http.Response.text(409, "there is nothing to undo\n") }
-            if !use_delays(SavedDelays { now: old, before: .None }, dir) { return http.Response.text(500, "the timing could not be stored\n") }
+            let sound = saved_sound(dir)
+            let both = sound.with_timing && sound.before.is_some()
+            let old = saved_before(dir)
+            if old.is_none() && !both { return http.Response.text(409, "there is nothing to undo\n") }
+            if both { if !undo_sound(dir).is_good() { return http.Response.text(500, "the sound could not be stored\n") } }
+            if old is .Some(list) { if !use_delays(SavedDelays { now: list, before: .None }, dir) { return http.Response.text(500, "the timing could not be stored\n") } }
             // The result was measured with the delays that are now gone.
             Tuner.show(Tuning {})
             http.Response.empty(202)

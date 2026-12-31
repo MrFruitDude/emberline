@@ -116,7 +116,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
             defer std.tasks.Task.cancel(move own_rules)
             let sounds = fork { keep_sound(dir) }
             defer std.tasks.Task.cancel(move sounds)
-            let ears = fork { keep_tuning() }
+            let ears = fork { keep_tuning(dir) }
             defer std.tasks.Task.cancel(move ears)
             let agents = fork { scripts.run() }
             defer std.tasks.Task.cancel(move agents)

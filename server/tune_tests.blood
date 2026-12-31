@@ -69,7 +69,7 @@ test "rooms are measured, corrected, measured again and put back, and no sound i
         for h in HOUSE { publish([room_switch(h.0, "chosen", true), room_switch(h.0, "connected", true)], 1) }
         let page = http.TestServer.new()?
         scope {
-            let job = fork { keep_tuning() }
+            let job = fork { keep_tuning(dir) }
             defer std.tasks.Task.cancel(move job)
             // There is no "all rooms".
             assert page.call(tune_post("/api/tune").body_text("{}")).status == 400
@@ -117,7 +117,7 @@ test "a measurement that is stopped, or that nobody records, leaves nothing behi
     provide { std.sys.Clock = Hurry(zero), State.Memory, Programme.Memory, http.SseHub.None, Rooms.Memory([]), Tuner.Memory } {
         for h in HOUSE { publish([room_switch(h.0, "chosen", true), room_switch(h.0, "connected", true)], 1) }
         scope {
-            let job = fork { keep_tuning() }
+            let job = fork { keep_tuning("/nonexistent") }
             defer std.tasks.Task.cancel(move job)
             assert Tuner.start(TuneOrder { rooms: .Some(["kitchen", "hall"]), reference: .None })
             while Tuner.view().stage != "playing" {}
@@ -178,7 +178,7 @@ test "rooms that sleep are waited for, and one that never wakes is left out" {
     provide { std.sys.Clock = Hurry(zero), State.Memory, Programme.Memory, http.SseHub.None, Rooms.Memory([]), Tuner.Memory } {
         publish([room_switch("Kitchen", "chosen", true), room_switch("Hall", "chosen", true), room_switch("Hall", "connected", true)], 1)
         scope {
-            let job = fork { keep_tuning() }
+            let job = fork { keep_tuning("/nonexistent") }
             defer std.tasks.Task.cancel(move job)
             assert Tuner.start(TuneOrder { rooms: .Some(["kitchen", "hall"]), reference: .None })
             while !Rooms.music() {}
@@ -203,7 +203,7 @@ test "rooms that were not named are never woken or played on" {
     provide { std.sys.Clock = Hurry(zero), State.Memory, Programme.Memory, http.SseHub.None, Rooms.Memory([]), Tuner.Memory } {
         for h in HOUSE { publish([room_switch(h.0, "chosen", true), room_switch(h.0, "connected", true)], 1) }
         scope {
-            let job = fork { keep_tuning() }
+            let job = fork { keep_tuning("/nonexistent") }
             defer std.tasks.Task.cancel(move job)
             assert Tuner.start(TuneOrder { rooms: .Some(["kitchen", "hall"]), reference: .None })
             let played = false

@@ -444,13 +444,16 @@ fn Levels.is_changed(l: Levels) -> bool { l.changed }
 fn Levels.take_changed(mut l: Levels) -> bool { std.mem.replace(mut l.changed, false) }
 
 /// Begins to match. The shared level becomes the average of what `playing` rooms have now, so the
-/// whole stays as loud as it was.
+/// whole stays as loud as it was. Rooms that were matched until a moment ago still know their volumes
+/// from before that.
 fn Levels.switch_on(mut l: Levels, playing: Vec<str>) {
     if l.book.on { return }
+    let again = l.book.rooms.any { r => r.was.is_some() }
+    let moved = if again { l.book.level - l.book.level_was } else { 0.0 }
     let (sum, count) = (0.0f64, 0.0f64)
     for i in 0..l.live.len() {
         let .Some(p) = l.live[i].now else { continue }
-        l.book.rooms[i].was = .Some(p)
+        if l.book.rooms[i].was.is_none() { l.book.rooms[i].was = .Some(p) }
         if p == 0 || !l.book.rooms[i].on || !l.book.rooms[i].is_measured() || !playing.contains(l.book.rooms[i].room) { continue }
         sum += l.live[i].curve.db(p.to_f64()) - l.book.rooms[i].trim
         count += 1.0
@@ -458,7 +461,7 @@ fn Levels.switch_on(mut l: Levels, playing: Vec<str>) {
     l.book.on = true
     l.refresh()
     l.book.level = std.f64.min(if count > 0.0 { sum / count } else { l.level_of(40.0) }, l.top())
-    l.book.level_was = l.book.level
+    l.book.level_was = l.book.level - moved
     l.changed = true
     l.refresh()
 }
@@ -477,6 +480,7 @@ fn Levels.switch_off(mut l: Levels) -> Vec<(str, u64)> {
         let to = if p == 0 || l.live[i].muted { 0.0 } else { l.live[i].curve.percent(l.live[i].curve.db(p.to_f64()) + by) }
         out.push((l.book.rooms[i].room.clone(), std.num.min(std.f64.round(to).to_u64(), l.book.rooms[i].most)))
     }
+    for r in mut l.book.rooms { r.was = .None }
     l.book.on = false
     l.changed = true
     l.refresh()

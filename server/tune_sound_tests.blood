@@ -1,0 +1,155 @@
+/// The whole measurement, from the page's first press to matched rooms, with made-up speakers.
+namespace server
+
+/// How late, which scale (see `MadeUpBox`), how loud at the telephone, and how much of its highs it has.
+priv struct TestBox { name: str, late: i64, box: MadeUpBox, dull: f64 }
+
+priv fn test_boxes() -> Vec<TestBox> {
+    [
+        TestBox { name: "Kitchen", late: 41_250, box: MadeUpBox { name: "Kitchen", kind: 0, loud: -12.0, steps: 100, percent: 40 }, dull: 0.0 }
+        TestBox { name: "Hall", late: 87_500, box: MadeUpBox { name: "Hall", kind: 1, loud: -4.0, steps: 100, percent: 30 }, dull: 0.35 }
+        TestBox { name: "Attic", late: 3_000, box: MadeUpBox { name: "Attic", kind: 0, loud: -34.0, steps: 100, percent: 55 }, dull: 0.0 }
+    ]
+}
+
+/// Lets the speakers play and obey while the server says so, and returns what a telephone hears.
+priv fn whole_house(mut all: Vec<TestBox>, seed: u64) -> Vec<u8> needs { Programme, Rooms, Tuner, std.sys.Clock } {
+    let began = steady_us()
+    let air: Vec<f64> = Vec.filled((Tuner.view().seconds * 48_000.0).to_u64() + 4_800, 0.0f64)
+    let next: Vec<u64> = [0 for _ in all]
+    let last: Vec<f64> = [0.0 for _ in all]
+    while Tuner.view().stage == "playing" {
+        let run = Programme.current()
+        for i in 0..all.len() {
+            let _ = all[i].box.obey()
+            let gain = std.f64.pow(10.0, all[i].box.db(all[i].box.percent) / 20.0)
+            // A volume holds for what is heard now, not for what is on its way.
+            while run != 0 && Programme.chunk(next[i]) is .Some(c) && c.at + all[i].late <= steady_us() {
+                next[i] = c.number + 1
+                if Rooms.is_hushed(all[i].name, run, c.number) { continue }
+                let at = (c.at + Rooms.shift(all[i].name) + all[i].late - began) * 48 / 1_000
+                for f in 0..CHUNK_BYTES / 4 {
+                    last[i] = last[i] * all[i].dull + std.bytes.load_i16_le(c.sound, f * 4).to_f64() * (1.0 - all[i].dull)
+                    let to = at + f.to_i64()
+                    if to >= 0 && to < air.len().to_i64() { air[to.to_u64()] = air[to.to_u64()] + last[i] * gain }
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let dice = acoustic.Dice.new(seed)
+    let out = std.bytes.Bytes.with_capacity(air.len() * 2)
+    for a in air { out.push_u16_le((std.num.clamp(std.f64.round(a + dice.roll() * 6.0 - 3.0).to_i64(), -32_768, 32_767) & 65_535).to_u16()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The page: records and sends for as long as it is asked to. Returns the result and how many takes it was.
+priv fn hold_phone(mut page: http.TestServer, mut all: Vec<TestBox>) -> (Tuning, u64) needs { http.Exchange, Programme, Rooms, Tuner, std.sys.Clock } {
+    let takes: u64 = 0
+    while is_busy(Tuner.view().stage) {
+        if Tuner.view().stage == "playing" {
+            let heard = whole_house(mut all, takes + 3)
+            if Tuner.view().stage == "waiting" {
+                assert page.call(tune_post("/api/tune/recording/48000").body_bytes(heard)).status == 202
+                takes += 1
+                while Tuner.view().stage == "waiting" { std.sys.Clock.sleep(std.time.millis(20)) }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    (Tuner.view(), takes)
+}
+
+priv fn loudness_now(b: TestBox) -> f64 needs { Rooms } { b.box.db(b.box.percent) + Rooms.version(b.name).gain }
+
+test "a whole run finds the scale of each speaker, matches them, and one press undoes it" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    let zero = std.perf.now_ns()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let temp = std.r#test.TempDir.with_prefix("whole")?
+    let dir = temp.path()
+    defer std.r#test.TempDir.close_quiet(move temp)
+    provide { std.sys.Clock = Hurry(zero), State.Memory, Programme.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Web("", "", dir, access, page_files) } {
+        let all = test_boxes()
+        for b in all {
+            publish([room_switch(b.name, "chosen", true), room_switch(b.name, "connected", true)], 1)
+            let _ = Rooms.heard_volume(b.name, b.box.percent)
+        }
+        let old: Vec<u64> = [b.box.percent for b in all]
+        let page = http.TestServer.new()?
+        scope {
+            let job = fork { keep_tuning(dir) }
+            defer std.tasks.Task.cancel(move job)
+            assert page.call(tune_post("/api/tune").body_text(r#"{"rooms":["kitchen","hall","attic"],"reference":"kitchen","whole":true}"#)).status == 202
+            let (t, takes) = hold_phone(mut page, mut all)
+            assert t.stage == "done" && t.whole && takes == 2 && !Tuner.holds_sound()
+            for r in t.rooms { assert r.sound == "good" && r.tone }
+            assert std.f64.abs(late_of(t, "hall") - 46.25) < 0.1
+            assert t.near == [["kitchen", "hall", "attic"]]
+            // Every speaker has its own volume again, and nothing has changed yet.
+            for i in 0..3u64 {
+                let _ = all[i].box.obey()
+                assert all[i].box.percent == old[i]
+            }
+            assert !Rooms.is_matched() && saved_sound(dir).put_back.is_empty()
+            // How loud they are now, as it was told, is true.
+            assert std.f64.abs(((t.rooms[1].louder_db ?? 99.0) - (t.rooms[2].louder_db ?? 0.0)) - (all[1].box.db(30) - all[2].box.db(55))) < 1.5
+
+            assert page.call(tune_post("/api/tune/apply")).status == 202
+            assert Rooms.is_matched()
+            for n in 0..60i64 {
+                for b in mut all { let _ = b.box.obey() }
+                let _ = Rooms.glide(1 + n * 200_000)
+            }
+            for b in all { assert std.f64.abs(loudness_now(b) - loudness_now(all[0])) < 1.5 }
+            assert std.f64.abs((Rooms.shift("Hall") - Rooms.shift("Attic")).to_f64() + 84_500.0) < 200.0
+
+            assert page.call(tune_post("/api/tune/undo")).status == 202
+            for i in 0..3u64 {
+                let _ = all[i].box.obey()
+                assert all[i].box.percent == old[i]
+            }
+            assert !Rooms.is_matched() && Rooms.delays().is_empty() && Rooms.sound().rooms.all { r => r.curve.is_empty() }
+        }
+    }
+    }
+}
+
+test "a whole run that is stopped in the middle gives every speaker its volume back" {
+    let zero = std.perf.now_ns()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let temp = std.r#test.TempDir.with_prefix("whole")?
+    let dir = temp.path()
+    defer std.r#test.TempDir.close_quiet(move temp)
+    provide { std.sys.Clock = Hurry(zero), State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Tuner.Memory } {
+        let all = test_boxes()
+        for b in all {
+            publish([room_switch(b.name, "chosen", true), room_switch(b.name, "connected", true)], 1)
+            let _ = Rooms.heard_volume(b.name, b.box.percent)
+        }
+        scope {
+            let job = fork { keep_tuning(dir) }
+            defer std.tasks.Task.cancel(move job)
+            assert Tuner.start(TuneOrder { rooms: .Some(["kitchen", "hall", "attic"]), reference: .None, whole: .Some(true) })
+            while Tuner.view().stage != "playing" { std.sys.Clock.sleep(std.time.millis(20)) }
+            let end = steady_us() + 8_000_000
+            let highest: u64 = 0
+            while steady_us() < end {
+                for b in mut all {
+                    let _ = b.box.obey()
+                    highest = std.num.max(highest, b.box.percent)
+                }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            assert highest == 75 && saved_sound(dir).put_back.len() == 3
+            Tuner.stop()
+            assert wait_until_over().why == "stopped"
+            std.sys.Clock.sleep(std.time.millis(500))
+            for b in mut all { let _ = b.box.obey() }
+            assert all[0].box.percent == 40 && all[1].box.percent == 30 && all[2].box.percent == 55
+            assert saved_sound(dir).put_back.is_empty() && Programme.current() == 0
+        }
+    }
+    }
+}

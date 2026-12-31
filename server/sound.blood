@@ -10,6 +10,8 @@ pub struct SavedSound {
     @std.Json(omit_empty)
     pub before: Option<SoundBook> = .None
     pub put_back: Vec<OwnVolume> = []
+    /// The rooms were put in time in the same go, so undoing the timing undoes this too.
+    pub with_timing: bool = false
 }
 
 @derive(std.Json, Eq, Show)

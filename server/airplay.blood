@@ -340,7 +340,7 @@ priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
             // After a break in the middle of the music it keeps what it has. Somebody may have used its
             // own remote since our last order.
             let volume = if o.number > 0 && !(lost_it && o.number == order) { Option.Some(o.percent) } else { Option<u64>.None }
-            let plan = link.airplay.Plan { way, codec, precise, known: known.clone(), volume, last_volume: if lost_it { Rooms.volume(s.name) } else { .None } }
+            let plan = link.airplay.Plan { way, codec, precise, known: known.clone(), volume, last_volume: if lost_it { Rooms.own_volume(s.name) } else { .None } }
             v.order = o.number
             result = try airplay_once(s.name, addr, plan, failures > 0, mut v)
             let ready = v.ready_at != 0
