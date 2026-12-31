@@ -1,0 +1,108 @@
+namespace music.mix
+
+priv fn span(from: f64, to: f64) -> music.beat.Span { music.beat.Span { from, to } }
+
+/// A song of 200 seconds at 120 BPM.
+priv fn song(first: Vec<music.beat.Span>, last: Vec<music.beat.Span>) -> music.beat.Ends {
+    music.beat.Ends {
+        start: 0.0, end: 200.0, last: 200.0, heard: 200.0,
+        intro: .Some(music.beat.Grid { period: 0.5, bar: 0.0, from: 0.0, to: 40.0 }),
+        outro: .Some(music.beat.Grid { period: 0.5, bar: 160.0, from: 158.0, to: 199.5 }),
+        first_voices: first.clone(), last_voices: last.clone(),
+    }
+}
+
+priv fn beatless(first: Vec<music.beat.Span>, last: Vec<music.beat.Span>) -> music.beat.Ends {
+    music.beat.Ends { intro: .None, outro: .None, ..song(first, last) }
+}
+
+priv fn lasts(join: Join) -> f64 {
+    match join {
+        .Beats(m) => m.length()
+        .Overlap(ms) | .TalkIn(ms) | .TalkOut(ms) => ms.to_f64() / 1000.0
+    }
+}
+
+test "without singers the blend is as long as it can be" {
+    assert std.f64.abs(lasts(best_join(song([], []), song([], []), .TwoSongs, 0.0)) - 16.0) < 0.01
+    // One singer alone is no reason to hurry either.
+    assert std.f64.abs(lasts(best_join(song([], [span(150.0, 200.0)]), song([], []), .TwoSongs, 0.0)) - 16.0) < 0.01
+    assert std.f64.abs(lasts(best_join(song([], []), song([span(0.0, 40.0)], []), .TwoSongs, 0.0)) - 16.0) < 0.01
+}
+
+test "the blend fits between the last line and the first one" {
+    // The old singer stops 5 seconds before the end, and the new one starts at once.
+    let join = best_join(song([], [span(150.0, 195.0)]), song([span(0.0, 40.0)], []), .TwoSongs, 0.0)
+    assert join is .Beats(_) && std.f64.abs(lasts(join) - 4.0) < 0.01
+    // The new singer waits 9 seconds: half of the long blend.
+    let later = best_join(song([], [span(150.0, 200.0)]), song([span(9.0, 40.0)], []), .TwoSongs, 0.0)
+    assert std.f64.abs(lasts(later) - 8.0) < 0.01
+}
+
+test "two who sing right up to the edge take turns on the beat" {
+    let join = best_join(song([], [span(150.0, 200.0)]), song([span(0.0, 40.0)], []), .TwoSongs, 0.0)
+    let .Beats(m) = join else { fail std.NotFound {} }
+    assert m.beats == 1.0
+    // The new song's bar line is where the old song ends.
+    assert std.f64.abs(m.new_from + m.beats * m.new_period) < 0.001
+    assert std.f64.abs(m.old_from + m.beats * m.old_period - 200.0) < 0.001
+    assert best_join(beatless([], [span(150.0, 200.0)]), beatless([span(0.0, 40.0)], []), .TwoSongs, 0.0) is .Overlap(400)
+}
+
+test "nobody talks over a singer" {
+    let clip = music.beat.Ends { last: 20.0, end: 20.0, heard: 20.0, ..beatless([span(0.0, 20.0)], [span(0.0, 20.0)]) }
+    assert best_join(song([], []), clip, .IntoClip, 0.0) is .TalkIn(4_000)
+    assert best_join(song([], [span(150.0, 197.5)]), clip, .IntoClip, 0.0) is .TalkIn(2_000)
+    assert best_join(song([], [span(150.0, 200.0)]), clip, .IntoClip, 0.0) is .TalkIn(400)
+    assert best_join(clip, song([], []), .OutOfClip, 0.0) is .TalkOut(6_000)
+    assert best_join(clip, song([span(3.2, 30.0)], []), .OutOfClip, 0.0) is .TalkOut(3_000)
+    assert best_join(clip, song([span(0.0, 30.0)], []), .OutOfClip, 0.0) is .TalkOut(400)
+    // A jingle without words is faded like music.
+    let jingle = music.beat.Ends { last: 8.0, end: 8.0, heard: 8.0, ..beatless([], []) }
+    assert best_join(song([], []), jingle, .IntoClip, 0.0) is .Overlap(4_000)
+}
+
+test "a song that is still arriving is only trusted as far as it was heard" {
+    let old = song([], [span(150.0, 200.0)])
+    let new = music.beat.Ends { heard: 5.0, ..song([], []) }
+    assert lasts(best_join(old, new, .TwoSongs, 0.0)) < 8.1
+    // Nobody sings at the end of this one, so nothing can go wrong.
+    assert std.f64.abs(lasts(best_join(song([], []), new, .TwoSongs, 0.0)) - 16.0) < 0.01
+}
+
+test "what was already sent cannot be blended anymore, and a decision comes in time" {
+    let old = song([], [])
+    let new = song([], [])
+    assert std.f64.abs(lasts(best_join(old, new, .TwoSongs, 185.0)) - 8.0) < 0.01
+    assert best_join(old, new, .TwoSongs, 199.9) is .Overlap(400)
+    // Second by second, with one more second of the new song each time.
+    let decided = 0.0f64
+    for second in 176..200 {
+        let part = music.beat.Ends { heard: (second - 175).to_f64(), ..song([], []) }
+        if decide(old, part, .TwoSongs, second.to_f64()) is .Some(join) {
+            assert starts_at(join, old) >= second.to_f64()
+            decided = second.to_f64()
+            break
+        }
+    }
+    assert decided > 0.0
+}
+
+/// Whatever the singers do, they are never together for longer than a word.
+test "no two singers at once" (seed: u64, mut random: std.Tape) {
+    let first: Vec<music.beat.Span> = []
+    let last: Vec<music.beat.Span> = []
+    let at = 0.0f64
+    for _ in 0..random.pick(6) {
+        let from = at + random.pick(100).to_f64() / 10.0
+        at = from + 0.5 + random.pick(120).to_f64() / 10.0
+        first.push(span(from, at))
+        last.push(span(200.0 - at, 200.0 - from))
+    }
+    let beat = random.pick(2) == 0
+    let old = if beat { song([], last) } else { beatless([], last) }
+    let new = if beat { song(first, []) } else { beatless(first, []) }
+    for meeting in [Meeting.TwoSongs, .IntoClip, .OutOfClip] {
+        assert both_at_once(best_join(old, new, meeting, 0.0), old, new) <= 0.41
+    }
+}

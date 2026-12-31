@@ -67,7 +67,7 @@ priv fn Together.beat(t: Together, piece: u64) -> f64 {
 /// Everything above the bass crosses over slowly. The bass changes hands within half a beat, right
 /// before the bar line in the middle, because two basslines at once turn to mud.
 priv fn Together.mix(mut t: Together, from: f64, to: f64, mut out: Vec<f32>) {
-    let middle = std.f64.floor(t.plan.beats / 8.0) * 4.0
+    let middle = if t.plan.beats < 8.0 { t.plan.beats / 2.0 } else { std.f64.floor(t.plan.beats / 8.0) * 4.0 }
     for i in 0..PIECE {
         let part = i.to_f64() / PIECE.to_f64()
         let far = ((t.done.to_f64() + part) / t.pieces.to_f64()).to_f32()

@@ -1,0 +1,222 @@
+/// What the host remembers: styles of artists, the listener's taste, and what was played when.
+namespace music.radio
+
+@derive(std.Json)
+pub struct Song {
+    /// The address the player knows it by.
+    pub id: str
+    pub title: str
+    pub artist: str
+    pub artist_id: str
+    /// 0 when unknown.
+    pub year: u64
+    pub genres: Vec<str>
+    pub seconds: f64
+    /// From 0 to 100.
+    pub popularity: u64
+    /// Address of a short sample, or empty.
+    pub preview: str
+}
+
+/// The same recording under another edition or service has the same key.
+pub fn Song.key(s: Song) -> str {
+    let title = s.title.lower()
+    for mark in [" - ", " (", " [", " feat"] {
+        let at = title.find(mark) ?? 0
+        if at > 0 { title = title[0..at].clone() }
+    }
+    "${s.artist.lower()}|$title"
+}
+
+/// A song that the service calls similar to another one.
+struct Tip { song: Song, hint: Mix, seed: str }
+
+pub struct Memory {
+    /// By artist name in small letters. An empty mix means that nobody knows.
+    priv artists: Map<str, Mix>
+    /// Styles of single songs, by ear.
+    priv ears: Map<str, Mix>
+    /// How much the listener has of an artist, and how it went lately.
+    priv love: Map<str, f32>
+    priv library: Vec<Song>
+    priv in_library: Set<str>
+    priv tips: Vec<Tip>
+    /// When a clip, by file, and a song, by key, played last.
+    priv clip_at: Map<str, f64>
+    priv song_at: Map<str, f64>
+    priv judge: Judge
+    pub taste_at: f64
+}
+
+const MOST_LIBRARY: u64 = 15_000
+const MOST_TIPS: u64 = 500
+
+pub fn Memory.new() -> Memory {
+    Memory {
+        artists: Map.new(), ears: Map.new(), love: Map.new(), library: [], in_library: Set.new(), tips: [],
+        clip_at: Map.new(), song_at: Map.new(), judge: Judge.new(), taste_at: 0.0,
+    }
+}
+
+/// Weighs what speaks for a song. Starts with common sense, and moves a little with every radio
+/// song that is played to the end or skipped.
+@derive(std.Json)
+pub struct Judge { pub weights: Vec<f32>, pub bias: f32 }
+
+/// Station, artist, songs before, own library, popularity, year, taste, similar to a picked song.
+const REASONS: u64 = 8
+
+fn Judge.new() -> Judge { Judge { weights: [1.6, 0.8, 1.4, 0.1, 0.3, 0.3, 1.0, 1.2], bias: -2.2 } }
+
+fn Judge.score(j: Judge, reasons: Vec<f32>) -> f32 {
+    let sum = j.bias
+    for i in 0..REASONS { sum += j.weights[i] * reasons[i] }
+    sum
+}
+
+fn Judge.learn(mut j: Judge, reasons: Vec<f32>, liked: bool) {
+    let expected = 1.0 / (1.0 + std.f32.exp(-j.score(reasons)))
+    let step = 0.05 * (if liked { 1.0 } else { 0.0 } - expected)
+    for i in 0..REASONS { j.weights[i] = std.f32.min(std.f32.max(j.weights[i] + step * reasons[i], 0.0), 4.0) }
+    j.bias = std.f32.min(std.f32.max(j.bias + step, -4.0), 1.0)
+}
+
+/// Keeps the genres of an artist. An empty list is remembered too.
+pub fn Memory.artist(mut m: Memory, words: Lexicon, name: str, genres: [str]) {
+    m.artists.insert(name.lower(), words.mix(genres))
+}
+
+pub fn Memory.heard(mut m: Memory, song: str, mix: Mix) { m.ears.insert(song.clone(), mix.clone()) }
+
+/// A song that the listener keeps, for example in a playlist. Every list it is in counts.
+pub fn Memory.kept(mut m: Memory, song: Song) {
+    let name = song.artist.lower()
+    m.love.insert(name.clone(), (m.love.lookup(name) ?? 0.0) + 1.0)
+    let key = song.key()
+    if m.library.len() < MOST_LIBRARY && !m.in_library.contains(key) {
+        m.in_library.insert(key.clone())
+        m.library.push(song.clone())
+    }
+}
+
+/// Starts to collect the taste anew. What went well or badly lately has moved the judge already.
+pub fn Memory.forget_taste(mut m: Memory) {
+    m.love = Map.new()
+    m.library = []
+    m.in_library = Set.new()
+}
+
+pub fn Memory.tip(mut m: Memory, song: Song, hint: Mix, seed: str) {
+    let key = song.key()
+    if (m.tips.any { t => t.song.id == song.id || t.song.key() == key }) { return }
+    if m.tips.len() >= MOST_TIPS { let _ = m.tips.remove(0) ?? { return } }
+    m.tips.push(Tip { song: song.clone(), hint: hint.clone(), seed: seed.clone() })
+}
+
+/// Forgets a song that cannot be played anymore.
+pub fn Memory.gone(mut m: Memory, id: str) {
+    m.library.retain { s => s.id != id }
+    m.tips.retain { t => t.song.id != id }
+}
+
+/// The style of a song, as well as it is known. `None` when there is nothing to go by.
+pub fn Memory.style(m: Memory, words: Lexicon, song: Song) -> Option<Mix> { m.style_with(words, song, .None) }
+
+/// The same, with the style of a song that is called similar to it. The ear alone is often wrong
+/// about details, so a hint counts more.
+pub fn Memory.style_with(m: Memory, words: Lexicon, song: Song, hint: Option<Mix>) -> Option<Mix> {
+    let mix = m.artists.lookup(song.artist.lower()) ?? Mix.none()
+    if !song.genres.is_empty() { mix.add(words.mix(song.genres), 0.5) }
+    if !mix.known() {
+        if m.ears.lookup(song.id) is .Some(ear) { mix.add(ear, 0.5) }
+        if hint is .Some(h) { mix.add(h, 1.0) }
+    }
+    mix.settle()
+    if mix.known() { .Some(mix) } else { .None }
+}
+
+/// From -1 to 1.
+fn Memory.fondness(m: Memory, artist: str) -> f32 {
+    let n = m.love.lookup(artist.lower()) ?? { return 0.0 }
+    if n < 0.0 { std.f32.max(n / 3.0, -1.0) } else { std.f32.min(std.f32.ln(1.0 + n) / 3.0, 1.0) }
+}
+
+/// The style of everything the listener keeps, artist by artist.
+pub fn Memory.taste(m: Memory) -> Mix {
+    let all = Mix.none()
+    let names = m.love.keys_view()
+    let counts = m.love.values_view()
+    for i in 0..names.len() {
+        if counts[i] <= 0.0 { continue }
+        if m.artists.get_view(names[i]) is .Some(mix) { all.add(mix, std.f32.ln(1.0 + counts[i])) }
+    }
+    all.settle()
+    all
+}
+
+/// Artists of the library whose genres are not known, the most loved ones first.
+pub fn Memory.curious(m: Memory, most: u64) -> Vec<Song> {
+    let found: Vec<(f32, u64)> = []
+    let names: Set<str> = Set.new()
+    for i in 0..m.library.len() {
+        let name = m.library[i].artist.lower()
+        if names.contains(name) || m.artists.contains(name) { continue }
+        found.push((m.love.lookup(name) ?? 0.0, i))
+        names.insert(move name)
+    }
+    found.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    [m.library[found[i].1].clone() for i in 0..std.num.min(most, found.len())]
+}
+
+@derive(std.Json)
+struct Styled { name: str, share: Vec<f32> }
+
+@derive(std.Json)
+struct Dated { name: str, at: f64 }
+
+/// The form in which the memory is stored.
+@derive(std.Json)
+struct Saved {
+    artists: Vec<Styled>
+    ears: Vec<Styled>
+    love: Vec<Dated>
+    library: Vec<Song>
+    clip_at: Vec<Dated>
+    song_at: Vec<Dated>
+    judge: Judge
+    taste_at: f64
+}
+
+/// Songs that played longer ago than this may come again anyway.
+const FORGET: f64 = 60.0 * 86_400.0
+
+pub fn Memory.save(m: Memory, now: f64) -> str {
+    std.json.encode(Saved {
+        artists: [Styled { name: m.artists.keys_view()[i].clone(), share: m.artists.values_view()[i].share.clone() } for i in 0..m.artists.len()],
+        ears: [Styled { name: m.ears.keys_view()[i].clone(), share: m.ears.values_view()[i].share.clone() } for i in 0..m.ears.len()],
+        love: [Dated { name: m.love.keys_view()[i].clone(), at: m.love.values_view()[i].to_f64() } for i in 0..m.love.len()],
+        library: m.library.clone(),
+        clip_at: [Dated { name: m.clip_at.keys_view()[i].clone(), at: m.clip_at.values_view()[i] } for i in 0..m.clip_at.len()],
+        song_at: [Dated { name: m.song_at.keys_view()[i].clone(), at: m.song_at.values_view()[i] } for i in 0..m.song_at.len() if now - m.song_at.values_view()[i] < FORGET],
+        judge: m.judge.clone(), taste_at: m.taste_at,
+    })
+}
+
+/// `None` when the text is damaged or from another version. The host then starts afresh.
+pub fn Memory.load(text: str) -> Option<Memory> {
+    let s: Saved = std.json.decode(text) catch { _ => return .None }
+    if s.judge.weights.len() != REASONS { return .None }
+    let m = Memory.new()
+    for a in s.artists { if a.share.len() == STYLES { m.artists.insert(a.name.clone(), Mix { share: a.share.clone() }) } }
+    for a in s.ears { if a.share.len() == STYLES { m.ears.insert(a.name.clone(), Mix { share: a.share.clone() }) } }
+    for d in s.love { m.love.insert(d.name.clone(), d.at.to_f32()) }
+    for song in s.library {
+        m.in_library.insert(song.key())
+        m.library.push(song.clone())
+    }
+    for d in s.clip_at { m.clip_at.insert(d.name.clone(), d.at) }
+    for d in s.song_at { m.song_at.insert(d.name.clone(), d.at) }
+    m.judge = s.judge.clone()
+    m.taste_at = s.taste_at
+    .Some(move m)
+}

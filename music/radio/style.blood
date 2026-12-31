@@ -1,0 +1,164 @@
+/// What kind of music something is: a share for each of 15 styles.
+namespace music.radio
+
+pub const STYLES: u64 = 15
+/// The order of the shares. `rnb` includes soul and funk, `punk` metal, `electronic` house and
+/// techno, `calm` ambient and classical.
+const NAMES: str = "hiphop rnb pop rock punk indie folk country blues jazz electronic latin afro reggae calm"
+
+/// Shares of the styles. They add up to 1, or to 0 when nothing is known.
+@derive(Eq, Show)
+pub struct Mix { pub share: Vec<f32> }
+
+pub fn Mix.none() -> Mix { Mix { share: Vec.filled(STYLES, 0.0) } }
+
+pub fn Mix.known(m: Mix) -> bool { m.share.any { x => x > 0.0 } }
+
+fn style_index(name: str) -> Option<u64> {
+    let i: u64 = 0
+    for n in NAMES.split(" ") {
+        if n == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn Mix.add(mut m: Mix, other: Mix, weight: f32) {
+    for i in 0..STYLES { m.share[i] += other.share[i] * weight }
+}
+
+/// Makes the shares add up to 1.
+pub fn Mix.settle(mut m: Mix) {
+    let sum = 0.0f32
+    for x in m.share { sum += x }
+    if sum > 0.0 { for i in 0..STYLES { m.share[i] /= sum } }
+}
+
+/// How alike two mixes are, from 0 to 1.
+pub fn Mix.like(a: Mix, b: Mix) -> f32 {
+    let both = 0.0f32
+    let aa = 0.0f32
+    let bb = 0.0f32
+    for i in 0..STYLES {
+        both += a.share[i] * b.share[i]
+        aa += a.share[i] * a.share[i]
+        bb += b.share[i] * b.share[i]
+    }
+    if aa == 0.0 || bb == 0.0 { 0.0 } else { both / std.f32.sqrt(aa * bb) }
+}
+
+/// Weights that do not have to add up to 1, written like `rock:0.8,pop:0.2`. Unknown names and
+/// numbers are left out.
+pub fn weights(text: str) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(STYLES, 0.0)
+    for pair in text.split(",") {
+        let parts: Vec<str> = [p.trim().clone() for p in pair.split(":")]
+        if parts.len() != 2 { continue }
+        if style_index(parts[0]) is .Some(i) { out[i] = (std.num.parse_f64(parts[1]) ?? 0.0).to_f32() }
+    }
+    out
+}
+
+/// Words in genre names and the styles they stand for. Services have thousands of genres, but nearly
+/// all are built from these: "swedish melodic rap" is rap, "german indie pop" is indie and pop.
+/// Longer ones come first, and what one has matched is not looked at again.
+priv fn dictionary() -> Vec<str> {
+    [
+        "singer songwriter=folk;old school hip hop=hiphop;drum and bass=electronic;drum n bass=electronic;new jack swing=rnb;neue deutsche welle=pop,rock;neue deutsche harte=punk",
+        "hip hop=hiphop;hip house=electronic;trip hop=electronic,calm;g funk=hiphop;lo fi beats=hiphop,calm;lo fi=indie,calm;k pop=pop;j pop=pop;c pop=pop;r b=rnb;r n b=rnb;rhythm and blues=rnb",
+        "pop punk=punk,pop;pop rock=pop,rock;pop rap=hiphop,pop;pop soul=rnb,pop;trap soul=rnb;rap rock=hiphop,rock;rap metal=punk,hiphop;country rap=country,hiphop;country rock=country,rock;folk rock=folk,rock;folk punk=folk,punk",
+        "folk pop=folk,pop;indie pop=indie,pop;indie rock=indie,rock;indie folk=indie,folk;indie soul=indie,rnb;art pop=indie,pop;art rock=rock;blues rock=blues,rock;soul blues=blues,rnb;jazz rap=hiphop,jazz",
+        "jazz funk=jazz,rnb;acid jazz=jazz,rnb;smooth jazz=jazz,calm;soul jazz=jazz,rnb;neo soul=rnb;dance pop=pop,electronic;electro swing=electronic,jazz;latin pop=latin,pop;latin rock=latin,rock",
+        "latin jazz=latin,jazz;soft rock=rock,pop;yacht rock=rock,pop;hard rock=rock;punk rock=punk,rock;garage rock=rock,indie;uk garage=electronic;surf rock=rock;dream pop=indie;chamber pop=indie",
+        "power pop=pop,rock;adult alternative=indie,rock;alternative rock=rock,indie;alternative metal=punk;new wave=pop,rock;dark wave=indie,electronic;cold wave=indie,electronic;new age=calm;easy listening=calm",
+        "spoken word=;film score=calm;video game=calm;big band=jazz;big room=electronic;bossa nova=latin,jazz;boom bap=hiphop;cloud rap=hiphop;emo rap=hiphop;musica mexicana=latin;reggae fusion=reggae,pop",
+        "deutschrap=hiphop;hiphop=hiphop;rap=hiphop;trap=hiphop;drill=hiphop;grime=hiphop;crunk=hiphop;phonk=hiphop,electronic;turntablism=hiphop;plugg=hiphop;rage=hiphop",
+        "rnb=rnb;soul=rnb;funk=rnb;motown=rnb;disco=rnb,electronic;gospel=rnb;quiet storm=rnb",
+        "britpop=rock,indie;synthpop=pop,electronic;electropop=pop,electronic;hyperpop=pop,electronic;schlager=pop;schlagerparty=pop;pop=pop;boy band=pop;chanson=folk,pop;liedermacher=folk;variete=pop;musicals=pop",
+        "rock=rock;grunge=rock,punk;shoegaze=indie;psychedelic=rock;krautrock=rock,electronic;rockabilly=rock,country;glam=rock;goth=indie,punk",
+        "punk=punk;metal=punk;metalcore=punk;hardcore=punk;emo=punk,indie;screamo=punk;ska=reggae,punk;grindcore=punk",
+        "indie=indie;alternative=indie,rock;bedroom=indie,pop",
+        "folk=folk;acoustic=folk;americana=country,folk;bluegrass=country,folk;celtic=folk;volksmusik=folk",
+        "country=country;honky tonk=country;blues=blues;jazz=jazz;swing=jazz;bebop=jazz",
+        "electronic=electronic;electronica=electronic;electro=electronic;edm=electronic;dance=electronic;eurodance=electronic;house=electronic;techno=electronic;trance=electronic;dubstep=electronic;bassline=electronic",
+        "breakbeat=electronic;idm=electronic;hardstyle=electronic;jungle=electronic;garage=electronic;synthwave=electronic,pop;chillwave=indie,electronic;downtempo=electronic,calm;chillout=calm,electronic",
+        "latin=latin;latino=latin;reggaeton=latin;salsa=latin;bachata=latin;cumbia=latin;merengue=latin;tango=latin;flamenco=latin;samba=latin;sertanejo=latin,country;mpb=latin;corrido=latin;corridos=latin;mariachi=latin",
+        "afrobeat=afro;afrobeats=afro;afropop=afro,pop;afropiano=afro,electronic;amapiano=afro,electronic;afro=afro;alte=afro,rnb;highlife=afro;azonto=afro",
+        "reggae=reggae;dancehall=reggae;dub=reggae;ragga=reggae;soca=reggae,latin;rocksteady=reggae",
+        "ambient=calm;classical=calm;orchestral=calm;orchestra=calm;soundtrack=calm;ost=calm;piano=calm;opera=calm;meditation=calm;sleep=calm;chill=calm;minimalism=calm;neoclassical=calm;lounge=calm,jazz",
+    ]
+}
+
+struct Word { text: str, mix: Mix }
+
+/// Knows genre names.
+pub struct Lexicon { priv words: Vec<Word> }
+
+pub fn Lexicon.new() -> Lexicon {
+    let words: Vec<Word> = []
+    for line in dictionary() { for entry in line.split(";") {
+        let parts: Vec<str> = [p.clone() for p in entry.split("=")]
+        let mix = Mix.none()
+        // The first style of a pair leads.
+        let share = 1.0f32
+        for name in parts[1].split(",") {
+            if style_index(name) is .Some(i) {
+                mix.share[i] = share
+                share = 0.7
+            }
+        }
+        mix.settle()
+        words.push(Word { text: parts[0].clone(), mix: move mix })
+    } }
+    words.sort_by { a, b => b.text.len().cmp(a.text.len()) }
+    Lexicon { words: move words }
+}
+
+/// Only small letters and digits, one space between words and one at each end.
+priv fn plain(tag: str) -> str {
+    let text = tag.lower()
+    for (from, to) in [("ä", "a"), ("ö", "o"), ("ü", "u"), ("é", "e"), ("ú", "u")] { text = text.replace(from, to) }
+    let out = " "
+    for b in std.bytes.of_str(text) {
+        // Letters of other scripts are left out, no genre depends on them.
+        if b >= 128 { continue }
+        if std.text.is_ascii_alnum(b) { out.push_byte(b) } else if !out.ends_with(" ") { out.push(" ") }
+    }
+    if !out.ends_with(" ") { out.push(" ") }
+    out
+}
+
+/// The styles behind a list of genre names. Finer names count more than "Pop" or "Rock", which are
+/// given to almost everything.
+pub fn Lexicon.mix(l: Lexicon, tags: [str]) -> Mix {
+    let all = Mix.none()
+    for tag in tags {
+        let text = plain(tag)
+        let words: u64 = 0
+        for _ in text.trim().split(" ") { words += 1 }
+        let one = Mix.none()
+        for w in l.words {
+            let needle = " ${w.text} "
+            if text.contains(needle) {
+                one.add(w.mix, 1.0)
+                // A bar keeps the words around it from growing together.
+                text = text.replace(needle, " | ")
+            }
+        }
+        if !one.known() {
+            // Made-up words like "neurofunk" or "frenchcore" say it with their ending.
+            for part in text.trim().split(" ") {
+                for w in l.words {
+                    if w.text.len() >= 3 && !w.text.contains(" ") && part.ends_with(w.text) {
+                        one.add(w.mix, 1.0)
+                        break
+                    }
+                }
+            }
+        }
+        one.settle()
+        all.add(one, if words > 1 { 1.5 } else { 1.0 })
+    }
+    all.settle()
+    all
+}

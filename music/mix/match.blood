@@ -9,8 +9,7 @@ const LONGEST: f64 = 24.0
 /// Beats that a grid is trusted beyond the stretch it was found in.
 const BEYOND: f64 = 8.0
 
-/// Two songs with their beats on top of each other. The blend starts and ends on a bar line of
-/// the old song. Times are in seconds from the first sample of each song.
+/// Two songs with their beats on top of each other. The blend ends on a bar line of the old song. Times are in seconds from the first sample of each song.
 @derive(Copy, Eq, Show)
 pub struct Match {
     /// Length of the blend, in beats of the old song.
@@ -35,26 +34,31 @@ fn Match.beat_at(m: Match, t: f64) -> f64 {
     from * t + (to - from) * t * t / (2.0 * m.length())
 }
 
-/// `None` when either song has no steady beat there, or their tempos are too far apart.
-pub fn match_beats(old: music.beat.Ends, new: music.beat.Ends) -> Option<Match> {
-    let .Some(a) = old.outro else { return .None }
-    let .Some(b) = new.intro else { return .None }
+/// Every way to put the beats of two songs on top of each other, longest first. Empty when either
+/// song has no steady beat there, or their tempos are too far apart.
+pub fn matches(old: music.beat.Ends, new: music.beat.Ends) -> Vec<Match> {
+    let .Some(a) = old.outro else { return [] }
+    let .Some(b) = new.intro else { return [] }
     let period = b.period
     while period > a.period * std.f64.sqrt(2.0) { period /= 2.0 }
     while period < a.period / std.f64.sqrt(2.0) { period *= 2.0 }
-    if std.f64.max(period / a.period, a.period / period) > MOST_STRETCH { return .None }
+    if std.f64.max(period / a.period, a.period / period) > MOST_STRETCH { return [] }
 
     // The old song ends on its last bar line, the new one starts on the bar line before its first sound.
     let old_to = bar_line(a, old.end + a.period * 0.5)
     let new_from = bar_line(b, new.start + b.period * 0.1)
-    if old_to > a.to + a.period * BEYOND || new_from < b.from - b.period * BEYOND { return .None }
+    if old_to > a.to + a.period * BEYOND || new_from < b.from - b.period * BEYOND { return [] }
 
-    for bars in [8.0f64, 4.0, 2.0] {
-        let beats = bars * 4.0
-        let m = Match { beats, old_from: old_to - beats * a.period, new_from, old_period: a.period, new_period: period }
-        if m.length() <= LONGEST && m.old_from >= a.from - a.period { return .Some(m) }
+    let list: Vec<Match> = []
+    // One beat is no blend but a handover: the new song starts on the bar line where the old one ends.
+    for beats in [32.0f64, 16.0, 8.0, 4.0, 1.0] {
+        let m = Match {
+            beats, old_from: old_to - beats * a.period, new_from: if beats < 4.0 { new_from - period * beats } else { new_from },
+            old_period: a.period, new_period: period,
+        }
+        if m.length() <= LONGEST && m.old_from >= a.from - a.period { list.push(m) }
     }
-    .None
+    list
 }
 
 /// The last bar line that is not after `at`.

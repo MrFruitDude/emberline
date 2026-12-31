@@ -42,6 +42,19 @@ pub fn Levels.push(mut l: Levels, samples: [f32]) {
 
 pub fn Levels.duration_ms(l: Levels) -> u64 { l.total * 1000 / (l.step * STEPS_PER_SECOND) }
 
+/// The station folder whose clips are never cut, however long they are.
+pub const COMMERCIALS: str = "Commercials"
+/// A finished host line is not cut either, only longer recordings are.
+const WHOLE_MS: u64 = 90_000
+
+/// What to play of a recording that lies in the folder of `station`.
+pub fn Levels.clips(l: Levels, station: str, min_ms: u64, max_ms: u64) -> Vec<Excerpt>
+    requires min_ms > 0 && max_ms >= min_ms * 2 {
+    let end_ms = l.duration_ms()
+    if station == COMMERCIALS || end_ms <= WHOLE_MS { return [Excerpt { start_ms: 0, end_ms }] }
+    l.excerpts(min_ms, max_ms)
+}
+
 /// The excerpts of the recording, in order and without gaps. One no longer than `max_ms` stays whole.
 pub fn Levels.excerpts(l: Levels, min_ms: u64, max_ms: u64) -> Vec<Excerpt>
     requires min_ms > 0 && max_ms >= min_ms * 2 {

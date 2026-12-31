@@ -1,0 +1,146 @@
+/// Usage: host FOLDER MEMORY
+/// FOLDER has `stations.tsv` and `clips.tsv`, and MEMORY is the file to remember things in. Both
+/// may be missing.
+namespace music.host
+
+@derive(std.Json)
+struct File {
+    /// What the caller knows the clip by.
+    key: str
+    /// Its row in `clips.tsv`.
+    row: str
+    /// The folder it is in, for a clip without a row.
+    station: str
+}
+
+@derive(std.Json)
+struct Known { name: str, genres: Vec<str> }
+
+@derive(std.Json)
+struct Likeness { seed: music.radio.Song, songs: Vec<music.radio.Song> }
+
+@derive(std.Json)
+struct Went { queue: str, item: music.radio.Item, listened: f64, length: f64, now: f64 }
+
+@derive(std.Json)
+struct Sound { id: str, path: str }
+
+/// Each request sets one of these.
+@derive(std.Json)
+struct Request {
+    clips: Option<Vec<File>>
+    plan: Option<music.radio.View>
+    artists: Option<Vec<Known>>
+    similar: Option<Likeness>
+    played: Option<Went>
+    /// Raw 44.1 kHz 16-bit stereo sound of a song.
+    listen: Option<Sound>
+    /// The songs that the listener keeps. An empty list clears them first.
+    kept: Option<Vec<music.radio.Song>>
+    /// Write the memory down. The number is the current time.
+    save: Option<f64>
+    /// Artists of the listener whose genres are not known, at most this many.
+    curious: Option<u64>
+    /// The address of a song that cannot be played anymore.
+    gone: Option<str>
+    taste_at: Option<f64>
+}
+
+@derive(std.Json)
+struct Station { id: str, name: str }
+
+@derive(std.Json)
+struct Answer {
+    ok: bool
+    error: str
+    plan: Option<music.radio.Plan>
+    stations: Option<Vec<Station>>
+    songs: Option<Vec<music.radio.Song>>
+    taste_at: f64
+    style: Option<Vec<f32>>
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: host FOLDER MEMORY")
+            return 2
+        }
+        let stations = music.radio.read_stations(read(std.path.join(args[0], "stations.tsv")))
+        let clips = music.radio.read_clips(read(std.path.join(args[0], "clips.tsv")))
+        let memory = music.radio.Memory.load(read(args[1])) ?? music.radio.Memory.new()
+        let host = music.radio.Host.new(stations, clips, move memory)
+        let input = std.bytes.Bytes.new()
+        let start: u64 = 0
+        loop {
+            // A request may arrive in pieces, and several may arrive at once.
+            let end = start
+            while end < input.len() && input.byte(end) != 10 { end += 1 }
+            if end == input.len() {
+                let rest = input.view_of()[start..input.len()].to_vec()
+                input.clear()
+                input.push_bytes(rest)
+                start = 0
+                if std.sys.Stdio.read_in(mut input)? == 0 { break }
+                continue
+            }
+            let answer = Answer { ok: true, error: "", plan: .None, stations: .None, songs: .None, taste_at: host.memory.taste_at, style: .None }
+            let request: Option<Request> = try { .Some(std.json.decode_bytes(input.view_of()[start..end])?) } catch {
+                bad => {
+                    answer.ok = false
+                    answer.error = bad.format()
+                    .None
+                }
+            }
+            start = end + 1
+            if request is .Some(r) { handle(mut host, mut answer, r, stations, clips, args[1])? }
+            std.sys.Stdio.write_out("${std.json.encode(answer)}\n")?
+        }
+    }
+    0
+}
+
+priv fn handle(mut host: music.radio.Host, mut answer: Answer, r: Request, stations: Vec<music.radio.Station>, clips: Vec<music.radio.Clip>, memory: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.listen is .Some(sound) {
+        answer.style = listen(sound.path)?
+        if answer.style is .Some(shares) { host.heard(sound.id, shares) }
+    }
+    if r.clips is .Some(files) {
+        host.offer(stations, clips, [(f.key.clone(), f.row.clone(), f.station.clone()) for f in files])
+        answer.stations = .Some([Station { id: s.0.clone(), name: s.1.clone() } for s in host.on_air()])
+    }
+    if r.plan is .Some(v) { answer.plan = .Some(host.plan(v)) }
+    if r.artists is .Some(list) { for a in list { host.artist(a.name, a.genres) } }
+    if r.similar is .Some(s) { host.similar(s.seed, s.songs) }
+    if r.played is .Some(p) { host.played(p.queue, p.item, p.listened, p.length, p.now) }
+    if r.kept is .Some(songs) {
+        if songs.is_empty() { host.memory.forget_taste() }
+        for s in songs { host.kept(s) }
+    }
+    if r.gone is .Some(id) { host.memory.gone(id) }
+    if r.curious is .Some(most) { answer.songs = .Some(host.memory.curious(most)) }
+    if r.taste_at is .Some(t) {
+        host.memory.taste_at = t
+        answer.taste_at = t
+    }
+    if r.save is .Some(now) { std.sys.Fs.write_atomic(memory, std.bytes.of_str(host.memory.save(now)))? }
+}
+
+priv fn listen(path: str) -> Option<Vec<f32>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ear = music.beat.Listener.new()
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move file) ?? ()
+    let raw = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some(file, mut raw)? > 0 {
+        let whole = raw.len() / 4 * 4
+        ear.push([std.bytes.load_i16_le(raw.view_of(), i * 2).to_f32() / 32_768.0 for i in 0..whole / 2])
+        let rest = raw.view_of()[whole..raw.len()].to_vec()
+        raw.clear()
+        raw.push_bytes(rest)
+    }
+    ear.style()
+}

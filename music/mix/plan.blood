@@ -1,0 +1,97 @@
+/// Chooses how one item goes over into the next: as long and as smooth as possible, but never with
+/// two voices on top of each other.
+namespace music.mix
+
+/// Seconds in which two voices may be heard at once, counted by how loud the quieter one is.
+/// About a word: people notice two singers from there on.
+const BOTH_AT_ONCE: f64 = 0.35
+/// Seconds between the places that are checked.
+const GRAIN: f64 = 0.05
+
+/// What meets what.
+@derive(Copy, Eq, Show)
+pub enum Meeting {
+    TwoSongs
+    /// A station clip after a song, and a song after a station clip.
+    IntoClip
+    OutOfClip
+}
+
+/// The best join. `position` is how much of the old item was already sent, in seconds: nothing
+/// before that can change anymore. The new item may still be arriving. What was not heard of it
+/// yet counts as a voice.
+pub fn best_join(old: music.beat.Ends, new: music.beat.Ends, meeting: Meeting, position: f64) -> Join {
+    let last: Join = .Overlap(400)
+    for join in choices(old, new, meeting) {
+        if starts_at(join, old) < position { continue }
+        if both_at_once(join, old, new) <= BOTH_AT_ONCE { return join }
+        last = join
+    }
+    last
+}
+
+/// Where the join starts, in seconds from the first sample of the old item.
+pub fn starts_at(join: Join, old: music.beat.Ends) -> f64 {
+    match join {
+        .Beats(m) => m.old_from
+        .Overlap(ms) | .TalkIn(ms) | .TalkOut(ms) => std.f64.max(old.last - ms.to_f64() / 1000.0, 0.0)
+    }
+}
+
+/// From the most to the least desirable. The later ones are short enough for any two voices.
+priv fn choices(old: music.beat.Ends, new: music.beat.Ends, meeting: Meeting) -> Vec<Join> {
+    match meeting {
+        .TwoSongs => {
+            let list = [Join.Beats(m) for m in matches(old, new)]
+            if list.is_empty() { for ms in [8_000u64, 5_000, 3_000, 1_500] { list.push(.Overlap(ms)) } }
+            list.push(.Overlap(400))
+            list
+        }
+        .IntoClip => {
+            let speaks = sounds(new.first_voices, new.start, new.start + 4.0)
+            [if speaks { Join.TalkIn(ms) } else { Join.Overlap(ms) } for ms in [4_000u64, 3_000, 2_000, 1_000, 400]]
+        }
+        .OutOfClip => {
+            let speaks = sounds(old.last_voices, old.last - 4.0, old.last)
+            [if speaks { Join.TalkOut(ms) } else { Join.Overlap(ms) } for ms in [6_000u64, 4_000, 3_000, 2_000, 1_000, 400]]
+        }
+    }
+}
+
+/// Seconds in which both items have a voice, weighed by the level of the quieter one.
+fn both_at_once(join: Join, old: music.beat.Ends, new: music.beat.Ends) -> f64 {
+    let from = starts_at(join, old)
+    let (length, talk) = match join {
+        .Beats(m) => (m.length(), false)
+        .Overlap(ms) => (std.f64.min(ms.to_f64() / 1000.0, old.last), false)
+        .TalkIn(ms) | .TalkOut(ms) => (std.f64.min(ms.to_f64() / 1000.0, old.last), true)
+    }
+    let sum = 0.0f64
+    let t = GRAIN / 2.0
+    while t < length {
+        let (a, b) = if join is .Beats(m) {
+            let beat = m.beat_at(t)
+            (m.old_from + beat * m.old_period, m.new_from + beat * m.new_period)
+        } else { (from + t, new.start + t) }
+        let unknown = b > new.heard
+        if sounds(old.last_voices, a, a) && (unknown || sounds(new.first_voices, b, b)) {
+            // Next to a presenter at full level any singing is too much.
+            sum += GRAIN * if talk { 1.0 } else { 2.0 * std.f64.min(t, length - t) / length }
+        }
+        t += GRAIN
+    }
+    sum
+}
+
+priv fn sounds(voices: [music.beat.Span], from: f64, to: f64) -> bool {
+    for v in voices { if v.from <= to && v.to >= from { return true } }
+    false
+}
+
+/// For an item that is still arriving, as from Spotify, where the next song only comes in once the
+/// current one is there completely. Ask about once a second. `None` means: more of it may allow a
+/// better join, and there is still time.
+pub fn decide(old: music.beat.Ends, new: music.beat.Ends, meeting: Meeting, position: f64) -> Option<Join> {
+    let join = best_join(old, new, meeting, position)
+    if starts_at(join, old) < position + 2.0 || new.heard >= 45.0 { .Some(join) } else { .None }
+}

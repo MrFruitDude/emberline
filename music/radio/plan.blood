@@ -1,0 +1,487 @@
+/// Plans a queue from front to back. Everything is decided from the queue itself, so it does not
+/// matter who changed it, and planning again without a change changes nothing.
+namespace music.radio
+
+/// A song on the way.
+struct Near { mix: Mix, year: u64, picked: bool }
+
+/// What is known at one point of the queue.
+struct Walk {
+    /// The last 5 songs.
+    near: Vec<Near>
+    artists: Vec<str>
+    /// Songs and clips that are anywhere in the queue.
+    songs: Set<str>
+    /// The songs that are playing or still to come.
+    ahead: Set<str>
+    clips: Set<str>
+    series: Vec<str>
+    station: Option<u64>
+    /// Breaks of this station in a row.
+    run: u64
+    was_commercial: bool
+    /// Seconds until this point is reached.
+    away: f64
+    /// The listener's taste as a whole.
+    taste: Mix
+    /// The style of the last songs together.
+    around: Mix
+    /// Songs in the queue that somebody picked.
+    picks: Set<str>
+    /// The last item, as the seed for every choice made here.
+    last: str
+}
+
+/// How far back the music is looked at to find a station.
+const NEAR: u64 = 5
+/// Songs in between before an artist comes again.
+const ARTIST_GAP: u64 = 10
+
+pub fn Host.plan(mut h: Host, v: View) -> Plan {
+    let t = h.tune(v.queue)
+    let fixed = std.num.min(v.held + 1, v.items.len())
+    let on = !v.radio.is_empty()
+    let fed_up = on && h.tunes[t].fed_up
+    let order = h.arrange(v, t, fixed, on, fed_up)
+    h.tunes[t].seen = Set.new()
+    for i in v.items { h.tunes[t].seen.insert(i.id.clone()) }
+
+    let kinds: Vec<music.breaks.Kind> = [kind_of(v.items[i]) for i in order]
+    let ready: u64 = 0
+    for i in std.num.min(v.held, kinds.len())..kinds.len() { if kinds[i] == .Song { ready += 1 } }
+    if on && v.complete && ready < AHEAD - 2 && !h.waits(v) { for _ in ready..AHEAD { kinds.push(.Song) } }
+    let rules = music.breaks.Rules { every_songs: std.num.max(v.every, 1), lookahead: if h.clips.is_empty() || h.stations.is_empty() { 0 } else { LOOKAHEAD } }
+    let slots = music.breaks.plan(kinds, v.held, rules)
+
+    let w = Walk { near: [], artists: [], songs: Set.new(), ahead: Set.new(), clips: Set.new(), series: [], station: .None, run: 0, was_commercial: false, away: 0.0, taste: h.memory.taste(), around: Mix.none(), picks: Set.new(), last: v.queue.clone() }
+    for i in order {
+        if v.items[i].song is .Some(s) {
+            w.songs.insert(s.key())
+            if i + 1 >= v.held { w.ahead.insert(s.key()) }
+            if !v.items[i].radio { w.picks.insert(s.key()) }
+        }
+        if !v.items[i].clip.is_empty() { w.clips.insert(v.items[i].clip.clone()) }
+    }
+    if fed_up {
+        h.tunes[t].fed_up = false
+        h.tunes[t].from = if fixed > 0 { v.items[fixed - 1].id.clone() } else { "" }
+        h.tunes[t].station = .None
+    }
+
+    let places: Vec<Place> = []
+    let trailing = false
+    for n in 0..slots.len() {
+        match slots[n] {
+            .Keep(k) => {
+                if k < order.len() {
+                    let item = v.items[order[k]]
+                    if item.kind == "break" {
+                        if k >= fixed && !h.still_fits(v, w, item, upcoming(v, order, slots, n)) {
+                            if h.add_break(v, mut w, upcoming(v, order, slots, n)) is .Some(file) {
+                                places.push(Place { keep: .None, clip: .Some(file), song: .None })
+                                trailing = true
+                                continue
+                            }
+                        }
+                        h.pass_break(mut w, item.clip)
+                    } else if item.song is .Some(song) {
+                        h.pass_song(mut w, song, item.radio, k >= v.held)
+                    }
+                    w.last = item.id.clone()
+                    if fed_up && k + 1 == fixed { h.tunes[t].station = h.another_station(v, w) }
+                    if item.id == h.tunes[t].from && h.tunes[t].station.is_some() {
+                        w.station = h.tunes[t].station
+                        w.run = 0
+                    }
+                    places.push(Place { keep: .Some(order[k]), clip: .None, song: .None })
+                    trailing = false
+                } else {
+                    // A song for the radio to choose.
+                    if w.station.is_none() { w.station = h.next_station(v, w, .None).0 }
+                    let .Some(song) = h.next_song(v, mut w) else { break }
+                    places.push(Place { keep: .None, clip: .None, song: .Some(song) })
+                    trailing = false
+                }
+            }
+            .New => {
+                if h.add_break(v, mut w, upcoming(v, order, slots, n)) is .Some(file) {
+                    places.push(Place { keep: .None, clip: .Some(file), song: .None })
+                    trailing = true
+                }
+            }
+        }
+    }
+    // No song came after it, so there is nothing to announce.
+    if trailing { let _ = places.pop() ?? Place { keep: .None, clip: .None, song: .None } }
+
+    let changed = places.len() != v.items.len()
+    for i in 0..places.len() { if places[i].keep != Option.Some(i) { changed = true } }
+    let plan = Plan { items: move places, changed, artists: [], similar: [], listen: [] }
+    h.wish(v, w, on, mut plan)
+    plan
+}
+
+/// Seconds in which the genres of an artist usually arrive.
+const SOON: f64 = 45.0
+
+/// Whether it is better to choose songs a little later: the style of the songs that somebody picked
+/// was asked for, and there is still something to play.
+priv fn Host.waits(h: Host, v: View) -> bool {
+    if v.held >= v.items.len() && v.held > 0 { return false }
+    let first = if v.items.len() > NEAR { v.items.len() - NEAR } else { 0 }
+    for i in first..v.items.len() {
+        if v.items[i].radio { continue }
+        let .Some(song) = v.items[i].song else { continue }
+        let name = song.artist.lower()
+        if h.memory.artists.contains(name) || h.memory.style(h.words, song).is_some() { continue }
+        let asked = h.asked.lookup("artist $name") ?? v.now
+        if v.now - asked < SOON { return true }
+    }
+    false
+}
+
+priv fn kind_of(item: Item) -> music.breaks.Kind {
+    if item.kind == "song" { .Song } else if item.kind == "break" { .Break } else { .Other }
+}
+
+/// The order of the items that stay. Songs that somebody just added behind the radio's songs move
+/// in front of them: whoever adds a song wants to hear it, and the radio has no end.
+priv fn Host.arrange(h: Host, v: View, t: u64, fixed: u64, on: bool, fed_up: bool) -> Vec<u64> {
+    let front: Vec<u64> = [i for i in 0..fixed]
+    if !on { return [i for i in 0..v.items.len()] }
+    let added: Vec<u64> = []
+    let rest: Vec<u64> = []
+    let radio_before = false
+    for i in fixed..v.items.len() {
+        let item = v.items[i]
+        if item.radio && item.kind == "song" {
+            radio_before = true
+            if !fed_up { rest.push(i) }
+        } else if radio_before && item.kind != "break" && !h.tunes[t].seen.is_empty() && !h.tunes[t].seen.contains(item.id) {
+            added.push(i)
+        } else { rest.push(i) }
+    }
+    if added.is_empty() {
+        front.append_cloned(rest)
+        return front
+    }
+    let placed = false
+    for i in rest {
+        if !placed && v.items[i].radio && v.items[i].kind == "song" {
+            for a in added { front.push(a) }
+            placed = true
+        }
+        front.push(i)
+    }
+    if !placed { for a in added { front.push(a) } }
+    front
+}
+
+/// The song after a break, if it is already known.
+priv fn upcoming(v: View, order: Vec<u64>, slots: Vec<music.breaks.Slot>, n: u64) -> Option<Item> {
+    if n + 1 >= slots.len() { return .None }
+    let .Keep(k) = slots[n + 1] else { return .None }
+    if k >= order.len() { return .None }
+    .Some(v.items[order[k]].clone())
+}
+
+priv fn Host.pass_song(h: Host, mut w: Walk, song: Song, radio: bool, counts: bool) {
+    w.near.push(Near { mix: h.memory.style(h.words, song) ?? Mix.none(), year: song.year, picked: !radio })
+    if w.near.len() > NEAR { let _ = w.near.remove(0) ?? { return } }
+    w.artists.push(song.artist.lower())
+    if w.artists.len() > ARTIST_GAP { let _ = w.artists.remove(0) ?? { return } }
+    if counts { w.away += song.seconds }
+    w.around = h.music(w, .None).0
+}
+
+priv fn Host.pass_break(h: Host, mut w: Walk, file: str) {
+    let .Some(c) = h.clips.find_index({ c => c.file == file }) else { return }
+    w.was_commercial = h.clips[c].station == COMMERCIALS
+    if !h.clips[c].series.is_empty() { w.series.push(h.clips[c].series.clone()) }
+    if w.was_commercial { return }
+    let s = h.stations.find_index { s => s.id == h.clips[c].station }
+    w.run = if s == w.station { w.run + 1 } else { 1 }
+    w.station = s
+}
+
+/// The style and the year of the music around this point. Without any clue it is the listener's
+/// taste, and without that an even mix.
+priv fn Host.music(h: Host, w: Walk, next: Option<Item>) -> (Mix, u64) {
+    let all = Mix.none()
+    let years: u64 = 0
+    let dated: u64 = 0
+    for i in 0..w.near.len() {
+        // Later songs count more, and so do those that a person picked.
+        all.add(w.near[i].mix, (i + 2).to_f32() * if w.near[i].picked { 1.5 } else { 1.0 })
+        if w.near[i].year > 1900 {
+            years += w.near[i].year
+            dated += 1
+        }
+    }
+    if next is .Some(item) { if item.song is .Some(song) { if h.memory.style(h.words, song) is .Some(mix) { all.add(mix, 7.0) } } }
+    all.settle()
+    if !all.known() { all = h.memory.taste() }
+    if !all.known() { all = Mix { share: Vec.filled(STYLES, 1.0 / STYLES.to_f32()) } }
+    (all, if dated == 0 { 0 } else { years / dated })
+}
+
+priv fn Host.fits(h: Host, mix: Mix, year: u64) -> (Vec<f32>, f32) {
+    let fits = [s.fits(mix, year) for s in h.stations]
+    let best = 0.0001f32
+    for f in fits { best = std.f32.max(best, f) }
+    (fits, best)
+}
+
+/// Whether the clip at this point has to follow the music: always without a radio, and in a radio
+/// between songs that somebody added. Otherwise the music follows the station.
+priv fn Host.follows(h: Host, v: View, w: Walk, next: Option<Item>) -> bool {
+    if v.radio.is_empty() { return true }
+    // Without a next item, the radio is about to choose it.
+    let .Some(item) = next else { return false }
+    !item.radio && item.kind == "song"
+}
+
+/// The station that is on. Before the first break nothing says so, then it is the one that fits.
+priv fn Host.on_now(h: Host, w: Walk) -> Option<u64> {
+    if w.station.is_some() || w.near.is_empty() { return w.station }
+    let (mix, year) = h.music(w, .None)
+    let (fits, best) = h.fits(mix, year)
+    fits.find_index { f => f >= best }
+}
+
+/// Whether a break that was planned earlier is still right, after the queue around it changed.
+priv fn Host.still_fits(h: Host, v: View, w: Walk, item: Item, next: Option<Item>) -> bool {
+    let .Some(c) = h.clips.find_index({ c => c.file == item.clip }) else { return false }
+    if h.clips[c].station == COMMERCIALS { return !w.was_commercial }
+    let .Some(s) = h.stations.find_index({ s => s.id == h.clips[c].station }) else { return false }
+    if !h.follows(v, w, next) { return v.radio == "any" || h.stations[s].id == v.radio }
+    let (mix, year) = h.music(w, next)
+    let (fits, best) = h.fits(mix, year)
+    // Less strict than for a new one, so a break does not change back and forth.
+    fits[s] >= best * 0.7
+}
+
+/// The station for the next break, and whether it is another one than before.
+priv fn Host.next_station(h: Host, v: View, w: Walk, next: Option<Item>) -> (Option<u64>, bool) {
+    if h.stations.is_empty() { return (.None, false) }
+    let follows = h.follows(v, w, next)
+    if !follows && v.radio != "any" {
+        if (h.stations.find_index { s => s.id == v.radio }) is .Some(s) { return (.Some(s), w.station != Option.Some(s)) }
+    }
+    let on = h.on_now(w)
+    let (mix, year) = h.music(w, next)
+    let (fits, best) = h.fits(mix, year)
+    let limit: u64 = if roll(w.last, "stay") < 0.5 { 2 } else { 3 }
+    if on is .Some(s) { if (!follows || fits[s] >= best * 0.75) && w.run < limit { return (.Some(s), w.station.is_none()) } }
+    if !follows { return (h.another_station(v, w), true) }
+    // The one that is on had its turn, but it stays when nothing else fits.
+    let chances = [if fits[i] < best * 0.75 { 0.0f32 } else { fits[i] * fits[i] * if Option.Some(i) == on { 0.001f32 } else { 1.0 } } for i in 0..fits.len()]
+    let s = draw(chances, roll(w.last, "station")) ?? 0
+    (.Some(s), Option.Some(s) != w.station)
+}
+
+/// Where the radio turns to: what the listener likes, and rather a neighbour of the music that
+/// played than something from another world.
+priv fn Host.another_station(h: Host, v: View, w: Walk) -> Option<u64> {
+    if v.radio != "any" { return h.stations.find_index({ s => s.id == v.radio }) }
+    let (mix, year) = h.music(w, .None)
+    let (near, nearest) = h.fits(mix, year)
+    let now = h.on_now(w)
+    let taste = h.memory.taste()
+    let (liked, most) = h.fits(if taste.known() { taste } else { Mix { share: Vec.filled(STYLES, 1.0) } }, 0)
+    let songs = h.songs_of_stations()
+    let chances = [if Option.Some(i) == now { 0.0f32 } else {
+        // Most stations fit a little, so only clear differences count.
+        let l = liked[i] / most
+        l * l * l * (0.35 + 0.65 * near[i] / nearest) * std.f32.min(songs[i] / ENOUGH, 1.0)
+    } for i in 0..near.len()]
+    let s = draw(chances, roll(w.last, "turn"))
+    if s.is_some() { s } else { w.station }
+}
+
+/// How many songs of the library each station would play.
+priv fn Host.songs_of_stations(h: Host) -> Vec<f32> {
+    let count: Vec<f32> = Vec.filled(h.stations.len(), 0.0)
+    for song in h.memory.library {
+        let mix = h.memory.style(h.words, song) ?? { continue }
+        let (fits, best) = h.fits(mix, song.year)
+        for i in 0..fits.len() { if fits[i] >= best * OWN_KIND { count[i] += 1.0 } }
+    }
+    count
+}
+
+/// Draws one, each with its own chance. `None` when none has a chance.
+priv fn draw(chances: Vec<f32>, dice: f64) -> Option<u64> {
+    let sum = 0.0f64
+    for c in chances { sum += c.to_f64() }
+    if sum <= 0.0 { return .None }
+    let left = dice * sum
+    let last: Option<u64> = .None
+    for i in 0..chances.len() {
+        if chances[i] <= 0.0 { continue }
+        last = .Some(i)
+        left -= chances[i].to_f64()
+        if left < 0.0 { break }
+    }
+    last
+}
+
+priv fn Host.add_break(h: Host, v: View, mut w: Walk, next: Option<Item>) -> Option<str> {
+    let (station, turned) = h.next_station(v, w, next)
+    let commercial = !turned && !w.was_commercial && w.run > 0 && roll(w.last, "commercial") < COMMERCIAL_SHARE
+    let (mix, _) = h.music(w, next)
+    let best: Option<u64> = .None
+    let top = std.f64.NEG_INFINITY
+    let id = if commercial { COMMERCIALS } else { h.stations[station ?? { return .None }].id }
+    let hour = std.f64.fract((v.hour + w.away / 3_600.0) / 24.0) * 24.0
+    for i in 0..h.clips.len() {
+        let c = h.clips[i]
+        if c.station != id || w.clips.contains(c.file) || !c.when.holds(hour) { continue }
+        if !c.weather.is_empty() && c.weather != v.weather { continue }
+        if c.styles is .Some(only) { if mix.like(only) < 0.2 { continue } }
+        let score = c.quality.to_f64() + roll(w.last, c.file) * 1.5
+        if c.when != .Any { score += 1.0 }
+        if turned && c.is_ident { score += 2.0 }
+        if (hour >= 23.0 || hour < 6.0) && c.energy > 2 { score -= 0.5 * (c.energy - 2).to_f64() }
+        if !c.series.is_empty() && w.series.contains(c.series) { score -= 4.0 }
+        if h.memory.clip_at.lookup(c.file) is .Some(at) {
+            let days = std.f64.max(v.now - at, 0.0) / DAY
+            if days < 2.0 { score -= 8.0 - days * 2.0 } else if days < 30.0 { score -= 4.0 * (1.0 - days / 30.0) }
+        }
+        if score > top {
+            top = score
+            best = .Some(i)
+        }
+    }
+    let c = best ?? { return .None }
+    let file = h.clips[c].file.clone()
+    w.clips.insert(file.clone())
+    h.pass_break(mut w, file)
+    w.last = "${w.last}+$file"
+    .Some(file)
+}
+
+/// Chooses a song for the station that is on.
+priv fn Host.next_song(mut h: Host, v: View, mut w: Walk) -> Option<str> {
+    let station = w.station ?? { return .None }
+    let familiar = roll(w.last, "familiar") < FAMILIAR_SHARE
+    // Whether it is from the library, and its position there or among the tips.
+    let best: Option<(bool, u64)> = .None
+    let why: Vec<f32> = []
+    for own in [familiar, !familiar] {
+        let top = std.f32.NEG_INFINITY
+        let count = if own { h.memory.library.len() } else { h.memory.tips.len() }
+        for i in 0..count {
+            let reasons = h.case_for(w, station, own, i, v.now) ?? { continue }
+            let id = if own { h.memory.library[i].id.clone() } else { h.memory.tips[i].song.id.clone() }
+            let score = h.memory.judge.score(reasons) + roll(w.last, id).to_f32() * 0.5
+            if score > top {
+                top = score
+                best = .Some((own, i))
+                why = move reasons
+            }
+        }
+        if best.is_some() { break }
+    }
+    if best.is_none() {
+        // Everything that fits was heard lately. Then it is the turn of what was heard longest ago,
+        // first of this station and else of any.
+        let top = std.f64.NEG_INFINITY
+        let artist = if w.artists.is_empty() { "" } else { w.artists[w.artists.len() - 1].clone() }
+        for i in 0..h.memory.library.len() {
+            let song = h.memory.library[i]
+            if w.ahead.contains(song.key()) || song.artist.lower() == artist || h.memory.fondness(song.artist) <= -0.9 { continue }
+            let score = -(h.memory.song_at.lookup(song.key()) ?? 0.0)
+            let reasons = h.reasons(w, station, song, .None, true, false)
+            if reasons.is_some() { score += 30.0 * DAY }
+            if score > top {
+                top = score
+                best = .Some((true, i))
+                why = reasons ?? []
+            }
+        }
+    }
+    let (own, i) = best ?? { return .None }
+    let song = if own { h.memory.library[i].clone() } else { h.memory.tips[i].song.clone() }
+    if why.len() == REASONS { h.bets.insert(song.id.clone(), move why) }
+    w.songs.insert(song.key())
+    w.ahead.insert(song.key())
+    h.pass_song(mut w, song, true, true)
+    w.last = song.id.clone()
+    .Some(song.id.clone())
+}
+
+priv fn Host.case_for(h: Host, w: Walk, station: u64, own: bool, i: u64, now: f64) -> Option<Vec<f32>> {
+    if own {
+        let song = h.memory.library[i]
+        if h.recent(w, song, now) { return .None }
+        h.reasons(w, station, song, .None, true, false)
+    } else {
+        let tip = h.memory.tips[i]
+        if h.recent(w, tip.song, now) { return .None }
+        h.reasons(w, station, tip.song, .Some(tip.hint.clone()), false, w.picks.contains(tip.seed))
+    }
+}
+
+/// What speaks for a song, or `None` when it does not belong on this station.
+priv fn Host.reasons(h: Host, w: Walk, station: u64, song: Song, hint: Option<Mix>, own: bool, related: bool) -> Option<Vec<f32>> {
+    if song.seconds > 0.0 && (song.seconds < 60.0 || song.seconds > 600.0) { return .None }
+    let mix = h.memory.style_with(h.words, song, hint) ?? Mix.none()
+    if !mix.known() { return .None }
+    let (fits, best) = h.fits(mix, song.year)
+    let fit = fits[station]
+    let fond = h.memory.fondness(song.artist)
+    if fit < POOR || fit < best * OWN_KIND || fond <= -0.9 { return .None }
+    let before = if w.near.is_empty() { 0.5 } else { mix.like(w.around) }
+    let year = if w.near.is_empty() { 0 } else { w.near[w.near.len() - 1].year }
+    let apart = if year < 1900 || song.year < 1900 { 0.5f32 } else {
+        std.f32.max(1.0 - (std.num.max(year, song.year) - std.num.min(year, song.year)).to_f32() / 30.0, 0.0)
+    }
+    .Some([fit / std.f32.max(best, 0.5), fond, before, if own { 1.0 } else { 0.0 }, song.popularity.to_f32() / 100.0, apart, if w.taste.known() { mix.like(w.taste) } else { 0.5 }, if related { 1.0 } else { 0.0 }])
+}
+
+/// Whether a song or its artist played, or will play, too close to this point.
+priv fn Host.recent(h: Host, w: Walk, song: Song, now: f64) -> bool {
+    let key = song.key()
+    if w.songs.contains(key) || w.artists.contains(song.artist.lower()) { return true }
+    if h.memory.song_at.lookup(key) is .Some(at) { now - at < 3.0 * DAY } else { false }
+}
+
+/// Collects what would help next time.
+priv fn Host.wish(mut h: Host, v: View, w: Walk, on: bool, mut plan: Plan) {
+    let songs: Vec<Song> = []
+    let first = if v.held > NEAR { v.held - NEAR } else { 0 }
+    for i in first..v.items.len() { if v.items[i].song is .Some(s) { songs.push(s.clone()) } }
+    if on { for i in 0..h.memory.tips.len() { songs.push(h.memory.tips[h.memory.tips.len() - 1 - i].song.clone()) } }
+    for song in songs {
+        let name = song.artist.lower()
+        if h.memory.artists.get_view(name).is_none() {
+            if plan.artists.len() < 8 && h.ask("artist $name", v.now) { plan.artists.push(song.clone()) }
+        } else if !song.preview.is_empty() && plan.listen.len() < 4 && h.memory.style(h.words, song).is_none() {
+            if h.ask("listen ${song.id}", v.now) { plan.listen.push(Sample { id: song.id.clone(), preview: song.preview.clone() }) }
+        }
+    }
+    if !on { return }
+    let station = w.station ?? { return }
+    let usable: u64 = 0
+    for i in 0..h.memory.tips.len() {
+        if h.case_for(w, station, false, i, v.now).is_some() { usable += 1 }
+    }
+    if usable >= 15 { return }
+    // Seeds: what somebody picked for this queue, and songs of the listener that belong on this station.
+    let seeds: Vec<(f32, Song)> = []
+    for i in first..v.items.len() {
+        if v.items[i].radio { continue }
+        if v.items[i].song is .Some(s) { seeds.push((9.0, s.clone())) }
+    }
+    for i in 0..h.memory.library.len() {
+        let song = h.memory.library[i]
+        if h.reasons(w, station, song, .None, true, false) is .Some(why) { seeds.push((why[0] + why[1] * 0.5 + roll(w.last, song.id).to_f32() * 0.8, song.clone())) }
+    }
+    seeds.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    seeds.truncate(20)
+    if seeds.is_empty() { for i in v.items { if i.song is .Some(s) { seeds.push((0.0, s.clone())) } } }
+    for (_, song) in seeds {
+        if plan.similar.len() < 2 && h.ask("similar ${song.id}", v.now) { plan.similar.push(song.clone()) }
+    }
+}

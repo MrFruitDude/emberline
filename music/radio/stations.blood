@@ -1,0 +1,119 @@
+/// The stations and their clips, as a curator described them in two tab-separated files.
+namespace music.radio
+
+/// The folder of commercials. It is not a station that one can listen to.
+pub const COMMERCIALS: str = "all-radio-commercials"
+
+pub struct Station {
+    pub id: str
+    pub name: str
+    /// How natural its hosts feel after each style, from 0 to 1.
+    pub styles: Vec<f32>
+    /// The same for the decades from 1960 to 2020.
+    pub eras: Vec<f32>
+}
+
+@derive(Copy, Eq, Show)
+pub enum When { Any, Morning, Day, Evening, Night }
+
+pub struct Clip {
+    pub file: str
+    pub station: str
+    pub is_ident: bool
+    /// From 1 to 5.
+    pub quality: u64
+    pub energy: u64
+    pub when: When
+    /// Only true in this weather. Empty for always.
+    pub weather: str
+    /// Set when the clip only fits some music.
+    pub styles: Option<Mix>
+    /// Clips about the same thing. Two of them are not played close together.
+    pub series: str
+}
+
+const ERAS: u64 = 7
+
+/// `None` when nobody knows the year.
+priv fn era_index(year: u64) -> Option<u64> {
+    if year < 1900 { return .None }
+    .Some(if year < 1970 { 0 } else { std.num.min((year - 1960) / 10, ERAS - 1) })
+}
+
+/// Lines of a file with a header, by the names of its columns.
+struct Table { names: Vec<str>, rows: Vec<Vec<str>> }
+
+fn Table.read(text: str) -> Table {
+    let rows: Vec<Vec<str>> = []
+    for line in text.split("\n") {
+        let clean = line.replace("\r", "")
+        if clean.trim().is_empty() { continue }
+        rows.push([c.trim().clone() for c in clean.split("\t")])
+    }
+    let names = if rows.is_empty() { [] } else { rows.remove(0) ?? [] }
+    Table { names: move names, rows: move rows }
+}
+
+/// The value of a row in a named column. A dot stands for nothing.
+fn Table.value(t: Table, row: u64, name: str) -> str {
+    let column = t.names.find_index { n => n == name } ?? { return "" }
+    let v = t.rows[row].get_cloned(column) ?? ""
+    if v == "." { "" } else { v }
+}
+
+pub fn read_stations(text: str) -> Vec<Station> {
+    let t = Table.read(text)
+    let list: Vec<Station> = []
+    for i in 0..t.rows.len() {
+        let eras: Vec<f32> = Vec.filled(ERAS, 0.5)
+        for pair in t.value(i, "eras").split(",") {
+            let p: Vec<str> = [x.trim().clone() for x in pair.split(":")]
+            if p.len() != 2 { continue }
+            if era_index(std.num.parse_u64(p[0]) ?? 0) is .Some(e) { eras[e] = (std.num.parse_f64(p[1]) ?? 0.5).to_f32() }
+        }
+        list.push(Station { id: t.value(i, "station"), name: t.value(i, "name"), styles: weights(t.value(i, "styles")), eras: move eras })
+    }
+    list
+}
+
+/// Leaves out the clips that the curator does not want to hear at all.
+pub fn read_clips(text: str) -> Vec<Clip> {
+    let t = Table.read(text)
+    let list: Vec<Clip> = []
+    for i in 0..t.rows.len() {
+        let quality = std.num.parse_u64(t.value(i, "quality")) ?? 0
+        if quality == 0 { continue }
+        let styles = Mix.none()
+        for name in t.value(i, "styles").split(",") { if style_index(name.trim()) is .Some(s) { styles.share[s] = 1.0 } }
+        styles.settle()
+        let weather = t.value(i, "weather")
+        list.push(Clip {
+            file: t.value(i, "file"), station: t.value(i, "station"), is_ident: t.value(i, "kind") == "ident",
+            quality, energy: std.num.parse_u64(t.value(i, "energy")) ?? 3,
+            when: match t.value(i, "when") { "morning" => .Morning, "day" => .Day, "evening" => .Evening, "night" => .Night, _ => .Any },
+            weather: if weather == "any" { "" } else { weather },
+            styles: if styles.known() { .Some(move styles) } else { .None },
+            series: t.value(i, "series"),
+        })
+    }
+    list
+}
+
+/// Whether something said for this time of day is true at `hour`, from 0 to 24.
+fn When.holds(w: When, hour: f64) -> bool {
+    match w {
+        .Any => true
+        .Morning => hour >= 5.0 && hour < 11.0
+        .Day => hour >= 9.0 && hour < 18.0
+        .Evening => hour >= 17.0 && hour < 23.0
+        .Night => hour >= 21.0 || hour < 5.0
+    }
+}
+
+/// How well a station goes with this music, from 0 to 1.
+pub fn Station.fits(s: Station, mix: Mix, year: u64) -> f32 {
+    let sum = 0.0f32
+    for i in 0..STYLES { sum += mix.share[i] * s.styles[i] }
+    // The decade only settles what the style leaves open.
+    if era_index(year) is .Some(e) { sum * (0.75 + 0.25 * s.eras[e]) } else { sum * 0.88 }
+}

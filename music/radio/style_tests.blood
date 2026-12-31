@@ -1,0 +1,49 @@
+namespace music.radio
+
+priv fn leading(tags: Vec<str>) -> str {
+    let m = Lexicon.new().mix(tags)
+    let best: u64 = 0
+    for i in 0..STYLES { if m.share[i] > m.share[best] { best = i } }
+    if !m.known() { return "" }
+    let i: u64 = 0
+    for n in NAMES.split(" ") {
+        if i == best { return n.clone() }
+        i += 1
+    }
+    ""
+}
+
+test "genre names of every kind find their style" {
+    for (tag, want) in [
+        ("german hip hop", "hiphop"), ("Hip-Hop/Rap", "hiphop"), ("rap québécois", "hiphop"), ("brooklyn drill", "hiphop"),
+        ("swedish melodic rap", "hiphop"), ("R&B/Soul", "rnb"), ("trap soul", "rnb"), ("alternative r&b", "rnb"),
+        ("german pop", "pop"), ("schlager", "pop"), ("Neue Deutsche Welle", "pop"), ("german indie", "indie"),
+        ("Singer/Songwriter", "folk"), ("Alternative Rock", "rock"), ("skate punk", "punk"), ("melodic hardcore", "punk"),
+        ("deep house", "electronic"), ("hard techno", "electronic"), ("neurofunk", "rnb"), ("cumbia sonidera", "latin"),
+        ("música mexicana", "latin"), ("Afrobeats", "afro"), ("dancehall", "reggae"), ("space ambient", "calm"),
+        ("delta blues", "blues"), ("bluegrass", "country"), ("Music", ""), ("Unknown", ""), ("Worldwide", ""),
+    ] {
+        let got = leading([tag.clone()])
+        if got != want { assert "$tag is $got" == want }
+    }
+}
+
+test "finer names count more than the ones that everybody has" {
+    assert leading(["Pop", "german hip hop"]) == "hiphop"
+    let m = Lexicon.new().mix(["german indie pop", "german indie", "german pop"])
+    assert m.share[5] > 0.4 && m.share[2] > 0.3
+}
+
+test "shares add up and compare" {
+    let l = Lexicon.new()
+    let punk = l.mix(["punk"])
+    let ska = l.mix(["ska punk", "punk rock"])
+    let jazz = l.mix(["jazz"])
+    let sum = 0.0f32
+    for x in ska.share { sum += x }
+    assert std.f32.abs(sum - 1.0) < 0.001
+    assert punk.like(ska) > 0.6 && punk.like(jazz) == 0.0 && std.f32.abs(jazz.like(jazz) - 1.0) < 0.001
+    assert Mix.none().like(jazz) == 0.0
+    let w = weights("rock:0.8, pop:0.2,nonsense:1,blues:x")
+    assert std.f32.abs(w[3] - 0.8) < 0.001 && std.f32.abs(w[2] - 0.2) < 0.001 && w[8] == 0.0
+}

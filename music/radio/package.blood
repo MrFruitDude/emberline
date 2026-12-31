@@ -1,0 +1,10 @@
+/// `music.radio`: a radio host for a queue. Knows which style a song has, which station fits it,
+/// which clip to play and, in radio mode, which songs come next. Decides only: no I/O, no clock.
+Package {
+    name: "music.radio"
+    caps: []
+    deps: [
+        Dep { name: "music.beat", caps: [] }
+        Dep { name: "music.breaks", caps: [] }
+    ]
+}

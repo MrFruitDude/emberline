@@ -1,0 +1,205 @@
+/// The host of a queue: puts clips between the songs, and in radio mode also adds the songs.
+namespace music.radio
+
+/// One entry of the queue.
+@derive(std.Json)
+pub struct Item {
+    pub id: str
+    /// `song`, `break` or `other`.
+    pub kind: str
+    /// The radio added this itself. Only such items are ever moved behind others or taken out.
+    pub radio: bool
+    /// The file of a break.
+    pub clip: str
+    pub song: Option<Song>
+}
+
+/// A queue as the player sees it. Long queues may be cut to the part around the current song.
+@derive(std.Json)
+pub struct View {
+    pub queue: str
+    pub items: Vec<Item>
+    /// How many items from the front the player already has.
+    pub held: u64
+    /// Whether the last item here is the last one of the queue.
+    pub complete: bool
+    /// Seconds since 1970.
+    pub now: f64
+    /// Local time, from 0 to 24.
+    pub hour: f64
+    pub every: u64
+    /// Empty when the radio is off, `any` for a radio that changes stations, or the id of one station.
+    pub radio: str
+    /// The weather outside, or empty.
+    pub weather: str
+}
+
+/// One place of the new queue: exactly one of these is set.
+@derive(std.Json, Eq, Show)
+pub struct Place {
+    /// The item at this position of the old queue.
+    pub keep: Option<u64>
+    pub clip: Option<str>
+    pub song: Option<str>
+}
+
+@derive(std.Json)
+pub struct Sample { pub id: str, pub preview: str }
+
+@derive(std.Json)
+pub struct Plan {
+    pub items: Vec<Place>
+    /// Whether `items` differs from the queue as it was.
+    pub changed: bool
+    /// What would help to plan better: genres of these artists, songs similar to these, and the
+    /// style by ear of these samples. The answers may come at any time, or never.
+    pub artists: Vec<Song>
+    pub similar: Vec<Song>
+    pub listen: Vec<Sample>
+}
+
+/// What the host keeps in mind about a queue while it plays.
+struct Tune {
+    queue: str
+    /// Items that were there before. Empty before the first look.
+    seen: Set<str>
+    skips: u64
+    /// Set after several skips: take the radio's songs out and change the station.
+    fed_up: bool
+    /// After this item the radio plays this station, whatever the last break said.
+    from: str
+    station: Option<u64>
+}
+
+pub struct Host {
+    priv words: Lexicon
+    priv stations: Vec<Station>
+    priv clips: Vec<Clip>
+    pub memory: Memory
+    priv tunes: Vec<Tune>
+    /// When something was asked for, to not ask again right away.
+    priv asked: Map<str, f64>
+    /// Why radio songs were chosen, by address, until it is known how they went.
+    priv bets: Map<str, Vec<f32>>
+}
+
+/// Songs that a radio keeps ready. Fewer than 5 would make the player look for songs itself.
+const AHEAD: u64 = 8
+const LOOKAHEAD: u64 = 3
+/// Share of breaks that are commercials.
+const COMMERCIAL_SHARE: f64 = 0.22
+/// Share of radio songs from the listener's own library.
+const FAMILIAR_SHARE: f64 = 0.4
+const DAY: f64 = 86_400.0
+/// Seconds before the same thing is asked again.
+const PATIENCE: f64 = 6.0 * 3_600.0
+/// The least that the ear gives to its first choice.
+const SURE: f32 = 0.3
+/// Below this a song does not go with a station at all.
+const POOR: f32 = 0.3
+/// A station only plays what fits it nearly as well as any other station.
+const OWN_KIND: f32 = 0.75
+/// Songs in the library that make a station worth turning to.
+const ENOUGH: f32 = 12.0
+
+pub fn Host.new(stations: Vec<Station>, clips: Vec<Clip>, move memory: Memory) -> Host {
+    Host {
+        words: Lexicon.new(), stations: [s.clone() for s in stations if s.id != COMMERCIALS], clips: clips.clone(),
+        memory: move memory, tunes: [], asked: Map.new(), bets: Map.new(),
+    }
+}
+
+pub fn Host.artist(mut h: Host, name: str, genres: [str]) { h.memory.artist(h.words, name, genres) }
+
+/// The style of a song by ear, as a share for each style. Only used when no genre is known.
+/// An ear that is not sure of itself is worse than no answer.
+pub fn Host.heard(mut h: Host, song: str, shares: Vec<f32>) requires shares.len() == STYLES {
+    h.memory.heard(song, if (shares.any { x => x >= SURE }) { Mix { share: shares.clone() } } else { Mix.none() })
+}
+
+/// A song that the listener keeps. Its own genres speak for an artist that nobody knows.
+pub fn Host.kept(mut h: Host, song: Song) {
+    h.memory.kept(song)
+    if song.genres.is_empty() || (h.memory.artists.lookup(song.artist.lower()) ?? Mix.none()).known() { return }
+    let mix = h.words.mix(song.genres)
+    if mix.known() { h.memory.artists.insert(song.artist.lower(), move mix) }
+}
+
+/// Songs that a service calls similar to `seed`.
+pub fn Host.similar(mut h: Host, seed: Song, songs: [Song]) {
+    let hint = h.memory.style(h.words, seed) ?? Mix.none()
+    let key = seed.key()
+    for s in songs { h.memory.tip(s, hint, key) }
+}
+
+/// A number from 0 to 1 that is always the same for the same words, so that planning twice gives
+/// the same answer.
+fn roll(about: str, what: str) -> f64 {
+    (std.hash.wyhash(std.bytes.of_str("$about|$what"), 7) % 1_000_000).to_f64() / 1_000_000.0
+}
+
+/// How a song or a clip went. `listened` and `length` in seconds.
+pub fn Host.played(mut h: Host, queue: str, item: Item, listened: f64, length: f64, now: f64) {
+    if item.kind == "break" {
+        if listened > 1.0 { h.memory.clip_at.insert(item.clip.clone(), now) }
+        return
+    }
+    let .Some(song) = item.song else { return }
+    let share = listened / std.f64.max(length, 1.0)
+    if listened > 20.0 { h.memory.song_at.insert(song.key(), now) }
+    if share > 0.35 && share < 0.7 { return }
+    let liked = share >= 0.7
+    let name = song.artist.lower()
+    if h.memory.love.lookup(name) is .Some(n) {
+        h.memory.love.insert(name.clone(), n + if liked { 0.2 } else { -0.5 })
+    } else if !liked { h.memory.love.insert(name.clone(), -0.5) }
+    if !item.radio { return }
+    if h.bets.remove(song.id) is .Some(reasons) { h.memory.judge.learn(reasons, liked) }
+    let i = h.tune(queue)
+    h.tunes[i].skips = if liked { 0 } else { h.tunes[i].skips + 1 }
+    if h.tunes[i].skips >= 2 {
+        h.tunes[i].skips = 0
+        h.tunes[i].fed_up = true
+    }
+}
+
+fn Host.tune(mut h: Host, queue: str) -> u64 {
+    if (h.tunes.find_index { t => t.queue == queue }) is .Some(i) { return i }
+    h.tunes.push(Tune { queue: queue.clone(), seen: Set.new(), skips: 0, fed_up: false, from: "", station: .None })
+    h.tunes.len() - 1
+}
+
+/// Whether to ask for this now. Remembers that it was asked.
+fn Host.ask(mut h: Host, what: str, now: f64) -> bool {
+    if h.asked.lookup(what) is .Some(t) { if now - t < PATIENCE { return false } }
+    h.asked.insert(what.clone(), now)
+    true
+}
+
+/// Replaces the clips by the ones that are really there. Each has a key, a row in the curator's list
+/// and the folder it is in. A clip without a row is played as a normal one, and a folder without a
+/// row is a station that goes with everything.
+pub fn Host.offer(mut h: Host, stations: Vec<Station>, clips: Vec<Clip>, files: Vec<(str, str, str)>) {
+    let rows: Map<str, u64> = Map.new()
+    for i in 0..clips.len() { rows.insert(clips[i].file.clone(), i) }
+    h.clips = []
+    let used: Set<str> = Set.new()
+    for (key, row, folder) in files {
+        if rows.lookup(row) is .Some(i) {
+            h.clips.push(Clip { file: key.clone(), ..clips[i].clone() })
+            used.insert(clips[i].station.clone())
+        } else if clips.is_empty() || !(stations.any { s => s.name == folder }) {
+            h.clips.push(Clip { file: key.clone(), station: folder.clone(), is_ident: false, quality: 3, energy: 3, when: .Any, weather: "", styles: .None, series: "" })
+            used.insert(folder.clone())
+        }
+        // Else the curator has left it out.
+    }
+    h.stations = [s.clone() for s in stations if s.id != COMMERCIALS && used.contains(s.id)]
+    for id in used.items() {
+        if id == COMMERCIALS || (h.stations.any { s => s.id == id }) { continue }
+        h.stations.push(Station { id: id.clone(), name: id.clone(), styles: Vec.filled(STYLES, 0.6), eras: Vec.filled(7, 0.5) })
+    }
+}
+
+/// The id and the name of every station that has clips.
+pub fn Host.on_air(h: Host) -> Vec<(str, str)> { [(s.id.clone(), s.name.clone()) for s in h.stations] }

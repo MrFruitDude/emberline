@@ -1,0 +1,11 @@
+/// `music.host`: the radio host as a program of its own, for a music server that is not Emberline.
+/// It reads one JSON request per line and answers each with one line.
+Package {
+    name: "music.host"
+    entry: "music.host.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "music.beat", caps: [] }
+        Dep { name: "music.radio", caps: [] }
+    ]
+}

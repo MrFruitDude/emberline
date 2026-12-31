@@ -1,0 +1,192 @@
+/// Hears where somebody sings or speaks. A small neural network looks at 0.1 second at a time, with
+/// 0.9 seconds of sound around it: two layers that recognise the overtones of a voice at any pitch,
+/// one that combines them, and three that follow how they move. How it was trained is in `docs/voice.md`.
+namespace music.beat
+
+/// Values of padding before and after each row, so that no layer has to look out for the edges.
+const PAD: u64 = 4
+const LOOKS_PER_ANSWER: u64 = 5
+const ANSWERS_PER_SECOND: f64 = 10.0
+/// What the training divided by.
+const SPREAD: f32 = 3.0
+/// A voice starts above the first score and lasts until it is below the second one, so a quiet
+/// syllable does not end a line. Missing a singer is worse than imagining one: that only makes a
+/// blend shorter.
+const STARTS: f32 = -0.4
+const STOPS: f32 = -1.2
+/// Seconds. Anything shorter is a mistake, and a pause up to a breath belongs to the line.
+const SHORTEST_VOICE: f64 = 0.3
+const BREATH: f64 = 0.6
+
+/// Looks that are worked on together, and how many around them the first layers need.
+const PART: u64 = 500
+const AROUND: u64 = 10
+
+/// Rows of values over time: `maps` groups of `bands` rows.
+struct Sheet { maps: u64, bands: u64, times: u64, values: Vec<f32> }
+
+fn Sheet.new(maps: u64, bands: u64, times: u64) -> Sheet {
+    Sheet { maps, bands, times, values: Vec.filled(maps * bands * (times + PAD * 2), 0.0) }
+}
+
+/// Where a row starts, padding included.
+@inline
+fn Sheet.row(s: Sheet, map: u64, band: u64) -> u64 { (map * s.bands + band) * (s.times + PAD * 2) }
+
+/// One layer: every output is a sum over all inputs, `tall` bands and 3 moments, `gap` apart.
+struct Layer { inputs: u64, outputs: u64, tall: u64, gap: u64, bias: Vec<f32>, weights: Vec<f32> }
+
+struct Network { layers: Vec<Layer> }
+
+/// Reads the numbers that the training left behind. Each output has a scale and a bias as `f32`,
+/// followed by one byte per weight. `shapes` has inputs, outputs, bands and gap of every layer.
+fn Network.read(text: str, shapes: [(u64, u64, u64, u64)]) -> Network {
+    // A test makes sure that this can be read.
+    let raw = std.enc.base64_decode_vec(text, .Standard) ?? []
+    let at: u64 = 0
+    let layers: Vec<Layer> = []
+    for (inputs, outputs, tall, gap) in shapes {
+        let wide: u64 = if gap == 0 { 1 } else { 3 }
+        let scale = [std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), at + i * 4)) for i in 0..outputs]
+        at += outputs * 4
+        let bias = [std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), at + i * 4)) for i in 0..outputs]
+        at += outputs * 4
+        let each = inputs * tall * wide
+        let weights = [raw[at + i].to_i8().to_f32() * scale[i / each] for i in 0..outputs * each]
+        at += outputs * each
+        layers.push(Layer { inputs, outputs, tall, gap, bias, weights })
+    }
+    Network { layers }
+}
+
+fn Network.load() -> Network {
+    Network.read(VOICE_WEIGHTS, [(1, 12, 3, 1), (12, 12, 3, 1), (12, 24, 3, 1), (120, 32, 1, 1), (32, 32, 1, 2), (32, 32, 1, 4), (32, 1, 1, 0)])
+}
+
+/// Runs a layer. Negative results become 0, except in the last layer.
+fn Layer.run(l: Layer, x: Sheet) -> Sheet {
+    let out = Sheet.new(l.outputs, x.bands, x.times)
+    let wide: u64 = if l.gap == 0 { 1 } else { 3 }
+    let reach = l.tall / 2
+    for o in 0..l.outputs {
+        for band in 0..x.bands {
+            let to = out.row(o, band) + PAD
+            for t in to..to + x.times { out.values[t] = l.bias[o] }
+            for i in 0..l.inputs {
+                for k in 0..l.tall {
+                    if band + k < reach || band + k - reach >= x.bands { continue }
+                    let from = x.row(i, band + k - reach) + PAD
+                    let w = ((o * l.inputs + i) * l.tall + k) * wide
+                    if wide == 1 {
+                        add(mut out.values, to, x.values, from, x.times, l.weights[w])
+                    } else {
+                        for m in 0..3 { add(mut out.values, to, x.values, from + m * l.gap - l.gap, x.times, l.weights[w + m]) }
+                    }
+                }
+            }
+            if wide == 3 { for t in to..to + x.times { out.values[t] = std.f32.max(out.values[t], 0.0) } }
+        }
+    }
+    out
+}
+
+/// Adds `count` values of `x`, times `weight`, to `out`.
+@inline
+priv fn add(mut out: Vec<f32>, to: u64, x: Vec<f32>, from: u64, count: u64, weight: f32) {
+    let w = std.simd.f32x8.splat(weight)
+    let i: u64 = 0
+    let dst = out.items.slice_mut(to, to + count)
+    let src = x.view_of()[from..from + count]
+    while i + 8 <= count {
+        let sum = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(src, i), std.simd.f32x8.load_slice(dst, i))
+        std.simd.f32x8.store_slice(sum, mut dst, i)
+        i += 8
+    }
+    while i < count {
+        dst[i] = std.f32.fma(weight, src[i], dst[i])
+        i += 1
+    }
+}
+
+/// The largest value of every block of `tall` bands and `wide` moments.
+fn Sheet.largest(x: Sheet, tall: u64, wide: u64) -> Sheet {
+    let out = Sheet.new(x.maps, x.bands / tall, x.times / wide)
+    for m in 0..out.maps {
+        for b in 0..out.bands {
+            for t in 0..out.times {
+                let top = std.f32.NEG_INFINITY
+                for k in 0..tall {
+                    let from = x.row(m, b * tall + k) + PAD + t * wide
+                    for i in from..from + wide { top = std.f32.max(top, x.values[i]) }
+                }
+                let at = out.row(m, b) + PAD + t
+                out.values[at] = top
+            }
+        }
+    }
+    out
+}
+
+/// One number per 0.1 second. Above 0 means that a voice is more likely than not.
+fn voice_scores(looks: [f32]) -> Vec<f32> {
+    let times = looks.len() / BANDS
+    let answers = times / LOOKS_PER_ANSWER
+    if answers == 0 { return [] }
+    // Relative to the average of each band, so neither the level nor the recording matters.
+    let average: Vec<f32> = Vec.filled(BANDS, 0.0)
+    for i in 0..times * BANDS { average[i % BANDS] += looks[i] / times.to_f32() }
+
+    let net = Network.load()
+    // The first layers make a lot of values, so they work through the song in parts.
+    let seen = Sheet.new(net.layers[2].outputs * 5, 1, answers)
+    let from: u64 = 0
+    while from < answers * LOOKS_PER_ANSWER {
+        let to = std.num.min(from + PART, answers * LOOKS_PER_ANSWER)
+        let a = if from > AROUND { from - AROUND } else { 0 }
+        let b = std.num.min(to + AROUND, times)
+        let x = Sheet.new(1, BANDS, b - a)
+        for band in 0..BANDS {
+            let row = x.row(0, band) + PAD
+            for t in a..b { x.values[row + t - a] = (looks[t * BANDS + band] - average[band]) / SPREAD }
+        }
+        let y = net.layers[0].run(x)
+        y = net.layers[1].run(y)
+        y = y.largest(4, LOOKS_PER_ANSWER)
+        y = net.layers[2].run(y)
+        y = y.largest(2, 1)
+        for m in 0..y.maps {
+            for band in 0..y.bands {
+                let row = seen.row(m * y.bands + band, 0) + PAD
+                let source = y.row(m, band) + PAD
+                for t in from / LOOKS_PER_ANSWER..to / LOOKS_PER_ANSWER {
+                    seen.values[row + t] = y.values[source + t - a / LOOKS_PER_ANSWER]
+                }
+            }
+        }
+        from = to
+    }
+    let y = net.layers[3].run(seen)
+    for i in 4..net.layers.len() { y = net.layers[i].run(y) }
+    y.values.view_of()[PAD..PAD + answers].to_vec()
+}
+
+/// Where somebody sings or speaks. `offset` is the time of the first look, in seconds.
+fn find_voices(looks: [f32], offset: f64) -> Vec<Span> {
+    let scores = voice_scores(looks)
+    let list: Vec<Span> = []
+    let singing = false
+    for i in 0..=scores.len() {
+        let score = if i < scores.len() { scores[i] } else { std.f32.NEG_INFINITY }
+        let now = offset + i.to_f64() / ANSWERS_PER_SECOND
+        if !singing && score > STARTS {
+            singing = true
+            let n = list.len()
+            if n > 0 && now - list[n - 1].to < BREATH { list[n - 1].to = now } else { list.push(Span { from: now, to: now }) }
+        } else if singing && score < STOPS {
+            singing = false
+            let n = list.len()
+            list[n - 1].to = now
+        }
+    }
+    list.filter { v => v.to - v.from >= SHORTEST_VOICE - 0.001 }
+}

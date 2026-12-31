@@ -2,7 +2,6 @@
 /// Each folder in STATIONS_DIR is a station, and the audio files in it are its recordings.
 namespace music.mixdown
 
-const BLEND_MS: u64 = 3_000
 const SONG_BLEND_MS: u64 = 8_000
 const MIN_MS: u64 = 12_000
 const MAX_MS: u64 = 40_000
@@ -10,8 +9,8 @@ const TARGET: f64 = music.mix.SPOTIFY_POWER
 
 pub struct NotAudio { pub path: str }
 
-/// One stretch of a file, at the level it should play at. Only songs have `ends`.
-struct Item { path: str, start_ms: u64, length_ms: Option<u64>, gain: f32, ends: Option<music.beat.Ends> = .None }
+/// One stretch of a file, at the level it should play at.
+struct Item { path: str, start_ms: u64, length_ms: Option<u64>, gain: f32, ends: music.beat.Ends, is_clip: bool = false }
 
 /// Decodes a stretch of a file and hands it over piece by piece, so length costs no memory.
 priv fn decode(path: str, start_ms: u64, length_ms: Option<u64>, each: (mut Vec<f32>) -> () from { each } fails E)
@@ -78,9 +77,10 @@ priv fn stations(dir: str) -> Vec<Vec<Item>> needs { std.sys.Fs, std.sys.Process
             let path = std.path.join(folder, file.name)
             let levels = music.breaks.Levels.new(music.mix.SAMPLE_RATE * 2)
             decode(path, 0, .None) { mut s => levels.push(s) }?
-            for e in levels.excerpts(MIN_MS, MAX_MS) {
+            for e in levels.clips(station.name, MIN_MS, MAX_MS) {
                 let length = e.end_ms - e.start_ms
-                items.push(Item { path: path.clone(), start_ms: e.start_ms, length_ms: .Some(length), gain: listen(path, e.start_ms, .Some(length))?.0 })
+                let (gain, ends) = listen(path, e.start_ms, .Some(length))?
+                items.push(Item { path: path.clone(), start_ms: e.start_ms, length_ms: .Some(length), gain, ends, is_clip: true })
             }
         }
         if !items.is_empty() { all.push(move items) }
@@ -88,11 +88,17 @@ priv fn stations(dir: str) -> Vec<Vec<Item>> needs { std.sys.Fs, std.sys.Process
     all
 }
 
-/// Songs share a beat when they can. Next to a station, a long blend would bury the voice.
-priv fn join_for(old: Option<music.beat.Ends>, new: Option<music.beat.Ends>) -> music.mix.Join {
-    let .Some(a) = old else { return .Overlap(BLEND_MS) }
-    let .Some(b) = new else { return .Overlap(BLEND_MS) }
-    if music.mix.match_beats(a, b) is .Some(m) { .Beats(m) } else { .Overlap(SONG_BLEND_MS) }
+priv fn described(join: music.mix.Join) -> str {
+    match join {
+        .Beats(m) => "beats matched for ${m.length()} s, ${60.0 / m.old_period} to ${60.0 / m.new_period} BPM"
+        .Overlap(ms) => "faded for $ms ms"
+        .TalkIn(ms) => "talks over the last $ms ms of the song"
+        .TalkOut(ms) => "starts under the last $ms ms of talking"
+    }
+}
+
+priv fn meeting(old: Item, new: Item) -> music.mix.Meeting {
+    if new.is_clip { .IntoClip } else if old.is_clip { .OutOfClip } else { .TwoSongs }
 }
 
 priv fn write(out: std.os.Fd, samples: [f32], mut raw: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -124,7 +130,7 @@ pub fn main() -> u8 fails { std.sys.IoError, NotAudio } {
             match slot {
                 .Keep(index) => {
                     let (gain, ends) = listen(songs[index], 0, .None)?
-                    items.push(Item { path: songs[index].clone(), start_ms: 0, length_ms: .None, gain, ends: .Some(ends) })
+                    items.push(Item { path: songs[index].clone(), start_ms: 0, length_ms: .None, gain, ends })
                 }
                 .New => {
                     // Stations take turns, and each works through its own excerpts.
@@ -141,12 +147,10 @@ pub fn main() -> u8 fails { std.sys.IoError, NotAudio } {
             let matched = mix.next(join, item.gain, mut ready)
             // Everything before the blend is final now, so this is where it starts.
             let at = (sent + ready.len()) / (music.mix.SAMPLE_RATE * 2)
-            std.sys.Stdio.eprintln("${at / 60}:${if at % 60 < 10 { "0" } else { "" }}${at % 60} ${if item.ends.is_none() { "station" } else { "song   " }} ${item.path} from ${item.start_ms} ms, gain ${item.gain}")
-            if join is .Beats(m) {
-                std.sys.Stdio.eprintln("        ${if matched { "beats matched" } else { "not enough held back" }}: ${60.0 / m.old_period} to ${60.0 / m.new_period} BPM in ${m.length()} s")
-            }
-            if i + 1 < items.len() { join = join_for(item.ends, items[i + 1].ends) }
-            if join is .Beats(m) { mix.expect(m) }
+            std.sys.Stdio.eprintln("${at / 60}:${if at % 60 < 10 { "0" } else { "" }}${at % 60} ${if item.is_clip { "station" } else { "song   " }} ${item.path} from ${item.start_ms} ms, gain ${item.gain}")
+            std.sys.Stdio.eprintln("        ${described(join)}${if join is .Beats(_) && !matched { ", but not enough was held back" } else { "" }}")
+            if i + 1 < items.len() { join = music.mix.best_join(item.ends, items[i + 1].ends, meeting(item, items[i + 1]), 0.0) }
+            mix.expect(join)
             decode(item.path, item.start_ms, item.length_ms) { mut s =>
                 mix.push(s, mut ready)
                 write(out, ready, mut raw)?

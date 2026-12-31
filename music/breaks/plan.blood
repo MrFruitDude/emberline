@@ -20,7 +20,7 @@ pub enum Slot {
 @derive(Copy)
 pub struct Rules {
     /// Songs between two breaks.
-    pub every_songs: u64 = 1
+    pub every_songs: u64 = 5
     /// Upcoming breaks to keep ready. 0 takes them all out.
     pub lookahead: u64 = 3
 }

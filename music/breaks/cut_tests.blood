@@ -31,3 +31,15 @@ test "any recording is covered without gaps" (seed: u64, mut random: std.Tape) {
     }
     assert at == l.duration_ms()
 }
+
+test "commercials play whole, however long they are" {
+    let l = Levels.new(100)
+    let long: Vec<f32> = Vec.filled(100 * 200, 0.5)
+    l.push(long)
+    assert l.clips("Commercials", 8_000, 40_000) == [Excerpt { start_ms: 0, end_ms: 200_000 }]
+    assert l.clips("Flash FM", 8_000, 40_000).len() > 1
+    let short = Levels.new(100)
+    let line: Vec<f32> = Vec.filled(100 * 73, 0.5)
+    short.push(line)
+    assert short.clips("Flash FM", 8_000, 40_000).len() == 1
+}

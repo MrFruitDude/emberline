@@ -26,7 +26,7 @@ struct Step {
 }
 
 /// Steps with their tones, either the first ones or, as a ring, the last ones.
-struct Memory { steps: Vec<Step>, tones: Vec<f32> }
+struct Memory { steps: Vec<Step>, tones: Vec<f32>, looks: Vec<f32> }
 
 pub struct Listener {
     priv sum: f32
@@ -41,6 +41,8 @@ pub struct Listener {
     priv before: Vec<f32>
     priv low: f32
     priv note: Vec<u64>
+    priv ear: Ear
+    priv look: Vec<f32>
     priv first: Memory
     priv last: Memory
     priv count: u64
@@ -51,11 +53,12 @@ pub fn Listener.new() -> Listener {
         sum: 0.0, summed: 0, recent: Vec.filled(SIZE, 0.0), at: 0, fresh: 0,
         window: audio.hann_window(SIZE), re: Vec.filled(SIZE, 0.0), im: Vec.filled(SIZE, 0.0),
         before: Vec.filled(SIZE / 2, 0.0), low: 0.0, note: [note_of(bin) for bin in 0..SIZE / 2],
-        first: Memory { steps: [], tones: [] }, last: Memory { steps: [], tones: [] }, count: 0,
+        ear: Ear.new(), look: Vec.filled(BANDS, 0.0),
+        first: Memory { steps: [], tones: [], looks: [] }, last: Memory { steps: [], tones: [], looks: [] }, count: 0,
     }
 }
 
-priv fn hertz(bin: u64) -> f64 { bin.to_f64() * SAMPLE_RATE.to_f64() / (THIN * SIZE).to_f64() }
+fn hertz(bin: u64) -> f64 { bin.to_f64() * SAMPLE_RATE.to_f64() / (THIN * SIZE).to_f64() }
 
 /// The tone slot of a spectrum bin, or `TONES` for none.
 priv fn note_of(bin: u64) -> u64 {
@@ -113,6 +116,7 @@ priv fn Listener.step(mut l: Listener) {
         l.before[bin] = heard
         attack += rise
         if bin <= 4 { low += size * size }
+        l.ear.hear(bin, size)
         let tone = l.note[bin]
         if tone < TONES {
             l.last.tones[slot * TONES + tone] += heard
@@ -128,8 +132,24 @@ priv fn Listener.step(mut l: Listener) {
     } else {
         l.last.steps[slot] = now
     }
+    if l.ear.step() {
+        l.ear.look(mut l.look)
+        let at = slot / STEPS_PER_LOOK * BANDS
+        for k in 0..BANDS {
+            if early {
+                l.first.looks.push(l.look[k])
+                l.last.looks.push(l.look[k])
+            } else {
+                l.last.looks[at + k] = l.look[k]
+            }
+        }
+    }
     l.count += 1
 }
+
+/// A stretch of time, in seconds.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: f64, pub to: f64 }
 
 /// What a blend needs to know about a song. Small enough to store, so a song is analysed once.
 /// All times are in seconds from the first sample.
@@ -139,30 +159,55 @@ pub struct Ends {
     pub start: f64
     /// Where the song stops being at its normal level: its last note, or the start of a fade-out.
     pub end: f64
+    /// Where the last sound is.
+    pub last: f64
+    /// How much of the song was heard. A song that is still arriving can already be blended into.
+    pub heard: f64
     /// The beat near the start and near the end. `None` when there is no steady one.
     pub intro: Option<Grid>
     pub outro: Option<Grid>
+    /// Where somebody sings or speaks, in the first and in the last 45 seconds.
+    pub first_voices: Vec<Span>
+    pub last_voices: Vec<Span>
 }
 
+/// Seconds of the song so far.
+pub fn Listener.heard(l: Listener) -> f64 { l.count.to_f64() / STEPS_PER_SECOND }
+
+/// Can be asked at any time, also while the song is still arriving.
 pub fn Listener.ends(l: Listener) -> Ends {
     let n = l.first.steps.len()
     // The ring starts at its oldest step.
     let turn = if l.count > KEEP { l.count % KEEP } else { 0 }
     let steps = [l.last.steps[(turn + i) % n] for i in 0..n]
     let tones = [l.last.tones[(turn * TONES + i) % (n * TONES)] for i in 0..n * TONES]
+    let whole = l.last.looks.len()
+    let looks = [l.last.looks[(turn / STEPS_PER_LOOK * BANDS + i) % whole] for i in 0..whole]
     let offset = (l.count - n).to_f64() / STEPS_PER_SECOND
     Ends {
         start: first_sound(l.first.steps),
         end: offset + last_sound(steps),
+        last: offset + end_of_sound(steps),
+        heard: l.heard(),
         intro: find_grid(l.first.steps, l.first.tones, .Start, 0.0),
         outro: find_grid(steps, tones, .End, offset),
+        first_voices: find_voices(l.first.looks, 0.0),
+        last_voices: find_voices(looks, offset),
     }
+}
+
+/// -60 dB.
+const SILENT: f32 = 0.000001
+
+priv fn end_of_sound(steps: [Step]) -> f64 {
+    let i = steps.len()
+    while i > 0 && steps[i - 1].power <= SILENT { i -= 1 }
+    i.to_f64() / STEPS_PER_SECOND
 }
 
 priv fn first_sound(steps: [Step]) -> f64 {
     for i in 0..steps.len() {
-        // -60 dB
-        if steps[i].power > 0.000001 { return i.to_f64() / STEPS_PER_SECOND }
+        if steps[i].power > SILENT { return i.to_f64() / STEPS_PER_SECOND }
     }
     steps.len().to_f64() / STEPS_PER_SECOND
 }

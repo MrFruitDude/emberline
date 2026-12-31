@@ -1,0 +1,42 @@
+namespace music.beat
+
+/// Made-up looks that follow a rule, so the training's own program can work out the same answer.
+fn pattern(times: u64) -> Vec<f32> {
+    let looks: Vec<f32> = []
+    for t in 0..times {
+        for b in 0..BANDS { looks.push(((t * 7 + b * 13) % 29).to_f32() * 0.2 + (t * b % 11).to_f32() * 0.15 - 3.0) }
+    }
+    looks
+}
+
+test "the network gives the same answers as the one that was trained" {
+    // More than one part of 10 seconds, so the seams between them are included.
+    let scores = voice_scores(pattern(1_203))
+    let expected: Vec<f32> = [-0.7496, -0.6626, -0.9372, -0.3904, -0.5895, -0.6405, -0.1234, -0.8624, -0.9297, -0.3435, -0.4949, -1.1237]
+    assert scores.len() == 240
+    for i in 0..expected.len() { assert std.f32.abs(scores[i * 20 + 5] - expected[i]) < 0.002 }
+}
+
+test "all numbers of the network are there" {
+    let layers = Network.load().layers
+    assert layers.len() == 7
+    let count: u64 = 0
+    for l in layers { count += l.weights.len() + l.bias.len() }
+    assert count == 21_837
+}
+
+test "too short to answer" {
+    for times in [0u64, 1, 4] { assert voice_scores(pattern(times)).is_empty() }
+    assert voice_scores(pattern(5)).len() == 1
+    assert find_voices([], 0.0).is_empty()
+}
+
+test "silence and drums are no voice" {
+    let nothing: Vec<f32> = Vec.filled(88_200 * 20, 0.0)
+    let l = Listener.new()
+    l.push(nothing)
+    assert l.ends().first_voices.is_empty()
+    let d = Listener.new()
+    d.push(drums(120.0, 0.2, 40.0, 0.0))
+    assert d.ends().first_voices.is_empty()
+}

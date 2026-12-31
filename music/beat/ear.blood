@@ -1,0 +1,62 @@
+/// Turns spectra into what the voice detector listens to: 40 bands, 50 times a second.
+namespace music.beat
+
+const BANDS: u64 = 40
+/// Two steps of 10 ms each.
+const STEPS_PER_LOOK: u64 = 2
+const LOOKS_PER_SECOND: f64 = 50.0
+const LOWEST_HERTZ: f64 = 90.0
+const HIGHEST_HERTZ: f64 = 7_000.0
+
+struct Ear {
+    /// For every bin the band it counts for, and how much of it goes to the next band instead.
+    band: Vec<u64>
+    share: Vec<f32>
+    sum: Vec<f32>
+    steps: u64
+}
+
+/// Pitch as people judge it: even steps for the ear, not for the frequency.
+priv fn mel(hertz: f64) -> f64 { 2_595.0 * std.f64.log10(1.0 + hertz / 700.0) }
+
+fn Ear.new() -> Ear {
+    let band: Vec<u64> = []
+    let share: Vec<f32> = []
+    let low = mel(LOWEST_HERTZ)
+    let width = (mel(HIGHEST_HERTZ) - low) / (BANDS - 1).to_f64()
+    for bin in 0..SIZE / 2 {
+        let at = (mel(hertz(bin)) - low) / width
+        if at < 0.0 || at >= (BANDS - 1).to_f64() {
+            band.push(BANDS)
+            share.push(0.0)
+        } else {
+            band.push(at.to_u64())
+            share.push(std.f64.fract(at).to_f32())
+        }
+    }
+    Ear { band, share, sum: Vec.filled(BANDS, 0.0), steps: 0 }
+}
+
+@inline
+fn Ear.hear(mut e: Ear, bin: u64, size: f32) {
+    let band = e.band[bin]
+    if band < BANDS {
+        let power = size * size
+        e.sum[band] += power * (1.0 - e.share[bin])
+        e.sum[band + 1] += power * e.share[bin]
+    }
+}
+
+/// Ends a step. Returns whether `look` has a new answer.
+fn Ear.step(mut e: Ear) -> bool {
+    e.steps += 1
+    e.steps % STEPS_PER_LOOK == 0
+}
+
+/// The bands since the last look, on a logarithmic scale.
+fn Ear.look(mut e: Ear, mut out: [f32]) requires out.len() == BANDS {
+    for i in 0..BANDS {
+        out[i] = std.f32.ln(e.sum[i] / STEPS_PER_LOOK.to_f32() + 0.001)
+        e.sum[i] = 0.0
+    }
+}

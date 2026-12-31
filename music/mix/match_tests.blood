@@ -24,11 +24,14 @@ priv fn wave(turns: f64) -> f64 {
     if p < 0.5 { 16.0 * p * (0.5 - p) } else { -16.0 * (p - 0.5) * (1.0 - p) }
 }
 
+/// The longest blend that is possible.
+priv fn match_beats(old: music.beat.Ends, new: music.beat.Ends) -> Option<Match> { matches(old, new).get_cloned(0) }
+
 /// What the beat finder would say about `clicks`, without its small errors.
 priv fn known(bpm: f64, start: f64, seconds: f64) -> music.beat.Ends {
     let period = 60.0 / bpm
     let grid = music.beat.Grid { period, bar: start, from: start, to: start + std.f64.floor((seconds - 0.1 - start) / period) * period }
-    music.beat.Ends { start, end: seconds, intro: .Some(grid), outro: .Some(grid) }
+    music.beat.Ends { start, end: seconds, last: seconds, heard: seconds, intro: .Some(grid), outro: .Some(grid), first_voices: [], last_voices: [] }
 }
 
 priv fn join(old: Vec<f32>, new: Vec<f32>, m: Match, chunk: u64) -> Vec<f32> {
@@ -37,7 +40,7 @@ priv fn join(old: Vec<f32>, new: Vec<f32>, m: Match, chunk: u64) -> Vec<f32> {
     let first = true
     for song in [old.clone(), new.clone()] {
         assert b.next(if first { .Overlap(0) } else { .Beats(m) }, 1.0, mut out) == !first
-        if first { b.expect(m) }
+        if first { b.expect(.Beats(m)) }
         first = false
         let at: u64 = 0
         while at < song.len() {
@@ -86,7 +89,7 @@ test "half and double tempo go together, too different ones do not" {
     let .Some(m) = match_beats(known(70.0, 0.0, 60.0), known(140.0, 0.0, 60.0)) else { fail std.NotFound {} }
     assert std.f64.abs(m.new_period - m.old_period) < 0.0001
     assert match_beats(known(100.0, 0.0, 60.0), known(120.0, 0.0, 60.0)) is .None
-    let silent = music.beat.Ends { start: 0.0, end: 60.0, intro: .None, outro: .None }
+    let silent = music.beat.Ends { intro: .None, outro: .None, ..known(120.0, 0.0, 60.0) }
     assert match_beats(silent, known(120.0, 0.0, 60.0)) is .None
     assert match_beats(known(120.0, 0.0, 60.0), silent) is .None
 }

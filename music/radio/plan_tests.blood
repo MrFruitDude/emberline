@@ -1,0 +1,390 @@
+namespace music.radio
+
+const STATIONS_FILE: str = "station\tname\tstyles\teras\tenergy\thost\tnote\nrap-fm\tRap FM\thiphop:1,rnb:0.6,pop:0.3\t1990:1\t4\tA\t.\nguitar-fm\tGuitar FM\trock:1,punk:0.9,indie:0.8,folk:0.5\t1970:1\t3\tB\t.\nclub-fm\tClub FM\telectronic:1,pop:0.8,calm:0.5\t2020:1\t4\tC\t.\nall-radio-commercials\tCommercials\t.\t.\t3\t.\t.\n"
+
+priv fn clips() -> Vec<Clip> {
+    let text = "file\tstation\tkind\tquality\tenergy\twhen\tweather\tleads\tstyles\tseries\tnote\n"
+    for s in ["rap-fm", "guitar-fm", "club-fm", "all-radio-commercials"] {
+        for i in 0..30 {
+            let when = if i % 10 == 9 { "night" } else if i % 10 == 8 { "morning" } else { "any" }
+            let weather = if i % 10 == 7 { "rain" } else { "any" }
+            text.push("$s/$i.flac\t$s\t${if i % 3 == 0 { "ident" } else { "host" }}\t${i % 6}\t3\t$when\t$weather\tany\t.\t.\t.\n")
+        }
+    }
+    read_clips(text)
+}
+
+priv fn song(artist: str, n: u64, year: u64) -> Song {
+    Song { id: "$artist-$n", title: "Song $n", artist: artist.clone(), artist_id: artist.clone(), year, genres: [], seconds: 200.0, popularity: 50, preview: "" }
+}
+
+const ARTISTS: u64 = 12
+
+/// A listener with a library of rap, rock and house.
+priv fn host() -> Host {
+    let h = Host.new(read_stations(STATIONS_FILE), clips(), Memory.new())
+    for (style, genre) in [("rapper", "german hip hop"), ("rocker", "alternative rock"), ("dj", "deep house")] {
+        for a in 0..ARTISTS {
+            h.artist("$style$a", [genre.clone()])
+            for n in 0..3 { h.memory.kept(song("$style$a", n, 2010)) }
+        }
+    }
+    h
+}
+
+priv fn item(s: Song, radio: bool) -> Item { Item { id: "i-${s.id}", kind: "song", radio, clip: "", song: .Some(s.clone()) } }
+
+priv fn view(items: Vec<Item>, held: u64, radio: str) -> View {
+    View { queue: "q", items: items.clone(), held, complete: true, now: 1_000_000_000.0, hour: 14.0, every: 5, radio: radio.clone(), weather: "" }
+}
+
+/// The queue that a plan makes. New songs come from the library.
+priv fn follow(h: Host, v: View, plan: Plan, mut counter: u64) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for p in plan.items {
+        if p.keep is .Some(i) { out.push(v.items[i].clone()) }
+        if p.clip is .Some(file) {
+            counter += 1
+            out.push(Item { id: "b$counter", kind: "break", radio: true, clip: file.clone(), song: .None })
+        }
+        if p.song is .Some(id) {
+            counter += 1
+            let s = (h.memory.library.find { s => s.id == id }) ?? song("unknown", counter, 0)
+            out.push(Item { id: "r$counter", kind: "song", radio: true, clip: "", song: .Some(s) })
+        }
+    }
+    out
+}
+
+priv fn station_of(clip: str) -> str { clip.split("/").get_cloned(0) ?? "" }
+
+priv fn stations_in(items: Vec<Item>) -> Vec<str> { [station_of(i.clip) for i in items if i.kind == "break"] }
+
+test "the station follows the music" {
+    let h = host()
+    let count: u64 = 0
+    for (style, want) in [("rapper", "rap-fm"), ("rocker", "guitar-fm"), ("dj", "club-fm")] {
+        let q = [item(song("$style$n", 0, 2010), false) for n in 0..12]
+        let v = view(q, 1, "")
+        let after = follow(h, v, h.plan(v), mut count)
+        let heard = stations_in(after)
+        assert heard.len() == 2
+        for s in heard { assert s == want || s == "all-radio-commercials" }
+    }
+}
+
+test "songs added to the queue bring their own station" {
+    let h = host()
+    let count: u64 = 0
+    let q = [item(song("rapper$n", 0, 2010), false) for n in 0..8]
+    let v = view(q, 1, "")
+    let q2 = follow(h, v, h.plan(v), mut count)
+    assert stations_in(q2).len() == 1
+    // Somebody puts rock right behind the current song.
+    for n in 0..7 { q2.insert(2, item(song("rocker$n", 1, 2010), false)) ?? () }
+    let v2 = view(q2, 1, "")
+    let q3 = follow(h, v2, h.plan(v2), mut count)
+    let heard = stations_in(q3)
+    assert heard.len() == 2 && heard[0] == "guitar-fm"
+}
+
+test "a radio starts from nothing, changes stations and never runs dry" {
+    let h = host()
+    let count: u64 = 0
+    let q: Vec<Item> = []
+    let v = view(q, 0, "any")
+    q = follow(h, v, h.plan(v), mut count)
+    assert q.len() >= 8
+    let heard: Set<str> = Set.new()
+    let artists: Vec<str> = []
+    for held in 1..80 {
+        let v = View { now: 1_000_000_000.0 + held.to_f64() * 200.0, ..view(q, held, "any") }
+        q = follow(h, v, h.plan(v), mut count)
+        assert q.len() > held + 4
+        if q[held].kind == "break" { heard.insert(station_of(q[held].clip)) }
+        if q[held].song is .Some(s) {
+            for a in artists.len() - std.num.min(artists.len(), 5)..artists.len() { assert artists[a] != s.artist }
+            artists.push(s.artist.clone())
+        }
+    }
+    assert heard.contains("rap-fm") && heard.contains("guitar-fm") && heard.contains("club-fm")
+}
+
+test "one station plays its own music only" {
+    let h = host()
+    let count: u64 = 0
+    let v = view([], 0, "guitar-fm")
+    let q = follow(h, v, h.plan(v), mut count)
+    for i in q { if i.song is .Some(s) { assert s.artist.starts_with("rocker") } }
+    for s in stations_in(q) { assert s == "guitar-fm" || s == "all-radio-commercials" }
+}
+
+test "a song added during the radio plays before the radio's own songs" {
+    let h = host()
+    let count: u64 = 0
+    let v = view([], 0, "any")
+    let q = follow(h, v, h.plan(v), mut count)
+    let v1 = view(q, 1, "any")
+    q = follow(h, v1, h.plan(v1), mut count)
+    q.push(item(song("rocker3", 9, 2010), false))
+    q.push(item(song("rocker4", 9, 2010), false))
+    let v2 = view(q, 1, "any")
+    q = follow(h, v2, h.plan(v2), mut count)
+    let order = [i.id.clone() for i in q if i.kind == "song"]
+    let first = order.find_index { x => x == "i-rocker3-9" } ?? 99
+    assert first == 2 && order[3] == "i-rocker4-9"
+}
+
+test "two skips in a row change the station and the songs" {
+    let h = host()
+    let count: u64 = 0
+    let v = view([], 0, "any")
+    let q = follow(h, v, h.plan(v), mut count)
+    let v1 = view(q, 1, "any")
+    q = follow(h, v1, h.plan(v1), mut count)
+    let before = [i.id.clone() for i in q]
+    let was = (q[1].song ?? { fail std.NotFound {} }).artist[0..2].clone()
+    h.played("q", q[0], 12.0, 200.0, 1_000_000_100.0)
+    h.played("q", q[1], 8.0, 200.0, 1_000_000_110.0)
+    let v2 = view(q, 1, "any")
+    let plan = h.plan(v2)
+    q = follow(h, v2, plan, mut count)
+    for i in 3..q.len() {
+        assert !before.contains(q[i].id)
+        if q[i].song is .Some(s) { if i < 7 { assert s.artist[0..2] != was } }
+    }
+    // It settles down again.
+    let v3 = view(q, 1, "any")
+    assert !h.plan(v3).changed
+}
+
+test "clips say only what is true" {
+    let h = host()
+    let q = [item(song("rapper${n % ARTISTS}", n, 2010), false) for n in 0..60]
+    for (hour, weather) in [(14.0f64, ""), (3.0, "rain"), (8.0, "")] {
+        let v = View { hour, weather: weather.clone(), every: 1, ..view(q, 0, "") }
+        for p in h.plan(v).items {
+            if p.clip is .Some(file) {
+                let c = (h.clips.find { c => c.file == file }) ?? { fail std.NotFound {} }
+                assert c.when.holds(hour) && (c.weather.is_empty() || c.weather == weather) && c.quality > 0
+            }
+        }
+    }
+}
+
+test "a clip that played is not heard again soon" {
+    let h = host()
+    let q = [item(song("rapper${n % ARTISTS}", n, 2010), false) for n in 0..8]
+    let heard: Vec<str> = []
+    for day in 0..10 {
+        let v = View { queue: "q$day", every: 5, ..view(q, 0, "rap-fm") }
+        for p in h.plan(v).items {
+            if p.clip is .Some(file) {
+                assert !heard.contains(file)
+                heard.push(file.clone())
+                h.played("q$day", Item { id: "", kind: "break", radio: true, clip: file.clone(), song: .None }, 9.0, 10.0, v.now)
+            }
+        }
+    }
+    assert heard.len() >= 10
+}
+
+test "the judge learns, but slowly and within limits" {
+    let j = Judge.new()
+    let reasons: Vec<f32> = [0.9, 0.0, 0.5, 0.0, 0.9, 0.5, 0.5, 0.0]
+    let before = j.score(reasons)
+    j.learn(reasons, false)
+    assert j.score(reasons) < before && j.score(reasons) > before - 0.3
+    for _ in 0..5_000 { j.learn(reasons, false) }
+    for w in j.weights { assert w >= 0.0 && w <= 4.0 }
+    for _ in 0..5_000 { j.learn(reasons, true) }
+    assert j.score(reasons) > before
+}
+
+test "the memory survives a restart, and damage" {
+    let h = host()
+    h.played("q", item(song("rapper1", 0, 2010), true), 190.0, 200.0, 1_000_000_000.0)
+    let back = Memory.load(h.memory.save(1_000_000_000.0)) ?? { fail std.NotFound {} }
+    assert back.library.len() == h.memory.library.len() && back.taste() == h.memory.taste()
+    assert back.song_at.len() == 1 && back.artists.len() == h.memory.artists.len()
+    assert Memory.load("{\"artists\":[").is_none() && Memory.load("").is_none()
+}
+
+test "it asks for what it does not know, once" {
+    let h = host()
+    let q = [item(song("stranger$n", 0, 0), false) for n in 0..6]
+    let v = view(q, 0, "")
+    let plan = h.plan(v)
+    assert plan.artists.len() == 6
+    assert h.plan(v).artists.is_empty()
+    // Nobody knows them, so it listens to a sample.
+    for n in 0..6 { h.artist("stranger$n", []) }
+    let heard = view([Item { song: .Some(Song { preview: "https://sample", ..song("stranger$n", 0, 0) }), ..q[n].clone() } for n in 0..6], 0, "")
+    assert h.plan(heard).listen.len() == 4
+    let mix = Mix.none()
+    mix.share[0] = 1.0
+    h.memory.heard("stranger0-0", mix)
+    assert h.memory.style(h.words, song("stranger0", 0, 0)) == .Some(mix)
+}
+
+/// Anything may happen to a queue between two plans: songs are added at any place, removed, moved,
+/// shuffled and skipped, and the radio is switched on and off.
+test "nothing that happens to a queue breaks it" (seed: u64, mut random: std.Tape) {
+    let h = host()
+    let count: u64 = 0
+    let added: u64 = 0
+    let q: Vec<Item> = []
+    let held: u64 = 0
+    let radio = ""
+    for step in 0..40 {
+        match random.pick(9) {
+            0 | 1 => {
+                let at = if random.pick(2) == 0 { q.len() } else { std.num.min(held + 1 + random.pick(6), q.len()) }
+                for _ in 0..1 + random.pick(4) {
+                    added += 1
+                    let kind = ["rapper", "rocker", "dj", "stranger"][random.pick(4)]
+                    q.insert(std.num.min(at, q.len()), item(song("$kind${random.pick(ARTISTS)}", 100 + added, 2000), false)) ?? ()
+                }
+            }
+            2 => { if q.len() > held + 1 { let _ = q.remove(held + 1 + random.pick(q.len() - held - 1)) ?? { continue } } }
+            3 => { if q.len() > held + 3 { q.swap(held + 1 + random.pick(q.len() - held - 1), held + 1 + random.pick(q.len() - held - 1)) } }
+            4 | 5 => {
+                if held < q.len() { h.played("q", q[held], random.pick(200).to_f64(), 200.0, 1_000_000_000.0 + step.to_f64() * 200.0) }
+                if held + 1 < q.len() { held += 1 }
+            }
+            6 => radio = if radio.is_empty() { "any" } else { "" }
+            7 => radio = "club-fm"
+            _ => { if q.len() > held + 1 { q.push(Item { id: "o$step", kind: "other", radio: false, clip: "", song: .None }) } }
+        }
+        let v = View { now: 1_000_000_000.0 + step.to_f64() * 200.0, ..view(q, held, radio) }
+        let plan = h.plan(v)
+
+        // What the player has, or takes next, stays.
+        for i in 0..std.num.min(held + 1, q.len()) { assert plan.items[i].keep == .Some(i) }
+        let kept: Set<u64> = Set.new()
+        for p in plan.items { if p.keep is .Some(i) { assert kept.insert(i) } }
+        // Nothing that a person added gets lost, and it keeps its order.
+        for i in 0..q.len() { if q[i].kind == "other" || (q[i].kind == "song" && !q[i].radio) { assert kept.contains(i) } }
+
+        let next = follow(h, v, plan, mut count)
+        for i in held + 2..next.len() {
+            if next[i].kind == "break" { assert i + 1 < next.len() && next[i + 1].kind == "song" && next[i - 1].kind != "break" }
+        }
+        // Planning again changes nothing.
+        let again = h.plan(View { items: next.clone(), ..v })
+        assert !again.changed
+        q = move next
+        if held >= q.len() { held = if q.is_empty() { 0 } else { q.len() - 1 } }
+    }
+}
+
+test "a tiny library is played again rather than nothing" {
+    let h = Host.new(read_stations(STATIONS_FILE), clips(), Memory.new())
+    for a in 0..3 {
+        h.artist("rocker$a", ["rock"])
+        for n in 0..4 { h.memory.kept(song("rocker$a", n, 2010)) }
+    }
+    let count: u64 = 0
+    let v = view([], 0, "any")
+    let q = follow(h, v, h.plan(v), mut count)
+    for held in 1..50 {
+        let now = 1_000_000_000.0 + held.to_f64() * 200.0
+        h.played("q", q[held - 1], 200.0, 200.0, now)
+        let v = View { now, ..view(q, held, "any") }
+        q = follow(h, v, h.plan(v), mut count)
+        assert q.len() > held + 4
+        if held > 1 { if q[held].song is .Some(a) { if q[held - 1].song is .Some(b) { assert a.key() != b.key() } } }
+    }
+}
+
+test "a radio says its own name first" {
+    let h = host()
+    let count: u64 = 0
+    for n in 0..6 {
+        let v = View { queue: "start$n", ..view([], 0, "any") }
+        // The player only takes the songs, and asks for the rest later.
+        let q = [i.clone() for i in follow(h, v, h.plan(v), mut count) if i.kind == "song"]
+        let v1 = View { queue: "start$n", ..view(q, 1, "any") }
+        q = follow(h, v1, h.plan(v1), mut count)
+        let first = stations_in(q)[0].clone()
+        let style = (q[0].song ?? { fail std.NotFound {} }).artist[0..2].clone()
+        assert first == if style == "ra" { "rap-fm" } else if style == "ro" { "guitar-fm" } else { "club-fm" }
+    }
+}
+
+test "in a radio too, clips fit the songs that somebody added" {
+    let h = host()
+    let count: u64 = 0
+    for radio in ["any", "club-fm"] {
+        let q = [item(song("dj$n", 0, 2010), true) for n in 0..8]
+        for n in 0..7 { q.insert(2, item(song("rocker$n", 1, 2010), false)) ?? () }
+        let v = View { queue: "q-$radio", ..view(q, 1, radio) }
+        let heard = stations_in(follow(h, v, h.plan(v), mut count))
+        assert heard[0] == "guitar-fm"
+    }
+}
+
+test "a radio behind unknown songs waits for their style, but not forever" {
+    let h = host()
+    let q: Vec<Item> = [item(song("stranger0", 0, 0), false), item(song("stranger1", 0, 0), false)]
+    let v = view(q, 1, "any")
+    let first = h.plan(v)
+    assert !first.changed && first.artists.len() == 2
+    // The answer comes: it is rock.
+    h.artist("stranger0", ["rock"])
+    h.artist("stranger1", ["garage rock"])
+    let count: u64 = 0
+    let q2 = follow(h, v, h.plan(v), mut count)
+    assert q2.len() > 6
+    if q2[2].song is .Some(s) { assert s.artist.starts_with("rocker") }
+    // No answer comes.
+    let h2 = host()
+    let _ = h2.plan(v)
+    assert h2.plan(View { now: v.now + 60.0, ..v.clone() }).items.len() > 6
+    // Nothing is left to play.
+    let h3 = host()
+    assert h3.plan(View { held: 2, ..v }).items.len() > 6
+}
+
+test "a radio stays close to what the listener likes" {
+    // Rock is everywhere in this library, folk is one song. The station plays both.
+    let h = Host.new(read_stations(STATIONS_FILE), clips(), Memory.new())
+    for a in 0..15 {
+        h.artist("rocker$a", ["rock"])
+        h.artist("singer$a", ["folk"])
+        for n in 0..5 { h.memory.kept(song("rocker$a", n, 2010)) }
+        h.memory.tip(song("singer$a", 1, 2010), Mix.none(), "")
+        h.memory.tip(song("rocker$a", 77, 2010), Mix.none(), "")
+    }
+    let rock: u64 = 0
+    let folk: u64 = 0
+    for n in 0..10 {
+        for p in h.plan(View { queue: "q$n", ..view([], 0, "guitar-fm") }).items {
+            if p.song is .Some(id) { if id.starts_with("rocker") { rock += 1 } else { folk += 1 } }
+        }
+    }
+    assert rock > folk * 4
+}
+
+test "a radio builds on the songs that somebody picked" {
+    let h = host()
+    let picked = song("rocker1", 50, 2010)
+    // Similar to the picked song, and just as fitting ones that are not.
+    for n in 0..20 {
+        h.artist("relative$n", ["alternative rock"])
+        h.artist("other$n", ["alternative rock"])
+    }
+    h.similar(picked, [song("relative$n", 1, 2010) for n in 0..20])
+    h.similar(song("nobody", 1, 2010), [song("other$n", 1, 2010) for n in 0..20])
+    let related: u64 = 0
+    let unrelated: u64 = 0
+    for n in 0..8 {
+        for p in h.plan(View { queue: "q$n", ..view([item(picked, false)], 1, "any") }).items {
+            if p.song is .Some(id) {
+                if id.starts_with("relative") { related += 1 }
+                if id.starts_with("other") { unrelated += 1 }
+            }
+        }
+    }
+    assert related > 20 && unrelated < related / 4
+}

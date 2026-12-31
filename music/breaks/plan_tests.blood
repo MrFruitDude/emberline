@@ -17,18 +17,19 @@ priv fn planned(text: str, held: u64, rules: Rules) -> str {
 }
 
 test "a fresh queue" {
-    assert planned("ssssssss", 0, Rules {}) == "sbsbsbsssss"
-    assert planned("ssssssss", 1, Rules {}) == "ssbsbsbssss"
+    assert planned("ssssssss", 0, Rules { every_songs: 1 }) == "sbsbsbsssss"
+    assert planned("ssssssss", 1, Rules { every_songs: 1 }) == "ssbsbsbssss"
+    assert planned("ssssssssssss", 1, Rules {}) == "sssssbsssssbss"
     assert planned("ssssssss", 1, Rules { every_songs: 3 }) == "sssbsssbss"
 }
 
 test "topping up while it plays" {
-    assert planned("ssbsbsbssss", 4, Rules {}) == "ssbsbsbsbsbss"
+    assert planned("ssbsbsbssss", 4, Rules { every_songs: 1 }) == "ssbsbsbsbsbss"
 }
 
 test "podcasts are left alone, and 0 takes breaks out" {
-    assert planned("sspss", 1, Rules {}) == "sspsbs"
-    assert planned("ssbsbsbssss", 1, Rules { lookahead: 0 }) == "ssssssss"
+    assert planned("sspss", 1, Rules { every_songs: 1 }) == "sspsbs"
+    assert planned("ssbsbsbssss", 1, Rules { every_songs: 1, lookahead: 0 }) == "ssssssss"
 }
 
 test "any queue: songs survive in order, breaks sit between songs, planning again changes nothing" (seed: u64, mut random: std.Tape) {

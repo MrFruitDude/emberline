@@ -12,14 +12,30 @@ const FALLBACK_MS: u64 = 8_000
 @derive(Copy)
 pub enum Join {
     Overlap { ms: u64 }
-    /// With the beats on top of each other. See `match_beats`.
+    /// With the beats on top of each other. See `matches`.
     Beats { at: Match }
+    /// Somebody starts to speak over the end of a song. Every word is at full level, and the music
+    /// makes room for it.
+    TalkIn { ms: u64 }
+    /// A song starts under the last words.
+    TalkOut { ms: u64 }
 }
+
+/// How the levels move during an overlap.
+@derive(Copy)
+enum Curve { Even, TalkIn, TalkOut }
+
+/// Music under a voice: 10 dB down.
+const UNDER: f32 = 0.32
+/// Seconds in which music makes room, and in which a voice comes in without a click.
+const DUCK: f32 = 0.4
+const EDGE: f32 = 0.02
 
 pub struct Blender {
     /// The end of the previous item, fading out below the current one.
     priv fading: Vec<f32>
     priv faded: u64
+    priv curve: Curve
     /// The same for a beat-matched blend.
     priv together: Option<Together>
     /// Audio of the current item that may still have to blend with the next one.
@@ -41,7 +57,7 @@ pub struct Blender {
 /// blends are longer: announce those with `expect`.
 pub fn Blender.new(longest_ms: u64) -> Blender {
     Blender {
-        fading: [], faded: 0, together: .None, held: Blender.room(samples(longest_ms)), sent: 0, seen: 0, clean: 0,
+        fading: [], faded: 0, curve: .Even, together: .None, held: Blender.room(samples(longest_ms)), sent: 0, seen: 0, clean: 0,
         waiting: true, gain: 1.0, longest: samples(longest_ms), stop: .None,
     }
 }
@@ -51,10 +67,16 @@ priv fn Blender.room(longest: u64) -> Vec<f32> { Vec.with_capacity((longest + SL
 
 priv fn samples(ms: u64) -> u64 { ms * SAMPLE_RATE / 1000 * 2 }
 
-/// Holds back everything from the start of this blend, until `next`. Call it any time before that
-/// part is reached, as soon as the next song is known. The last call counts.
-pub fn Blender.expect(mut b: Blender, at: Match) {
-    b.stop = .Some(std.num.max(frame_at(at.old_from), 0).to_u64())
+/// Makes sure that enough is held back for this join, until `next`. Call it any time before the
+/// join is reached, as soon as the next item is known. The last call counts.
+pub fn Blender.expect(mut b: Blender, join: Join) {
+    b.stop = if join is .Beats(m) { .Some(std.num.max(frame_at(m.old_from), 0).to_u64()) } else { .None }
+}
+
+/// How far into the current item the audio is final, in seconds. A join cannot start before this.
+pub fn Blender.position(b: Blender) -> f64 {
+    let held = std.num.min((b.held.len() - b.sent) / 2, b.seen)
+    (b.seen - held).to_f64() / SAMPLE_RATE.to_f64()
 }
 
 /// Forgets what was expected, for when the queue changes.
@@ -66,9 +88,18 @@ pub fn Blender.next(mut b: Blender, join: Join, gain: f32, mut out: Vec<f32>) ->
     b.play_together(true)
     let matched = match join {
         .Beats(m) => b.start_together(m, mut out)
-        .Overlap { .. } => false
+        _ => false
     }
-    if !matched { b.start_overlap(if join is .Overlap(ms) { ms } else { FALLBACK_MS }, mut out) }
+    if !matched {
+        let (ms, curve) = match join {
+            .Overlap(ms) => (ms, Curve.Even)
+            .TalkIn(ms) => (ms, Curve.TalkIn)
+            .TalkOut(ms) => (ms, Curve.TalkOut)
+            .Beats(_) => (FALLBACK_MS, Curve.Even)
+        }
+        b.start_overlap(ms, mut out)
+        b.curve = curve
+    }
     b.held.clear()
     b.sent = 0
     b.seen = 0
@@ -127,8 +158,8 @@ priv fn Blender.overlap(mut b: Blender, stereo: [f32]) {
     let mixed = std.num.min(b.fading.len() - b.faded, stereo.len() - from)
     for i in 0..mixed {
         let at = b.faded + i
-        let old = b.fading[at] * b.fade_out(at)
-        b.held.push(old + stereo[from + i] * b.gain * std.f32.sqrt(b.progress(at)))
+        let (old, new) = b.levels(at)
+        b.held.push(b.fading[at] * old + stereo[from + i] * b.gain * new)
     }
     b.faded += mixed
     if mixed > 0 { b.clean = b.seen - (stereo.len() - from - mixed) / 2 }
@@ -162,13 +193,26 @@ pub fn Blender.finish(mut b: Blender, mut out: Vec<f32>) {
     let _ = b.next(.Overlap(0), 1.0, mut out)
 }
 
-/// How far the blend is at this sample, 0 to 1. Both channels of a frame get the same answer.
+/// The levels of the old and the new item at this sample. Both channels of a frame get the same.
 @inline
-priv fn Blender.progress(b: Blender, at: u64) -> f32 { (at / 2 * 2).to_f32() / b.fading.len().to_f32() }
-
-/// Square roots keep the total power level through the blend.
-@inline
-priv fn Blender.fade_out(b: Blender, at: u64) -> f32 { std.f32.sqrt(1.0 - b.progress(at)) }
+priv fn Blender.levels(b: Blender, at: u64) -> (f32, f32) {
+    let passed = (at / 2 * 2).to_f32()
+    let far = passed / b.fading.len().to_f32()
+    let rate = (SAMPLE_RATE * 2).to_f32()
+    match b.curve {
+        // Square roots keep the total power level.
+        .Even => (std.f32.sqrt(1.0 - far), std.f32.sqrt(far))
+        .TalkIn => {
+            let down = 1.0 - (1.0 - UNDER) * std.f32.min(passed / rate / DUCK, 1.0)
+            (down * std.f32.sqrt(1.0 - far), std.f32.min(passed / rate / EDGE, 1.0))
+        }
+        .TalkOut => {
+            let left = (b.fading.len().to_f32() - passed) / rate
+            let up = 1.0 - (1.0 - UNDER) * std.f32.min(left / DUCK, 1.0)
+            (std.f32.min(left / EDGE, 1.0), up * std.f32.min(std.f32.sqrt(far * 2.0), 1.0))
+        }
+    }
+}
 
 @inline
 priv fn quiet(s: f32) -> bool { s < SILENT && s > -SILENT }
@@ -180,7 +224,7 @@ priv fn Blender.drop_silent_end(mut b: Blender) {
     // An item shorter than the overlap, or silent: the rest of the previous one must still be heard.
     // It keeps fading if a fade had begun, so its level never jumps.
     for i in b.faded..b.fading.len() {
-        b.held.push(if b.faded == 0 { b.fading[i] } else { b.fading[i] * b.fade_out(i) })
+        b.held.push(if b.faded == 0 { b.fading[i] } else { b.fading[i] * b.levels(i).0 })
     }
 }
 

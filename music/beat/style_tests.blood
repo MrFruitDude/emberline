@@ -1,0 +1,14 @@
+namespace music.beat
+
+test "the style network gives the same answers as the one that was trained" {
+    let expected: Vec<f32> = [-4.926, -6.645, -6.378, 1.964, 13.717, 1.187, -14.722, -8.486, -12.174, -7.023, 5.802, -2.061, -14.782, 1.908, 3.650]
+    let scores = style_scores(pattern(1_203))
+    assert scores.len() == STYLES_BY_EAR
+    // Weights are rounded to a byte each, so there is a difference. In shares it is at most 3%.
+    for i in 0..expected.len() { assert std.f32.abs(scores[i] - expected[i]) < 0.5 }
+}
+
+test "too short to have a style" {
+    assert style_scores(pattern(200)).is_empty()
+    assert Listener.new().style().is_none()
+}

@@ -1,0 +1,57 @@
+/// Recognises the style of a song by ear, for when nobody has written it down. The same kind of small
+/// network as the one for voices, but with one answer for the whole piece. See `docs/style.md`.
+namespace music.beat
+
+/// The answers, in this order: hip hop, R&B, pop, rock, punk and metal, indie, folk, country, blues,
+/// jazz, electronic, latin, afro, reggae, calm.
+pub const STYLES_BY_EAR: u64 = 15
+/// Less than 5 seconds say nothing.
+const FEWEST_LOOKS: u64 = 250
+
+/// A share for each style, judged by the first 45 seconds. They add up to 1. `None` for a song that
+/// is too short.
+pub fn Listener.style(l: Listener) -> Option<Vec<f32>> {
+    let scores = style_scores(l.first.looks)
+    if scores.is_empty() { return .None }
+    let top = std.f32.NEG_INFINITY
+    for s in scores { top = std.f32.max(top, s) }
+    let shares = [std.f32.exp(s - top) for s in scores]
+    let sum = 0.0f32
+    for s in shares { sum += s }
+    .Some([s / sum for s in shares])
+}
+
+fn style_scores(looks: [f32]) -> Vec<f32> {
+    let times = looks.len() / BANDS / 10 * 10
+    if times < FEWEST_LOOKS { return [] }
+    // One average for all bands: the level says nothing about the style, but the tone does.
+    let average = 0.0f64
+    for i in 0..times * BANDS { average += looks[i].to_f64() }
+    let middle = (average / (times * BANDS).to_f64()).to_f32()
+    let x = Sheet.new(1, BANDS, times)
+    for band in 0..BANDS {
+        let row = x.row(0, band) + PAD
+        for t in 0..times { x.values[row + t] = (looks[t * BANDS + band] - middle) / SPREAD }
+    }
+    let net = Network.read(STYLE_WEIGHTS, [(1, 12, 3, 1), (12, 12, 3, 1), (12, 24, 3, 1), (120, 48, 1, 1), (48, 48, 1, 2), (96, STYLES_BY_EAR, 1, 0)])
+    let y = net.layers[1].run(net.layers[0].run(x)).largest(4, 5)
+    y = net.layers[2].run(y).largest(2, 2)
+    // Bands become inputs of their own.
+    let flat = Sheet { maps: y.maps * y.bands, bands: 1, times: y.times, values: y.values.clone() }
+    y = net.layers[4].run(net.layers[3].run(flat))
+    // What is typical for the piece, and what stands out in it.
+    let whole = Sheet.new(y.maps * 2, 1, 1)
+    for m in 0..y.maps {
+        let sum = 0.0f32
+        let top = std.f32.NEG_INFINITY
+        for t in 0..y.times {
+            let v = y.values[y.row(m, 0) + PAD + t]
+            sum += v
+            top = std.f32.max(top, v)
+        }
+        whole.values[whole.row(m, 0) + PAD] = sum / y.times.to_f32()
+        whole.values[whole.row(y.maps + m, 0) + PAD] = top
+    }
+    let out = net.layers[5].run(whole)
+    [out.values[out.row(s, 0) + PAD] for s in 0..STYLES_BY_EAR]
+}

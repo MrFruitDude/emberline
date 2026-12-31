@@ -295,3 +295,12 @@ their own licences, listed in [page/NOTICE.txt](page/NOTICE.txt).
 
 Emberline is an independent project. It is not affiliated with or endorsed by Philips Hue, Signify,
 Hilo, Hydro-Québec, Apple, Spotify or Tailscale.
+
+## Recordings the voice detector learned from
+
+`music/beat/voice_weights.blood` was trained on three collections, all CC BY 4.0. No recording is part of
+this repository.
+
+- Jamendo Corpus for Singing Voice Detection, by Ramona, Richard and David: https://zenodo.org/records/2585988
+- Electrobyte: https://zenodo.org/records/6757945
+- LibriSpeech, by Panayotov and others: https://www.openslr.org/12
