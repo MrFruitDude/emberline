@@ -34,6 +34,15 @@ priv fn sound(n: u64, is_chime: bool) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+priv fn make_sound(start: i64, total: u64, is_chime: bool) needs { server.Programme, std.sys.Clock } {
+    for n in 0..total {
+        if std.tasks.scope_cancelled() { return }
+        let early = start + n.to_i64() * server.CHUNK_US - 8_000_000 - server.steady_us()
+        if early > 0 { std.sys.Clock.sleep(std.time.millis(early / 1000 + 1)) }
+        server.Programme.add(sound(n, is_chime))
+    }
+}
+
 /// Waits for one speaker and plays to it until it leaves.
 priv fn serve_next(listener: std.os.Fd)
     needs { server.Programme, server.Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
@@ -69,9 +78,11 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, server
             defer { std.sys.Net.close(move listener) ?? () }
             std.sys.Stdio.eprintln("waiting for $speakers")
             // Real speakers need a moment to start and set their clocks.
-            let _ = server.Programme.begin(server.steady_us() + if is_chime { 8_000_000 } else { 2_000_000 })
-            for n in 0..450u64 { server.Programme.add(sound(n, is_chime)) }
-            std.tasks.for_n_bounded(speakers, 8, { _ => serve_next(listener) })
+            let start = server.steady_us() + if is_chime { 8_000_000 } else { 2_000_000 }
+            let _ = server.Programme.begin(start)
+            // One place makes the sound, eight seconds ahead, and the others each serve a speaker.
+            let total: u64 = if is_chime { 1_500 } else { 450 }
+            std.tasks.for_n_unordered(speakers + 1, 9, { i => if i == 0 { make_sound(start, total, is_chime) } else { serve_next(listener) } })
             0
         }
     }
