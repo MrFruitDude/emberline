@@ -460,6 +460,24 @@ export function blocked(uri: string, account: LibraryAccount): 'apple' | 'spotif
   return uri.startsWith('spotify:') && account !== 'ready' ? 'spotify' : null;
 }
 
+/** Where a playlist lives. Empty for one made here. */
+export type PlaylistHome = 'spotify' | 'apple' | '';
+export const canPlayList = (from: PlaylistHome, start: LibraryAccount) => from === '' || (from === 'spotify' && start === 'ready');
+
+/** Playlists that can be played come first, then favourites, then the ones made here. */
+export const inOrder = <T extends { from: PlaylistHome; favourite: boolean }>(all: T[], start: LibraryAccount) =>
+  [...all].sort(
+    (a, b) =>
+      Number(canPlayList(b.from, start)) - Number(canPlayList(a.from, start)) ||
+      Number(b.favourite) - Number(a.favourite) ||
+      Number(a.from !== '') - Number(b.from !== '')
+  );
+
+/** Spotify never tells an app what is in the playlists it makes itself. The server says so as a
+ * problem of the music, but it is about the playlist that is open. */
+const HIDDEN = 'Spotify does not show the songs of this playlist';
+export const songsHidden = (h: View) => (text(h, 'music.problem') ?? '').startsWith(HIDDEN);
+
 /** Where a Spotify song opens in the Spotify app. */
 export function spotifyLink(uri: string) {
   const [, kind, id] = /^spotify:(track|episode|album|playlist):([A-Za-z0-9]+)$/.exec(uri) ?? [];
@@ -489,7 +507,7 @@ export function nowPlaying(h: View) {
     length: num(h, 'music.length') ?? 0,
     started: num(h, 'music.started_ms') ?? 0,
     position: num(h, 'music.position') ?? 0,
-    problem: text(h, 'music.problem') ?? '',
+    problem: songsHidden(h) ? '' : (text(h, 'music.problem') ?? ''),
     shuffle: flag(h, 'music.shuffle') === true,
     repeat: (text(h, 'music.repeat') || 'off') as 'off' | 'all' | 'one',
     crossfade: num(h, 'music.crossfade') ?? 0,

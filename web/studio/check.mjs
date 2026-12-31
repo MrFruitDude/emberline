@@ -82,7 +82,18 @@ try {
   ok("arrow keys move between tabs", await p.run(`document.activeElement.id === "tab-Library"`));
   const list = () => p.run(`[...document.querySelectorAll("#music-place li")].length`);
   ok("all playlists are there", (await list()) === 516, String(await list()));
+  ok("playlists that cannot be played come last", await p.run(`(() => { const from = [...document.querySelectorAll("#music-place li")].map(e => e.dataset.from), first = from.indexOf("apple"); return first > 400 && from.slice(first).every(f => f === "apple"); })()`));
+  const openList = async (words) => { await p.tap("dialog input"); await p.run(`document.querySelector("dialog input").select()`); await p.call("Input.insertText", { text: words }); await wait(400); await p.tap("#music-place li button"); await wait(500); };
+  await openList("old apple");
+  ok("an Apple Music playlist says what it is", (await text("#music-place")).includes("This playlist is from Apple Music. Emberline cannot play Apple Music yet.") && !(await text("#music-place")).includes("on their way"));
+  await press("Playlists");
+  await openList("made by");
+  ok("a playlist that hides its songs says so in the sheet", (await text("#music-place")).includes("Spotify does not show the songs of this playlist."));
+  await press("Play");
+  ok("and plays as a whole", s.log.includes(`/api/music/play {"playlist":516}`) && (await text("#mini-player")).includes("First of the list"));
+  await press("Playlists");
   await p.tap("dialog input");
+  await p.run(`document.querySelector("dialog input").select()`);
   await p.call("Input.insertText", { text: "sunday" });
   await wait(300);
   ok("and can be found by name", (await list()) === 1);

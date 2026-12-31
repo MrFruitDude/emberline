@@ -79,6 +79,8 @@ export async function play(what: { uris: string[]; first?: number } | { address:
   if (done && when !== 'now') say(when === 'next' ? 'Plays next' : 'Added to the queue');
   return done;
 }
+/** A whole playlist by its number, for one whose songs are not known here. */
+export const playList = (id: number) => send('/api/music/play', { playlist: id });
 export const love = (what: { uri: string } | { playlist: number }, on: boolean) => send('/api/music/favourite', { ...what, on });
 export const keep = (uri: string, on: boolean) => send('/api/music/keep', { uri, on });
 export const changePlaylist = (order: { id?: number; name?: string; add?: string[]; uris?: string[]; remove?: true }) =>

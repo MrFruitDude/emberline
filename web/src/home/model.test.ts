@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Item, Value } from '@/lib/home';
-import { blocked, challenge, dayName, duration, ember, evenly, groups, heardFor, lamps, nowPlaying, power, ruleWords, spotifyLink, screenColour, sentence, songStart, speakerKind, speakers, spells, tuneResult, tuneWhy, val } from './model';
+import { blocked, canPlayList, challenge, dayName, duration, ember, evenly, groups, heardFor, inOrder, lamps, nowPlaying, power, ruleWords, spotifyLink, screenColour, sentence, songsHidden, songStart, speakerKind, speakers, spells, tuneResult, tuneWhy, val } from './model';
 
 const home = (all: Record<string, [string, Value]>, asked: Record<string, Value> = {}) => ({
   items: new Map(Object.entries(all).map(([id, [name, value]]): [string, Item] => [id, { id, name, value }])),
@@ -152,4 +152,18 @@ test('a measured room is late, early, in time or not heard', () => {
   expect(tuneResult(room(null, false))).toMatchObject({ words: 'Not heard', off: false });
   expect(tuneResult(room(0), 'a').words).toBe('Stays as it is');
   expect(tuneWhy('asleep')).toStartWith('Fewer than two speakers answered');
+});
+
+test('playlists that can be played come before those that cannot', () => {
+  const list = (name: string, from: 'spotify' | 'apple' | '', favourite = false) => ({ name, from, favourite });
+  const all = [list('A', 'apple', true), list('S', 'spotify'), list('F', 'spotify', true), list('Own', '')];
+  expect(inOrder(all, 'ready').map((p) => p.name)).toEqual(['F', 'Own', 'S', 'A']);
+  expect(inOrder(all, 'none').map((p) => p.name)).toEqual(['Own', 'A', 'F', 'S']);
+  expect(canPlayList('apple', 'ready')).toBe(false);
+});
+
+test('that a playlist hides its songs is not a problem of the music', () => {
+  const h = home({ 'music.problem': ['', 'Spotify does not show the songs of this playlist. It can still be played as a whole'] });
+  expect(songsHidden(h)).toBe(true);
+  expect(nowPlaying(h).problem).toBe('');
 });

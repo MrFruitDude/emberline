@@ -67,7 +67,9 @@ const songs = Array.from({ length: 1000 }, (_, i) => music(i % 3 === 1 ? `apple:
 const stations = ["Harbour Radio", "Classic Strings", "Jazz at Night", "Morning News"].map((n, i) => music(`stream:https://radio.example/${i}`, "station", n, "", { favourite: i === 0 }));
 const ambient = ["Rain", "Ocean", "Brown noise", "Fan"].map(n => music(`ambient:${n.toLowerCase().replace(" ", "-")}`, "ambient", n));
 const recordings = ["Grandmother's stories", "Piano, March"].map(n => music(`file:${n}.m4a`, "recording", n));
-const playlists = Array.from({ length: 516 }, (_, i) => ({ id: i + 1, name: i < 2 ? ["Dinner", "Sunday"][i] : `${pick(WORDS_B, i)} ${pick(["mix", "nights", "drive", "sessions", "favourites"], i >> 1)} ${i}`, favourite: i === 1 || i === 7, spotify: i > 1, uris: i % 11 === 5 ? [] : songs.slice(i, i + 12 + i % 20).map(s => s.uri) }));
+const playlists = Array.from({ length: 516 }, (_, i) => ({ id: i + 1, name: i < 2 ? ["Dinner", "Sunday"][i] : `${pick(WORDS_B, i)} ${pick(["mix", "nights", "drive", "sessions", "favourites"], i >> 1)} ${i}`, favourite: i === 1 || i === 7, spotify: i > 1, from: i < 2 ? "" : i % 9 === 4 ? "apple" : "spotify", uris: i % 11 === 5 ? [] : songs.slice(i, i + 12 + i % 20).map(s => s.uri) }));
+Object.assign(playlists[515], { name: "Made by Spotify", from: "spotify", hidden: true, uris: [] });
+Object.assign(playlists[4], { name: "Old Apple favourites", from: "apple", uris: [] });
 playlists[0].uris = [songs[3], stations[1], recordings[1], songs[0]].map(s => s.uri);
 const shelf = new Map([...songs, ...stations, ...ambient, ...recordings].map(i => [i.uri, i]));
 const queue = { rows: [], now: 0, shuffled: false, repeat: "off" };
@@ -104,6 +106,12 @@ function musicCommand(what, b) {
     if (b.op === "repeat") change("music.repeat", b.how);
     touched("queue");
   } else if (what === "play") {
+    if (b.playlist) { // A list whose songs are hidden plays by its own address.
+      const p = playlists.find(p => p.id === b.playlist);
+      if (!p.hidden) return false;
+      for (const [id, v] of Object.entries({ "music.source": "spotify", "music.title": "First of the list", "music.artists": "Glass Orchard", "music.playing": true, "music.problem": "" })) change(id, v);
+      return true;
+    }
     if (b.address) shelf.set(`stream:${b.address}`, music(`stream:${b.address}`, "station", new URL(b.address).host));
     const uris = b.uris ?? [`stream:${b.address}`];
     if (uris.some(u => u.startsWith("apple:") || (u.startsWith("spotify:") && local !== "ready"))) return false;
@@ -115,7 +123,7 @@ function musicCommand(what, b) {
     touched("library");
   } else if (what === "playlist") {
     let p = playlists.find(p => p.id === b.id);
-    if (!p) playlists.unshift(p = { id: 1000 + playlists.length, name: b.name, favourite: false, spotify: false, uris: b.uris ?? [] });
+    if (!p) playlists.unshift(p = { id: 1000 + playlists.length, name: b.name, favourite: false, spotify: false, from: "", uris: b.uris ?? [] });
     if (b.name) p.name = b.name;
     if (b.uris) p.uris = b.uris;
     if (b.add) p.uris.push(...b.add);
@@ -133,7 +141,7 @@ function musicAnswer(path, ask) {
   }
   if (place === "browse") return { items: ask.get("path") ? [] : ask.get("place") === "ambient" ? ambient : recordings, folders: ask.get("path") || ask.get("place") === "ambient" ? [] : ["Concerts"], problem: "" };
   if (place === "playlists") return { playlists: playlists.map(({ uris, ...p }) => ({ ...p, items: uris.length })) };
-  if (place === "playlist") { const { uris, ...p } = playlists.find(p => p.id === Number(id)); return { ...p, items: uris.map(u => shelf.get(u)) }; }
+  if (place === "playlist") { const { uris, hidden, ...p } = playlists.find(p => p.id === Number(id)); if (hidden) setTimeout(() => change("music.problem", "Spotify does not show the songs of this playlist. It can still be played as a whole"), 200); return { ...p, items: uris.map(u => shelf.get(u)) }; }
   if (place === "queue") return queue;
   if (place === "history") return { plays: [stations[2], songs[0], songs[2], stations[2], songs[1]].map((item, i) => ({ at: Date.now() / 1000 - i * 900, item })) };
   if (place === "found") return looks.get(Number(id));

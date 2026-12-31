@@ -134,7 +134,9 @@ export interface PlaylistRow {
   name: string;
   favourite: boolean;
   items: number;
+  /** It is changed where it lives, not here. */
   spotify: boolean;
+  from: m.PlaylistHome;
 }
 
 /** Puts a song into a playlist made here, or into a new one. */

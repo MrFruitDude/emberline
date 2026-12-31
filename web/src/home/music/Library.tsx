@@ -173,22 +173,24 @@ function Playlists({ home, text, open }: { home: Home; text: string; open: (id: 
   const { data, failed } = useFetched<{ playlists: PlaylistRow[] }>('/api/music/playlists', m.val(home, 'music.library'));
   const words = useDeferredValue(text.trim().toLowerCase());
   if (!data) return failed ? <Note>{GONE}</Note> : <Waiting />;
-  const all = data.playlists
-    .filter((p) => p.name.toLowerCase().includes(words))
-    .sort((a, b) => Number(b.favourite) - Number(a.favourite) || Number(a.spotify) - Number(b.spotify));
+  const start = m.songStart(home);
+  const all = m.inOrder(
+    data.playlists.filter((p) => p.name.toLowerCase().includes(words)),
+    start
+  );
   if (!all.length) return <Note>{words ? 'No playlist has that name.' : 'No playlists yet. Touch the three dots beside a song to make one.'}</Note>;
   return (
     <ul>
       {all.map((p) => (
-        <li key={p.id} className="border-t border-border [contain-intrinsic-size:auto_61px] [content-visibility:auto] first:border-t-0">
+        <li key={p.id} data-from={p.from} className="border-t border-border [contain-intrinsic-size:auto_61px] [content-visibility:auto] first:border-t-0">
           <button type="button" className={BUTTON_ROW} onClick={() => open(p.id)}>
             <span className="grid size-11 shrink-0 place-items-center rounded-lg bg-secondary text-muted-foreground">
               <ListMusic className="size-[18px]" strokeWidth={1.7} aria-hidden />
             </span>
             <span className="grid min-w-0 flex-1 gap-0.5">
-              <span className="truncate text-[15px] leading-5 font-medium">{p.name}</span>
+              <span className={cn('truncate text-[15px] leading-5 font-medium', p.from === 'apple' && 'text-muted-foreground')}>{p.name}</span>
               <span className="text-[13px] leading-[18px] text-muted-foreground">
-                {p.items ? `${p.items} ${p.items === 1 ? 'song' : 'songs'}` : p.spotify ? 'From Spotify' : 'Empty'}
+                {p.from === 'apple' ? 'From Apple Music' : p.items ? `${p.items} ${p.items === 1 ? 'song' : 'songs'}` : p.from === 'spotify' ? 'From Spotify' : 'Empty'}
               </span>
             </span>
             {p.favourite && <Heart className="size-4 shrink-0 text-muted-foreground" fill="currentColor" aria-label="Favourite" />}
@@ -205,6 +207,7 @@ interface PlaylistAnswer {
   name: string;
   favourite: boolean;
   spotify: boolean;
+  from: m.PlaylistHome;
   items: m.MusicItem[];
 }
 
@@ -213,7 +216,8 @@ function Playlist({ home, id, back }: { home: Home; id: number; back: () => void
   const { data, failed } = useFetched<PlaylistAnswer>(`/api/music/playlist/${id}`, m.val(home, 'music.library'));
   const [name, setName] = useState<string | null>(null);
   const can = data?.items.filter((i) => !m.blocked(i.uri, account)) ?? [];
-  const only = data && data.items.length > 0 && !can.length;
+  const apple = data?.from === 'apple';
+  const only = data && !apple && data.items.length > 0 && !can.length;
   return (
     <>
       <Button variant="ghost" className="-ml-3 h-11 px-3 text-[15px]" onClick={back}>
@@ -255,6 +259,9 @@ function Playlist({ home, id, back }: { home: Home; id: number; back: () => void
               Play{can.length < data.items.length ? ` the ${can.length} that can play here` : ''}
             </Button>
           )}
+          {apple && (
+            <p className="mb-3 rounded-xl bg-[var(--bg-quinary)] px-4 py-3 text-[14px] leading-5">This playlist is from Apple Music. Emberline cannot play Apple Music yet.</p>
+          )}
           {only && (
             <p className="mb-3 rounded-xl bg-[var(--bg-quinary)] px-4 py-3 text-[13px] leading-[18px]">
               {data.items.every((i) => i.uri.startsWith('apple:'))
@@ -265,7 +272,7 @@ function Playlist({ home, id, back }: { home: Home; id: number; back: () => void
           {data.items.length ? (
             <Items items={data.items} account={account} playlist={data.spotify ? undefined : { id, uris: data.items.map((i) => i.uri) }} />
           ) : (
-            <Note>{!data.spotify ? 'This playlist is empty.' : m.libraryAccount(home) === 'ready' ? 'Its songs are on their way from Spotify.' : 'Its songs are not here. For now, start this playlist in the Spotify app.'}</Note>
+            !apple && <Songless home={home} id={id} from={data.from} />
           )}
           {!data.spotify && (
             <div className="mt-5 flex justify-between border-t border-border pt-2">
@@ -278,6 +285,24 @@ function Playlist({ home, id, back }: { home: Home; id: number; back: () => void
         </>
       )}
     </>
+  );
+}
+
+/** A playlist of which no song is known here. */
+function Songless({ home, id, from }: { home: Home; id: number; from: m.PlaylistHome }) {
+  if (from === '') return <Note>This playlist is empty.</Note>;
+  if (m.songStart(home) !== 'ready') return <Note>Its songs are not here. For now, start this playlist in the Spotify app.</Note>;
+  if (!m.songsHidden(home)) return <Note>Its songs are on their way from Spotify.</Note>;
+  return (
+    <div className="grid gap-5 py-8">
+      <p className="mx-auto max-w-[32ch] text-center text-[14px] leading-5 text-balance text-muted-foreground">
+        Spotify does not show the songs of this playlist. It can still be played as a whole.
+      </p>
+      <Button className="press h-12 w-full rounded-full text-[16px]" onClick={() => void act.playList(id)}>
+        <Play fill="currentColor" strokeWidth={0} aria-hidden />
+        Play
+      </Button>
+    </div>
   );
 }
 
