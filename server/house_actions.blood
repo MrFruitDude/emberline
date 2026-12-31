@@ -56,6 +56,9 @@ pub struct RoomTold {
     pub off_ms: Option<f64>
     pub worst_ms: Option<f64>
     pub seconds_ago: Option<i64>
+    /// The same while the music simply played on, with when it was worst and after what. See
+    /// `steady.blood`. Missing for speakers that say nothing about it.
+    pub steady: Option<SteadyTold>
 }
 
 @derive(std.Json, Eq, Show)
@@ -97,11 +100,20 @@ pub fn speakers_told(dir: str) -> SpeakersTold needs { Rooms, std.sys.Fs, std.sy
             }
         }
         let way = if casts.any({ c => c.name == r }) { "google" } else if air.any({ a => a.name == r }) { "airplay" } else if door.guests.any({ g => g.name == r }) { "joined" } else { "" }
+        // The unrest right after a start or a skip says little about how a room keeps time.
+        let steady = Rooms.kept_time(r)
+        let average = if count > 0 { Option.Some(hundredths(sum / count.to_f64())) } else { Option<f64>.None }
+        let most = if count > 0 { Option.Some(hundredths(worst)) } else { Option<f64>.None }
+        if steady is .Some(t) && t.reports > 0 && t.worst is .Some(w) {
+            average = .Some(t.off_ms)
+            most = .Some(w.ms)
+        }
         out.push(RoomTold {
             id: slug(r), name: Rooms.called(r), own_name: r.clone(), way,
-            off_ms: if count > 0 { .Some(hundredths(sum / count.to_f64())) } else { .None },
-            worst_ms: if count > 0 { .Some(hundredths(worst)) } else { .None },
+            off_ms: average,
+            worst_ms: most,
             seconds_ago: if count > 0 { .Some((now - last) / 1_000_000) } else { .None },
+            steady,
         })
     }
     SpeakersTold { rooms: out, refused: door.refused.clone() }

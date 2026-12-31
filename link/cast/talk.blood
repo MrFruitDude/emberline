@@ -33,6 +33,9 @@ pub enum News {
     Plays { on: bool }
     /// How far the speaker is from the shared time, in milliseconds.
     Timing { off_ms: f64 }
+    /// Told with the timing: how far it believes our clock to be ahead of its own, how long its output
+    /// takes, and how often it has jumped to the right place since the last start.
+    Doing { clock_ms: f64, output_ms: f64, jumps: u64 }
     /// How much of the stream has been heard. `asked` is what `Talk.ask_position` was given, or 0
     /// when the speaker spoke up by itself.
     Position { seconds: f64, asked: u64 }
@@ -228,11 +231,20 @@ priv fn on_page(body: str) -> Vec<News> fails { std.json.Bad } {
             let .Some(off) = info.opt_field("syncErrorMs")? else { return news }
             // The page sends null until it has measured.
             let ms = off.as_f64() catch { _ => return news }
+            let more = doing(c, info) catch { _ => Option<News>.None }
+            if more is .Some(d) { news.push(d) }
             news.push(.Timing(ms))
             news
         }
         _ => []
     }
+}
+
+priv fn doing(c: std.json.Cursor, info: std.json.Cursor) -> Option<News> fails { std.json.Bad } {
+    let .Some(sync) = c.opt_field("sync")? else { return .None }
+    let .Some(output) = info.opt_field("outputLatencyMs")? else { return .None }
+    let .Some(jumps) = info.opt_field("resyncCount")? else { return .None }
+    .Some(.Doing { clock_ms: sync.field("offset")?.as_f64()?, output_ms: output.as_f64()?, jumps: jumps.as_u64()? })
 }
 
 /// What Google's receiver says about the stream it plays.

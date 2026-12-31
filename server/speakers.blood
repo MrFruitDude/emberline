@@ -282,6 +282,15 @@ fn upgrade(head: str) -> Option<str> {
 /// piece as soon as it is made.
 priv const FULL_US: i64 = 2_900_000
 priv const TOP_UP_US: i64 = 500_000
+/// No speaker gets sound earlier than this, however much is made ahead (see `Programme.store`). All of
+/// it leaves at once after a start or a skip, and everything else has to queue behind it, also the
+/// answers to a speaker that asks for the time. With twice as much, a test speaker on a busy network
+/// thought our clock to be 0.1 seconds off, and would have moved the sound there.
+priv const HAND_US: i64 = 4_000_000
+/// So sound also waits this long after such a question, if the speaker has enough. Google's page asks
+/// eight times in a row, and one quick answer is all it needs.
+priv const HOLD_US: i64 = 300_000
+priv const ENOUGH_US: i64 = 1_000_000
 /// How long a stream stays open without sound. A skip or a short pause then goes on at once, for
 /// the speaker's output is still running.
 priv const OPEN_US: i64 = 5_000_000
@@ -355,6 +364,8 @@ pub fn run_guest(fd: std.os.Fd, name: str, web_port: u16, on_news: (link.speaker
     let first_due: i64 = 0
     // It just asked for the time.
     let asked = false
+    // No sound before this, unless the speaker needs it.
+    let hold_until: i64 = 0
     // The end of what was sent of this programme, or 0 before its first piece.
     let sent_to: i64 = 0
     let open_until: i64 = 0
@@ -418,7 +429,10 @@ pub fn run_guest(fd: std.os.Fd, name: str, web_port: u16, on_news: (link.speaker
                 http.WS_OPCODE_BINARY => {
                     let (out, event) = s.on_binary(frame.payload, arrived, steady_us())?
                     // The only messages with an answer, once it plays, are questions for the time.
-                    if s.is_ready() && !out.is_empty() { asked = true }
+                    if s.is_ready() && !out.is_empty() {
+                        asked = true
+                        hold_until = arrived + HOLD_US
+                    }
                     queue(mut tx, out)
                     for a in std.mem.take(mut s.asks) {
                         if home.take(mut poller, a, s.speaker.name) is .Some(no) { queue(mut tx, [s.home_piece(no.0, true, no.1)?]) }
@@ -523,12 +537,15 @@ pub fn run_guest(fd: std.os.Fd, name: str, web_port: u16, on_news: (link.speaker
                 Programme.want_sound(music_ear, hungry)
                 flush(fd, mut tx)?
                 // Wait for the socket to take what is queued, so stamps are not stale when sent.
-                while tx.len() == 0 && s.has_room(CHUNK_BYTES, steady_us()) {
+                let held = now < hold_until && sent_to > now + ENOUGH_US
+                if held { wake_at = std.num.min(wake_at, hold_until) }
+                while tx.len() == 0 && !held && s.has_room(CHUNK_BYTES, steady_us()) {
                     let .Some(c) = Programme.chunk(next) else { break }
                     // Another programme began just now. The next time round starts with it.
                     if Programme.current() != run { break }
-                    next = c.number + 1
                     let at = c.at + shift
+                    if at > now + HAND_US { break }
+                    next = c.number + 1
                     let left = at - steady_us()
                     // A speaker that joins late skips what it can no longer play in time. Once it
                     // plays, only what is really too late is left out.

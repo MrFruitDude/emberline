@@ -21,6 +21,43 @@ pub struct Kind {
     pub output_us: i64
     /// How much too slow its clock is, in millionths.
     pub slower: f64
+    /// How fast the air is, in millions of bits a second, and how many bytes are under way at once. A
+    /// crowded home network is slow and holds much.
+    pub air_mbit: i64 = 20
+    pub air_bytes: u64 = 65_536
+    /// It judges our clock as Google's page does. See `PageClock`.
+    pub page_clock: bool = false
+}
+
+/// How the page on Google speakers judges our clock, by the published specification: every nine seconds
+/// it asks eight times in a row and believes the quickest answer. The first two of these count in
+/// full. Later ones count the less, the longer they took.
+struct PageClock { sent: u64, best: Option<(i64, i64)>, next: i64, offset: f64, spread: f64, count: u64 }
+
+const PAGE_ASKS: u64 = 8
+const PAGE_EVERY_US: i64 = 9_000_000
+
+fn PageClock.new() -> PageClock { PageClock { sent: 0, best: .None, next: 0, offset: 0.0, spread: 0.0, count: 0 } }
+
+/// An answer: how long it took there and back, and how far our clock seems to be ahead.
+fn PageClock.hear(mut c: PageClock, trip: i64, ahead: i64) {
+    if c.best is .Some(b) && b.0 <= trip { } else { c.best = .Some((trip, ahead)) }
+    if c.sent < PAGE_ASKS { return }
+    let (best, seems) = c.best ?? (0, 0)
+    c.sent = 0
+    c.best = .None
+    let spread = std.f64.max(best.to_f64() / 2.0, 1_000.0) / 2.0
+    c.count += 1
+    if c.count <= 2 {
+        c.offset = seems.to_f64()
+        c.spread = spread * spread
+        return
+    }
+    // What it knew before gets a little older each time.
+    let known = c.spread * 1.05
+    let gain = known / (known + spread * spread)
+    c.offset += gain * (seems.to_f64() - c.offset)
+    c.spread = known * (1.0 - gain)
 }
 
 /// Something a listener next to a speaker would notice.
@@ -36,6 +73,8 @@ pub enum What {
     Dropout { us: i64 }
     /// Others play something else at this moment.
     Differs
+    /// It judged our clock anew. `off` is by how much it is wrong now.
+    Clock
 }
 
 /// `off` is how much too late the sound is heard, in microseconds.
@@ -158,11 +197,8 @@ struct Air { waiting: std.VecDeque<(i64, Vec<u8>)>, last: i64, held: u64 }
 
 priv fn Air.new() -> Air { Air { waiting: std.VecDeque.new(), last: 0, held: 0 } }
 
-/// 20 million bits a second.
-priv fn air_time(bytes: u64) -> i64 { (bytes * 2 / 5).to_i64() }
-
-priv fn Air.send(mut a: Air, now: i64, trip: i64, bytes: [u8]) {
-    a.last = std.num.max(a.last, now + trip) + air_time(bytes.len())
+priv fn Air.send(mut a: Air, now: i64, trip: i64, bytes: [u8], mbit: i64) {
+    a.last = std.num.max(a.last, now + trip) + bytes.len().to_i64() * 8 / mbit
     a.held += bytes.len()
     a.waiting.push_back((a.last, bytes.to_vec()))
 }
@@ -238,6 +274,7 @@ struct Player {
     asked: u64
     ask_at: i64
     known: bool
+    page: PageClock
     volume: u64
     out: std.bytes.Bytes
 }
@@ -260,6 +297,7 @@ priv fn Player.clock(p: Player, now: i64) -> i64 { now + (now.to_f64() * p.kind.
 
 /// How much more than the truth it believes the shared time to be.
 priv fn Player.wrong(p: Player, now: i64) -> i64 {
+    if p.kind.page_clock { return if p.page.count == 0 { 0 } else { p.clock(now) + p.page.offset.to_i64() - now } }
     if p.trips.is_empty() { return 0 }
     let best = p.trips[0]
     for t in p.trips { if t.0 < best.0 { best = t } }
@@ -335,6 +373,12 @@ priv fn Player.on_binary(mut p: Player, sealed: [u8], now: i64) needs { Stage, l
             let took = load.field("server_received")?.as_i64()?
             let left = load.field("server_transmitted")?.as_i64()?
             let here = p.clock(now)
+            if p.kind.page_clock {
+                p.page.hear((here - sent) - (left - took), ((took - sent) + (left - here)) / 2)
+                Stage.say(Moment { who: p.who, what: .Clock, at: now, off: p.wrong(now) })
+                // The next question follows at once, or after the pause.
+                p.ask_at = if p.page.sent == 0 { p.page.next } else { now }
+            }
             if p.trips.len() >= 16 { let _ = p.trips.remove(0) ?? (0, 0) }
             p.trips.push(((here - sent) - (left - took), ((took - sent) + (left - here)) / 2))
             if !p.known && p.trips.len() >= 5 {
@@ -378,9 +422,6 @@ priv fn Player.hear(mut p: Player, mut rx: std.bytes.Bytes, now: i64) needs { St
     }
 }
 
-/// More than this is not under way at once. The rest waits on the sending side, as in real life.
-priv const IN_THE_AIR: u64 = 65_536
-
 /// Plays for the server at `port` until that hangs up, the page is closed or the program ends.
 /// `paired` is for speakers that only play for who they were paired with.
 pub fn play(who: u64, k: Kind, port: u16, paired: bool)
@@ -388,7 +429,7 @@ pub fn play(who: u64, k: Kind, port: u16, paired: bool)
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer std.sys.Net.close_quiet(move fd)
     let raw = fd.borrow().raw_fd()
-    let _ = try std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, IN_THE_AIR.to_i32())
+    let _ = try std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, k.air_bytes.to_i32())
     std.sys.Net.set_nonblocking(fd, true)?
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
@@ -400,13 +441,13 @@ pub fn play(who: u64, k: Kind, port: u16, paired: bool)
     for i in 0..secret.len() { secret[i] = (dice.roll() * 255.0).to_u8() }
     let p = Player {
         who, kind: k.clone(), paired, step: .Upgrade, me: identity(who)?, once: link.noise.Identity.from_secret(secret)?, server: [], first: [], channel: .None
-        lasting, ear: Ear.new(who, k), trips: [], asked: 0, ask_at: std.i64.MAX, known: false, volume: 30, out: std.bytes.Bytes.new()
+        lasting, ear: Ear.new(who, k), trips: [], asked: 0, ask_at: std.i64.MAX, known: false, page: PageClock.new(), volume: 30, out: std.bytes.Bytes.new()
     }
     let there = Air.new()
     let back = Air.new()
     let rx = std.bytes.Bytes.new()
     let buf = std.bytes.Bytes.new()
-    back.send(server.steady_us(), k.trip(mut dice), std.bytes.of_str("GET /sendspin HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"))
+    back.send(server.steady_us(), k.trip(mut dice), std.bytes.of_str("GET /sendspin HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"), k.air_mbit)
     while !std.tasks.scope_cancelled() {
         let now = server.steady_us()
         while there.arrive(now) is .Some(got) {
@@ -416,16 +457,18 @@ pub fn play(who: u64, k: Kind, port: u16, paired: bool)
         if p.step is .Active && now >= p.ask_at {
             p.tell("client/time", "{\"client_transmitted\":${p.clock(now)}}")?
             p.asked += 1
+            if p.page.sent == 0 { p.page.next = now + PAGE_EVERY_US }
+            p.page.sent += 1
             // As our own speakers do: many questions at first, then a few every five seconds.
-            p.ask_at = now + if p.asked < 16 || p.asked % 8 != 0 { 60_000 } else { 5_000_000 }
+            if p.kind.page_clock { p.ask_at = std.i64.MAX } else { p.ask_at = now + if p.asked < 16 || p.asked % 8 != 0 { 60_000 } else { 5_000_000 } }
         }
         if p.out.len() > 0 {
-            back.send(now, k.trip(mut dice), p.out.view_of())
+            back.send(now, k.trip(mut dice), p.out.view_of(), k.air_mbit)
             p.out.clear()
         }
         while back.arrive(now) is .Some(got) { std.sys.Net.send(fd, got.1)? }
         if paired && Stage.page(who).is_none() { return }
-        let full = there.held >= IN_THE_AIR
+        let full = there.held >= k.air_bytes
         if !full {
             buf.clear()
             let n = std.sys.Net.recv_upto(fd, mut buf, 16_384) catch {
@@ -434,7 +477,7 @@ pub fn play(who: u64, k: Kind, port: u16, paired: bool)
             }
             if n == 0 { return }
             if buf.len() > 0 {
-                there.send(now, k.trip(mut dice), buf.view_of())
+                there.send(now, k.trip(mut dice), buf.view_of(), k.air_mbit)
                 continue
             }
         }

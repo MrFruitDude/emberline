@@ -101,6 +101,9 @@ pub shareable service Rooms {
     fn note(name: str, sign: Sign, at: i64)
     /// What was noted since `at`, as far as it is still here.
     fn signs(since: i64) -> Vec<RoomSign>
+    /// How well a room keeps time, since its speaker was last connected to.
+    fn keep_time(name: str, told: SteadyTold)
+    fn kept_time(name: str) -> Option<SteadyTold>
     /// Calls `c` whenever any of this changes, until `leave`. Returns its number.
     fn listen(move c: Caller) -> u64
     fn leave(id: u64)
@@ -112,7 +115,7 @@ pub shareable service Rooms {
 @derive(std.Json, Eq, Show)
 pub struct RoomName { pub room: str, pub name: str }
 
-struct Plan { names: Vec<RoomName>, gone: Vec<str>, porch: Porch, music: bool, rooms: Vec<Room>, delays: Vec<RoomDelay>, turns: Turns, only: Option<Vec<str>>, expected: i64, signs: std.VecDeque<RoomSign> }
+struct Plan { names: Vec<RoomName>, gone: Vec<str>, porch: Porch, music: bool, rooms: Vec<Room>, delays: Vec<RoomDelay>, turns: Turns, only: Option<Vec<str>>, expected: i64, signs: std.VecDeque<RoomSign>, kept: Vec<(str, SteadyTold)> }
 
 priv fn Plan.room(mut p: Plan, name: str) -> u64 {
     for i in 0..p.rooms.len() { if p.rooms[i].name == name { return i } }
@@ -155,7 +158,7 @@ priv fn us(ms: f64) -> i64 { std.f64.round(ms * 1000.0).to_i64() }
 priv fn Plan.held_back(p: Plan) -> i64 { held_back(p.delays.map { d => us(d.ms) }) }
 
 priv fn new_plan(left_out: Vec<str>) -> Shared<Mutex<Plan>> {
-    let p = Plan { names: [], gone: [], porch: Porch.new(), music: false, rooms: [], delays: [], turns: Turns.none(), only: .None, expected: 0, signs: std.VecDeque.new() }
+    let p = Plan { names: [], gone: [], porch: Porch.new(), music: false, rooms: [], delays: [], turns: Turns.none(), only: .None, expected: 0, signs: std.VecDeque.new(), kept: [] }
     for n in left_out {
         let i = p.room(n)
         p.rooms[i].left_out = true
@@ -323,6 +326,18 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
         Shared.with_mutex(plan, { mut p =>
             if p.signs.len() >= SIGNS { let _ = p.signs.pop_front() }
             p.signs.push_back(RoomSign { name: name.clone(), sign, at })
+        })
+    }
+    fn keep_time(name: str, told: SteadyTold) {
+        Shared.with_mutex(plan, { mut p =>
+            p.kept.retain({ k => k.0 != name })
+            p.kept.push((name.clone(), told.clone()))
+        })
+    }
+    fn kept_time(name: str) -> Option<SteadyTold> {
+        Shared.with_mutex(plan, { p =>
+            for k in p.kept { if k.0 == name { return .Some(k.1.clone()) } }
+            Option<SteadyTold>.None
         })
     }
     fn signs(since: i64) -> Vec<RoomSign> {
