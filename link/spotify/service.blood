@@ -221,6 +221,10 @@ pub struct Song {
     pub year: u64 = 0
     /// From 0 to 100.
     pub popularity: u64 = 0
+    pub album: str = ""
+    pub explicit: bool = false
+    /// The code of the recording (ISRC), or empty.
+    pub code: str = ""
 }
 
 /// Talk is asked for under another name, but its sound is locked and fetched like a song's.
@@ -319,11 +323,14 @@ priv fn song_of(data: Message, uri: str) -> Song fails { Problem } {
     let length_ms = (track.number(7) ?? 0) >> 1
     // Longer than a day is a mistake.
     if length_ms > LONGEST_MS { fail .Garbled }
+    let code = ""
+    for x in track.parts(10)? { if std.text.ascii_lower_str(x.text(1)?) == "isrc" { code = x.text(2)? } }
     let year = (track.part(3)?.part(6)?.number(1) ?? 0) >> 1
     Song {
         id, title: track.text(2)?, artists: std.text.join(artists, ", "), length_ms, file: found.0, quality: found.1, picture
         artist: if artists.is_empty() { "" } else { artists[0].clone() }, artist_id
         year: if year > 1_000 && year < 3_000 { year } else { 0 }, popularity: std.num.min((track.number(8) ?? 0) >> 1, 100)
+        album: track.part(3)?.text(2)?, explicit: (track.number(9) ?? 0) == 1, code
     }
 }
 

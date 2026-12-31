@@ -47,6 +47,9 @@ pub enum News {
     /// What these songs are, as asked with `look_up` or `find_similar`. Then `seed` is the song that
     /// they are like, and empty otherwise.
     Facts { seed: str, songs: Vec<(str, Song)> }
+    /// What a search found, best first. When Spotify refused, `wait` is how many seconds it wants to be left
+    /// alone, or 0.
+    Found { id: u64, songs: Vec<(str, Song)>, problem: Option<Problem>, wait: u64 }
 }
 
 /// What `pull` found.
@@ -149,6 +152,9 @@ priv enum Why {
     State { seat: u64, reason: Reason }
     /// Songs like this one, and then what they are.
     Similar { seed: str }
+    /// Songs for a search, and then what they are.
+    Search { id: u64 }
+    SearchFacts { id: u64, uris: Vec<str> }
     Facts { seed: str, uris: Vec<str> }
     Nothing
 }
@@ -272,7 +278,7 @@ fn Engine.ask(mut e: Engine, move ask: link.web.Ask, move why: Why, flows: bool)
 }
 
 /// Whether `what` may be asked for now: it is not under way, and did not fail just before.
-priv fn Engine.may(e: Engine, what: str) -> bool {
+fn Engine.may(e: Engine, what: str) -> bool {
     if e.underway.contains(what) { return false }
     if e.later.get_view(what) is .Some(l) { l.until <= e.now } else { true }
 }
@@ -517,6 +523,7 @@ pub fn Engine.answered(mut e: Engine, id: u64, status: u16, headers: str, move b
         .More => "more"
         .State { seat, .. } => "state:$seat"
         .Similar { .. } | .Facts { .. } => "facts"
+        .Search { .. } | .SearchFacts { .. } => "search"
         _ => return
     }
     let tries = e.went_wrong(what)
@@ -525,6 +532,11 @@ pub fn Engine.answered(mut e: Engine, id: u64, status: u16, headers: str, move b
     // The token ran out early, or was withdrawn.
     if p == .Status(401) && w is .Song(_) | .Songs(_) | .File(_) | .List { .. } | .State { .. } | .More { e.access_until = e.now }
     let final = p is .NoFile | .NotStored(_) | .Garbled || (p is .Status(s) && s >= 400 && s < 500 && s != 401 && s != 408 && s != 429)
+    if w is .Search(id) | .SearchFacts { id, .. } {
+        let wait: u64 = if e.later.get_view(what) is .Some(l) && p == .Status(429) { (l.until - std.num.min(e.now, l.until)) / SECOND + 1 } else { 0 }
+        e.news.push_back(.Found { id, songs: [], problem: .Some(p), wait })
+        return
+    }
     match w {
         .Access => if p is .TokenRefused(_) { e.give_up(p) }
         .Song(uri) => {
@@ -623,6 +635,24 @@ priv fn Engine.on_answer(mut e: Engine, w: Why, body: Vec<u8>) fails { Problem }
             for s in read_songs(body)? { if uris.contains(s.0) { songs.push(s.clone()) } }
             e.went_well("facts")
             e.news.push_back(.Facts { seed: seed.clone(), songs })
+        }
+        .Search(id) => {
+            let l = read_list(body)?
+            e.went_well("search")
+            let uris: Vec<str> = []
+            for r in l.rows { if uris.len() < MOST_FOUND && !uris.contains(r.uri) && r.uri.starts_with("spotify:track:") && (try song_id(r.uri)).is_ok() { uris.push(r.uri.clone()) } }
+            if uris.is_empty() { e.news.push_back(.Found { id, songs: [], problem: .None, wait: 0 }); return }
+            let .Some(p) = e.pass.clone() else { return }
+            let _ = e.underway.insert("search")
+            let _ = e.ask(p.ask_songs(uris, e.random() % 4_294_967_296), .SearchFacts { id, uris: uris.clone() }, false)
+        }
+        .SearchFacts { id, uris } => {
+            let all = read_songs(body)?
+            e.went_well("search")
+            let songs: Vec<(str, Song)> = []
+            // The answer has an order of its own. The best is wanted first.
+            for u in uris { for s in all { if s.0 == u { songs.push(s.clone()) } } }
+            e.news.push_back(.Found { id, songs, problem: .None, wait: 0 })
         }
         .State { seat, reason } => {
             e.went_well("state:$seat")

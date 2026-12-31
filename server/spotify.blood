@@ -65,13 +65,29 @@ pub shareable service SpotifyInbox {
     /// pass them on.
     fn takes_songs() -> bool
     fn set_takes_songs(on: bool)
+    /// Has the player look for songs, and waits for the answer. `None` when nobody answers. Only one task may
+    /// ask at a time.
+    fn find(words: str, wait_ns: u64) -> Option<Sought>
+    fn sought(move s: Sought)
+}
+
+/// What the player found, best first.
+@derive(Eq, Show)
+pub struct Sought {
+    pub id: u64
+    pub songs: Vec<(str, link.spotify.Song)>
+    pub is_refused: bool = false
+    /// How many seconds Spotify wants to be left alone, when it said so.
+    pub wait: u64 = 0
 }
 
 priv fn new_events() -> std.sync.Channel<SpotifyEvent> { std.sync.Channel.new(64) }
 priv fn drop_events(move q: std.sync.Channel<SpotifyEvent>) { std.sync.Channel.release(move q) }
+priv fn new_sought() -> std.sync.Channel<Sought> { std.sync.Channel.new(4) }
+priv fn drop_sought(move q: std.sync.Channel<Sought>) { std.sync.Channel.release(move q) }
 
-priv struct Bell { waker: Option<std.sys.Waker>, takes_songs: bool }
-priv fn new_bell_rope() -> Shared<Mutex<Bell>> { Shared.new_mutex(Bell { waker: .None, takes_songs: false }) }
+priv struct Bell { waker: Option<std.sys.Waker>, takes_songs: bool, searches: u64 }
+priv fn new_bell_rope() -> Shared<Mutex<Bell>> { Shared.new_mutex(Bell { waker: .None, takes_songs: false, searches: 0 }) }
 priv fn drop_bell_rope(move b: Shared<Mutex<Bell>>) {
     Shared.release_mutex_with(move b) { move x =>
         let Bell { waker, .. } = move x
@@ -82,6 +98,8 @@ priv fn drop_bell_rope(move b: Shared<Mutex<Bell>>) {
 pub layer SpotifyInbox.Queue: SpotifyInbox {
     let waiting: std.sync.Channel<SpotifyEvent> = new_events()
     defer drop_events(move waiting)
+    let found: std.sync.Channel<Sought> = new_sought()
+    defer drop_sought(move found)
     let bell: Shared<Mutex<Bell>> = new_bell_rope()
     defer drop_bell_rope(move bell)
 
@@ -99,6 +117,18 @@ pub layer SpotifyInbox.Queue: SpotifyInbox {
     fn takes_songs() -> bool { Shared.with_mutex(bell, { b => b.takes_songs }) }
     fn set_takes_songs(on: bool) { Shared.with_mutex(bell, { mut b => b.takes_songs = on }) }
     fn take(wait_ns: u64) -> Option<SpotifyEvent> { waiting.recv_timeout(wait_ns).ok() }
+    fn sought(move s: Sought) { let _ = found.try_send(move s) }
+    fn find(words: str, wait_ns: u64) -> Option<Sought> {
+        let (id, ready) = Shared.with_mutex(bell, { mut b => b.searches += 1; (b.searches, b.takes_songs) })
+        if !ready || waiting.try_send(SpotifyEvent { kind: "search", title: words.clone(), row: id }).is_err() { return .None }
+        Shared.with_mutex(bell, { b => if b.waker is .Some(w) { w.wake() } })
+        // An answer to an earlier question may still be on its way.
+        for _ in 0..4u64 {
+            let .Some(s) = found.recv_timeout(wait_ns).ok() else { return .None }
+            if s.id == id { return .Some(s) }
+        }
+        .None
+    }
 }
 
 /// `None` until Spotify is set up.

@@ -1,6 +1,8 @@
 /// `episode_check FOLDER spotify:episode:ID ...` asks Spotify with a real login (`credentials.json` in
 /// FOLDER, which is only read) what these episodes are, and whether our own player can play them. It
 /// plays nothing. While it runs, "Emberline test" is in the Spotify app's list of speakers.
+///
+/// `episode_check FOLDER --find WORDS` searches once, the way the player does, and shows what came.
 namespace server.episode_check
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, link.spotify.Problem } {
@@ -8,6 +10,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, link.spotify.Problem
         let args = std.os.args()
         if args.len() < 2 { std.sys.Stdio.eprintln("usage: episode_check FOLDER spotify:episode:ID ..."); return 2 }
         let uris = args.view_of()[1..args.len()].to_vec()
+        let words = if args.len() == 3 && args[1] == "--find" { args[2].clone() } else { "" }
         let login = link.spotify.Login.read(std.sys.Fs.read_text(std.path.join(args[0], "credentials.json"))?)?
         let name = "Emberline test"
         let speaker = link.spotify.Speaker { id: std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(name))), name }
@@ -21,16 +24,25 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, link.spotify.Problem
             defer std.tasks.Task.cancel(move names)
             let end = std.sys.Clock.now() + 20_000_000_000
             let asked = false
+            let done = false
             while std.sys.Clock.now() < end {
                 e.tick(std.sys.Clock.now())
                 e.turn(std.sys.Clock.now(), server.unix_ms())
                 while e.news.pop_front() is .Some(n) {
-                    if n == .SignedIn { std.sys.Stdio.eprintln("signed in"); e.wish(uris, false); asked = true }
+                    if n == .SignedIn { std.sys.Stdio.eprintln("signed in"); if words.is_empty() { e.wish(uris, false); asked = true } }
+                    if n is .Found { songs, problem, wait, .. } {
+                        done = true
+                        std.sys.Stdio.eprintln("${songs.len()} songs, problem: $problem, to wait: $wait s")
+                        for s in songs { std.sys.Stdio.eprintln("  ${s.1.artists}: ${s.1.title} (${s.1.album}), ${s.1.length_ms / 1000} s, code ${s.1.code}, explicit: ${s.1.explicit}") }
+                    }
                 }
-                if asked && uris.all({ u => e.known(u).is_some() || e.is_missing(u) }) { break }
+                // Exactly one search, whatever comes of it.
+                if !words.is_empty() && !asked { asked = e.search(1, words) }
+                if done { break }
+                if asked && words.is_empty() && uris.all({ u => e.known(u).is_some() || e.is_missing(u) }) { break }
                 w.wait(mut e, std.num.min(e.wake_at(), std.sys.Clock.now() + 200_000_000))
             }
-            for u in uris {
+            for u in if words.is_empty() { uris.clone() } else { [] } {
                 if e.known(u) is .Some(s) { std.sys.Stdio.eprintln("$u: \"${s.title}\" of \"${s.artists}\", ${s.length_ms / 1000} s, sound at ${s.quality} kbit/s, picture: ${!s.picture.is_empty()}") } else { std.sys.Stdio.eprintln("$u: ${if e.is_missing(u) { "no sound that our player knows" } else { "no answer" }}") }
             }
             e.goodbye()

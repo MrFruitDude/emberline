@@ -91,7 +91,7 @@ test "lists, matches, lyrics and podcasts work through the page" {
     }
     // Positions and matches are still there after a restart.
     let again = open_library(root)?
-    provide { Library.File(move again) } { assert Library.next_search().1 == 1 && Library.podcasts().len() == 1 }
+    provide { Library.File(move again) } { assert Library.next_search([]).1 == 1 && Library.podcasts().len() == 1 }
     }
 }
 
@@ -108,9 +108,9 @@ test "shows that somebody follows come over once, and stay out when taken out he
         let answers: Vec<str> = [shows.clone(), shows, about, reply("200 OK", r#"{"items":[],"next":null}"#)]
         scope {
             let server = fork { stand_in(listener, answers) }
-            assert (try a.sync_podcasts()).is_ok() && Library.podcasts().len() == 1 && Library.podcasts()[0].art == "https://i.example/s"
+            assert (try a.podcast_page(0)).is_ok() && Library.podcasts().len() == 1 && Library.podcasts()[0].art == "https://i.example/s"
             let _ = Library.change([music.library.Record { op: "keep", uri: SHOW, on: .Some(false) }])
-            assert (try a.sync_podcasts()).is_ok() && Library.podcasts().is_empty()
+            assert (try a.podcast_page(0)).is_ok() && Library.podcasts().is_empty()
             assert (try a.open_podcast(SHOW, 0)) is .Ok(text) && text.contains(r#""about":"All of it","items":[],"more":false"#)
             let asked = std.tasks.Task.join_ok(move server)
             assert asked[2].starts_with("GET /v1/shows/aaaaaaaaaaaaaaaaaaaaaa ") && asked[3].starts_with("GET /v1/shows/aaaaaaaaaaaaaaaaaaaaaa/episodes?limit=50&offset=0 ")

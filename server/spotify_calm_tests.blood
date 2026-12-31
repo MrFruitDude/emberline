@@ -1,0 +1,226 @@
+namespace server
+
+priv const TOO_MUCH: str = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7200\r\nContent-Length: 0\r\n\r\n"
+
+priv fn signed_in(port: u16, dir: str) -> SpotifyAccount needs { std.sys.Fs } {
+    let a = stand_in_account(port)
+    a.access = "T"
+    a.until = std.u64.MAX
+    a.refresh = "R"
+    a.dir = dir.clone()
+    a.manners = load_manners(dir)
+    a
+}
+
+priv fn page_of_songs(songs: Vec<str>, total: u64) -> str { reply("200 OK", "{\"items\":[${std.text.join(songs.map { s => "{\"track\":$s}" }, ",")}],\"next\":null,\"total\":$total}") }
+priv fn page_of_lists(mark: str) -> str { reply("200 OK", r#"{"items":[{"uri":"LIST","name":"Road trip","snapshot_id":"MARK"}],"next":null}"#.replace("LIST", LIST_P).replace("MARK", mark)) }
+
+/// Plays our own player: answers each search with the next of these, or refuses.
+priv fn play_finder(answers: Vec<Sought>) -> Vec<str> needs { SpotifyInbox } {
+    let asked: Vec<str> = []
+    for a in answers {
+        while true {
+            let .Some(e) = SpotifyInbox.take(5_000_000_000) else { return asked }
+            if e.kind != "search" { continue }
+            asked.push(e.title.clone())
+            SpotifyInbox.sought(Sought { id: e.row, ..a.clone() })
+            break
+        }
+    }
+    asked
+}
+
+priv fn song(uri: str, title: str, seconds: u64, code: str) -> (str, link.spotify.Song) {
+    (uri.clone(), link.spotify.Song { id: [0; 16], title: title.clone(), artists: "One, Two", length_ms: seconds * 1_000, file: [], quality: 320, album: "Record", code: code.clone() })
+}
+
+test "a wait outlives a restart, and only searches rest when only searches were too much" {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, Library.File(no_library()) } {
+        let dir = std.r#test.TempDir.with_prefix("calm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let _ = Library.change([music.library.Record { op: "list", id: .Some(1), title: "Road trip", uri: LIST_P }])
+        let a = signed_in(port, dir.path())
+        assert a.pause_ns() == 0
+        scope {
+            let server = fork { stand_in(listener, [TOO_MUCH, page_of_songs([song_json(SONG_A, "First")], 1), TOO_MUCH]) }
+            assert (try a.search("x")) is .Err(.TooMuch)
+            // The program stops and starts again.
+            let b = signed_in(port, dir.path())
+            assert (try b.search("x")) is .Err(.TooMuch) && b.must_wait(true) > 7_190_000 && b.must_wait(true) <= 7_200_000
+            let why = b.words(.TooMuch, true)
+            assert why.starts_with("Spotify allows no more searches here until ") && why.len() >= 48
+            // Our own work rests, but a person can still open a playlist.
+            assert b.pause_ns() > 7_190 * SECOND_NS && (try b.open_list(1)).is_ok() && b.must_wait(false) == 0
+            // Now it is too much altogether.
+            assert (try b.open_list(1)) is .Err(.TooMuch)
+            let c = signed_in(port, dir.path())
+            assert c.must_wait(false) > 7_190_000 && (try c.open_list(1)) is .Err(.TooMuch) && c.strikes() == 2
+            // The log hears of each time once.
+            c.say_wait()
+            assert c.said.len() == 2
+            c.say_wait()
+            assert c.said.len() == 2
+            assert std.tasks.Task.join_ok(move server).len() == 3
+        }
+        // A wait far in the future came from a wrong clock.
+        a.manners = Manners { away_ms: unix_ms() + 9_000_000_000_000 }
+        assert a.must_wait(false) == 0
+        // A file that somebody damaged is as good as none.
+        std.sys.write_text(dir.join("spotify_calm.json")?, "{")?
+        assert load_manners(dir.path()).away_ms == 0
+    }
+}
+
+test "our own work asks little, and less after it was too much" {
+    provide { std.sys.Host } {
+        let a = stand_in_account(1)
+        for _ in 0..4u64 { a.count_question() }
+        assert a.pause_ns() == 0
+        a.count_question()
+        assert a.pause_ns() > 25 * SECOND_NS && a.pause_ns() <= 30 * SECOND_NS
+        a.recent = []
+        a.told_to_wait(true, 1)
+        a.told_to_wait(true, 1)
+        a.told_to_wait(true, 1)
+        a.manners.search_ms = 0
+        a.count_question()
+        assert a.pause_ns() > 25 * SECOND_NS
+        // A day later all is forgiven.
+        a.manners.struck_ms -= 86_400_001
+        assert a.pause_ns() == 0
+        // A person comes first.
+        a.quiet_until = std.sys.Clock.now() + 9 * SECOND_NS
+        assert a.pause_ns() > 8 * SECOND_NS
+    }
+}
+
+test "the library is visited once a day in single steps, and only what changed is fetched" {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, http.SseHub.None, Radio.Desk(RadioSettings {}), SpotifyInbox.Queue, Library.File(no_library()) } {
+        let dir = std.r#test.TempDir.with_prefix("visit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let _ = Library.change([
+            music.library.Record.of(music.library.Item { uri: SONG_B, title: "Second" })
+            music.library.Record { op: "list", id: .Some(1), title: "Road trip", uri: LIST_P, uris: [SONG_B] }
+        ])
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let a = signed_in(port, dir.path())
+        let shows = reply("200 OK", r#"{"items":[],"next":null}"#)
+        let songs = page_of_songs([song_json(SONG_A, "First")], 1)
+        let answers: Vec<str> = [
+            songs.clone(), page_of_lists("m1"), shows.clone()
+            // The next day the playlist is another one. In the middle of it, Spotify asks for a break.
+            songs.clone(), page_of_lists("m2"), "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n", songs, shows
+        ]
+        scope {
+            let server = fork { stand_in(listener, answers) }
+            assert a.visit_due() == 0 && a.next_work() == 0
+            for _ in 0..3u64 { a.work() }
+            assert a.visiting.is_none() && a.visit_due() > 86_000_000 && (Library.find(SONG_A) ?? file_item("", "")).kept
+            // After a restart nothing is asked again.
+            let b = signed_in(port, dir.path())
+            assert b.next_work() > 86_000 * SECOND_NS
+            b.work()
+            assert b.recent.is_empty()
+            b.manners.synced_ms = 1
+            for _ in 0..3u64 { b.work() }
+            assert b.visiting.is_some() && b.must_wait(false) > 0
+            b.work()
+            // It goes on where it was.
+            std.sys.Clock.sleep(std.time.millis(1_100))
+            b.recent = []
+            b.work()
+            assert Library.list(1) is .Some(l) && l.1.map { i => i.uri.clone() } == [SONG_A]
+            b.recent = []
+            b.work()
+            assert b.visiting.is_none() && b.manners.lists[0].mark == "m2" && b.visit_due() > 86_000_000
+            let asked = std.tasks.Task.join_ok(move server)
+            assert asked.len() == 8 && asked[5].starts_with("GET /v1/playlists/") && asked[6].starts_with("GET /v1/playlists/")
+        }
+    }
+}
+
+test "a person can search while the Web API refuses, and hears when it will work if nothing else can" {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, http.SseHub.None, Radio.Desk(RadioSettings {}), SpotifyInbox.Queue, MusicOrders.Queue, Errands.Queue, Facts.File(""), Library.File(no_library()) } {
+        // Nobody listens there, so any question to the Web API would fail in another way.
+        let a = signed_in(1, "")
+        a.manners = Manners { search_ms: unix_ms() + 3_600_000, synced_ms: unix_ms() }
+        SpotifyInbox.set_takes_songs(true)
+        scope {
+            let worker = fork { run_errands(a, .Anywhere) }
+            defer std.tasks.Task.cancel(move worker)
+            let finder = fork { play_finder([Sought { id: 0, songs: [song(SONG_A, "First", 61, "")] }, Sought { id: 0, songs: [], is_refused: true, wait: 900 }]) }
+            let _ = Errands.give(.FindSpotify { id: 5, text: "first" })
+            let _ = Errands.give(.FindSpotify { id: 6, text: "second" })
+            // The player wants to be left alone too, so nobody asks it a third time.
+            let _ = Errands.give(.FindSpotify { id: 7, text: "third" })
+            for _ in 0..500u64 { if Errands.answered(7).is_some() { break } else { std.sys.Clock.sleep(std.time.millis(10)) } }
+            let first = Errands.answered(5) ?? Answer { id: 0, items: [], problem: "none" }
+            assert first.items.len() == 1 && first.items[0].title == "First" && first.items[0].album == "Record" && first.problem.is_empty()
+            assert (Errands.answered(6) ?? first).problem.starts_with("Spotify allows no more searches here until ")
+            assert (Errands.answered(7) ?? first).problem.starts_with("Spotify allows no more searches here until ")
+            assert std.tasks.Task.join_ok(move finder) == ["first", "second"]
+        }
+    }
+}
+
+test "our own player finds the twins, and the Web API only what is left, once it may be asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, http.SseHub.None, Radio.Desk(RadioSettings {}), SpotifyInbox.Queue, Library.File(no_library()) } {
+        let _ = Library.change([
+            foreign(3, "Third"), music.library.Record { op: "code", uri: "apple:track:3", title: "USAAA2600003" }
+            foreign(2, "Second"), foreign(1, "First"), music.library.Record { op: "code", uri: "apple:track:1", title: "USAAA2600009,usaaa2600001" }
+        ])
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let a = signed_in(std.sys.Net.local_port(listener)?, "")
+        a.manners.search_ms = unix_ms() + 3_600_000
+        SpotifyInbox.set_takes_songs(true)
+        let nothing = Sought { id: 0, songs: [] }
+        scope {
+            let finder = fork { play_finder([
+                // In the order in which they came. A code tells it from another recording with the same name and length.
+                nothing.clone()
+                Sought { id: 0, songs: [song(SONG_A, "Second - Live", 61, "")] }
+                Sought { id: 0, songs: [song(SONG_B, "First", 61, "XX"), song(SONG_A, "First", 61, "USAAA2600001")] }
+            ]) }
+            for _ in 0..3u64 { assert a.match_next().is_some() }
+            assert std.tasks.Task.join_ok(move finder) == ["Third One", "Second One", "First One"]
+        }
+        assert (Library.find("apple:track:1") ?? file_item("", "")).sound() == SONG_A
+        assert (Library.find("apple:track:2") ?? file_item("", "")).gap == .OtherVersion
+        // One is left for the Web API, which is not asked before its time.
+        assert a.set_aside.len() == 1 && (Library.find("apple:track:3") ?? file_item("", "")).gap == .Waiting
+        assert (a.match_next() ?? 0) > 3_500 * SECOND_NS && a.recent.is_empty()
+        a.manners.search_ms = 0
+        scope {
+            let server = fork { stand_in(listener, [reply("200 OK", r#"{"tracks":{"items":[SONG]}}"#.replace("SONG", song_json(SONG_B, "Third")))]) }
+            assert a.match_next().is_none()
+            assert std.tasks.Task.join_ok(move server)[0].contains("&q=isrc%3AUSAAA2600003 ")
+        }
+        assert (Library.find("apple:track:3") ?? file_item("", "")).sound() == SONG_B && Library.next_search([]).1 == 0 && a.set_aside.is_empty()
+    }
+}
+
+test "a search goes through the player and back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SpotifyInbox.Queue } {
+        let t = theatre(6)?
+        t.net.there.lists.insert("spotify:search:mr+x", ([link.spotify.pretend.uri(3), link.spotify.pretend.uri(4)], []))
+        let _ = t.net.until(mut t.engine, 3 * SECOND_NS, { _e, _n => false })?
+        while t.engine.news.pop_front().is_some() {}
+        assert SpotifyInbox.find("mr x", 1_000_000).is_none()
+        SpotifyInbox.set_takes_songs(true)
+        scope {
+            let asker = fork { SpotifyInbox.find("mr x", 9 * SECOND_NS) }
+            let asked = SpotifyInbox.take(5 * SECOND_NS)
+            if asked is .Some(v) { look_for(mut t.engine, v) }
+            let _ = try t.net.until(mut t.engine, 3 * SECOND_NS, { e, _n => !e.news.is_empty() })
+            while t.engine.news.pop_front() is .Some(n) { tell_sought(n) }
+            let found = std.tasks.Task.join_ok(move asker)
+            assert found is .Some(s) && !s.is_refused && s.songs.map { x => x.1.title.clone() } == [name_of(3), name_of(4)]
+        }
+    }
+}

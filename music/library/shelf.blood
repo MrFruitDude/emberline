@@ -210,14 +210,15 @@ pub fn Shelf.out(s: Shelf, place: u32) -> Item {
 
 pub fn Shelf.stop_in(s: Shelf, uri: str) -> Stop { s.stops.lookup(uri) ?? Stop { seconds: 0, done: false } }
 
-/// A song that still has to be looked for, the ones in the library first, and how many there are.
-pub fn Shelf.next_search(s: Shelf) -> (Option<(Item, Search)>, u64) {
+/// A song that still has to be looked for, the ones in the library first, and how many there are. `except`
+/// are left out.
+pub fn Shelf.next_search(s: Shelf, except: Vec<str>) -> (Option<(Item, Search)>, u64) {
     let found: Option<u32> = .None
     let left: u64 = 0
     for i in 0..s.items.len() {
         let p = i.to_u32()
         if !is_foreign(s.items[i].uri) { continue }
-        if s.searches.get_view(p) is .Some(x) && x.gap != .Waiting { continue }
+        if (s.searches.get_view(p) is .Some(x) && x.gap != .Waiting) || except.contains(s.items[i].uri) { continue }
         left += 1
         let better = if found is .Some(f) { s.items[i].kept && !s.items[f.to_u64()].kept } else { true }
         if better { found = .Some(p) }

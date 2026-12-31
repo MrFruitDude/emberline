@@ -505,6 +505,7 @@ fn Turntable.on_news(mut s: Turntable, mut e: link.spotify.Engine, n: link.spoti
             let _ = MusicOrders.give(.Spotify { kind: "end_of_track", track: after_colon(after_colon(uri)), row: s.cues[i].row })
         }
         .Facts { seed, songs } => { let _ = Radio.tell(.Facts { seed: seed.clone(), songs: songs.clone() }) }
+        .Found { .. } => {}
         .Pressed(back) => { let _ = MusicOrders.give(if back { .Back } else { .Next }) }
         .Finished => {
             s.paused = true
@@ -737,6 +738,15 @@ priv fn Turntable.step_back(mut s: Turntable, mut e: link.spotify.Engine) needs 
     e.stop()
 }
 
+/// Looks for songs for whoever asks through the inbox.
+fn look_for(mut e: link.spotify.Engine, v: SpotifyEvent) needs { SpotifyInbox } {
+    if !e.search(v.row, v.title) { SpotifyInbox.sought(Sought { id: v.row, songs: [], is_refused: true, wait: e.search_wait() }) }
+}
+
+fn tell_sought(n: link.spotify.News) needs { SpotifyInbox } {
+    if n is .Found { id, songs, problem, wait } { SpotifyInbox.sought(Sought { id, songs: songs.clone(), is_refused: problem.is_some(), wait }) }
+}
+
 // Running it.
 
 /// Why the player ended.
@@ -808,6 +818,7 @@ priv fn run_player(setup: SpotifySetup, move login: link.spotify.Login, is_new: 
                 while SpotifyInbox.take(0) is .Some(v) {
                     if v.kind == "stop" { return .Stopped }
                     if v.kind == "speakers" { renew = true }
+                    if v.kind == "search" { look_for(mut e, v); continue }
                     s.obey(mut e, v)
                 }
                 e.turn(std.sys.Clock.now(), unix_ms())
@@ -817,6 +828,7 @@ priv fn run_player(setup: SpotifySetup, move login: link.spotify.Login, is_new: 
                     while e.news.pop_front() is .Some(n) {
                         if n is .SignedOut(p) { return .Refused(spotify_problem(p, "")) }
                         if n == .SignedIn && is_new && e.login_to_keep() is .Some(text) { let _ = try save_private_in(setup.store, "credentials.json", text) }
+                        tell_sought(n)
                         s.on_news(mut e, n)
                     }
                     wake = s.play(mut e)

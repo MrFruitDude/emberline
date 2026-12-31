@@ -267,11 +267,11 @@ test "a song of another service is played once its twin is known" {
     let s = with_foreign()
     let i = s.find(FAR) ?? song(9)
     assert !i.can_play() && i.note() == "Not looked for yet"
-    let (next, left) = s.next_search()
+    let (next, left) = s.next_search([])
     let .Some(n) = next else { assert false; return }
     assert left == 1 && n.0.uri == FAR && n.1.codes == "AA1,BB2" && n.1.explicit == .Some(true)
     s.apply(Record { op: "match", uri: FAR, title: "other" })
-    assert (s.find(FAR) ?? song(9)).note() == "Only another version is on Spotify" && s.next_search().1 == 0
+    assert (s.find(FAR) ?? song(9)).note() == "Only another version is on Spotify" && s.next_search([]).1 == 0
     s.apply(Record { op: "match", uri: FAR, uris: ["spotify:track:77"] })
     s.apply(Record { op: "love", uri: FAR, on: .Some(true) })
     let back = read_log(written(s), key()).shelf
@@ -284,7 +284,7 @@ test "a song of another service is played once its twin is known" {
     assert back.search("elsewhere", .None, false, 9).len() == 1
     // Looking again forgets what was found, but not the codes.
     back.apply(Record { op: "match", uri: FAR })
-    assert back.next_search().1 == 1
+    assert back.next_search([]).1 == 1
     // Only songs of another service are ever matched.
     back.apply(Record { op: "match", uri: "spotify:track:1", title: "missing" })
     assert (back.find("spotify:track:1") ?? song(9)).can_play()

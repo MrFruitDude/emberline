@@ -518,3 +518,23 @@ test "the access point is reached over a real connection, and proves who it is" 
         }
     }
 }
+
+test "it searches as the apps do, best first, and leaves Spotify alone when told to" {
+    let (e, n) = home(1, 3)?
+    let _ = news_of(mut e)
+    n.there.lists.insert("spotify:search:two+words", (songs(50, 3), []))
+    assert e.search(4, "two words") && !e.search(5, "another")
+    let _ = n.until(mut e, SECOND, { x, _n => !x.news.is_empty() })?
+    let .Found { id, songs: all, problem, wait } = news_of(mut e)[0] else { fail Problem.Garbled }
+    assert id == 4 && problem.is_none() && wait == 0 && all.map { s => s.0.clone() } == songs(50, 3)
+    n.there.fault = .Some(("spotify:search", 429, 1))
+    assert e.search(6, "two words")
+    let _ = n.until(mut e, SECOND, { x, _n => !x.news.is_empty() })?
+    let .Found { id: last, songs: none, problem: why, wait: rest } = news_of(mut e)[0] else { fail Problem.Garbled }
+    assert last == 6 && none.is_empty() && why == .Some(.Status(429)) && rest > 0 && e.search_wait() > 0
+    assert !e.search(7, "two words") && !e.search(8, " ")
+    // The radio's questions are another matter.
+    e.look_up([pretend.uri(42)])
+    let _ = n.until(mut e, SECOND, { x, _n => !x.news.is_empty() })?
+    assert news_of(mut e)[0] is .Facts { .. }
+}

@@ -2,12 +2,12 @@ namespace server
 
 priv fn found_page(songs: Vec<str>) -> str { reply("200 OK", r#"{"tracks":{"items":[SONGS]}}"#.replace("SONGS", std.text.join(songs, ","))) }
 
-priv fn foreign(n: u64, title: str) -> music.library.Record {
+fn foreign(n: u64, title: str) -> music.library.Record {
     music.library.Record.of(music.library.Item { uri: "apple:track:$n", title: title.clone(), artists: "One, Two", album: "Record", seconds: 61, kept: true })
 }
 
 test "songs of another service are looked for once, by code and then by name" {
-    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, http.SseHub.None, Radio.Desk(RadioSettings {}), Library.File(no_library()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, http.SseHub.None, Radio.Desk(RadioSettings {}), SpotifyInbox.Queue, Library.File(no_library()) } {
         let _ = Library.change([
             foreign(1, "First"), foreign(2, "Second (feat. Two)"), foreign(3, "Third")
             music.library.Record { op: "code", uri: "apple:track:1", title: "USAAA2600001" }
@@ -39,7 +39,7 @@ test "songs of another service are looked for once, by code and then by name" {
         }
         assert (Library.find("apple:track:1") ?? file_item("", "")).sound() == SONG_A
         assert (Library.find("apple:track:2") ?? file_item("", "")).sound() == SONG_B
-        assert !(Library.find("apple:track:3") ?? file_item("", "")).can_play() && Library.next_search().1 == 1
+        assert !(Library.find("apple:track:3") ?? file_item("", "")).can_play() && Library.next_search([]).1 == 1
         // The rest of the library is played, and the page sees why one song is not.
         assert Library.edit(.Replace { uris: ["apple:track:3", "apple:track:2"], first: 0 })
         assert Library.queue().now == 1
@@ -48,7 +48,7 @@ test "songs of another service are looked for once, by code and then by name" {
 }
 
 test "without a sign-in nothing is looked for" {
-    provide { std.sys.Host, link.tls.Native, State.Memory, http.SseHub.None, Radio.Desk(RadioSettings {}), Library.File(no_library()) } {
+    provide { std.sys.Host, link.tls.Native, State.Memory, http.SseHub.None, Radio.Desk(RadioSettings {}), SpotifyInbox.Queue, Library.File(no_library()) } {
         let _ = Library.change([music.library.Record.of(music.library.Item { uri: "apple:track:1", title: "First", kept: true })])
         let a = stand_in_account(1)
         assert a.match_next().is_none()
