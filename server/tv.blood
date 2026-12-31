@@ -39,19 +39,20 @@ pub fn load_tv() -> Option<TvConfig> needs { std.sys.Fs, std.sys.Env } fails { B
     .Some(c)
 }
 
-/// Sends one action to every display. One that fails does not hold up the others.
-priv fn tell_displays(c: TvConfig, a: tvhome.Action) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    for i in 0..c.displays.len() {
-        let addr = std.sys.SocketAddr.parse(c.displays[i].addr) catch { _ => continue }
+/// Sends one action to every display at once, so that one that is off does not hold up the others.
+priv fn tell_displays(c: TvConfig, a: tvhome.Action) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if c.displays.is_empty() { return }
+    std.tasks.for_n_unordered(c.displays.len(), std.num.min(c.displays.len(), 8), { i =>
+        let addr = std.sys.SocketAddr.parse(c.displays[i].addr) catch { _ => return }
         let sent = try link.web.post_home(addr, "/action", "Authorization: Bearer ${c.displays[i].token}\r\n", a.body(), 5_000)
         match sent {
             .Ok(status) => std.sys.Stdio.eprintln("TV display ${i + 1}: $status")
             .Err(e) => std.sys.Stdio.eprintln("TV display ${i + 1}: $e")
         }
-    }
+    })
 }
 
-pub fn run_tv(config: Option<TvConfig>) needs { TvInbox, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+pub fn run_tv(config: Option<TvConfig>) needs { TvInbox, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let .Some(c) = config else { return }
     let displays = tvhome.Displays.new()
     while !std.tasks.scope_cancelled() {
