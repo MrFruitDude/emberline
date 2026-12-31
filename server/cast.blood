@@ -49,7 +49,7 @@ pub fn read_casts(text: str) -> Vec<CastSpeaker> fails { BadConfig } {
 /// The one place that says how much later than it reports a speaker that plays a stream is really
 /// heard, in microseconds. Positive means too late, so it gets its sound earlier. It is asked all
 /// the time, and a change takes effect while the music plays: small ones slide in unheard.
-pub fn heard_late_us(s: CastSpeaker) -> f64 { s.late_ms * 1_000.0 }
+pub fn heard_late_us(s: CastSpeaker) -> f64 needs { Rooms } { s.late_ms * 1_000.0 - Rooms.shift(s.name).to_f64() }
 
 /// How well a speaker kept time, from its own reports.
 priv struct Kept { measured: u64, total: f64, worst: f64 }
@@ -99,7 +99,7 @@ priv fn stream_once(s: CastSpeaker, port: u16) needs { State, http.SseHub, Progr
     let .Some(us) = link.cast.our_address(s.addr) else { fail .Unreachable }
     let random = std.sys.Random.bytes(16) catch { _ => fail .Unreachable }
     let token = std.enc.hex_str(random)
-    Relays.open(token, s.addr)
+    Relays.open(token, s.addr, s.name)
     let playing = false
     defer {
         if playing { publish([room_switch(s.name, "connected", false)], unix_ms()) }
@@ -188,7 +188,7 @@ pub fn keep_casts_on(list: Vec<CastSpeaker>, port: u16)
     if list.is_empty() { return }
     for s in list {
         Rooms.mark_cast(s.name)
-        publish([room_switch(s.name, "chosen", Rooms.is_in(s.name))], unix_ms())
+        publish([room_switch(s.name, "chosen", Rooms.is_chosen(s.name))], unix_ms())
     }
     std.tasks.for_n_unordered(list.len(), std.num.min(list.len(), 16), { i => keep_cast(list[i], port) })
 }

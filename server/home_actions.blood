@@ -45,6 +45,7 @@ pub fn home_things() -> Vec<Thing> {
                 Field { name: "chosen", from: "chosen", kind: .Yes, about: "Whether it plays along when music plays" }
                 Field { name: "volume", from: "volume", about: "0 to 100" }
                 Field { name: "connected", from: "connected", kind: .Yes }
+                Field { name: "delay", from: "delay", about: "Milliseconds it plays later than others, so that all are heard at once" }
             ]
         }
         Thing {
@@ -239,7 +240,7 @@ priv fn set_group(place: str, args: std.json.Value, dir: str) -> Done needs { St
     let want = std.json.decode<GroupWant>(args.encode()) catch { _ => return Done.refused(400, "rooms must be a list of names") }
     // An address stands for the group that has it, which keeps its name.
     let name = place.clone()
-    for g in Groups.all() { if slug(g.name) == place { name = g.name.clone() } }
+    for g in Groups.all() { if slug(g.name) == slug(place) { name = g.name.clone() } }
     // "kitchen" is the Kitchen.
     if want.rooms is .Some(rooms) {
         let known = Rooms.known()

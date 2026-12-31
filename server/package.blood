@@ -10,6 +10,7 @@ Package {
         Dep { name: "script", caps: [] }
         Dep { name: "history", caps: [] }
         Dep { name: "rules", caps: [] }
+        Dep { name: "acoustic", caps: [] }
         Dep { name: "tvhome", caps: [] }
         Dep { name: "sky", caps: [] }
         Dep { name: "link.web", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

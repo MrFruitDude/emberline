@@ -1,0 +1,134 @@
+/// Does what the page does, with any microphone: starts a measurement on the Emberline that runs on
+/// this machine, records it, sends the recording and prints the result.
+///
+/// `tune_check rooms=ROOM,ROOM [apply] [reference=ROOM] -- COMMAND...`
+///
+/// COMMAND must write what the microphone hears to its output, as raw 48 kHz 16-bit mono, until it is
+/// ended. For a microphone on this machine: `arecord -q -t raw -f S16_LE -r 48000 -c 1`. For one on a
+/// laptop: `ssh LAPTOP ffmpeg -v error -f avfoundation -i :0 -ar 48000 -ac 1 -f s16le -`.
+///
+/// This plays sound in the rooms that are named, and only there, so there is no "all rooms". The
+/// recording stays in memory.
+namespace server.tune_check
+
+struct Reply { status: u16, body: str }
+
+pub struct Trouble { pub why: str }
+
+/// One request to Emberline on this machine.
+priv fn ask(method: str, path: str, body: [u8]) -> Reply needs { std.sys.Net } fails { std.sys.IoError, Trouble } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.PORT), .None)?
+    defer { std.sys.Net.close(move fd) ?? () }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+    out.push_str("$method $path HTTP/1.1\r\nHost: localhost\r\nX-Emberline: 1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+    while out.len() > 0 { out.consume(std.sys.Net.send_from(fd, out, 0)?) }
+    let rx = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut rx, 65_536)? > 0 {}
+    let seen: u64 = 0
+    let end = http.scan_head(rx.view_of(), mut seen) catch { _ => fail Trouble { why: "Emberline gave no answer" } }
+    let head = http.parse_reply_head(rx.view_of(), true) catch { _ => fail Trouble { why: "Emberline's answer makes no sense" } }
+    Reply { status: head.status, body: std.bytes.to_str(rx.view_of()[end..rx.len()]) ?? "" }
+}
+
+priv fn look() -> server.Tuning needs { std.sys.Net } fails { std.sys.IoError, Trouble } {
+    let r = ask("GET", "/api/tune", [])?
+    std.json.decode<server.Tuning>(r.body) catch { _ => fail Trouble { why: "Emberline answered ${r.status}: ${r.body}" } }
+}
+
+priv fn send(path: str, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError, Trouble } {
+    let r = ask("POST", path, body)?
+    if r.status != 202 { fail Trouble { why: "Emberline answered ${r.status}: ${r.body}" } }
+}
+
+priv const TICK_NS: u64 = 100_000_000
+
+/// Records from before the first sound to after the last, and hands the recording over.
+priv fn listen(mut child: std.sys.PipeChild, order: server.TuneOrder)
+    needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Trouble } {
+    let sound = std.bytes.Bytes.new()
+    let began = std.sys.Clock.now()
+    let asked = false
+    let stage = ""
+    while true {
+        let got = child.read_within(mut sound, TICK_NS) catch {
+            std.sys.IoError { kind, .. } if kind is .TimedOut => 1
+            e => fail e
+        }
+        if got == 0 { fail Trouble { why: "the microphone command ended by itself" } }
+        // A microphone on another machine takes a moment, so the rooms wait until it hears something.
+        if !asked {
+            if std.sys.Clock.now() - began > 20_000_000_000 { fail Trouble { why: "nothing came from the microphone command" } }
+            if sound.is_empty() { continue }
+            send("/api/tune", std.bytes.of_str(std.json.encode(order)))?
+            asked = true
+        }
+        let t = look()?
+        if t.stage != stage {
+            stage = t.stage.clone()
+            std.sys.Stdio.eprintln(if stage == "playing" { "playing for ${t.seconds} s, please be quiet" } else { stage })
+        }
+        match stage {
+            "playing" => {}
+            "waiting" => {
+                let whole = std.num.min(sound.len() / 2 * 2, server.MOST_SOUND)
+                return send("/api/tune/recording/48000", sound.view_of()[0..whole])?
+            }
+            "failed" => fail Trouble { why: "it failed: ${t.why}" }
+            // Nothing from before it started is needed.
+            _ => sound.clear()
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Trouble } {
+    let order = server.TuneOrder { rooms: .None, reference: .None }
+    let apply = false
+    let words: Vec<str> = []
+    let ours = true
+    for a in args {
+        if !ours { words.push(a.clone()) } else if a == "--" { ours = false } else if a == "apply" { apply = true } else if a.starts_with("reference=") {
+            order.reference = .Some("${a[10..a.len()]}")
+        } else if a.starts_with("rooms=") {
+            order.rooms = .Some("${a[6..a.len()]}".split(","))
+        } else { fail Trouble { why: "unknown word: $a" } }
+    }
+    if words.is_empty() || order.rooms.is_none() { fail Trouble { why: "usage: tune_check rooms=ROOM,ROOM [apply] [reference=ROOM] -- COMMAND..." } }
+    let cmd = std.sys.command(words[0])
+    for w in words.view_of()[1..words.len()] { std.sys.arg(mut cmd, w) }
+    let child = std.sys.spawn_stdin(cmd)?
+    {
+        defer child.abort()
+        listen(mut child, order)?
+    }
+    let t = look()?
+    while t.stage == "working" || t.stage == "waiting" {
+        std.sys.Clock.sleep(std.time.millis(200))
+        t = look()?
+    }
+    if t.clipped { std.sys.Stdio.eprintln("The microphone was too close or too loud: parts are clipped.") }
+    for r in t.rooms {
+        std.sys.Stdio.eprintln(if r.late_ms is .Some(ms) { "${r.name}: $ms ms after ${t.reference}, sure to ${r.confidence}. Delay ${r.delay_ms} ms, better ${r.next_ms} ms" } else { "${r.name}: not heard" })
+    }
+    if t.stage != "done" { fail Trouble { why: "it failed: ${t.why}" } }
+    if apply {
+        send("/api/tune/apply", [])?
+        std.sys.Stdio.eprintln("Applied. Run it again without apply to see what is left.")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run(std.os.args()) catch {
+            Trouble { why } => {
+                std.sys.Stdio.eprintln(why)
+                return 1
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("$path: $kind")
+                return 1
+            }
+        }
+        0
+    }
+}

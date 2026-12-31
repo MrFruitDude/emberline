@@ -164,7 +164,7 @@ fn keep_heat() needs { server.State, server.HeatOrders, http.SseHub, std.sys.Clo
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
-    provide { std.sys.Host, std.tasks.PoolTasks, server.State.Memory, server.Forecast.Memory, server.Commands.Queue, server.HeatOrders.Queue, server.TvInbox.Queue, server.MusicOrders.Queue, server.Errands.Queue, http.SseHub.Memory(http.SseHubConfig {}), server.SpotifyInbox.Queue, http.Ticker.None, http.PipeLane.None, server.Rooms.Memory(["Office", "Living Room"]), server.Groups.Memory([server.Group { name: "Evening", rooms: ["Kitchen", "Bedroom"] }]) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, server.State.Memory, server.Forecast.Memory, server.Commands.Queue, server.HeatOrders.Queue, server.TvInbox.Queue, server.MusicOrders.Queue, server.Errands.Queue, server.Tuner.Memory, http.SseHub.Memory(http.SseHubConfig {}), server.SpotifyInbox.Queue, http.Ticker.None, http.PipeLane.None, server.Rooms.Memory(["Office", "Living Room"]), server.Groups.Memory([server.Group { name: "Evening", rooms: ["Kitchen", "Bedroom"] }]) } {
         if std.sys.Env.arg(0) == .Some("mcp") { return server.pass_on_messages(MADE_UP_PORT)? }
         if std.sys.Env.var("EMBERLINE_CONFIG").is_none() { fail server.BadConfig { why: "set EMBERLINE_CONFIG to an empty folder first" } }
         let dir = server.config_dir()?
@@ -193,7 +193,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
         let setup = server.MusicSetup {}
-        provide { server.Library.File(move library), server.History.Files(past), server.Shopping.File(list, dir), server.Rules.Book(move plans), server.Actions.Nothing, server.Actions.Home(dir), server.Actions.Records, server.Actions.Music(setup.clone()) } {
+        provide { server.Library.File(move library), server.History.Files(past), server.Shopping.File(list, dir), server.Rules.Book(move plans), server.Actions.Nothing, server.Actions.Home(dir), server.Actions.Records, server.Actions.Music(setup.clone()), server.Actions.Timing(dir) } {
         furnish_music()
         server.announce_list()
         let desk = server.new_agent_server(server.Actions.things(), server.Actions.all()) catch { _ => fail server.BadConfig { why: "the list of actions is not valid" } }

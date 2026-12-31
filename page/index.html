@@ -1,52 +1,19 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#24344F">
-<title>Emberline</title>
-<link rel="stylesheet" href="/page.css">
-</head>
-<body>
-<header>
-  <h1 id="outside">Connecting to your home</h1>
-  <p id="sun"></p>
-</header>
-<main>
-  <section aria-label="Lights">
-    <div id="house" class="house"></div>
-    <form id="adjust" class="adjust" hidden>
-      <h2 id="adjust-name"></h2>
-      <label>Brightness <input id="level" type="range" min="1" max="100"></label>
-      <div id="colours" class="colours" role="group" aria-label="Colour"></div>
-    </form>
-    <div id="rooms" class="rooms"></div>
-    <div id="scenes" class="scenes"></div>
-  </section>
-  <section id="music" hidden>
-    <h2>Music</h2>
-    <p id="playing"></p>
-    <div id="sign-in" class="sign-in" hidden>
-      <button id="sign-in-start" type="button">Sign in to Spotify</button>
-      <form id="sign-in-end" hidden>
-        <p><a id="sign-in-link" target="_blank" rel="noreferrer">Open Spotify’s sign-in page</a> and agree. It ends on a page that does not load. Copy that page’s address and paste it here.</p>
-        <label>Address of the last page <input id="sign-in-address" type="text" inputmode="url" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required></label>
-        <button>Finish signing in</button>
-      </form>
-    </div>
-    <div id="speakers"></div>
-  </section>
-  <section>
-    <h2>Heating</h2>
-    <p id="power"></p>
-    <div id="heat"></div>
-  </section>
-  <section>
-    <h2>Next 24 hours</h2>
-    <ol id="hours" class="hours"></ol>
-  </section>
-</main>
-<p id="notice" role="status"></p>
-<script src="/page.js"></script>
-</body>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#fbfbfb" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#050505" media="(prefers-color-scheme: dark)" />
+    <title>Emberline</title>
+    <link rel="manifest" href="/things/app.webmanifest?1" />
+    <link rel="icon" href="/things/icon.png?1" />
+    <link rel="apple-touch-icon" href="/things/icon.png?1" />
+    <script type="module" crossorigin src="/app.js"></script>
+    <link rel="stylesheet" crossorigin href="/app.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
 </html>

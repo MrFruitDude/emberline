@@ -124,7 +124,7 @@ test "the protocol before it: a session from hello to goodbye" {
 }
 
 test "strangers are turned away before their message is read" {
-    provide { std.sys.Host, State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), TvInbox.Queue, SpotifyInbox.Queue } {
+    provide { std.sys.Host, State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), TvInbox.Queue, SpotifyInbox.Queue, Tuner.Memory } {
         let access = Access { owner: .None }
         let page_files = Page.empty()
         provide { Web("", "", "", access, page_files), AgentDoor(.None, PASS) } {

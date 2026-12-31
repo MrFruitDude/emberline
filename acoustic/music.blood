@@ -1,0 +1,154 @@
+/// The same measurement with whatever is playing instead of a test sound.
+///
+/// Music is a worse ruler than the test sound: it repeats itself, it pauses, and quiet or bass-heavy
+/// passages say little about time. So more of it is needed, and the answer is more often "not sure".
+namespace acoustic
+
+/// A programme as it was sent to the speakers, at `RATE`.
+pub struct Programme { priv x: Vec<f32> }
+
+/// From 48 kHz, 16-bit stereo.
+pub fn Programme.new(pcm: [u8]) -> Programme {
+    let frames = pcm.len() / 4
+    let r = audio.MonoResampler.new(SOUND_RATE, RATE)
+    let piece: Vec<f32> = Vec.filled(4_096, 0.0)
+    let small: Vec<f32> = Vec.filled(1_100, 0.0)
+    let x: Vec<f32> = Vec.with_capacity(frames / 4 + 16)
+    let at: u64 = 0
+    while at < frames {
+        let n = std.num.min(frames - at, 4_096)
+        for i in 0..n { piece[i] = (std.bytes.load_i16_le(pcm, (at + i) * 4).to_f32() + std.bytes.load_i16_le(pcm, (at + i) * 4 + 2).to_f32()) / 65_536.0 }
+        let done = r.process(piece.view_of()[0..n], mut small.slice_mut(0, small.len()))
+        for i in 0..done.written { x.push(small[i]) }
+        at += n
+    }
+    Programme { x }
+}
+
+/// When one speaker played alone, in seconds of the programme. Eight seconds are a good length.
+@derive(Copy)
+pub struct Solo { pub from: f64, pub to: f64 }
+
+/// The pieces of a stretch that hold enough sound to be recognised, and when each starts.
+priv fn Programme.pieces(p: Programme, s: Solo) -> (Vec<Shape>, Part) {
+    let rate = RATE.to_f64()
+    let shapes: Vec<Shape> = []
+    let part = Part { at: [] }
+    let at = (std.f64.max(s.from, 0.0) * rate).to_u64()
+    let end = std.num.min((std.f64.max(s.to, 0.0) * rate).to_u64(), p.x.len())
+    while at + MAX_SHAPE <= end {
+        let piece = p.x.view_of()[at..at + MAX_SHAPE]
+        let power = 0.0f64
+        for v in piece { power += (v * v).to_f64() }
+        // -60 dB
+        if power / MAX_SHAPE.to_f64() > 1.0e-6 {
+            shapes.push(Shape.from_music(piece))
+            part.at.push(at.to_f64() / rate)
+        }
+        at += MAX_SHAPE
+    }
+    (shapes, part)
+}
+
+/// Where each speaker is, from music that they played one after another. While one plays its
+/// stretch, the others must be silent.
+pub fn measure_music(h: Hearing, p: Programme, solos: Vec<Solo>) -> Measured {
+    let (low, high) = (std.f64.MAX, 0.0f64)
+    for s in solos {
+        low = std.f64.min(low, s.from)
+        high = std.f64.max(high, s.to)
+    }
+    let middle = (low + high) / 2.0
+    // Which speaker each one belongs to.
+    let whose: Vec<u64> = []
+    let rough: Vec<Rough> = []
+    for i in 0..solos.len() {
+        let (shapes, part) = p.pieces(solos[i])
+        // Fewer cannot tell a repeated bar from the real place.
+        if shapes.len() < 3 { continue }
+        rough.push(Rough.find([h.trace(x) for x in shapes], part, middle, likeness(shapes)))
+        whose.push(i)
+    }
+    let (found, drift) = place_all(rough)
+    let speakers: Vec<Option<Heard>> = [Option<Heard>.None for _ in solos]
+    for i in 0..whose.len() { speakers[whose[i]] = found[i] }
+    Measured { speakers, drift_ppm: drift * 1.0e6, clipped: h.clipped }
+}
+
+/// The traces of all pieces of a stretch, laid over each other.
+struct Overlay { traces: Vec<Vec<f32>>, floors: Vec<f64>, part: Part, middle: f64, drift: f64 }
+
+/// How well all pieces together fit a speaker at `x`, in units of chance.
+priv fn Overlay.fit(o: Overlay, x: f64) -> f64 {
+    let sum = 0.0f64
+    for q in 0..o.part.at.len() {
+        let at = (x + o.part.at[q] + o.drift * (o.part.at[q] - o.middle)) * RATE.to_f64()
+        if at < 1.0 || at >= o.traces[q].len().to_f64() - 3.0 { continue }
+        let i = at.to_u64()
+        let v = audio.hermite4(o.traces[q][i - 1], o.traces[q][i], o.traces[q][i + 1], o.traces[q][i + 2], (at - i.to_f64()).to_f32())
+        sum += std.f64.max(v.to_f64(), 0.0) / o.floors[q]
+    }
+    sum
+}
+
+/// Echoes of a loud speaker may reach this share of its first arrival (-10 dB).
+priv const HIDDEN: f64 = 0.1
+priv const STEP: f64 = 1.0 / 12_000.0
+
+priv fn Overlay.best_near(o: Overlay, x: f64, within: f64) -> f64 {
+    let top = 0.0f64
+    let n = (within / STEP).to_i64()
+    for i in -n..=n { top = std.f64.max(top, o.fit(x + i.to_f64() * STEP)) }
+    top
+}
+
+/// Follows speakers that all play the same music at once, from where each was before: `known[i]`
+/// is how late speaker `i` was, in seconds, and it may have moved by up to `within`. Returns how
+/// late each is now. Only differences mean anything.
+///
+/// Peaks in a recording carry no names, and an echo of one speaker looks like another. So this only
+/// works for speakers that are at least 40 ms from all others. The rest are `None`, and so is
+/// everyone once all rooms are in time. Let rooms play alone for a moment instead.
+pub fn follow_music(h: Hearing, p: Programme, s: Solo, known: Vec<f64>, within: f64) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = [Option<f64>.None for _ in known]
+    let (shapes, part) = p.pieces(s)
+    if shapes.len() < 3 || known.is_empty() { return out }
+    let middle = (s.from + s.to) / 2.0
+    let traces = [h.trace(x) for x in shapes]
+    let like = likeness(shapes)
+    let r = Rough.find(traces, part, middle, like)
+    if r.evidence() <= 0.0 { return out }
+    // Several places fit here, one for each speaker, so that is no reason for doubt.
+    r.rival = 0.0
+    let drift = drift_of([r.clone()])
+    let loudest = r.x + r.top(drift).0
+    let o = Overlay { floors: [chance(t) for t in traces], traces, part, middle, drift }
+    // The loudest peak is one of the speakers. The right guess puts the others on peaks too.
+    let (guess, best, second) = (0u64, 0.0f64, 0.0f64)
+    for i in 0..known.len() {
+        let sum = 0.0f64
+        for k in known { sum += std.f64.ln(1.0 + o.best_near(loudest - known[i] + k, within)) }
+        if sum > best {
+            second = best
+            best = sum
+            guess = i
+        } else if sum > second {
+            second = sum
+        }
+    }
+    if known.len() > 1 && second > best * 0.95 { return out }
+    let n = o.part.at.len().to_f64()
+    let most = o.fit(loudest)
+    for i in 0..known.len() {
+        let alone = true
+        for k in 0..known.len() { if k != i && std.f64.abs(known[k] - known[i]) < std.f64.max(within * 2.0, ECHO) { alone = false } }
+        if !alone { continue }
+        let want = loudest - known[guess] + known[i]
+        let top = o.best_near(want, within)
+        // A faint speaker just after a loud one cannot be told from the loud one's echoes.
+        if top < most * HIDDEN && want > loudest - within && want < loudest + 0.1 { continue }
+        let bar = std.f64.max(top * 0.1, 12.0 + 4.0 * n)
+        if first_peak(want - within, want + within, bar, like, { x => o.fit(x) }) is .Some(x) { out[i] = .Some(peak(x, STEP) { t => o.fit(t) }) }
+    }
+    out
+}

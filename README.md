@@ -25,7 +25,10 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
 - **Your own rules:** at a time, by the sun, or when something changes.
 - **A shopping list** that all open pages share.
 - **Daily backups** of settings and history, on the same machine.
-- **The page:** the front of a house, where each lamp is a window glowing in its real colour.
+- **The page:** made for phones first. The things in your home are its pictures, and they show their
+  real state: a lamp glows in its own colour, and a thermostat carries the temperature on its face.
+  The station at the top is an imagined object, not a product. Drag it to turn it. Its ember rests low
+  and wakes with music.
 - **Synchronised sound:** a test chime has played on two Google Home speakers together, within a few
   milliseconds of each other by their own reports. Older Google speakers cannot keep time by
   themselves, so Emberline steers a plain stream for them. That has only run against a made-up
@@ -37,14 +40,14 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
   were only tested against a stand-in.
 - **Speaker groups:** choose which rooms play together. "All speakers" always has every one.
 - **Music:** a queue of radio stations, recordings and ambient sounds, with favourites, playlists,
-  history, even loudness and crossfade. Tested without speakers so far. The page has no buttons for it
-  yet: [its addresses are described here](server/music_web.md).
-
+  history, even loudness and crossfade. Tested without speakers so far. [Its addresses
+  are described here](server/music_web.md).
+- **Speaker timing by microphone:** rooms take turns with a soft sound, and a recording says how late
+  each one is heard. Tested in made-up rooms only, not yet with real speakers.
 - **AI agents:** an assistant such as Claude can see and control all of this, [with short
   scripts](#ai-agents). Tried with a made-up home so far.
 
-Room and scene buttons are in the page but have not been tried on real lights yet. History, rules and
-the shopping list have addresses (below) but no place in the page yet.
+Room and scene buttons are in the page but have not been tried on real lights yet.
 
 ## How it is built
 
@@ -66,7 +69,10 @@ the shopping list have addresses (below) but no place in the page yet.
 | `script` | Runs small scripts from agents in a strict part of JavaScript, with hard limits. No I/O |
 | `tvhome` | Shows a clock on displays while a TV launcher runs |
 | `music` | Audio analysis and mixing, the library and queue, ambient sounds, and moving a library here |
+| `acoustic` | Finds when each speaker is heard in a recording. `acoustic/trial` tests it in made-up rooms |
 | `server`, `page` | The program, its HTTP API and the web page |
+| `web` | The source of the page: React, Tailwind and ObsidianUI components |
+| `web/studio` | The 3D scene behind the pictures, and a made-up home for looking at the page |
 
 ## Build
 
@@ -81,6 +87,14 @@ blood build server.main -o emberline
 
 Pair a Hue bridge with `./pair ADDRESS:443`, then press its button. Start `./emberline` from this
 folder and open <http://localhost:8140>.
+
+The page is built already: `page` holds the files Emberline serves. You only need
+[Bun](https://bun.sh) to change it. Run `bun install` and `bun run build` in `web`, and commit what
+changes in `page`.
+
+To see the page without a real home, run `node web/studio/preview.mjs` and open
+<http://localhost:8150>. `node web/studio/check.mjs` uses the page like a person would. Both need Node
+22, and the second needs Chromium. The pictures come from Blender: see `web/studio/scene.py`.
 
 Settings and keys are kept in `~/.config/emberline`, readable only by you. Set `EMBERLINE_CONFIG` to
 use another folder.
@@ -227,7 +241,8 @@ may use it to `access.json`:
 
 ## Licence
 
-Emberline is under the [MIT licence](LICENSE). The typeface keeps its own licence, listed below.
+Emberline is under the [MIT licence](LICENSE), and so are its pictures. The page contains other people's work under
+their own licences, listed in [page/NOTICE.txt](page/NOTICE.txt).
 
 ## Credits
 
@@ -237,7 +252,9 @@ Emberline is under the [MIT licence](LICENSE). The typeface keeps its own licenc
 - AirPlay is written from the [Unofficial AirPlay Specification](https://openairplay.github.io/airplay-spec/),
   the protocol notes of [pyatv](https://pyatv.dev/documentation/protocols/), public standards and
   captures of our own. No code comes from other AirPlay programs.
-- The typeface is Familjen Grotesk, under the [SIL Open Font License](page/familjen-LICENSE.txt).
+- The page uses [ObsidianUI](https://github.com/Atharvsinh-codez/ObsidianUI) components and the look of
+  [cliproxy-panel](https://github.com/MrFruitDude/cliproxy-panel), a fork of the CLI Proxy API
+  Management Center. Both are MIT licensed.
 - Weather data is from [MET Norway](https://api.met.no), under CC BY 4.0.
 
 Emberline is an independent project. It is not affiliated with or endorsed by Philips Hue, Signify,

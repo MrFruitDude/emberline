@@ -1,0 +1,207 @@
+/// Looks for a known sound in a recording.
+namespace acoustic
+
+/// Samples per spectrum, and how far one is from the next. The difference is the longest shape.
+priv const BLOCK: u64 = 32_768
+priv const HOP: u64 = 16_384
+pub const MAX_SHAPE: u64 = 16_384
+/// The part of a spectrum that is kept: 200 to 5,400 Hz.
+priv const FIRST: u64 = 546
+priv const BINS: u64 = 14_200
+/// Loudness is summed over cells of this many samples.
+priv const CELL: u64 = 64
+
+/// The slowest and fastest microphone we take.
+pub const MIN_RATE: u32 = 8_000
+pub const MAX_RATE: u32 = 96_000
+
+/// A sound to look for, as its spectrum.
+pub struct Shape { priv size: u64, priv re: Vec<f32>, priv im: Vec<f32>, priv energy: f64 }
+
+/// From samples at `RATE`, at most `MAX_SHAPE` of them.
+pub fn Shape.new(samples: [f32]) -> Shape { new_shape(samples, false) }
+
+/// The same for sound that was not made for this. Music has most of its energy in a few low notes,
+/// which say little about the exact moment, so all frequencies are given equal weight.
+pub fn Shape.from_music(samples: [f32]) -> Shape { new_shape(samples, true) }
+
+priv fn new_shape(samples: [f32], level: bool) -> Shape requires samples.len() <= MAX_SHAPE {
+    let re: Vec<f32> = Vec.filled(BLOCK, 0.0)
+    let im: Vec<f32> = Vec.filled(BLOCK, 0.0)
+    for i in 0..samples.len() { re[i] = samples[i] }
+    audio.fft_radix2_inplace(mut re, mut im, BLOCK)
+    let s = Shape { size: samples.len(), re: re.view_of()[FIRST..FIRST + BINS].to_vec(), im: im.view_of()[FIRST..FIRST + BINS].to_vec(), energy: 0.0 }
+    if level {
+        let power: Vec<f32> = [s.re[k] * s.re[k] + s.im[k] * s.im[k] for k in 0..BINS]
+        flatten(mut s.re, mut s.im, 1, power)
+    }
+    for k in 0..BINS { s.energy += (s.re[k] * s.re[k] + s.im[k] * s.im[k]).to_f64() }
+    s
+}
+
+/// Samples of delay that `likeness` covers: 60 ms.
+pub const LIKE: u64 = 720
+
+/// How much a sound resembles itself a little earlier or later, for each sample of delay, against 1
+/// for no delay. Music does so a lot: a held note repeats with every wave, and a mix may hold
+/// echoes of its own. Those must not be taken for an early arrival.
+pub fn likeness(shapes: [Shape]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(LIKE, 0.0)
+    for s in shapes {
+        let re: Vec<f32> = Vec.filled(BLOCK, 0.0)
+        let im: Vec<f32> = Vec.filled(BLOCK, 0.0)
+        for k in 0..BINS { re[k] = s.re[k] * s.re[k] + s.im[k] * s.im[k] }
+        audio.ifft_radix2_inplace(mut re, mut im, BLOCK)
+        let whole = (re[0] * re[0]).to_f64() + 1.0e-30
+        for i in 0..LIKE { out[i] = out[i] + (re[i] * re[i] + im[i] * im[i]).to_f64() / whole / shapes.len().to_f64() }
+    }
+    out
+}
+
+/// Divides spectra by the smoothed root of `power`, so that no frequency drowns the others.
+priv fn flatten(mut re: Vec<f32>, mut im: Vec<f32>, blocks: u64, power: Vec<f32>) {
+    // About 90 Hz wide: narrower than a hum's neighbourhood, wider than the detail that matters.
+    let half: u64 = 128
+    let sums: Vec<f64> = Vec.with_capacity(BINS + 1)
+    sums.push(0.0)
+    for k in 0..BINS { sums.push(sums[k] + power[k].to_f64()) }
+    // Where there is almost nothing, there is nothing worth raising.
+    let least = sums[BINS] / BINS.to_f64() * 0.01 + 1.0e-30
+    for k in 0..BINS {
+        let a = if k > half { k - half } else { 0 }
+        let b = std.num.min(k + half + 1, BINS)
+        let g = (1.0 / std.f64.sqrt((sums[b] - sums[a]) / (b - a).to_f64() + least)).to_f32()
+        for n in 0..blocks {
+            re[n * BINS + k] = re[n * BINS + k] * g
+            im[n * BINS + k] = im[n * BINS + k] * g
+        }
+    }
+}
+
+/// A recording, ready to be searched. It still holds what was said in the room, as spectra, so drop it
+/// after use.
+pub struct Hearing {
+    /// Its length at `RATE`.
+    priv size: u64
+    priv blocks: u64
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    /// Running sum of the loudness of all cells before this one.
+    priv loud: Vec<f64>
+    /// The share of samples at the very edge of what the microphone can express.
+    pub clipped: f64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Unusable {
+    /// Under a second, or not whole samples.
+    Short
+    /// A microphone rate we do not take.
+    Rate
+    /// Not a sound in it, as when the microphone was switched off.
+    Silent
+}
+
+/// Takes a recording of one channel in 16-bit little-endian samples.
+pub fn Hearing.new(pcm: [u8], rate: u32) -> Hearing fails { Unusable } {
+    if rate < MIN_RATE || rate > MAX_RATE { fail .Rate }
+    if pcm.len() % 2 != 0 || pcm.len() / 2 < rate.to_u64() { fail .Short }
+    let clipped: u64 = 0
+    let count = pcm.len() / 2
+    let loudest: i64 = 0
+    let to_ours = audio.MonoResampler.new(rate, RATE)
+    let piece: Vec<f32> = Vec.filled(4_096, 0.0)
+    let small: Vec<f32> = Vec.filled(4_096 * 3 / 2 + 8, 0.0)
+    let x: Vec<f32> = Vec.with_capacity((count.to_f64() * RATE.to_f64() / rate.to_f64()).to_u64() + BLOCK)
+    let at: u64 = 0
+    while at < count {
+        let n = std.num.min(count - at, 4_096)
+        for i in 0..n {
+            let v = std.bytes.load_i16_le(pcm, (at + i) * 2).to_i64()
+            let size = if v < 0 { -v } else { v }
+            loudest = std.num.max(loudest, size)
+            if size >= 32_700 { clipped += 1 }
+            piece[i] = v.to_f32() / 32_768.0
+        }
+        let done = to_ours.process(piece.view_of()[0..n], mut small.slice_mut(0, small.len()))
+        for i in 0..done.written { x.push(small[i]) }
+        at += n
+    }
+    if loudest < 4 { fail .Silent }
+    Hearing.of(x, clipped.to_f64() / count.to_f64())
+}
+
+priv fn Hearing.of(x: Vec<f32>, clipped: f64) -> Hearing {
+    let blocks = x.len() / HOP + 1
+    let h = Hearing { size: x.len(), blocks, re: Vec.with_capacity(blocks * BINS), im: Vec.with_capacity(blocks * BINS), loud: [0.0], clipped }
+    let power: Vec<f32> = Vec.filled(BINS, 0.0)
+    let re: Vec<f32> = Vec.filled(BLOCK, 0.0)
+    let im: Vec<f32> = Vec.filled(BLOCK, 0.0)
+    for b in 0..blocks {
+        for i in 0..BLOCK {
+            re[i] = if b * HOP + i < x.len() { x[b * HOP + i] } else { 0.0 }
+            im[i] = 0.0
+        }
+        audio.fft_radix2_inplace(mut re, mut im, BLOCK)
+        for k in 0..BINS {
+            let (r, m) = (re[FIRST + k], im[FIRST + k])
+            h.re.push(r)
+            h.im.push(m)
+            power[k] = power[k] + r * r + m * m
+        }
+    }
+    // A steady hum or whistle in the room would otherwise match a little everywhere.
+    flatten(mut h.re, mut h.im, blocks, power)
+    for b in 0..blocks {
+        for i in 0..BLOCK {
+            let inside = i < BINS
+            re[i] = if inside { h.re[b * BINS + i] } else { 0.0 }
+            im[i] = if inside { h.im[b * BINS + i] } else { 0.0 }
+        }
+        audio.ifft_radix2_inplace(mut re, mut im, BLOCK)
+        for c in 0..HOP / CELL {
+            let sum = 0.0f32
+            for i in c * CELL..(c + 1) * CELL { sum += re[i] * re[i] + im[i] * im[i] }
+            h.loud.push(h.loud[h.loud.len() - 1] + sum.to_f64())
+        }
+    }
+    h
+}
+
+/// The loudness of everything before sample `at`.
+priv fn Hearing.before(h: Hearing, at: u64) -> f64 {
+    let c = at / CELL
+    if c + 1 >= h.loud.len() { return h.loud[h.loud.len() - 1] }
+    h.loud[c] + (h.loud[c + 1] - h.loud[c]) * (at % CELL).to_f64() / CELL.to_f64()
+}
+
+/// How well the shape fits at every moment, from 0 to 1: the share of the sound there that is the
+/// shape. A loud bang fits no better than a quiet one.
+pub fn Hearing.trace(h: Hearing, s: Shape) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(h.size)
+    let re: Vec<f32> = Vec.filled(BLOCK, 0.0)
+    let im: Vec<f32> = Vec.filled(BLOCK, 0.0)
+    let n = BLOCK.to_f64()
+    let least = h.loud[h.loud.len() - 1] / std.num.max(h.size, 1).to_f64() * s.size.to_f64() * 1.0e-4 + 1.0e-30
+    for b in 0..h.blocks {
+        // Only positive frequencies, so that the size of the result is its outline. Which place in
+        // the spectrum they are put at does not change that.
+        for k in 0..BINS {
+            let (r, m) = (h.re[b * BINS + k], h.im[b * BINS + k])
+            re[k] = r * s.re[k] + m * s.im[k]
+            im[k] = m * s.re[k] - r * s.im[k]
+        }
+        for k in BINS..BLOCK {
+            re[k] = 0.0
+            im[k] = 0.0
+        }
+        audio.ifft_radix2_inplace(mut re, mut im, BLOCK)
+        for i in 0..HOP {
+            let at = b * HOP + i
+            if at >= h.size { break }
+            let around = h.before(at + s.size) - h.before(at) + least
+            out.push(((re[i] * re[i] + im[i] * im[i]).to_f64() * n / (around * s.energy)).to_f32())
+        }
+    }
+    out
+}

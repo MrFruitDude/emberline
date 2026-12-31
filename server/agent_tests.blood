@@ -143,11 +143,12 @@ test "another lane joins with a layer, and what disturbs people needs leave" {
 }
 
 /// Addresses that change something but belong to no action, and why.
-priv const APART: [(str, str); 5] = [
+priv const APART: [(str, str); 6] = [
     ("/api/webhook/x", "the TV launcher reports with its own secret")
     ("/api/spotify/x", "librespot reports with its own secret")
     ("/api/sign-in/spotify", "signing in is for the person, and its link is a secret")
     ("/api/sign-in/spotify-library", "the same")
+    ("/api/tune/recording/x", "the page sends what its microphone heard")
     ("/api/list/import", "brings over another program's list once, when moving in")
 ]
 
@@ -159,7 +160,7 @@ test "every web address that changes something is an action" {
     let path = dir.path()
     defer std.r#test.TempDir.close_quiet(move dir)
     let library = open_library(path)?
-    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}), Web("secret-name", "spotify-key", "", access, page_files), MusicPages(access, MusicSetup {}) } {
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing("/nonexistent"), Web("secret-name", "spotify-key", "", access, page_files), MusicPages(access, MusicSetup {}) } {
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
@@ -180,7 +181,7 @@ test "every web address that changes something is an action" {
             if !known { dbg("$path changes something, but no Action in the lists of actions.blood names it as its path") }
             assert known
         }
-        assert changing >= 22
+        assert changing >= 27
         // Nothing is listed that does not exist.
         for a in listed {
             if a.path.is_empty() { continue }
@@ -196,7 +197,7 @@ test "each action is carried out, and each argument belongs to something" {
     let path = dir.path()
     defer std.r#test.TempDir.close_quiet(move dir)
     let library = open_library(path)?
-    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}) } {
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home("/nonexistent"), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing("/nonexistent") } {
         let empty = std.json.object().finish()
         let seen: Vec<str> = []
         for a in Actions.all() {
@@ -251,7 +252,7 @@ test "music, the shopping list, rules and the past are in reach of a script" {
     let written = std.json.decode<Vec<rules.Rule>>(r#"[{"name":"Night","at":"23:30","then":[{"thermostat":7,"celsius":17}]}]"#)?
     let plans = new_rules(written, [], .None, path, unix_ms())
     let past = std.path.join(path, "history")
-    provide { State.Memory, History.Files(past), Shopping.File(ShoppingList { version: 0, items: [] }, path), Rules.Book(move plans), Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Actions.Nothing, Actions.Home(path), Actions.Records, Actions.Music(MusicSetup {}) } {
+    provide { State.Memory, History.Files(past), Shopping.File(ShoppingList { version: 0, items: [] }, path), Rules.Book(move plans), Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Library.File(move library), Errands.Queue, MusicOrders.Queue, Tuner.Memory, Actions.Nothing, Actions.Home(path), Actions.Records, Actions.Music(MusicSetup {}), Actions.Timing(path) } {
         furnish()
         for r in Rules.list(unix_ms(), 0) { publish([rule_switch(r)], 1) }
         // The shopping list.
@@ -281,6 +282,15 @@ test "music, the shopping list, rules and the past are in reach of a script" {
         assert ask("home.music.addPlaylist('Night', ['ambient:rain']); return home.music.playlists().map(p => p.name)", .Act).starts_with(r#"["Night"]"#)
         assert ask("home.music.removePlaylist(home.music.playlists()[0].id)", .Act).contains("Ask the person first")
         assert ask("home.music.removePlaylist(home.music.playlists()[0].id); return home.music.playlists().length", .Disrupt).starts_with("0\n")
+        // Test sounds need leave each time. A trial never starts them.
+        let measure = "home.timing.measure({rooms: ['Kitchen', 'office'], reference: 'Kitchen'})"
+        assert ask(measure, .Act).contains("Ask the person first") && ask(measure, .Trial).contains("Nothing was changed")
+        assert Tuner.view().stage == "idle"
+        assert ask("home.timing.measure({rooms: ['Kitchen']})", .Disrupt).contains("name at least two rooms")
+        assert ask(measure, .Disrupt).starts_with("Done: timing: rooms")
+        assert ask(measure, .Disrupt).contains("already running")
+        assert ask("home.timing.apply()", .Act).contains("there is no new result")
+        assert ask("return home.timing.result().can_undo", .Act) == "false"
         // A search waits for the internet by itself, and pictures are left out.
         let found = scope {
             let net = fork { answer_one_search() }

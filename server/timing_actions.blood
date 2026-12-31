@@ -1,0 +1,62 @@
+/// The timing of the speakers, as things and actions. See `actions.blood`. Only the page has a
+/// microphone, so an agent can start a measurement but somebody has to hold the phone.
+namespace server
+
+pub fn timing_things() -> Vec<Thing> {
+    [
+        Thing {
+            name: "timing", about: "Measuring with a phone's microphone when each room is heard", prefix: "tune.", words: "speaker sync delay late echo microphone measure"
+            fields: [Field { name: "stage", from: "stage", kind: .Text, about: "idle, waking, playing, waiting (for the page's recording), working, done or failed" }]
+        }
+    ]
+}
+
+pub fn timing_actions() -> Vec<Action> {
+    [
+        Action {
+            name: "timing.measure", about: "Lets the named rooms play soft test sounds in turn. Works only while Emberline's page is open on a phone in the middle, which records them", effect: .Disruptive, path: "/api/tune", route: 21
+            args: [
+                Arg { name: "rooms", kind: .Texts, required: true, about: "names of at least two rooms. Others are left alone" }
+                Arg { name: "reference", kind: .Text, about: "the room that stays as it is" }
+            ]
+        }
+        Action { name: "timing.apply", about: "Uses the delays that were measured", path: "/api/tune/apply", route: 23 }
+        Action { name: "timing.undo", about: "Goes back to the delays before that", path: "/api/tune/undo", route: 24 }
+        Action { name: "timing.stop", about: "Ends a measurement", path: "/api/tune/stop", route: 25 }
+        Action {
+            name: "timing.result", about: "The last measurement", effect: .Read
+            gives: "{stage: string, why: string, reference: string, applied: boolean, can_undo: boolean, rooms: {name: string, heard: boolean, late_ms: number, confidence: number, delay_ms: number, next_ms: number}[]}"
+        }
+    ]
+}
+
+/// Carries out the actions of this file.
+pub fn perform_timing(name: str, args: std.json.Value, dir: str) -> Done
+    needs { State, http.SseHub, Tuner, Rooms, std.sys.Fs, std.sys.Clock } {
+    if name == "timing.result" { return Done { status: 200, data: std.json.encode(tuning_now(dir)) } }
+    let all = timing_actions()
+    let .Some(i) = find_action(all, name) else { return Done.refused(404, "there is no action \"$name\"") }
+    let order = std.json.decode<TuneOrder>(args.encode()) catch { _ => return Done.refused(400, "rooms must be a list of names") }
+    // The page sends short names, and people say the real ones. Both become short.
+    if order.rooms is .Some(rooms) { order.rooms = .Some(rooms.map { r => slug(r) }) }
+    if order.reference is .Some(r) { order.reference = .Some(slug(r)) }
+    Done.from_answer(change_tuning(all[i].route, order, dir))
+}
+
+/// The things and actions of this file, in front of those of `Actions` below it.
+pub layer Actions.Timing(dir: str): Actions needs { Actions, State, http.SseHub, Tuner, Rooms, std.sys.Fs, std.sys.Clock } {
+    fn things() -> Vec<Thing> {
+        let all = Actions.things()
+        all.append_move(timing_things())
+        all
+    }
+    fn all() -> Vec<Action> {
+        let list = Actions.all()
+        list.append_move(timing_actions())
+        list
+    }
+    fn perform(name: str, target: str, args: std.json.Value) -> Done {
+        if find_action(timing_actions(), name).is_none() { return Actions.perform(name, target, args) }
+        perform_timing(name, args, dir)
+    }
+}

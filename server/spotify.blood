@@ -192,7 +192,7 @@ priv fn on_event(mut p: Player, e: SpotifyEvent) -> bool needs { State, http.Sse
         }
         "paused" | "hold" => {
             if p.mode == .Playing {
-                let _ = Programme.pause_for(.Spotify, steady_us())
+                let _ = Programme.pause_for(.Spotify, steady_us() - Rooms.held_back())
                 p.mode = .Paused
                 // The page asked, and Spotify does not know about it.
                 p.held = e.kind == "hold"

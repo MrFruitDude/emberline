@@ -1,0 +1,248 @@
+namespace server
+
+/// A clock that runs twenty times as fast, so that a measurement takes a moment.
+priv layer Hurry(start: u64): std.sys.Clock {
+    fn now() -> u64 { (std.perf.now_ns() - start) * 20 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(d: std.time.Duration) {
+        let end = std.perf.now_ns() + (d.ns / 20).to_u64()
+        while std.perf.now_ns() < end {}
+    }
+}
+
+/// Room names, and how much later than it should each is heard, in microseconds.
+const HOUSE: [(str, i64); 3] = [("Kitchen", 41_250), ("Hall", 187_500), ("Attic", 3_000)]
+
+/// Three speakers and a microphone: plays what the server hands to each room, late by its own
+/// amount, and returns the recording once the server wants it. The attic is `silent`.
+priv fn house(silent: str) -> Vec<u8> needs { Programme, Rooms, Tuner, std.sys.Clock } {
+    while Tuner.view().stage != "playing" { std.sys.Clock.sleep(std.time.millis(20)) }
+    let began = steady_us()
+    let air: Vec<i64> = Vec.filled((Tuner.view().seconds * 48_000.0).to_u64(), 0)
+    let next: Vec<u64> = [0 for _ in HOUSE]
+    while Tuner.view().stage == "playing" {
+        let run = Programme.current()
+        for i in 0..HOUSE.len() {
+            while run != 0 && Programme.chunk(next[i]) is .Some(c) {
+                next[i] = c.number + 1
+                let quiet = HOUSE[i].0 == silent || Rooms.is_hushed(HOUSE[i].0, run, c.number)
+                let at = (c.at + Rooms.shift(HOUSE[i].0) + HOUSE[i].1 - began) * 48 / 1_000
+                for f in 0..CHUNK_BYTES / 4 {
+                    let to = at + f.to_i64()
+                    if !quiet && to >= 0 && to < air.len().to_i64() { air[to.to_u64()] = air[to.to_u64()] + std.bytes.load_i16_le(c.sound, f * 4).to_i64() }
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let dice = acoustic.Dice.new(5)
+    let out = std.bytes.Bytes.new()
+    for a in air {
+        let v = a + (dice.roll() * 1_200.0).to_i64() - 600
+        out.push_u16_le((if v < 0 { v + 65_536 } else { v }).to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wait_until_over() -> Tuning needs { Tuner, std.sys.Clock } {
+    while is_busy(Tuner.view().stage) { std.sys.Clock.sleep(std.time.millis(20)) }
+    Tuner.view()
+}
+
+priv fn tune_post(path: str) -> http.TestReq { http.TestReq.post(path).host("localhost").header("X-Emberline", "1").header("Content-Type", "application/json") }
+
+priv fn late_of(t: Tuning, room: str) -> f64 {
+    for r in t.rooms { if r.room == room { return r.late_ms ?? 9_999.0 } }
+    9_999.0
+}
+
+test "rooms are measured, corrected, measured again and put back, and no sound is kept" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    let zero = std.perf.now_ns()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let temp = std.r#test.TempDir.with_prefix("tune")?
+    let dir = temp.path()
+    defer std.r#test.TempDir.close_quiet(move temp)
+    provide { std.sys.Clock = Hurry(zero), State.Memory, Programme.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Web("", "", dir, access, page_files) } {
+        for h in HOUSE { publish([room_switch(h.0, "chosen", true), room_switch(h.0, "connected", true)], 1) }
+        let page = http.TestServer.new()?
+        scope {
+            let job = fork { keep_tuning() }
+            defer std.tasks.Task.cancel(move job)
+            // There is no "all rooms".
+            assert page.call(tune_post("/api/tune").body_text("{}")).status == 400
+            // Nobody asked for sound, so none is taken.
+            assert page.call(tune_post("/api/tune/recording/48000").body_bytes(Vec.filled(200_000, 1u8))).status == 409
+            assert page.call(tune_post("/api/tune").body_text(r#"{"rooms":["kitchen","hall","attic"],"reference":"kitchen"}"#)).status == 202
+            assert page.call(tune_post("/api/tune").body_text(r#"{"rooms":["kitchen","hall"]}"#)).status == 409
+            let first = house("")
+            assert page.call(tune_post("/api/tune/recording/48000").body_bytes(first)).status == 202
+            let t = wait_until_over()
+            assert t.stage == "done" && t.reference == "kitchen"
+            assert !Tuner.holds_sound()
+            assert late_of(t, "kitchen") == 0.0
+            assert std.f64.abs(late_of(t, "hall") - 146.25) < 0.05
+            assert std.f64.abs(late_of(t, "attic") + 38.25) < 0.05
+            // Nothing changes until someone says so.
+            assert Rooms.shift("Hall") == 0
+            assert page.call(tune_post("/api/tune/apply")).status == 202
+            assert page.call(tune_post("/api/tune/apply")).status == 409
+            assert std.f64.abs((Rooms.shift("Hall") - Rooms.shift("Attic")).to_f64() + 184_500.0) < 100.0
+
+            assert page.call(tune_post("/api/tune").body_text(r#"{"rooms":["kitchen","hall","attic"],"reference":"kitchen"}"#)).status == 202
+            assert page.call(tune_post("/api/tune/recording/48000").body_bytes(house("Attic"))).status == 202
+            let again = wait_until_over()
+            assert again.stage == "done"
+            assert std.f64.abs(late_of(again, "hall")) < 0.05
+            // The attic was silent, so it is not heard and keeps its delay.
+            assert again.rooms.any({ r => r.room == "attic" && !r.heard && r.next_ms == r.delay_ms && r.delay_ms > 38.0 })
+
+            assert page.call(http.TestReq.get("/api/tune").host("localhost")).body_text()?.contains("\"can_undo\":true")
+            assert page.call(tune_post("/api/tune/undo")).status == 202
+            assert Rooms.delays().is_empty() && page.call(tune_post("/api/tune/undo")).status == 409
+            // The only thing on disk is numbers.
+            let files = std.sys.Fs.list(dir)?
+            assert files.len() == 1 && files[0].name == "delays.json"
+            assert std.sys.Fs.read(std.path.join(dir, "delays.json"))?.len() < 200
+        }
+    }
+    }
+}
+
+test "a measurement that is stopped, or that nobody records, leaves nothing behind" {
+    let zero = std.perf.now_ns()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Clock = Hurry(zero), State.Memory, Programme.Memory, http.SseHub.None, Rooms.Memory([]), Tuner.Memory } {
+        for h in HOUSE { publish([room_switch(h.0, "chosen", true), room_switch(h.0, "connected", true)], 1) }
+        scope {
+            let job = fork { keep_tuning() }
+            defer std.tasks.Task.cancel(move job)
+            assert Tuner.start(TuneOrder { rooms: .Some(["kitchen", "hall"]), reference: .None })
+            while Tuner.view().stage != "playing" {}
+            Tuner.stop()
+            let t = wait_until_over()
+            assert t.stage == "failed" && t.why == "stopped"
+            assert Programme.current() == 0 && !Rooms.music() && !Rooms.is_hushed("Kitchen", 1, 0)
+            // Paused music that goes on must not start with our sound.
+            let _ = Programme.resume(5)
+            assert Programme.chunk(0).is_none()
+            Programme.end()
+            assert !Tuner.give_sound(Recording { rate: 48_000, pcm: [1, 2] })
+
+            // Music that starts in between is left alone.
+            assert Tuner.start(TuneOrder { rooms: .Some(["kitchen", "hall"]), reference: .None })
+            while Tuner.view().stage != "playing" || Programme.current() == 0 {}
+            let run = Programme.begin(9)
+            assert wait_until_over().why == "music" && Programme.current() == run
+            assert !Rooms.is_hushed("Kitchen", run, 0)
+            Programme.end()
+
+            assert Tuner.start(TuneOrder { rooms: .Some(["hall"]), reference: .None })
+            assert wait_until_over().why == "rooms"
+        }
+    }
+    }
+}
+
+test "a recording that arrives as the wait ends is dropped" {
+    provide { Tuner.Memory } {
+        Tuner.show(Tuning { stage: "waiting" })
+        assert Tuner.give_sound(Recording { rate: 48_000, pcm: [1, 2, 3, 4] })
+        assert Tuner.holds_sound() && !Tuner.give_sound(Recording { rate: 48_000, pcm: [1, 2] })
+        Tuner.show(Tuning { stage: "failed", why: "late" })
+        assert !Tuner.holds_sound()
+    }
+}
+
+test "a room that is far behind makes the others wait, and turns silence the rest" {
+    provide { Rooms.Memory([]) } {
+        assert Rooms.shift("Hall") == 0
+        Rooms.set_delays([RoomDelay { name: "Hall", ms: -1_800.0 }, RoomDelay { name: "Kitchen", ms: 12.5 }])
+        assert Rooms.held_back() == 1_300_000
+        assert Rooms.shift("Hall") == EARLIEST_US
+        assert Rooms.shift("Kitchen") == 1_312_500 && Rooms.shift("Attic") == 1_300_000
+        Rooms.set_delays([RoomDelay { name: "Hall", ms: -300.0 }])
+        assert Rooms.held_back() == 0 && Rooms.shift("Hall") == -300_000
+        Rooms.take_turns(Turns { run: 4, each: 10, rooms: [.Some("Hall"), .None] })
+        assert !Rooms.is_hushed("Hall", 4, 9) && Rooms.is_hushed("Kitchen", 4, 9)
+        assert Rooms.is_hushed("Hall", 4, 10) && Rooms.is_hushed("Hall", 4, 25)
+        assert !Rooms.is_hushed("Kitchen", 5, 9)
+    }
+}
+
+test "rooms that sleep are waited for, and one that never wakes is left out" {
+    let zero = std.perf.now_ns()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Clock = Hurry(zero), State.Memory, Programme.Memory, http.SseHub.None, Rooms.Memory([]), Tuner.Memory } {
+        publish([room_switch("Kitchen", "chosen", true), room_switch("Hall", "chosen", true), room_switch("Hall", "connected", true)], 1)
+        scope {
+            let job = fork { keep_tuning() }
+            defer std.tasks.Task.cancel(move job)
+            assert Tuner.start(TuneOrder { rooms: .Some(["kitchen", "hall"]), reference: .None })
+            while !Rooms.music() {}
+            assert wait_until_over().why == "asleep"
+            assert Tuner.start(TuneOrder { rooms: .Some(["kitchen", "hall"]), reference: .None })
+            while !Rooms.music() {}
+            publish([room_switch("Kitchen", "connected", true)], 1)
+            let woke = steady_us()
+            while Tuner.view().stage != "playing" {}
+            // Its clock needs a moment.
+            assert steady_us() - woke > CLOCK_US - 500_000
+            Tuner.stop()
+            let _ = wait_until_over()
+        }
+    }
+    }
+}
+
+test "rooms that were not named are never woken or played on" {
+    let zero = std.perf.now_ns()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Clock = Hurry(zero), State.Memory, Programme.Memory, http.SseHub.None, Rooms.Memory([]), Tuner.Memory } {
+        for h in HOUSE { publish([room_switch(h.0, "chosen", true), room_switch(h.0, "connected", true)], 1) }
+        scope {
+            let job = fork { keep_tuning() }
+            defer std.tasks.Task.cancel(move job)
+            assert Tuner.start(TuneOrder { rooms: .Some(["kitchen", "hall"]), reference: .None })
+            let played = false
+            while is_busy(Tuner.view().stage) {
+                // Music first: a speaker acts when both are true.
+                let on = Rooms.music()
+                let attic = Rooms.is_in("Attic")
+                assert !(on && attic && Rooms.music())
+                if Programme.current() != 0 { played = true }
+                if Tuner.view().stage == "waiting" { Tuner.stop() }
+            }
+            assert played && !Rooms.music()
+            assert Rooms.is_in("Attic") && Rooms.is_chosen("Attic")
+        }
+    }
+    }
+}
+
+test "AirPlay and older speakers also wait for their turn, and follow a measured delay" {
+    provide { std.sys.Host, Programme.Memory, Rooms.Memory([]), CdRate.Memory } {
+        Rooms.set_delays([RoomDelay { name: "Den", ms: 40.0 }])
+        assert airplay_shift("Den") == 40_000 && airplay_shift("Hall") == 0
+        let old = CastSpeaker { name: "Den", addr: "192.0.2.1", late_ms: 100.0 }
+        // Heard 100 ms later than it says, and wanted 40 ms later: 60 ms are left to make up.
+        assert heard_late_us(old) == 60_000.0
+        let now = steady_us()
+        let run = Programme.begin(now + 1_000_000)
+        for _ in 0..200u64 { Programme.add(Vec.filled(CHUNK_BYTES, 1u8)) }
+        for (who, silent) in [("Den", false), ("Hall", true)] {
+            Rooms.take_turns(Turns { run, each: 1_000, rooms: [.Some("Den")] })
+            let air = AirFeed.new(who)
+            let _ = air.take(run, 0, now + 2_000_000)
+            let .Piece { pcm, .. } = air.take(run, 0, now + 2_000_000) else { fail std.NotFound {} }
+            assert pcm.all({ b => b == 0 }) == silent
+            let f = Feed.new()
+            f.room = who.clone()
+            let line = Line { zero: (now + 1_100_000).to_f64(), slower: 0.0, sure: true }
+            let sound = f.next(.Some(line), 0.0, false) ?? fail std.NotFound {}
+            assert sound.all({ b => b == 0 }) == silent
+        }
+    }
+}

@@ -1,0 +1,62 @@
+/// The whole measurement: what to play when, and what a recording of it says.
+namespace acoustic
+
+/// From one speaker's turn to the next. A signal is a little shorter, so an echo has time to die.
+pub const TURN_SECONDS: f64 = 0.8
+/// Every speaker sounds this often: a slammed door may spoil one, and the clock needs two.
+pub const ROUNDS: u64 = 3
+
+/// Voices from this number on are never played.
+priv const UNPLAYED: u64 = 1_000
+
+/// Which turn belongs to which speaker. Turn `n` starts `n * TURN_SECONDS` into the programme.
+pub struct Plan {
+    /// For each speaker, its turns.
+    pub turns: Vec<[u64; 3]>
+    /// How many turns there are, silent ones included.
+    pub length: u64
+}
+
+/// Speakers go in one order, then backwards, then in one more. The two waits between a speaker's
+/// own turns always differ, so even if a turn is lost, the others show which ones they were.
+pub fn plan(speakers: u64) -> Plan requires speakers > 0 {
+    let n = speakers
+    for pause in 0..3u64 {
+        for shift in 0..n {
+            let turns: Vec<[u64; 3]> = [[v, 2 * n - 1 - v, 2 * n + pause + (v + shift) % n] for v in 0..n]
+            if !turns.any({ t => t[1] - t[0] == t[2] - t[1] }) { return Plan { turns, length: 3 * n + pause } }
+        }
+    }
+    Plan { turns: [[v, n + v, 2 * n + v] for v in 0..n], length: 3 * n }
+}
+
+pub fn Plan.part(p: Plan, speaker: u64) -> Part { Part { at: [t.to_f64() * TURN_SECONDS for t in p.turns[speaker]] } }
+
+/// The speaker whose turn it is.
+pub fn Plan.speaker(p: Plan, turn: u64) -> Option<u64> {
+    for v in 0..p.turns.len() { for t in p.turns[v] { if t == turn { return .Some(v) } } }
+    .None
+}
+
+pub struct Measured {
+    /// One for each speaker in the plan. `None` is a speaker that was not heard.
+    pub speakers: Vec<Option<Heard>>
+    /// How fast the microphone's clock ran, in millionths.
+    pub drift_ppm: f64
+    /// The share of the recording that was too loud for the microphone.
+    pub clipped: f64
+}
+
+/// Reads one recording of a plan. It may start before or during the first round.
+pub fn measure(h: Hearing, p: Plan) -> Measured {
+    let middle = p.length.to_f64() * TURN_SECONDS / 2.0
+    let rough: Vec<Rough> = []
+    // One trace at a time, because each is as long as the recording.
+    for v in 0..p.turns.len() {
+        let r = Rough.find([h.trace(signal_shape(v))], p.part(v), middle, [])
+        if !r.is_plain() { r.compare(Rough.find([h.trace(signal_shape(v + UNPLAYED))], p.part(v), middle, [])) }
+        rough.push(r)
+    }
+    let (speakers, drift) = place_all(rough)
+    Measured { speakers, drift_ppm: drift * 1.0e6, clipped: h.clipped }
+}

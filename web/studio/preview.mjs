@@ -1,0 +1,223 @@
+// Serves the page with a made-up home, so it can be looked at without a real one.
+//
+//     node web/studio/preview.mjs [port] [playing|quiet|signin|join|lost]
+//
+// It answers commands the way Emberline does and never leaves this machine.
+import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
+const root = join(import.meta.dirname, "../../page");
+const port = Number(process.argv[2] ?? 8150), mood = process.argv[3] ?? "playing";
+const web = await readFile(join(root, "../server/page.blood"), "utf8");
+const POLICY = /const POLICY: str = "(.*)"/.exec(web)[1];
+
+const home = new Map();
+const put = (id, name, value) => home.set(id, { id, name, ...(value === null ? {} : typeof value === "boolean" ? { on: value } : typeof value === "number" ? { number: value } : { text: value }), changed_ms: Date.now() });
+const playing = mood === "playing" || mood === "join";
+
+[["Reading lamp", true, 72, 420], ["Hallway", true, 35, 300], ["Kitchen counter", true, 100, 250], ["Window ledge", true, 60, [.45, .24]], ["Bookshelf", true, 48, [.18, .34]], ["Bedside left", false, 20, 454], ["Bedside right", false, 20, 454], ["Dining table", false, 80, 366], ["Studio desk", false, 90, 230], ["Porch", null, null, null], ["Bathroom mirror", false, 100, 240]].forEach(([name, on, level, tone], i) => {
+  const k = `hue.lamp${i}`, lit = mood === "quiet" ? on === null ? null : false : on;
+  put(`${k}.on`, name, lit); put(`${k}.brightness`, name, level);
+  put(`${k}.mirek`, name, typeof tone === "number" ? tone : null);
+  if (i % 3 !== 2) { put(`${k}.color_x`, name, Array.isArray(tone) ? tone[0] : .45); put(`${k}.color_y`, name, Array.isArray(tone) ? tone[1] : .41); }
+});
+[["Living room", true, 64], ["Kitchen", true, 100], ["Bedroom", false, 0], ["Studio", false, 0]].forEach(([name, on, level], i) => { put(`hue.group${i}.group_on`, name, mood === "quiet" ? false : on); put(`hue.group${i}.group_brightness`, name, level); });
+[["Evening", true], ["Bright", false], ["Reading", false], ["Film night", false], ["Night light", false]].forEach(([name, on], i) => put(`hue.scene${i}.scene`, name, on && mood !== "quiet"));
+[["living room", 21.2, 21, 850], ["bedroom", 18.4, 18, 0], ["studio", 19.6, 20, 420]].forEach(([name, now, goal, power], i) => { const k = `hilo.${i + 2}`; put(`${k}.temperature`, name, now); put(`${k}.target`, name, goal); put(`${k}.power`, name, power); });
+put("hilo.1.power", "Meter", 1080); // Lower than the heaters, as the real one can be.
+put("weather.temperature", "Outside", -4.2); put("weather.symbol", "Weather", "lightsnow");
+const day = 86400e3, at = (h, m) => { const d = new Date(); d.setHours(h, m, 0, 0); return new Date(d < Date.now() ? +d + day : d).toISOString(); };
+put("sun.up", "Sun is up", false); put("sun.rise", "Next sunrise", at(7, 33)); put("sun.set", "Next sunset", at(16, 18));
+[["Kitchen", true, 46], ["Den TV", true, 38], ["Office", false, 30], ["Bedroom display", true, 22], ["Soundbar", false, 40]].forEach(([name, on, volume]) => {
+  const k = `room.${name.toLowerCase().replaceAll(" ", "-")}`;
+  put(`${k}.chosen`, name, on); put(`${k}.connected`, name, true); put(`${k}.volume`, name, volume);
+});
+put("music.account", "Spotify", mood === "signin" ? "none" : "ready"); put("music.sign_in", "Sign-in page", "");
+if (mood === "join") { put("join.nursery.waiting", "Nursery speaker", true); put("join.nursery.code", "Code", "4182"); }
+
+const rooms = () => [...home.values()].filter(i => /^room\..*\.chosen$/.test(i.id));
+put("group.all-speakers.rooms", "All speakers", rooms().map(r => r.name).join(", "));
+put("group.downstairs.rooms", "Downstairs", "Kitchen, Den TV, Office");
+if (mood === "playing") {
+  put("hilo.challenge.phase", "Hilo challenge", "planned"); put("hilo.challenge.joined", "Taking part", true);
+  put("hilo.challenge.start", "Challenge starts", at(17, 0)); put("hilo.challenge.end", "Challenge ends", at(21, 0));
+}
+put("hilo.season.savings", "Earned this season", 42.5); put("hilo.gateway.connected", "Hilo gateway", true); put("backup.good", "Backup", mood !== "quiet");
+const shopping = { version: 1, items: ["Oat milk", "Coffee beans", "Lemons"].map((name, i) => ({ id: i + 1, name, done: i === 2 })) };
+put("list.shopping", "Shopping list", shopping.version);
+const rules = [
+  { id: "evening", rule: { name: "Evening", at: "sunset", offset_min: -20, then: [] }, on: true, next_ms: Date.parse(at(15, 58)) },
+  { id: "night", rule: { name: "Night", at: "23:30", days: ["sun", "mon"], then: [] }, on: false },
+  { id: "hall", rule: { name: "Hallway at night", when: { id: "hue.sensor.motion", on: true }, then: [] }, on: true },
+];
+put("hue.sensor.motion", "Hallway sensor", false);
+for (const r of rules) { put(`rule.${r.id}.on`, r.rule.name, r.on); put(`rule.${r.id}.ran`, r.rule.name, ""); }
+const told = ["Reading lamp, Hallway and Bookshelf turned on", "Scene Evening chosen", "Rule Evening ran", "Living room set to 21 \u00b0C", "Music started", "Hallway sensor saw movement", "The sun set", "Porch out of reach", "Studio set to 20 \u00b0C", "Bedside left turned off", "The sun rose", "Rule Night ran"];
+const log = Array.from({ length: 60 }, (_, i) => ({ at_ms: Date.now() - 600e3 - i * 47 * 60e3, text: told[i % told.length], ids: [] }));
+const past = (id, from, to) => Array.from({ length: 200 }, (_, i) => { const at_ms = from + (to - from) * i / 200, h = new Date(at_ms).getHours() + new Date(at_ms).getMinutes() / 60; return at_ms > Date.now() ? null : { at_ms, number: id.endsWith("power") ? 700 + 900 * Math.max(0, Math.sin((h - 5) / 3)) + 120 * Math.sin(i * 1.7) : 19.6 + 1.7 * Math.sin((h - 9) / 3.8) + .1 * Math.sin(i) }; }).filter(Boolean);
+
+// ---- a made-up music library, about as large as a real one
+const pick = (list, i) => list[i % list.length];
+const ARTISTS = ["The Paper Harbour", "Ines Valdor", "Northern Static", "Kite Season", "Marlow & Finch", "Oda Bright", "Glass Orchard", "Tomas Reyel"];
+const WORDS_A = ["Slow", "Golden", "Winter", "Paper", "Quiet", "Electric", "Salt", "Hollow", "Violet", "Distant"], WORDS_B = ["Lantern", "Harbour", "Signal", "Garden", "Mirror", "Engine", "River", "Letters", "Window", "Tide"];
+const music = (uri, kind, title, artists = "", more = {}) => ({ uri, kind, title, artists, album: "", seconds: 0, art: "", favourite: false, ...more });
+const local = mood === "playing" || mood === "join" ? "ready" : "none";
+const songs = Array.from({ length: 1000 }, (_, i) => music(i % 3 === 1 ? `apple:track:${1000 + i}` : `spotify:track:made${i}up`, "track", `${pick(WORDS_A, i)} ${pick(WORDS_B, Math.floor(i / 10) + i)}`, pick(ARTISTS, i * 3), { album: "Night Ferry", seconds: 150 + (i * 37) % 140, art: `/art/${i % 24}.svg`, favourite: i % 9 === 0 }));
+const stations = ["Harbour Radio", "Classic Strings", "Jazz at Night", "Morning News"].map((n, i) => music(`stream:https://radio.example/${i}`, "station", n, "", { favourite: i === 0 }));
+const ambient = ["Rain", "Ocean", "Brown noise", "Fan"].map(n => music(`ambient:${n.toLowerCase().replace(" ", "-")}`, "ambient", n));
+const recordings = ["Grandmother's stories", "Piano, March"].map(n => music(`file:${n}.m4a`, "recording", n));
+const playlists = Array.from({ length: 516 }, (_, i) => ({ id: i + 1, name: i < 2 ? ["Dinner", "Sunday"][i] : `${pick(WORDS_B, i)} ${pick(["mix", "nights", "drive", "sessions", "favourites"], i >> 1)} ${i}`, favourite: i === 1 || i === 7, spotify: i > 1, uris: i % 11 === 5 ? [] : songs.slice(i, i + 12 + i % 20).map(s => s.uri) }));
+playlists[0].uris = [songs[3], stations[1], recordings[1], songs[0]].map(s => s.uri);
+const shelf = new Map([...songs, ...stations, ...ambient, ...recordings].map(i => [i.uri, i]));
+const queue = { rows: [], now: 0, shuffled: false, repeat: "off" };
+let rowId = 0, look = 0, changes = 1;
+const looks = new Map();
+const rows = uris => uris.map(uri => ({ id: ++rowId, item: shelf.get(uri) }));
+queue.rows = rows(local === "ready" ? songs.filter(s => s.uri.startsWith("spotify")).slice(0, 9).map(s => s.uri) : [stations[0].uri, recordings[1].uri]);
+put("music.library_account", "Spotify library", local); put("music.library_sign_in", "Sign-in page", "");
+put("music.queue", "Queue", 1); put("music.library", "Library", 1); put("music.found", "Search", 0);
+put("music.shuffle", "Shuffle", false); put("music.repeat", "Repeat", "off"); put("music.crossfade", "Crossfade", 0); put("music.problem", "Problem", "");
+function heard(playing) {
+  const i = queue.rows[queue.now]?.item;
+  const station = i?.kind === "station";
+  return { "music.playing": i ? playing : null, "music.source": i?.kind ?? "", "music.title": station ? "" : i?.title ?? "", "music.station": station ? i.title : "", "music.artists": i?.artists ?? "", "music.art": i?.art ?? "", "music.length": i?.kind === "recording" ? 754 : i?.seconds ?? 0, "music.started_ms": Date.now() - 48e3, "music.position": 48 };
+}
+if (mood !== "signin") for (const [id, v] of Object.entries(heard(playing))) put(id, id, v);
+
+function musicCommand(what, b) {
+  const tell = playing => { for (const [id, v] of Object.entries(heard(playing))) change(id, v); };
+  const touched = what => change(`music.${what}`, ++changes);
+  if (what === "control") {
+    if (b.op === "play" || b.op === "pause") return change("music.playing", b.op === "play"), true;
+    if (b.op === "next" || b.op === "previous") queue.now = Math.min(queue.rows.length - 1, Math.max(0, queue.now + (b.op === "next" ? 1 : -1)));
+    if (b.op === "seek") return change("music.started_ms", Date.now() - b.seconds * 1000), true;
+    if (b.op === "crossfade") return change("music.crossfade", b.seconds), true;
+    tell(true); touched("queue");
+  } else if (what === "queue") {
+    const at = queue.rows.findIndex(r => r.id === b.id);
+    if (b.op === "go") { queue.now = at; tell(true); }
+    if (b.op === "remove") queue.rows.splice(at, 1);
+    if (b.op === "move") queue.rows.splice(b.to, 0, ...queue.rows.splice(at, 1));
+    if (b.op === "clear") queue.rows.splice(queue.now + 1);
+    if (b.op === "shuffle") change("music.shuffle", b.on);
+    if (b.op === "repeat") change("music.repeat", b.how);
+    touched("queue");
+  } else if (what === "play") {
+    if (b.address) shelf.set(`stream:${b.address}`, music(`stream:${b.address}`, "station", new URL(b.address).host));
+    const uris = b.uris ?? [`stream:${b.address}`];
+    if (uris.some(u => u.startsWith("apple:") || (u.startsWith("spotify:") && local !== "ready"))) return false;
+    if (b.when === "next") queue.rows.splice(queue.now + 1, 0, ...rows(uris)); else if (b.when === "last") queue.rows.push(...rows(uris));
+    else { queue.rows = rows(uris); queue.now = b.first ?? 0; tell(true); }
+    touched("queue");
+  } else if (what === "favourite") {
+    if (b.uri) shelf.get(b.uri).favourite = b.on; else playlists.find(p => p.id === b.playlist).favourite = b.on;
+    touched("library");
+  } else if (what === "playlist") {
+    let p = playlists.find(p => p.id === b.id);
+    if (!p) playlists.unshift(p = { id: 1000 + playlists.length, name: b.name, favourite: false, spotify: false, uris: b.uris ?? [] });
+    if (b.name) p.name = b.name;
+    if (b.uris) p.uris = b.uris;
+    if (b.add) p.uris.push(...b.add);
+    if (b.remove) playlists.splice(playlists.indexOf(p), 1);
+    touched("library");
+  } else return false;
+  return true;
+}
+function musicAnswer(path, ask) {
+  const [place, id] = path.split("/").slice(3);
+  if (place === "library") {
+    const words = (ask.get("text") ?? "").toLowerCase(), kind = ask.get("kind");
+    const items = [...shelf.values()].filter(i => (!kind || i.kind === kind) && (!ask.get("favourites") || i.favourite) && `${i.title} ${i.artists}`.toLowerCase().includes(words)).slice(0, 500);
+    return { items, folders: [], problem: "" };
+  }
+  if (place === "browse") return { items: ask.get("path") ? [] : ask.get("place") === "ambient" ? ambient : recordings, folders: ask.get("path") || ask.get("place") === "ambient" ? [] : ["Concerts"], problem: "" };
+  if (place === "playlists") return { playlists: playlists.map(({ uris, ...p }) => ({ ...p, items: uris.length })) };
+  if (place === "playlist") { const { uris, ...p } = playlists.find(p => p.id === Number(id)); return { ...p, items: uris.map(u => shelf.get(u)) }; }
+  if (place === "queue") return queue;
+  if (place === "history") return { plays: [stations[2], songs[0], songs[2], stations[2], songs[1]].map((item, i) => ({ at: Date.now() / 1000 - i * 900, item })) };
+  if (place === "found") return looks.get(Number(id));
+}
+const cover = n => { const h = n * 47 % 360, r = 90 + n * 31 % 120; return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400"><rect width="400" height="400" fill="hsl(${h} 38% 26%)"/><circle cx="${120 + n * 53 % 190}" cy="${130 + n * 29 % 170}" r="${r}" fill="hsl(${(h + 34) % 360} 72% 62%)"/><path d="M0 ${250 + n * 17 % 90}Q200 ${190 + n * 23 % 120} 400 ${270 + n * 11 % 70}V400H0z" fill="hsl(${(h + 190) % 360} 34% 17%)"/></svg>`; };
+
+let seq = 1;
+const open = new Set();
+function change(id, value) {
+  const old = home.get(id);
+  put(id, old?.name ?? id, value);
+  const { name, ...item } = home.get(id);
+  if (name) item.name = name;
+  for (const r of open) r.write(`event: change\nid: ${++seq}\ndata: ${JSON.stringify({ seq, items: [item] })}\n\n`);
+}
+const skies = ["lightsnow", "lightsnow", "cloudy", "cloudy", "cloudy", "partlycloudy_night", "partlycloudy_night", "clearsky_night"];
+const forecast = Array.from({ length: 30 }, (_, i) => ({ time: new Date(Math.floor(Date.now() / 3600e3) * 3600e3 + i * 3600e3).toISOString(), temperature: -4 - 5 * Math.sin(i / 8), symbol: skies[Math.min(7, i >> 2)], rain: i < 8 ? .2 : 0 }));
+
+function command(path, b) {
+  const [, kind, a, c] = path.split("/").slice(1);
+  if (kind === "hue" && a === "scene") for (const k of home.keys()) { if (k.endsWith(".scene")) change(k, k === `hue.${c}.scene`); }
+  else if (kind === "hue") {
+    const g = a === "group" ? "group_" : "";
+    if ("on" in b) change(`hue.${c}.${g}on`, b.on);
+    if ("percent" in b) change(`hue.${c}.${g}brightness`, b.percent);
+    if (!g && "mirek" in b) change(`hue.${c}.mirek`, b.mirek);
+    if (!g && "x" in b) { change(`hue.${c}.mirek`, null); change(`hue.${c}.color_x`, b.x); change(`hue.${c}.color_y`, b.y); }
+  } else if (kind === "hilo") change(`hilo.${c}.target`, b.celsius);
+  else if (kind === "room") { if ("on" in b) change(`room.${a}.chosen`, b.on); if ("volume" in b) change(`room.${a}.volume`, b.volume); }
+  else if (kind === "music") return musicCommand(a, b);
+  else if (kind === "group") {
+    const id = decodeURIComponent(a).toLowerCase().replace(/[^a-z0-9]+/g, "-"), key = `group.${id}.rooms`;
+    if (b.rooms) { if (!home.has(key)) put(key, decodeURIComponent(a), null); change(key, b.rooms.length ? b.rooms.join(", ") : null); }
+    if (b.choose) for (const r of rooms()) change(r.id, `, ${home.get(key).text}, `.includes(`, ${r.name}, `));
+  } else if (kind === "list") {
+    const i = shopping.items.find(x => x.id === b.id);
+    if (b.add) shopping.items.push({ id: Math.max(0, ...shopping.items.map(x => x.id)) + 1, name: b.add, done: false });
+    if (i && "done" in b) i.done = b.done;
+    if (b.remove) shopping.items.splice(shopping.items.indexOf(i), 1);
+    if (b.clear_done) shopping.items = shopping.items.filter(x => !x.done);
+    change("list.shopping", ++shopping.version);
+  } else if (kind === "rule") {
+    if (c === "run") change(`rule.${a}.ran`, new Date().toISOString());
+    else { rules.find(r => r.id === a).on = b.enabled; change(`rule.${a}.on`, b.enabled); }
+  } else if (kind === "sign-in") { if (b.address) { change("music.account", /code=/.test(b.address) ? "ready" : "failed"); } else { change("music.sign_in", "https://example.com/authorize"); change("music.account", "waiting"); } }
+  else if (kind === "join") change(`join.${a}.waiting`, false);
+  else return false;
+  return true;
+}
+
+const KINDS = { html: "text/html; charset=utf-8", css: "text/css", js: "text/javascript", woff2: "font/woff2", avif: "image/avif", png: "image/png", webmanifest: "application/manifest+json" };
+createServer(async (q, r) => {
+  const path = q.url.split("?")[0];
+  if (mood === "lost" && path.startsWith("/api/")) return r.destroy();
+  if (path === "/api/home") return r.end(JSON.stringify({ seq, items: [...home.values()] }));
+  const ask = new URL(q.url, "http://x").searchParams;
+  if (path.startsWith("/art/")) { r.setHeader("Content-Type", "image/svg+xml"); return r.end(cover(parseInt(path.slice(5)))); }
+  if (q.method === "GET" && path.startsWith("/api/music/")) return r.end(JSON.stringify(musicAnswer(path, ask) ?? null));
+  if (q.method === "GET" && path === "/api/list") return r.end(JSON.stringify(shopping));
+  if (path === "/api/rules") return r.end(JSON.stringify(rules));
+  if (path === "/api/log") return r.end(JSON.stringify(log.filter(t => t.at_ms < Number(ask.get("before") ?? Infinity)).slice(0, Number(ask.get("limit") ?? 50))));
+  if (path.startsWith("/api/history/")) return r.end(JSON.stringify(past(path, Number(ask.get("from")), Number(ask.get("to")))));
+  if (path === "/api/forecast") return r.end(JSON.stringify(forecast));
+  if (path.startsWith("/api/changes/")) { r.writeHead(200, { "Content-Type": "text/event-stream" }); r.write(":\n\n"); open.add(r); q.on("close", () => open.delete(r)); return; }
+  if (q.method === "POST") {
+    let text = "";
+    for await (const d of q) text += d;
+    console.log(path, text);
+    if (path === "/api/music/look") {
+      const b = JSON.parse(text), id = ++look;
+      looks.set(id, { items: [`${b.text} FM`, `Radio ${b.text}`].map((t, i) => { const s = music(`stream:https://far.example/${id}/${i}`, "station", t); shelf.set(s.uri, s); return s; }), folders: [], problem: "" });
+      setTimeout(() => change("music.found", id), 300);
+      r.statusCode = 202;
+      return r.end(JSON.stringify({ look: id }));
+    }
+    r.statusCode = q.headers["x-emberline"] && command(path, JSON.parse(text || "{}")) ? 202 : 400;
+    return r.end();
+  }
+  const name = path === "/" ? "index.html" : path.slice(1);
+  if (!/^(things\/)?[\w-]+\.\w+$/.test(name)) { r.statusCode = 404; return r.end(); }
+  const small = !name.startsWith("things/") && /\bbr\b/.test(q.headers["accept-encoding"] ?? "");
+  let body = small && await readFile(join(root, `${name}.br`)).catch(() => null);
+  if (body) r.setHeader("Content-Encoding", "br"); else body = await readFile(join(root, name)).catch(() => null);
+  if (!body) { r.statusCode = 404; return r.end(); }
+  r.writeHead(200, { "Content-Type": KINDS[name.split(".").at(-1)] ?? "text/plain", "Cache-Control": name.startsWith("things/") ? "max-age=31536000, immutable" : "no-cache", ...(name === "index.html" && { "Content-Security-Policy": POLICY }) });
+  r.end(body);
+}).listen(port, "127.0.0.1", () => console.log(`http://localhost:${port} (${mood})`));

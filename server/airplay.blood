@@ -60,9 +60,9 @@ pub fn find_airplay(who: str) -> Option<link.airplay.Speaker>
 }
 
 /// Where one speaker is in the programme.
-pub struct AirFeed { priv run: u64, priv next: u64, priv shift: i64 }
+pub struct AirFeed { priv room: str, priv run: u64, priv next: u64, priv shift: i64 }
 
-pub fn AirFeed.new() -> AirFeed { AirFeed { run: 0, next: 0, shift: 0 } }
+pub fn AirFeed.new(room: str) -> AirFeed { AirFeed { room: room.clone(), run: 0, next: 0, shift: 0 } }
 
 /// Speakers need this long to take in the first sound.
 priv const LATE_US: i64 = 300_000
@@ -70,7 +70,7 @@ priv const LATE_US: i64 = 300_000
 /// The next sound for a speaker that sends everything up to `until` now. `wanted` is the programme
 /// to play, or 0. `shift` is added to the time of every chunk, for a room that is heard early or
 /// late.
-pub fn AirFeed.take(mut f: AirFeed, wanted: u64, shift: i64, until: i64) -> link.airplay.Sound needs { CdRate, std.sys.Clock } {
+pub fn AirFeed.take(mut f: AirFeed, wanted: u64, shift: i64, until: i64) -> link.airplay.Sound needs { CdRate, Rooms, std.sys.Clock } {
     if wanted != f.run || (shift != f.shift && wanted != 0) {
         f.run = wanted
         f.shift = shift
@@ -85,13 +85,14 @@ pub fn AirFeed.take(mut f: AirFeed, wanted: u64, shift: i64, until: i64) -> link
         f.next = c.number + 1
         // A speaker that joins late skips what it can no longer play in time.
         if at - steady_us() < LATE_US { continue }
-        return .Piece { at, pcm: c.sound.clone() }
+        // During a measurement, rooms take turns.
+        return .Piece { at, pcm: if Rooms.is_hushed(f.room, f.run, c.number) { Vec.filled(c.sound.len(), 0u8) } else { c.sound.clone() } }
     }
 }
 
 /// What to add to the time of every chunk for this room, in microseconds. The one place where a
 /// room's delay setting joins.
-priv fn airplay_shift(_room: str) -> i64 { 0 }
+priv fn airplay_shift(room: str) -> i64 needs { Rooms } { Rooms.shift(room) }
 
 priv fn trouble(e: link.airplay.Error) -> str {
     match e {
@@ -108,7 +109,7 @@ priv fn trouble(e: link.airplay.Error) -> str {
 /// `was_ready` tells whether it got as far as playing.
 priv fn airplay_once(room: str, addr: std.sys.SocketAddr, plan: link.airplay.Plan, seen_order: u64, mut was_ready: bool)
     needs { State, http.SseHub, Programme, CdRate, Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { link.airplay.Error } {
-    let feed = AirFeed.new()
+    let feed = AirFeed.new(room)
     let seen = seen_order
     let last_wanted = std.sys.Clock.now()
     let lost: u64 = 0

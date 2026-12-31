@@ -23,26 +23,9 @@ pub fn publish(reports: Vec<core.Report>, now_ms: i64) needs { State, http.SseHu
 @derive(std.Json)
 priv struct SignIn { address: Option<str> }
 
-/// Everything comes from this server, and no other site may frame the page.
-priv const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-
-priv fn page_file(route: u32, page: Page) -> http.Response {
-    let (kind, body) = match route {
-        10 => ("text/html; charset=utf-8", page.html.clone())
-        11 => ("text/css; charset=utf-8", page.css.clone())
-        12 => ("text/javascript; charset=utf-8", page.js.clone())
-        _ => ("font/woff2", page.font.clone())
-    }
-    http.Response.bytes(200, move body)
-        .with_content_type(kind)
-        .with_header("Content-Security-Policy", POLICY)
-        .with_header("X-Content-Type-Options", "nosniff")
-        .with_header("Cache-Control", if route == 13 { "max-age=31536000" } else { "no-cache" })
-}
-
 /// `hook` is the secret name the TV launcher posts to. It is empty when there is no launcher.
 /// `access` says who may use everything else.
-pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page: view Page): http.Exchange needs { State, History, Shopping, Rules, Forecast, Commands, HeatOrders, TvInbox, SpotifyInbox, Rooms, Groups, http.SseHub, std.sys.Fs, std.sys.Clock } {
+pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page: view Page): http.Exchange needs { State, History, Shopping, Rules, Forecast, Commands, HeatOrders, TvInbox, SpotifyInbox, Rooms, Groups, Tuner, http.SseHub, std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/home", 1)?
         b.add(.Get, "/api/changes/{since}", 2)?
@@ -53,10 +36,10 @@ pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page
         b.add(.Post, "/api/spotify/{key}", 14)?
         b.add(.Post, "/api/sign-in/spotify", 16)?
         add_home_routes(mut b)?
+        add_tuning(mut b)?
         b.add(.Get, "/", 10)?
-        b.add(.Get, "/page.css", 11)?
-        b.add(.Get, "/page.js", 12)?
-        b.add(.Get, "/familjen.woff2", 13)?
+        b.add(.Get, "/{file}", 11)?
+        b.add(.Get, "/things/{name}", 13)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -73,7 +56,11 @@ pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page
             return .Reply(http.Response.empty(200))
         }
         if meta.route_id >= HOME_ROUTES { return .Reply(home_answer(meta.route_id, mut req)) }
-        if meta.route_id >= 10 && meta.route_id <= 13 { return .Reply(page_file(meta.route_id, page)) }
+        if is_tuning(meta.route_id) { return .Reply(answer_tuning(meta.route_id, mut req, rooms_dir)) }
+        if meta.route_id == 13 { return .Reply(picture(page, req.param(0) ?? "")) }
+        if meta.route_id == 10 || meta.route_id == 11 {
+            return .Reply(page_file(page, req.param(0) ?? "index.html", req.header("accept-encoding"), req.header("if-none-match")))
+        }
         if meta.route_id == 1 { return .Reply(http.Response.json(200, State.snapshot())) }
         if meta.route_id == 9 { return .Reply(http.Response.json(200, Forecast.get())) }
         if meta.route_id == 8 {
@@ -100,7 +87,10 @@ pub layer Web(hook: str, spotify: str, rooms_dir: str, access: view Access, page
             let all = home_actions()
             let .Some(i) = all.find_index({ a => a.route == meta.route_id }) else { return .Reply(http.Response.text(404, "no such command\n")) }
             let args = all[i].web_args(mut req) catch { http.Answered { answer } => return .Reply(answer) }
-            return .Reply(perform_home(all[i].name, req.param(0) ?? "", args, rooms_dir).answer())
+            // A new group's name comes in its address, where a space is written as %20.
+            let target = ""
+            std.url.decode_segment(req.param(0) ?? "", mut target) catch { _ => return .Reply(http.Response.text(400, "that is not a name\n")) }
+            return .Reply(perform_home(all[i].name, target, args, rooms_dir).answer())
         }
         // A browser that reconnects by itself sends the last id it saw.
         let from = req.header("last-event-id") ?? req.param(0) ?? ""

@@ -1,0 +1,120 @@
+/// How well speakers are found from music, alone and several at once.
+namespace acoustic.trial
+
+@derive(Copy)
+pub struct TuneSetting {
+    /// Speakers, and whether they take turns or all play at once.
+    pub speakers: u64 = 1
+    pub at_once: bool = false
+    /// Seconds of music per turn.
+    pub seconds: f64 = 8.0
+    pub noise: Noise = .Hiss
+    pub noise_db: f64 = -20.0
+    /// How far apart speakers are, in seconds.
+    pub late: f64 = 1.0
+    pub quiet_db: f64 = -6.0
+}
+
+priv fn to_pcm(mono: Vec<f32>) -> Vec<u8> {
+    let top = 1.0e-6f32
+    for v in mono { top = std.f32.max(top, v.abs()) }
+    let out = std.bytes.Bytes.with_capacity(mono.len() * 4)
+    for v in mono {
+        let n = (v / top * 20_000.0).to_i64()
+        let bits = (if n < 0 { n + 65_536 } else { n }).to_u16()
+        out.push_u16_le(bits)
+        out.push_u16_le(bits)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `music` is mono at 48 kHz and long enough for all turns.
+pub fn one_tune(s: TuneSetting, music: Vec<f32>, seed: u64, mut tally: Tally, mut errors: Vec<f64>) fails { acoustic.Unusable } {
+    let d = acoustic.Dice.new(seed)
+    let length = if s.at_once { s.seconds } else { s.seconds * s.speakers.to_f64() }
+    let all = music.view_of()[0..(length * RATE).to_u64()].to_vec()
+    let dry: Vec<Vec<f32>> = []
+    let placed: Vec<Placed> = []
+    let solos: Vec<acoustic.Solo> = []
+    for v in 0..s.speakers {
+        let solo = if s.at_once { acoustic.Solo { from: 0.0, to: length } } else { acoustic.Solo { from: v.to_f64() * s.seconds, to: (v + 1).to_f64() * s.seconds } }
+        let x = Vec.filled(all.len(), 0.0f32)
+        for i in (solo.from * RATE).to_u64()..std.num.min((solo.to * RATE).to_u64(), all.len()) { x[i] = all[i] }
+        dry.push(move x)
+        solos.push(solo)
+        placed.push(Placed { delay: d.roll() * s.late, gain: std.f64.pow(10.0, d.roll() * s.quiet_db / 20.0), ring: 0.2 + 0.4 * d.roll(), direct: 0.7 + 0.5 * d.roll() })
+    }
+    let before = 0.4 + d.roll()
+    let x = in_room(dry, placed, before, before + length + s.late + 0.5, mut d)
+    // Noise is measured against the music as this speaker plays it, in the band that counts.
+    let level = 10.0 * std.f64.log10(band_power(all) + 1.0e-12)
+    let seconds = x.len().to_f64() / RATE
+    match s.noise {
+        .None => {}
+        .Hiss => add_noise(mut x, hiss(seconds, mut d), s.noise_db + level)
+        .Voices => add_noise(mut x, voices(seconds, 3, mut d), s.noise_db + level)
+        .Song => add_noise(mut x, song(seconds, false, mut d), s.noise_db + level)
+    }
+    let rate = RATES[(d.roll() * 6.0).to_u64() % 6]
+    let drift = (d.roll() * 2.0 - 1.0) * 0.0001
+    let h = acoustic.Hearing.new(record(x, Mic { rate, drift }), rate)?
+    let p = acoustic.Programme.new(to_pcm(all))
+    let got: Vec<Option<f64>> = []
+    if s.at_once {
+        // What an earlier measurement said, a little out of date.
+        let known = [placed[v].delay + (d.roll() * 2.0 - 1.0) * 0.003 for v in 0..s.speakers]
+        got = acoustic.follow_music(h, p, solos[0], known, 0.005)
+    } else {
+        for r in acoustic.measure_music(h, p, solos).speakers {
+            got.push(if r is .Some(g) { if g.confidence >= acoustic.SURE { .Some(g.at) } else { Option<f64>.None } } else { Option<f64>.None })
+        }
+    }
+    let base: Option<(f64, f64)> = .None
+    for v in 0..s.speakers {
+        tally.asked += 1
+        let .Some(at) = got[v] else { continue }
+        tally.heard += 1
+        let off = 0.0f64
+        if s.speakers == 1 {
+            off = at - if s.at_once { (before + placed[v].delay + length / 2.0) * (1.0 + drift) - length / 2.0 } else { before + placed[v].delay + length / 2.0 - length / 2.0 / (1.0 + drift) }
+        } else {
+            let .Some(b) = base else {
+                base = .Some((at, placed[v].delay))
+                continue
+            }
+            off = (at - b.0) - (placed[v].delay - b.1)
+        }
+        errors.push(std.f64.abs(off) * 1000.0)
+        if std.f64.abs(off) > 0.001 { tally.wrong += 1 }
+    }
+}
+
+priv fn tune_report(name: str, s: TuneSetting, trials: u64, files: Vec<Vec<f32>>, same: bool) needs { std.sys.Stdio } fails { acoustic.Unusable } {
+    let tally = Tally {}
+    let errors: Vec<f64> = []
+    let need = s.seconds * (if s.at_once { 1.0 } else { s.speakers.to_f64() })
+    for n in 0..trials {
+        let d = acoustic.Dice.new(n * 11 + 3)
+        let music: Vec<f32> = if files.is_empty() { song(need + 0.1, same, mut d) } else { cut(files[n % files.len()], need + 0.1, mut d) }
+        one_tune(s, music, n * 13 + 5, mut tally, mut errors)?
+    }
+    say(name, tally, errors)
+}
+
+/// A random stretch of a longer piece.
+priv fn cut(x: Vec<f32>, seconds: f64, mut d: acoustic.Dice) -> Vec<f32> {
+    let n = (seconds * RATE).to_u64()
+    let from = if x.len() > n { (d.roll() * (x.len() - n).to_f64()).to_u64() } else { 0 }
+    [x[(from + i) % x.len()] for i in 0..n]
+}
+
+pub fn all_tunes(trials: u64, files: Vec<Vec<f32>>) needs { std.sys.Stdio } fails { acoustic.Unusable } {
+    for seconds in [5.0f64, 8.0, 15.0] { tune_report("one speaker, $seconds s", TuneSetting { seconds }, trials, files, false)? }
+    if files.is_empty() { tune_report("one speaker, 8 s, bars that repeat exactly", TuneSetting {}, trials, files, true)? }
+    for db in [0.0f64, 6.0, 12.0] { tune_report("one speaker, 8 s, voices $db dB above", TuneSetting { noise: .Voices, noise_db: db }, trials, files, false)? }
+    tune_report("three taking turns, 8 s each", TuneSetting { speakers: 3 }, trials, files, false)?
+    for late in [1.0f64, 0.1, 0.03] {
+        for speakers in [2u64, 3] { tune_report("$speakers at once, up to ${late * 1000.0} ms apart, 8 s", TuneSetting { speakers, at_once: true, late }, trials, files, false)? }
+    }
+    tune_report("2 at once, up to 100 ms apart, 20 dB apart", TuneSetting { speakers: 2, at_once: true, late: 0.1, quiet_db: -20.0 }, trials, files, false)?
+}
