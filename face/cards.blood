@@ -25,7 +25,14 @@ pub struct SpeakerCard { pub speaker: Speaker, pub about: str, pub delay: f64, p
 pub struct ThermostatCard { pub thermostat: Thermostat, pub about: str, pub face: str }
 
 @derive(std.Json)
-pub struct QueueRow { pub id: u64, pub title: str, pub about: str, pub art: str, pub kind: str, pub clip: bool }
+pub struct QueueRow {
+    pub id: str
+    pub title: str
+    pub about: str
+    pub art: str
+    pub kind: str
+    pub clip: bool
+}
 
 @derive(std.Json)
 pub struct QueueCard {
@@ -35,6 +42,8 @@ pub struct QueueCard {
     pub first: u64
     /// Instead of rows, or under them.
     pub note: str
+    /// Rows can be thrown out and moved. What the Spotify app plays next is not ours to change.
+    pub ours: bool
     pub waiting: bool
     pub failed: bool
 }
@@ -145,8 +154,19 @@ fn Home.now_card(h: Home) -> NowCard {
 }
 
 fn Home.queue_card(h: Home, song: Song) -> QueueCard {
-    let out = QueueCard { title: "Next", rows: [], first: 0, note: "", waiting: false, failed: h.has_failed("queue") }
+    let out = QueueCard { title: "Next", rows: [], first: 0, note: "", ours: true, waiting: false, failed: h.has_failed("queue") }
     if song.source == "spotify" {
+        out.ours = false
+        if h.library.queue is .Some(q) && q.spotify is .Some(app) && !app.rows.is_empty() {
+            for r in app.rows {
+                // One that nobody looked up yet has no name.
+                if r.item.title.is_empty() { continue }
+                out.rows.push(QueueRow { id: r.key.clone(), title: r.item.title.clone(), about: r.item.artists.clone(), art: r.item.art.clone(), kind: r.item.kind.clone(), clip: false })
+            }
+            out.title = if app.list.is_empty() { "Next in Spotify" } else { "Next from ${app.list}" }
+            out.failed = false
+            return out
+        }
         out.note = "Spotify leads this music. What comes next shows in the Spotify app."
         return out
     }
@@ -161,7 +181,7 @@ fn Home.queue_card(h: Home, song: Song) -> QueueCard {
         let about: Vec<str> = []
         if !r.item.artists.is_empty() { about.push(r.item.artists.clone()) }
         if r.radio { about.push("from the radio") }
-        out.rows.push(QueueRow { id: r.id, title: if clip { "Clip of ${r.item.title}" } else { r.item.title.clone() }, about: std.text.join(about, ", "), art: r.item.art.clone(), kind: r.item.kind.clone(), clip })
+        out.rows.push(QueueRow { id: "${r.id}", title: if clip { "Clip of ${r.item.title}" } else { r.item.title.clone() }, about: std.text.join(about, ", "), art: r.item.art.clone(), kind: r.item.kind.clone(), clip })
     }
     if songs > 0 { out.title = "Next, $songs ${if songs == 1 { "item" } else { "items" }}" }
     let radio = !h.words("music.radio").is_empty()

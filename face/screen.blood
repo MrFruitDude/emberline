@@ -9,6 +9,8 @@ pub struct Music {
     pub groups: Vec<Group>
     /// My Radio, where there is one.
     pub radio: Option<Radio>
+    /// What else can be done with speakers. These cards are the page's own.
+    pub links: Vec<Link>
 }
 
 @derive(std.Json)
@@ -86,7 +88,7 @@ pub fn Home.screen(h: Home, now: Now) -> Screen {
     let glow = ember(h.link, speakers)
     let main = h.main(lit)
     let music: Option<Music> = .None
-    if !speakers.is_empty() || h.text("music.account").is_some() {
+    if h.loads > 0 {
         let chosen = [s.id.clone() for s in speakers if s.chosen].len()
         let groups = h.groups(speakers)
         let radio: Option<Radio> = .None
@@ -94,7 +96,10 @@ pub fn Home.screen(h: Home, now: Now) -> Screen {
             let on = !h.words("music.radio").is_empty()
             radio = .Some(Radio { on, about: if on { "On. Touch to end it, the music goes on" } else { "Songs you like, with clips between them" } })
         }
-        music = .Some(Music { radio, aside: if speakers.is_empty() { "" } else { "$chosen of ${speakers.len()} rooms" }, song, groups, speakers })
+        let links: Vec<Link> = []
+        if speakers.len() > 1 { links.push(Link { id: "tune", name: "Match the speakers", state: "Put the rooms in time with your phone", alarm: false }) }
+        links.push(Link { id: "find", name: "Add a speaker", state: "Look for speakers and TVs at home", alarm: false })
+        music = .Some(Music { radio, links, aside: if speakers.is_empty() { "" } else { "$chosen of ${speakers.len()} rooms" }, song, groups, speakers })
     }
     let lights: Option<Lights> = .None
     if !lamps.is_empty() || !rooms.is_empty() { lights = .Some(Lights { aside: "$lit of ${lamps.len()} on", scenes: h.scenes(), lamps, rooms }) }

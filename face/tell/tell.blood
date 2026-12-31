@@ -1,26 +1,62 @@
-/// `tell NOW_MS SHIFTS [CARD ID] < ANSWERS` writes what the app would show, as JSON: the first screen, or
-/// a card. The first line of the input is the answer of `/api/home`, and each one after it another
-/// answer, as `NAME BODY`, with the names of `Home.reads`.
+/// Every text of the app's screens, one after another.
 namespace face.tell
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad } {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        if args.len() != 2 && args.len() != 4 { std.sys.Stdio.eprintln("tell NOW_MS SHIFTS [CARD ID] < ANSWERS"); return 2 }
-        let lines = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?.split("\n")
-        let h = face.Home.new()
-        h.take(std.json.decode<face.News>(lines[0])?, true)
-        for i in 1..lines.len() {
-            let space = lines[i].find(" ") catch { _ => continue }
-            h.got(lines[i][0..space].clone(), 200, lines[i][space + 1..lines[i].len()].clone())
-        }
-        let now = face.Now { ms: std.num.parse_i64(args[0])?, shifts: std.json.decode<Vec<face.Shift>>(args[1])? }
-        if args.len() == 4 {
-            h.open = face.Open { card: args[2].clone(), id: args[3].clone(), lyrics: true }
-            std.sys.Stdio.write_out("${std.json.encode(h.card())}\n")?
-            return 0
-        }
-        std.sys.Stdio.write_out("${std.json.encode(h.screen(now))}\n")?
-        0
+fn percent(mut out: Vec<str>, n: Option<f64>) { if n is .Some(x) { out.push("${face.whole(x)}%") } }
+
+/// The first screen from top to bottom.
+pub fn texts(s: face.Screen) -> Vec<str> {
+    let out: Vec<str> = [s.sentence.clone(), s.outside.line.clone()]
+    if s.main is .Some(m) { out.push(m.label.clone()) }
+    if s.music is .Some(m) {
+        out.push("Music")
+        out.push(m.aside.clone())
+        if m.groups.len() > 1 { for g in m.groups { out.push(g.name.clone()) } }
+        out.push(if m.song.title.is_empty() { "Nothing is playing" } else { m.song.title.clone() })
+        out.push(m.song.line.clone())
+        if m.radio is .Some(r) { out.push("My Radio"); out.push(r.about.clone()) }
+        out.push(m.song.problem.clone())
+        for r in m.speakers { out.push(r.name.clone()); out.push(r.state.clone()); percent(mut out, r.volume) }
+        for l in m.links { out.push(l.name.clone()); out.push(l.state.clone()) }
     }
+    if s.lights is .Some(l) {
+        out.push("Lights")
+        out.push(l.aside.clone())
+        for x in l.scenes { out.push(x.name.clone()) }
+        for x in l.lamps { out.push(x.name.clone()); out.push(x.state.clone()) }
+        for x in l.rooms { out.push(x.name.clone()); out.push(x.state.clone()); percent(mut out, x.level) }
+    }
+    if s.heating is .Some(h) {
+        out.push("Heating")
+        out.push(h.aside.clone())
+        for t in h.thermostats {
+            out.push(t.name.clone())
+            out.push(t.state.clone())
+            if t.now is .Some(n) { out.push("${face.fixed(n, 1)}\u{B0}") }
+        }
+        if h.challenge is .Some(c) { out.push("Hilo challenge. ${c.about}${if c.joined { "" } else { ". You are not taking part" }}") }
+        if h.gateway_lost { out.push("Hilo cannot reach its gateway. Check that it has power and internet.") }
+        if !h.meter.is_empty() { out.push("Power") }
+        out.push(h.power.clone())
+    }
+    if !s.sensors.is_empty() { out.push("Sensors") }
+    for x in s.sensors { out.push(x.name.clone()); out.push(x.state.clone()) }
+    if s.weather is .Some(w) {
+        for t in ["Outside", w.aside.clone(), w.now.clone(), w.sky.clone()] { out.push(t.clone()) }
+        for x in w.spells { out.push(x.sky.clone()); out.push(x.when.clone()); out.push(x.range.clone()) }
+        out.push("Weather from MET Norway")
+    }
+    out.push("Home")
+    for x in s.house { out.push(x.name.clone()); out.push(x.state.clone()) }
+    tidy(out)
 }
+
+/// The name of a card, what stands on its picture, and the line under it.
+pub fn card_texts(c: face.Card) -> Vec<str> {
+    if c.lamp is .Some(x) { return tidy([x.lamp.name.clone(), x.about.clone()]) }
+    if c.speaker is .Some(x) { return tidy([x.speaker.name.clone(), x.about.clone()]) }
+    if c.thermostat is .Some(x) { return tidy([x.thermostat.name.clone(), x.face.clone(), x.about.clone()]) }
+    []
+}
+
+/// Without empty texts, and with plain spaces, as the page's texts are kept.
+fn tidy(all: Vec<str>) -> Vec<str> { [t.replace("\u{A0}", " ") for t in all if !t.is_empty()] }

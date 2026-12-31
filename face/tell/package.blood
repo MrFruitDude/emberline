@@ -1,7 +1,7 @@
-/// `face.tell`: says in a terminal what `face` makes of a home, for the checks that compare it.
+/// `face.tell`: lays out what `face` says in the order in which people read it, to compare it with what
+/// the page showed. `face/told.json` keeps that, see `app/same.mjs`.
 Package {
     name: "face.tell"
-    entry: "face.tell.main"
-    caps: [.Fs, .Env, .Stdio]
+    caps: [.Fs]
     deps: [Dep { name: "face", caps: [] }]
 }

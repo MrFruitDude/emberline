@@ -79,10 +79,22 @@ extension Face {
         var radio: Bool = false
     }
 
+    /// A song that the Spotify app plays next. `key` goes to it.
+    nonisolated struct AppLine: Codable, Hashable, Sendable {
+        var key: String
+        var item: Item
+    }
+
+    nonisolated struct AppQueue: Codable, Hashable, Sendable {
+        var list: String = ""
+        var rows: [AppLine]
+    }
+
     nonisolated struct QueueAnswer: Codable, Hashable, Sendable {
         var rows: [QueueLine]
         var now: Int
         var endless: String = ""
+        var spotify: AppQueue?
     }
 
     nonisolated struct Line: Codable, Hashable, Sendable {
@@ -177,6 +189,8 @@ extension Face {
         var startedMs: Double
         var position: Double
         var canSeek: Bool
+        /// Its order can be mixed and repeated from here.
+        var canOrder: Bool
         var canSkip: Bool
         var shuffle: Bool
         /// `off`, `all` or `one`.
@@ -195,6 +209,7 @@ extension Face {
             case startedMs = "started_ms"
             case position
             case canSeek = "can_seek"
+            case canOrder = "can_order"
             case canSkip = "can_skip"
             case shuffle
             case repeats
@@ -274,6 +289,8 @@ extension Face {
         var groups: [Group]
         /// My Radio, where there is one.
         var radio: Radio?
+        /// What else can be done with speakers. These cards are the page's own.
+        var links: [Link]
     }
 
     nonisolated struct Radio: Codable, Hashable, Sendable {
@@ -355,7 +372,7 @@ extension Face {
     }
 
     nonisolated struct QueueRow: Codable, Hashable, Sendable, Identifiable {
-        var id: Int
+        var id: String
         var title: String
         var about: String
         var art: String
@@ -370,6 +387,8 @@ extension Face {
         var first: Int
         /// Instead of rows, or under them.
         var note: String
+        /// Rows can be thrown out and moved. What the Spotify app plays next is not ours to change.
+        var ours: Bool
         var waiting: Bool
         var failed: Bool
     }
@@ -424,7 +443,7 @@ extension Face {
     nonisolated struct Order: Codable, Hashable, Sendable, Identifiable {
         /// `lamp`, `dim`, `warmth`, `colour`, `tint`, `lights-off`, `scene`, `speaker`, `volume`,
         /// `all-volumes`, `delay`, `group`, `music`, `seek`, `shuffle`, `repeat`, `radio`, `love`, `queue-go`,
-        /// `queue-remove`, `queue-move`, `queue-clear` or `heat`.
+        /// `queue-app` for one of the Spotify app, `queue-remove`, `queue-move`, `queue-clear` or `heat`.
         var order: String
         var id: String = ""
         /// The id is a room of lamps, and not one lamp.

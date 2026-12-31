@@ -84,3 +84,27 @@ test "all lights go off with one order" {
     assert h.ask(Order { order: "lights-off" }, 1000).len() == 1
     assert h.screen(Now { ms: 1000, shifts: [] }).sentence == "Music in Kitchen"
 }
+
+test "a home from memory shows, but is not taken for news" {
+    let h = Home.new()
+    h.remember(News { seq: 1, items: [Sent { id: "hue.a.on", name: .Some("Lamp"), on: .Some(true) }, Sent { id: "list.shopping", number: .Some(3.0) }] })
+    assert h.reads().is_empty()
+    assert h.screen(Now { ms: 0, shifts: [] }).link == "connecting"
+    h.take(News { seq: 2, items: [Sent { id: "hue.a.on", name: .Some("Lamp"), on: .Some(false) }] }, true)
+    assert h.screen(Now { ms: 0, shifts: [] }).link == "up"
+    assert h.reads().len() == 1
+}
+
+test "what comes next shows also while the Spotify app leads" {
+    let h = made_up()
+    h.take(News { seq: 2, items: [Sent { id: "music.source", text: .Some("spotify") }, Sent { id: "music.title", text: .Some("Song") }, Sent { id: "music.led_by", text: .Some("spotify") }] }, false)
+    h.open = Open { card: "now" }
+    assert h.reads().find_index({ r => r.name == "queue" }).is_some()
+    h.got("queue", 200, r#"{"rows":[],"now":0,"endless":"","spotify":{"list":"Dinner","uri":"","shuffled":false,"repeat":"off","now":null,"rows":[{"key":"k1","item":{"uri":"spotify:track:1","kind":"track","title":"Next one","artists":"Band","album":"","seconds":1,"art":"","favourite":false,"note":"","resume":0,"done":false}}]}}"#)
+    let .Some(now) = h.card().now else { assert false; return }
+    assert now.queue.title == "Next from Dinner"
+    assert now.queue.rows[0].id == "k1"
+    assert !now.queue.ours
+    assert now.song.can_order
+    assert h.ask(Order { order: "queue-app", id: "k1" }, 1)[0].body == "{\"op\":\"go\",\"key\":\"k1\"}"
+}

@@ -6,7 +6,7 @@ namespace face
 pub struct Order {
     /// `lamp`, `dim`, `warmth`, `colour`, `tint`, `lights-off`, `scene`, `speaker`, `volume`,
     /// `all-volumes`, `delay`, `group`, `music`, `seek`, `shuffle`, `repeat`, `radio`, `love`, `queue-go`,
-    /// `queue-remove`, `queue-move`, `queue-clear` or `heat`.
+    /// `queue-app` for one of the Spotify app, `queue-remove`, `queue-move`, `queue-clear` or `heat`.
     pub order: str
     pub id: str = ""
     /// The id is a room of lamps, and not one lamp.
@@ -111,6 +111,7 @@ pub fn Home.ask(mut h: Home, o: Order, now_ms: i64) -> Vec<Post> {
         "radio" => [h.post("/api/music/radio", "{\"station\":${std.json.encode(o.word)}}", [("music.radio", .Text(o.word.clone()))], now_ms)]
         "love" => [h.post("/api/music/favourite", "{\"uri\":${std.json.encode(o.word)},\"on\":$on}", if o.word == h.words("music.uri") { [("music.favourite", yes(on))] } else { [] }, now_ms)]
         "queue-go" => [h.post("/api/music/queue", "{\"op\":\"go\",\"id\":${o.id}}", [], now_ms)]
+        "queue-app" => [h.post("/api/music/queue", "{\"op\":\"go\",\"key\":${std.json.encode(o.id)}}", [], now_ms)]
         "queue-remove" => [h.post("/api/music/queue", "{\"op\":\"remove\",\"id\":${o.id}}", [], now_ms)]
         "queue-move" => [h.post("/api/music/queue", "{\"op\":\"move\",\"id\":${o.id},\"to\":$number}", [], now_ms)]
         "queue-clear" => [h.post("/api/music/queue", "{\"op\":\"clear\"}", [], now_ms)]

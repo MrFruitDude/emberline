@@ -28,9 +28,9 @@ struct MusicSection: View {
                 Hairline()
                 SpeakerRow(speaker: speaker, store: store)
             }
-            if music.speakers.count > 1 {
+            ForEach(music.links) { link in
                 Hairline()
-                LinkRow(name: "Match the speakers", state: "Put the rooms in time with your phone") { store.sheet = .page("tune") }
+                LinkRow(name: link.name, state: link.state) { store.sheet = .page(link.id) }
             }
         }
     }

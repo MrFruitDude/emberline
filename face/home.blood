@@ -93,6 +93,12 @@ pub fn Home.take(mut h: Home, news: News, fresh: bool) {
     if fresh { h.loads += 1 }
 }
 
+/// Shows what was known when somebody last looked, until the home answers. Nobody may take it for news.
+pub fn Home.remember(mut h: Home, news: News) {
+    h.take(news, true)
+    h.link = .Connecting
+}
+
 pub fn Home.hope(mut h: Home, order: u64, id: str, value: core.Value, now_ms: i64) {
     h.hopes.retain { old => old.id != id }
     h.hopes.push(Hope { id: id.clone(), value: value.clone(), until_ms: now_ms + PATIENCE_MS, order })

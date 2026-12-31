@@ -19,3 +19,4 @@ app/*.xcodeproj/
 
 # The app. face.sh makes these
 !app/**/Contents.json
+!face/told.json

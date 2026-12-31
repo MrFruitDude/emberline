@@ -6,14 +6,15 @@ home, what a touch should change and how it is taken back, what has to be read f
 Cards that are used less often, such as rules, are the page's own, from your server, inside a native card.
 
 The page says the same in TypeScript, because `face` as WebAssembly would double what a browser has to
-load. `same.mjs` holds both together: it fails when they show something else for the same made-up home.
+load. `face/told.json` holds both together: made-up homes at a fixed moment, and every text that the page
+shows for them. `blood test` compares `face` with it, and `node app/same.mjs` the built page. After words
+changed on purpose, on both sides, `node app/same.mjs record` writes it again.
 
 ```sh
 # On a Mac with Xcode 27, Blood 0.0.28 and xcodegen:
 app/face.sh                                   # builds `face` and Emberline.xcodeproj
-# Anywhere, after a change in `face` or in what the page shows:
+# Anywhere, after a change of what `face` sends:
 blood run face.types.main -- face app/Emberline/Face/Types.swift face/types.ts
-blood build --dev face.tell.main -o tell && node app/same.mjs ./tell
 ```
 
 `Checks` uses the app like a person would, with the made-up home of `node web/studio/preview.mjs`. Give its

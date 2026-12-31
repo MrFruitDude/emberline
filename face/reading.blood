@@ -30,8 +30,13 @@ pub struct RadioAnswer { pub stations: Vec<Station> = [] }
 pub struct Item { pub uri: str, pub kind: str, pub title: str, pub artists: str = "", pub art: str = "", pub favourite: bool = false }
 @derive(std.Json)
 pub struct QueueLine { pub id: u64, pub item: Item, pub radio: bool = false }
+/// A song that the Spotify app plays next. `key` goes to it.
 @derive(std.Json)
-pub struct QueueAnswer { pub rows: Vec<QueueLine>, pub now: u64, pub endless: str = "" }
+pub struct AppLine { pub key: str, pub item: Item }
+@derive(std.Json)
+pub struct AppQueue { pub list: str = "", pub rows: Vec<AppLine> = [] }
+@derive(std.Json)
+pub struct QueueAnswer { pub rows: Vec<QueueLine>, pub now: u64, pub endless: str = "", pub spotify: Option<AppQueue> = .None }
 
 @derive(std.Json)
 pub struct Line { pub at: f64, pub text: str }
@@ -54,7 +59,8 @@ fn shown(v: core.Value) -> str {
 /// What has to be read now. Each is told once, until something in the home says that it changed.
 pub fn Home.reads(mut h: Home) -> Vec<Read> {
     let out: Vec<Read> = []
-    if h.loads == 0 { return out }
+    // Nothing is asked of a home that is only remembered.
+    if h.loads == 0 || h.link != .Up { return out }
     let want: Vec<(str, str, str)> = [("radio", "/api/music/radio", "")]
     if h.number("weather.temperature").is_some() { want.push(("hours", "/api/forecast", "${shown(h.value("weather.temperature"))} ${h.words("weather.symbol")}")) }
     if h.number("list.shopping").is_some() { want.push(("list", "/api/list", shown(h.value("list.shopping")))) }

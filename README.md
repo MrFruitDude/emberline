@@ -91,6 +91,7 @@ Room and scene buttons are in the page but have not been tried on real lights ye
 | `acoustic` | Finds when each speaker is heard in a recording. `acoustic/trial` tests it in made-up rooms |
 | `server`, `page` | The program, its HTTP API and the web page |
 | `web` | The source of the page: React, Tailwind and ObsidianUI components |
+| `face`, `app` | The iPhone app. `face` says every word and number on its screens, [and a check holds it to the page](app/README.md) |
 | `web/studio` | The 3D scene behind the pictures, and a made-up home for looking at the page |
 
 ## Build
@@ -114,7 +115,8 @@ changes in `page`.
 To see the page without a real home, run `node web/studio/preview.mjs` and open
 <http://localhost:8150>. `node web/studio/check.mjs` uses the page like a person would. Both need Node
 22, and the second needs Chromium. With `DEV=1` it checks the source without a build, and
-`node web/studio/pictures.mjs FOLDER` takes a picture of every card. The pictures of things come from Blender: see `web/studio/scene.py`.
+`node web/studio/pictures.mjs FOLDER` takes a picture of every card. When words change on the page, `node
+app/same.mjs` tells you to change them in the app too. The pictures of things come from Blender: see `web/studio/scene.py`.
 
 Settings and keys are kept in `~/.config/emberline`, readable only by you. Set `EMBERLINE_CONFIG` to
 use another folder.

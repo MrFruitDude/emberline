@@ -45,6 +45,8 @@ priv fn act(mut h: Held, what: u32, said: str, now_ms: i64) -> str fails { std.j
             ""
         }
         13 => { h.home.again(); "" }
+        // The home as it was last time.
+        14 => { h.home.remember(std.json.decode<face.News>(said)?); "" }
         _ => ""
     }
 }

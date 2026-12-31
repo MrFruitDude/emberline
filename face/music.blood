@@ -88,6 +88,8 @@ pub struct Song {
     pub started_ms: f64
     pub position: f64
     pub can_seek: bool
+    /// Its order can be mixed and repeated from here.
+    pub can_order: bool
     pub can_skip: bool
     pub shuffle: bool
     /// `off`, `all` or `one`.
@@ -121,7 +123,9 @@ pub fn Home.song(h: Home) -> Song {
         title, about, line, art: h.words("music.art"), playing: playing == .Some(true),
         artists: if source == "clip" { "" } else { artists },
         length: h.number("music.length") ?? 0.0, started_ms: h.number("music.started_ms") ?? 0.0, position: h.number("music.position") ?? 0.0,
-        can_seek: source == "recording" || source == "episode",
+        // An older server does not say it.
+        can_seek: h.flag("music.can_seek") ?? (source == "recording" || source == "episode"),
+        can_order: source != "spotify" || h.words("music.led_by") == "spotify",
         // Spotify leads what was started in its app. Without the library's sign-in, nobody here can skip.
         can_skip: source != "spotify" || h.words("music.library_account") == "ready",
         shuffle: h.flag("music.shuffle") == .Some(true), repeats: if repeat.is_empty() { "off" } else { repeat },

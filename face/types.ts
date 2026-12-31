@@ -73,10 +73,22 @@ export interface QueueLine {
   radio?: boolean;
 }
 
+/** A song that the Spotify app plays next. `key` goes to it. */
+export interface AppLine {
+  key: string;
+  item: Item;
+}
+
+export interface AppQueue {
+  list?: string;
+  rows?: AppLine[];
+}
+
 export interface QueueAnswer {
   rows: QueueLine[];
   now: number;
   endless?: string;
+  spotify?: AppQueue | null;
 }
 
 export interface Line {
@@ -149,6 +161,7 @@ export interface Song {
   started_ms: number;
   position: number;
   can_seek: boolean;
+  can_order: boolean;
   can_skip: boolean;
   shuffle: boolean;
   repeats: string;
@@ -216,6 +229,7 @@ export interface Music {
   speakers: Speaker[];
   groups: Group[];
   radio: Radio | null;
+  links: Link[];
 }
 
 export interface Radio {
@@ -291,7 +305,7 @@ export interface ThermostatCard {
 }
 
 export interface QueueRow {
-  id: number;
+  id: string;
   title: string;
   about: string;
   art: string;
@@ -304,6 +318,7 @@ export interface QueueCard {
   rows: QueueRow[];
   first: number;
   note: string;
+  ours: boolean;
   waiting: boolean;
   failed: boolean;
 }
