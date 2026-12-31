@@ -82,13 +82,13 @@ pub layer CdRate.Memory: CdRate needs { Programme } {
                 t.run = run
                 t.restart(first)
             }
-            while t.making <= number {
+            // After a pause the first chunk has a later number than the one asked for.
+            while t.kept.is_empty() || t.making <= number {
                 let .Some(c) = Programme.chunk(t.reading) else { return .None }
                 // We fell behind, and what we should read next is gone.
                 if c.number != t.reading { t.restart(c) }
                 t.take(c.sound)
             }
-            if t.kept.is_empty() { return .None }
             let oldest = t.kept[0].number
             .Some(t.kept[std.num.max(number, oldest) - oldest].clone())
         })

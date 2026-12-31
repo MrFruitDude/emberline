@@ -98,14 +98,15 @@ test "a missed packet is sent again just as it was, encrypted or not" {
             p.add(tone(FRAMES))
             sent.push(p.packet(p.next()? ?? fail std.NotFound {}).to_vec())
         }
-        // Number 509 and the next two, asked for in request 7.
-        let again = p.again([0x80, 0xd5, 0, 7, 0, 0, 0, 0, 1, 0xfd, 0, 3])
+        // As a real receiver sends it: number 509 and the next two, asked for in request 7.
+        let again = p.again([0x80, 0xd5, 0, 7, 1, 0xfd, 0, 3])
         assert again.len() == 3
         assert again[0].view_of()[0..4] == [0x80, 0xd6, 0, 7]
         assert again[0].view_of()[4..again[0].len()] == sent[511].view_of()
+        assert p.again([0x80, 0xd5, 0, 7, 0, 0, 0, 0, 1, 0xfd, 0, 3]) == again
         // The first is too old and the last is not made yet.
-        assert p.again([0x80, 0xd5, 0, 7, 0, 0, 0, 0, 0xff, 0xfe, 0, 1]).is_empty()
-        assert p.again([0x80, 0xd5, 0, 7, 0, 0, 0, 0, 2, 3, 0, 1]).is_empty()
+        assert p.again([0x80, 0xd5, 0, 7, 0xff, 0xfe, 0, 1]).is_empty()
+        assert p.again([0x80, 0xd5, 0, 7, 2, 3, 0, 1]).is_empty()
         assert p.again([0x80, 0xd5, 0]).is_empty()
     }
 }

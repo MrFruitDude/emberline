@@ -1,0 +1,45 @@
+namespace link.airplay
+
+const ID: u64 = 0x02e3_b0ff_fe00_0001
+
+test "clock messages have the sizes and marks of the standard" {
+    let s = sync_message(ID, 258)
+    assert s.len() == 44 && s.view_of()[0..8] == [0x10, 2, 0, 44, 0, 0, 2, 8]
+    assert std.enc.hex_str(s.view_of()[20..34]) == "02e3b0fffe0000010001010200fd"
+}
+
+test "the exact time follows a sync" {
+    let f = follow_up(ID, 7, 3_000_000_005)
+    assert f.len() == 76 && f[0] == 0x18 && f[3] == 76 && f[31] == 7
+    assert f.view_of()[34..44] == [0, 0, 0, 0, 0, 3, 0, 0, 0, 5]
+}
+
+test "a question gets the time it arrived, and its own name back" {
+    let q: Vec<u8> = Vec.filled(44, 0)
+    q[0] = 0x11
+    for i in 0..10u8 { q[20 + i.to_u64()] = 100 + i }
+    q[30] = 3
+    q[31] = 4
+    let a = delay_answer(ID, q, 1_000_000_009) ?? fail std.NotFound {}
+    assert a.len() == 54 && a[0] == 0x19 && a.view_of()[30..32] == [3, 4]
+    assert a.view_of()[34..44] == [0, 0, 0, 0, 0, 1, 0, 0, 0, 9] && a.view_of()[44..54] == q.view_of()[20..30]
+    // A sync from another clock is no question.
+    q[0] = 0x10
+    assert delay_answer(ID, q, 1).is_none() && delay_answer(ID, [0x11], 1).is_none()
+}
+
+test "samples are tied to the precise clock" {
+    let a = Anchor { sample: 1_000, at_us: 5_000_000 }
+    let s = precise_sync(ID, a, 6_000_000, 11_025, false)
+    assert s.len() == 28 && s.view_of()[0..4] == [0x80, 0xd7, 0, 6]
+    assert s.view_of()[4..8] == [0, 0, 0xdb, 0x3d]
+    assert std.enc.hex_str(s.view_of()[8..16]) == "0000000165a0bc00"
+    assert std.enc.hex_str(s.view_of()[20..28]) == "02e3b0fffe000001"
+}
+
+test "nobody follows a clock that nobody runs, and a failed one is said to be so" {
+    provide { std.sys.Host, PreciseClock.Memory } {
+        assert PreciseClock.follow(std.sys.Ipv4Addr.LOCALHOST).is_none()
+        assert PreciseClock.followers().is_empty()
+    }
+}

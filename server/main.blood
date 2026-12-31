@@ -4,7 +4,7 @@ namespace server
 pub const PORT: u16 = 8140
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
-    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, Programme.Memory, CdRate.Memory, std.os.Libc, Relays.Memory, link.noise.Curve, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, TvInbox.Queue, http.SseHub.Memory(http.SseHubConfig {}), http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, Programme.Memory, CdRate.Memory, link.airplay.PreciseClock.Memory, std.os.Libc, Relays.Memory, link.noise.Curve, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, TvInbox.Queue, http.SseHub.Memory(http.SseHubConfig {}), http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
         // librespot runs this same program to report what it does.
         if std.sys.Env.arg(0) == .Some("spotify-event") {
             pass_on_event()

@@ -142,10 +142,11 @@ priv fn pair(who: str) -> u8
 
 /// Plays the chime the way music plays: a programme at 48 kHz, converted once, and a feed.
 priv fn chime(who: str, only: Option<link.airplay.Way>) -> u8
-    needs { server.Programme, server.CdRate, server.Rooms, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { server.BadConfig, std.sys.IoError } {
+    needs { server.Programme, server.CdRate, server.Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { server.BadConfig, std.sys.IoError } {
     let addr = std.sys.SocketAddr.parse(who) ?? std.sys.SocketAddr.unspecified(0)
     let ways: Vec<link.airplay.Way> = [.Classic, .Modern]
     let codec = link.airplay.Codec.Alac
+    let precise = true
     let known: Option<link.airplay.Pairing> = .None
     if addr.port() == 0 {
         let .Some(s) = server.find_airplay(who) else {
@@ -155,6 +156,7 @@ priv fn chime(who: str, only: Option<link.airplay.Way>) -> u8
         addr = s.addr
         ways = s.ways()
         codec = s.codec()
+        precise = s.has_precise_clock()
         for p in server.load_pairings()? { if p.speaker == s.id { known = .Some(p.pairing.clone()) } }
         if known.is_none() && s.lock() == .Code {
             say("${s.name} shows a code first. Run: airplay_check pair \"${s.name}\"")
@@ -167,7 +169,7 @@ priv fn chime(who: str, only: Option<link.airplay.Way>) -> u8
         let began: u64 = 0
         let feed = server.Feed.new()
         let quiet = false
-        let result = try link.airplay.run(addr, link.airplay.Plan { way, codec, known: known.clone(), volume: .None }, { news =>
+        let result = try link.airplay.run(addr, link.airplay.Plan { way, codec, precise, known: known.clone(), volume: .None }, { news =>
             match news {
                 .Step(what) => say("  it $what")
                 .Volume(percent) => {
@@ -211,18 +213,19 @@ priv fn chime(who: str, only: Option<link.airplay.Way>) -> u8
 
 /// Sends samples that each hold their own number, from 1.
 priv fn send_numbers(addr: std.sys.SocketAddr, plan: link.airplay.Plan, start: i64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, link.airplay.PreciseClock } {
     let total = PROOF_SECONDS * 50
     let next: u64 = 0
     let result = try link.airplay.run(addr, plan, { news => say("  $news") }, { _ =>
         if server.steady_us() > start + (PROOF_SECONDS.to_i64() + 2) * 1_000_000 { link.airplay.Order.Stop } else { link.airplay.Order.Nothing }
     }, { until =>
         let at = start + next.to_i64() * server.CHUNK_US
-        if at > until || next >= total {
+        // The silence at the end lets the receiver notice if the last number was lost.
+        if at > until || next >= total + 25 {
             link.airplay.Sound.None
         } else {
             let pcm = std.bytes.Bytes.with_capacity(server.CD_FRAMES * 4)
-            for i in 0..server.CD_FRAMES { pcm.push_u32_le((next * server.CD_FRAMES + i + 1).to_u32()) }
+            for i in 0..server.CD_FRAMES { pcm.push_u32_le(if next < total { (next * server.CD_FRAMES + i + 1).to_u32() } else { 0 }) }
             next += 1
             link.airplay.Sound.Piece { at, pcm: std.bytes.Bytes.into_vec(move pcm) }
         }
@@ -234,9 +237,7 @@ priv fn send_numbers(addr: std.sys.SocketAddr, plan: link.airplay.Plan, start: i
 priv fn read_numbers(pipe: str, start: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(pipe, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    let last = (PROOF_SECONDS * 44_100).to_u32()
-    // The last packet is only sent when full, so up to one packet stays behind.
-    let full = last - last % 352
+    let full = (PROOF_SECONDS * 44_100).to_u32()
     let expected: u32 = 1
     let right: u64 = 0
     let gaps: u64 = 0
@@ -244,7 +245,7 @@ priv fn read_numbers(pipe: str, start: i64) needs { std.sys.Fs, std.sys.Clock, s
     let strange: u64 = 0
     let early: Vec<i64> = []
     let buf = std.bytes.Bytes.new()
-    while expected <= full {
+    while expected <= full && server.steady_us() < start + (PROOF_SECONDS.to_i64() + 1) * 1_000_000 {
         let got = std.sys.Fs.read_some(fd, mut buf)?
         if got == 0 { break }
         let now = server.steady_us()
@@ -261,8 +262,9 @@ priv fn read_numbers(pipe: str, start: i64) needs { std.sys.Fs, std.sys.Clock, s
             if n == expected {
                 right += 1
                 expected += 1
-            } else if n > expected && n <= last {
+            } else if n > expected && n <= full {
                 gaps += 1
+                if gaps <= 5 { say("gap of ${n - expected} samples, ${(expected / 44).to_f64() / 1_000.0} seconds in") }
                 missing += (n - expected).to_u64()
                 expected = n + 1
                 right += 1
@@ -283,29 +285,39 @@ priv fn read_numbers(pipe: str, start: i64) needs { std.sys.Fs, std.sys.Clock, s
 }
 
 priv fn prove(addr: std.sys.SocketAddr, pipe: str, way: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, link.airplay.PreciseClock } {
     let start = server.steady_us() + 3_000_000
-    let plan = link.airplay.Plan { way: server.way_named(way) ?? .Classic, codec: if way == "plain" { .Plain } else { .Alac }, known: .None, volume: .Some(100) }
+    let plan = link.airplay.Plan { way: server.way_named(way) ?? .Classic, codec: if way == "plain" { .Plain } else { .Alac }, precise: true, known: .None, volume: .Some(100) }
     std.tasks.for_n_unordered(2, 2, { i =>
         if i == 0 { send_numbers(addr, plan, start) } else { read_numbers(pipe, start) catch { std.sys.IoError { kind, .. } => say("the pipe cannot be read: $kind") } }
     })
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, server.BadConfig } {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, server.Programme.Memory, server.CdRate.Memory, server.Rooms.Memory([]) } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, server.Programme.Memory, server.CdRate.Memory, server.Rooms.Memory([]), link.airplay.PreciseClock.Memory } {
         let args = std.os.args()
         if args.len() == 1 && args[0] == "find" { return find() }
         if args.len() == 2 && args[0] == "pair" { return pair(args[1])? }
         if args.len() >= 2 && args.len() <= 3 && args[0] == "chime" {
             let way = if args.len() == 3 { server.way_named(args[2]) } else { Option<link.airplay.Way>.None }
             if args.len() == 3 && way.is_none() { return 2 }
-            return chime(args[1], way)?
+            let code: u8 = 1
+            scope {
+                let clock = fork { link.airplay.keep_clock() }
+                defer std.tasks.Task.cancel(move clock)
+                code = chime(args[1], way)?
+            }
+            return code
         }
         if args.len() >= 4 && args.len() <= 5 && args[0] == "prove" {
             let addr = std.sys.SocketAddr.parse(args[1])?
             let loss = if args.len() == 5 { std.num.parse_u64(args[4])? } else { 0 }
             provide { Mishaps.Percent(loss), Rough } {
-                prove(addr, args[2], args[3])
+                scope {
+                    let clock = fork { link.airplay.keep_clock() }
+                    defer std.tasks.Task.cancel(move clock)
+                    prove(addr, args[2], args[3])
+                }
                 let (lost, swapped) = Mishaps.count()
                 say("lost $lost and swapped $swapped packets on purpose")
             }

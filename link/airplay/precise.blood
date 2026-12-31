@@ -1,0 +1,228 @@
+/// The more exact clock that second-generation speakers follow: IEEE 1588-2008 over UDP, with the
+/// marks of IEEE 802.1AS. We are always the one whose clock counts.
+///
+/// One clock serves every speaker. It opens its ports with the first speaker and closes them after
+/// the last. Those ports are below 1024, so the system must allow this program to use them.
+namespace link.airplay
+
+priv const EVENT_PORT: u16 = 319
+priv const GENERAL_PORT: u16 = 320
+/// Eight times a second, as Apple's own senders do. The announcement goes out once a second.
+priv const BEAT_NS: u64 = 125_000_000
+
+// The kinds of message.
+priv const SYNC: u8 = 0
+priv const DELAY_QUESTION: u8 = 1
+priv const FOLLOW_UP: u8 = 8
+priv const DELAY_ANSWER: u8 = 9
+priv const ANNOUNCE: u8 = 11
+
+priv fn put_time(mut out: std.bytes.Bytes, ns: u64) {
+    out.push_u16_be(0)
+    out.push_u32_be((ns / 1_000_000_000).to_u32())
+    out.push_u32_be((ns % 1_000_000_000).to_u32())
+}
+
+priv fn message(kind: u8, id: u64, number: u16, every: u8, more: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(34 + more)
+    out.push_bytes([0x10 | kind, 2])
+    out.push_u16_be((34 + more).to_u16())
+    // Our time counts steadily, and a sync's exact time follows in a message of its own.
+    out.push_bytes([0, 0, if kind == SYNC { 2 } else { 0 }, 8])
+    out.push_u64_be(0)
+    out.push_u32_be(0)
+    out.push_u64_be(id)
+    out.push_u16_be(1)
+    out.push_u16_be(number)
+    out.push_bytes([match kind { SYNC => 0, FOLLOW_UP => 2, DELAY_ANSWER => 3, _ => 5 }, every])
+    out
+}
+
+/// `0xfd` stands for an eighth of a second, as a power of two.
+fn sync_message(id: u64, number: u16) -> Vec<u8> {
+    let out = message(SYNC, id, number, 0xfd, 10)
+    put_time(mut out, 0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The exact time at which sync `number` left.
+fn follow_up(id: u64, number: u16, ns: u64) -> Vec<u8> {
+    // The added part of 802.1AS says that our rate is exactly right.
+    let out = message(FOLLOW_UP, id, number, 0xfd, 42)
+    put_time(mut out, ns)
+    out.push_bytes([0, 3, 0, 28, 0, 0x80, 0xc2, 0, 0, 1])
+    for _ in 0..22 { out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Says that everyone should follow our clock. Lower numbers win, and speakers use 250 or so.
+fn announce(id: u64, number: u16) -> Vec<u8> {
+    let out = message(ANNOUNCE, id, number, 0, 42)
+    put_time(mut out, 0)
+    out.push_bytes([0, 37, 0, 200, 248, 0xfe, 0x43, 0x6a, 248])
+    out.push_u64_be(id)
+    out.push_bytes([0, 0, 0xa0])
+    // The path the time took: only us.
+    out.push_bytes([0, 8, 0, 8])
+    out.push_u64_be(id)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Tells a speaker when its question arrived, so it knows how long messages take.
+fn delay_answer(id: u64, question: [u8], arrived_ns: u64) -> Option<Vec<u8>> {
+    if question.len() < 44 || question[0] & 15 != DELAY_QUESTION { return .None }
+    let out = message(DELAY_ANSWER, id, question[30].to_u16() << 8 | question[31].to_u16(), 0xfd, 20)
+    put_time(mut out, arrived_ns)
+    out.push_bytes(question[20..30])
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Ties samples to this clock, as `sync` does to the older one.
+fn precise_sync(id: u64, a: Anchor, now_us: i64, extra: i64, first: bool) -> Vec<u8> {
+    let passed = a.passed(now_us)
+    let due = step(a.sample, passed + extra)
+    let out = std.bytes.Bytes.with_capacity(28)
+    out.push_bytes([if first { 0x90 } else { 0x80 }, 0xd7, 0, 6])
+    out.push_u32_be(due)
+    out.push_u64_be((a.at_us * 1_000 + std.i64.div_floor(passed * 1_000_000_000, RATE.to_i64())).to_u64())
+    out.push_u32_be(step(due, DISTANCE))
+    out.push_u64_be(id)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase { Off, Starting, On, Failed }
+
+priv struct Followers { id: u64, phase: Phase, list: Vec<std.sys.Ipv4Addr> }
+
+pub shareable service PreciseClock {
+    /// Lets a speaker follow the clock, and returns the clock's name. `None` when its ports cannot
+    /// be used, or nobody runs it.
+    fn follow(who: std.sys.Ipv4Addr) -> Option<u64>
+    fn leave(who: std.sys.Ipv4Addr)
+    fn followers() -> Vec<std.sys.Ipv4Addr>
+    fn set_phase(on: bool)
+    fn id() -> u64
+    /// Waits until there is somebody to serve, for a few seconds at most.
+    fn wait()
+}
+
+priv fn new_followers() -> Shared<Mutex<Followers>> needs { std.sys.Clock } {
+    // The name only has to differ from the speakers' own, which come from their hardware numbers.
+    let id = 0x02e3_b0ff_fe00_0000 | (std.sys.Clock.now() >> 10 & 0xff_ffff)
+    Shared.new_mutex(Followers { id, phase: .Off, list: [] })
+}
+priv fn forget(held: Shared<Mutex<Followers>>, who: std.sys.Ipv4Addr) {
+    Shared.with_mutex(held, { mut f =>
+        for i in 0..f.list.len() {
+            if f.list[i] == who {
+                let _ = f.list.remove(i) ?? who
+                break
+            }
+        }
+        if f.list.is_empty() { f.phase = .Off }
+    })
+}
+
+priv fn new_bell() -> std.sync.Channel<bool> { std.sync.Channel.new(16) }
+priv fn drop_bell(move b: std.sync.Channel<bool>) { std.sync.Channel.release(move b) }
+
+pub layer PreciseClock.Memory: PreciseClock needs { std.sys.Clock } {
+    let held: Shared<Mutex<Followers>> = new_followers()
+    let bell: std.sync.Channel<bool> = new_bell()
+    defer drop_bell(move bell)
+
+    fn follow(who: std.sys.Ipv4Addr) -> Option<u64> {
+        Shared.with_mutex(held, { mut f =>
+            f.list.push(who)
+            if f.phase != .On { f.phase = .Starting }
+        })
+        let _ = bell.try_send(true)
+        for _ in 0..50 {
+            let now = Shared.with_mutex(held, { f => (f.phase, f.id) })
+            if now.0 == .On { return .Some(now.1) }
+            if now.0 == .Failed { break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        forget(held, who)
+        .None
+    }
+    fn leave(who: std.sys.Ipv4Addr) { forget(held, who) }
+    fn followers() -> Vec<std.sys.Ipv4Addr> { Shared.with_mutex(held, { f => f.list.clone() }) }
+    fn set_phase(on: bool) { Shared.with_mutex(held, { mut f => if !f.list.is_empty() { f.phase = if on { .On } else { .Failed } } }) }
+    fn id() -> u64 { Shared.with_mutex(held, { f => f.id }) }
+    fn wait() { let _ = bell.recv_timeout(2_000_000_000) }
+}
+
+/// For programs that do without it.
+pub layer PreciseClock.None: PreciseClock {
+    fn follow(_who: std.sys.Ipv4Addr) -> Option<u64> { .None }
+    fn leave(_who: std.sys.Ipv4Addr) {}
+    fn followers() -> Vec<std.sys.Ipv4Addr> { [] }
+    fn set_phase(_on: bool) {}
+    fn id() -> u64 { 0 }
+    fn wait() {}
+}
+
+/// Runs the clock while anybody follows it, until the program stops.
+pub fn keep_clock() needs { PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        PreciseClock.wait()
+        if PreciseClock.followers().is_empty() { continue }
+        tick() catch { std.sys.IoError { .. } => PreciseClock.set_phase(false) }
+    }
+}
+
+priv fn port(number: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(number))?
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+priv fn tick() needs { PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let event = port(EVENT_PORT)?
+    defer std.sys.Net.close_quiet(move event)
+    let general = port(GENERAL_PORT)?
+    defer std.sys.Net.close_quiet(move general)
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, event.borrow().raw_fd(), COMMANDS, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut poller, general.borrow().raw_fd(), CONTROL, std.sys.Interest.of(.Readable))?
+    PreciseClock.set_phase(true)
+    let id = PreciseClock.id()
+    let number: u16 = 0
+    let next = std.sys.Clock.now()
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        let now = std.sys.Clock.now()
+        if now >= next {
+            let list = PreciseClock.followers()
+            if list.is_empty() { return }
+            next = now + BEAT_NS
+            for who in list {
+                let to = std.sys.SocketAddr.v4(who, GENERAL_PORT)
+                if number % 8 == 0 { let _ = std.sys.Net.send_to(general, to, announce(id, number / 8)) ?? 0 }
+                let left = std.sys.Clock.now()
+                let _ = std.sys.Net.send_to(event, std.sys.SocketAddr.v4(who, EVENT_PORT), sync_message(id, number)) ?? 0
+                let _ = std.sys.Net.send_to(general, to, follow_up(id, number, left)) ?? 0
+            }
+            number = ((number.to_u64() + 1) & 0xffff).to_u16()
+        }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(next - std.num.min(std.sys.Clock.now(), next)))?
+        let arrived = std.sys.Clock.now()
+        for e in events { if e.token == COMMANDS { answer_all(event, general, id, arrived) } else { answer_all(general, general, id, arrived) } }
+    }
+}
+
+/// Answers the questions waiting on one port. The rest of what speakers send is not for us.
+priv fn answer_all(from: std.os.Fd, general: std.os.Fd, id: u64, arrived: u64) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..16 {
+        buf.clear()
+        let got = std.sys.Net.recv_from(from, mut buf, 2_048) catch { _ => return }
+        if delay_answer(id, buf.view_of(), arrived) is .Some(a) { let _ = std.sys.Net.send_to(general, got.addr.with_port(GENERAL_PORT), a) ?? 0 }
+    }
+}

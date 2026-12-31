@@ -85,6 +85,8 @@ priv linear struct Wire {
     asked_time: bool
     /// Samples between when a sound is due and when the speaker lets it be heard.
     extra: i64
+    /// The precise clock's name, when the speaker follows that one.
+    precise: Option<u64>
     lost: u64
     resent: u64
 }
@@ -123,7 +125,7 @@ priv fn open_wire(peer: std.sys.SocketAddr, asker: Asker, packer: Packer) -> Wir
         sound_to: 0, control_to: 0, clock_to: 0, asker: asker.clone(), lanes: .None, event_lanes: .None
         raw_in: std.bytes.Bytes.new(), plain_in: std.bytes.Bytes.new(), out: std.bytes.Bytes.new()
         event_raw: std.bytes.Bytes.new(), event_plain: std.bytes.Bytes.new()
-        packer: packer.clone(), heard_us: now_us(), asked_time: false, extra: 0, lost: 0, resent: 0
+        packer: packer.clone(), heard_us: now_us(), asked_time: false, extra: 0, precise: .None, lost: 0, resent: 0
     }
 }
 
@@ -227,8 +229,9 @@ priv fn Wire.send_again(mut w: Wire) needs { std.sys.Net } {
     for _ in 0..32 {
         buf.clear()
         let got = std.sys.Net.recv_from(w.control, mut buf, 2_048) catch { _ => return }
-        if got.addr.ip() != w.peer.ip() || buf.len() < 12 || buf.byte(1) & 127 != 85 { continue }
-        w.lost += buf.byte(10).to_u64() << 8 | buf.byte(11).to_u64()
+        if got.addr.ip() != w.peer.ip() { continue }
+        let .Some(which) = missed(buf.view_of()) else { continue }
+        w.lost += which.1
         for p in w.packer.again(buf.view_of()) {
             let _ = std.sys.Net.send_to(w.control, got.addr, p) ?? 0
             w.resent += 1
@@ -326,16 +329,16 @@ priv fn Wire.open_classic(mut w: Wire, us: str, session: str, on_news: (News) ->
     on_news(.Step("opened its ports"))
     let start: Vec<(str, str)> = [("Session", m.note("session") ?? "1"), ("Range", "npt=0-"), ("RTP-Info", w.position())]
     let started = w.must(w.asker.request("RECORD", "", start, "", []))?
-    w.extra = read_extra(started, USUAL_EXTRA)
+    w.extra = read_extra(started)
     on_news(.Step("is ready to play, and adds ${w.extra} samples of its own"))
 }
 
 /// A quarter of a second, which first-generation speakers have added since the first one.
 priv const USUAL_EXTRA: i64 = 11_025
 
-priv fn read_extra(answer: Message, usual: i64) -> i64 {
-    let n = std.num.parse_i64(answer.note("audio-latency") ?? "") catch { _ => return usual }
-    if n < 0 || n > RATE.to_i64() { usual } else { n }
+priv fn read_extra(answer: Message) -> i64 {
+    let n = std.num.parse_i64(answer.note("audio-latency") ?? "") catch { _ => return USUAL_EXTRA }
+    if n < 0 || n > RATE.to_i64() { USUAL_EXTRA } else { n }
 }
 
 priv fn Wire.position(w: Wire) -> str { "seq=${w.packer.number};rtptime=${w.packer.sample}" }
@@ -383,18 +386,32 @@ priv fn Wire.open_modern(mut w: Wire, us: str, known: Option<Pairing>, key: Vec<
     let session = "${h[0..8]}-${h[8..12]}-4${h[13..16]}-A${h[17..20]}-${h[20..32]}"
     let id = w.asker.us
     let mac = "${id[4..6]}:${id[6..8]}:${id[8..10]}:${id[10..12]}:${id[12..14]}:${id[14..16]}"
-    let first = Plist.Dict([
-        ("deviceID", .Text(mac.clone())), ("macAddress", .Text(mac.clone())), ("sessionUUID", .Text(session)), ("timingPort", .Whole(our_port(w.clock)?.to_u64()))
-        ("timingProtocol", .Text("NTP")), ("isMultiSelectAirPlay", .Yes), ("groupContainsGroupLeader", .No), ("senderSupportsRelay", .No)
+    let peer = Plist.Dict([("Addresses", .List([.Text(us.clone())])), ("ID", .Text(us.clone())), ("SupportsClockPortMatchingOverride", .No)])
+    let items: Vec<(str, Plist)> = [
+        ("deviceID", .Text(mac.clone())), ("macAddress", .Text(mac.clone())), ("sessionUUID", .Text(session))
+        ("isMultiSelectAirPlay", .Yes), ("groupContainsGroupLeader", .No), ("senderSupportsRelay", .No)
         ("name", .Text("Emberline")), ("model", .Text("Emberline1,1")), ("sourceVersion", .Text("550.10")), ("osName", .Text("Linux"))
-    ])
-    let a = read_plist(w.must(w.asker.request("SETUP", "", [], PLIST, first.encode()))?.body)?
+    ]
+    if w.precise.is_some() {
+        items.push(("timingProtocol", .Text("PTP")))
+        items.push(("timingPeerInfo", peer.clone()))
+        items.push(("timingPeerList", .List([peer])))
+    } else {
+        items.push(("timingProtocol", .Text("NTP")))
+        items.push(("timingPort", .Whole(our_port(w.clock)?.to_u64())))
+    }
+    let a = read_plist(w.must(w.asker.request("SETUP", "", [], PLIST, Plist.Dict(items).encode()))?.body)?
     w.clock_to = (a.whole("timingPort") ?? 0).to_u16()
     w.open_way()
     if a.whole("eventPort") is .Some(port) { w.follow_events(port.to_u16(), shared)? }
-    on_news(.Step("opened a session"))
-    let started = w.must(w.asker.request("RECORD", "", [("Range", "npt=0-"), ("RTP-Info", w.position())], "", []))?
-    w.extra = read_extra(started, 0)
+    if w.precise.is_some() {
+        let both = Plist.List([.Text(w.peer.ip().text()), .Text(us.clone())])
+        let _ = w.must(w.asker.request("SETPEERS", "", [], "/peer-list-changed", both.encode()))?
+    }
+    on_news(.Step("opened a session, with the ${if w.precise.is_some() { "precise" } else { "simple" }} clock"))
+    let _ = w.must(w.asker.request("RECORD", "", [("Range", "npt=0-"), ("RTP-Info", w.position())], "", []))?
+    // The answer says 0 here, even from a receiver that adds the usual quarter of a second.
+    w.extra = USUAL_EXTRA
     let stream = Plist.Dict([
         // 96 is a live stream. 262144 stands for Apple Lossless, 44.1 kHz, 16-bit stereo.
         ("type", .Whole(96)), ("audioFormat", .Whole(262_144)), ("ct", .Whole(2)), ("sr", .Whole(RATE)), ("spf", .Whole(FRAMES)), ("shk", .Data(key.clone()))
@@ -437,6 +454,8 @@ priv fn volume_request(mut a: Asker, percent: u64) -> Vec<u8> {
 pub struct Plan {
     pub way: Way
     pub codec: Codec
+    /// Whether the speaker can follow the precise clock. Without that clock it gets the simple one.
+    pub precise: bool
     /// From pairing once with a code.
     pub known: Option<Pairing>
     /// The volume to start with. `None` keeps the speaker's own, or a quiet one if it won't tell.
@@ -456,7 +475,7 @@ priv fn new_asker(us: str, session: str, r: [u8]) -> Asker {
 /// program ends. `next_order` is given the steady time in nanoseconds. `next_sound` is given the
 /// time in microseconds up to which sound should leave now, and is called until it has no more.
 pub fn run(peer: std.sys.SocketAddr, plan: Plan, on_news: (News) -> (), next_order: (u64) -> Order, next_sound: (i64) -> Sound)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    needs { PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let r = std.sys.Random.bytes(64) catch { _ => fail Error.Unreachable }
     let session = "${number(r, 8)}"
     let us = our_address(peer)
@@ -464,6 +483,8 @@ pub fn run(peer: std.sys.SocketAddr, plan: Plan, on_news: (News) -> (), next_ord
     let packer = Packer.new(if plan.way == .Modern { .Alac } else { plan.codec }, if plan.way == .Modern { .Some(fixed32(key)?) } else { .None }, number(r, 12), (number(r, 16) & 0xffff).to_u16(), number(r, 20))
     let w = open_wire(peer, new_asker(us, session, r), packer) catch { _ => fail Error.Unreachable }
     defer Wire.close(move w)
+    if plan.way == .Modern && plan.precise && peer is .V4 { ip, .. } { w.precise = PreciseClock.follow(ip) }
+    defer { if w.precise.is_some() && peer is .V4 { ip, .. } { PreciseClock.leave(ip) } }
     match plan.way {
         .Classic => w.open_classic(us, session, on_news)?
         .Modern => w.open_modern(us, plan.known, key, on_news)?
@@ -476,11 +497,16 @@ pub fn run(peer: std.sys.SocketAddr, plan: Plan, on_news: (News) -> (), next_ord
     w.play(plan.way, on_news, next_order, next_sound) catch {
         e => {
             // Even then, try to leave the speaker free for others.
-            w.say(w.asker.request("TEARDOWN", "", [], "", [])) ?? ()
+            w.say(w.goodbye()) ?? ()
             fail e
         }
     }
-    let _ = w.ask(w.asker.request("TEARDOWN", "", [], "", []))?
+    let _ = w.ask(w.goodbye())?
+}
+
+priv fn Wire.goodbye(mut w: Wire) -> Vec<u8> {
+    // The second generation wants a list, and an empty one ends everything.
+    if w.lanes.is_some() { w.asker.request("TEARDOWN", "", [], PLIST, Plist.Dict([]).encode()) } else { w.asker.request("TEARDOWN", "", [], "", []) }
 }
 
 priv fn Wire.play(mut w: Wire, way: Way, on_news: (News) -> (), next_order: (u64) -> Order, next_sound: (i64) -> Sound)
@@ -557,7 +583,7 @@ priv fn Wire.play(mut w: Wire, way: Way, on_news: (News) -> (), next_order: (u64
 
 priv fn Wire.send_sync(w: Wire, a: Anchor, first: bool) needs { std.sys.Net, std.sys.Clock } {
     if w.control_to == 0 { return }
-    let _ = std.sys.Net.send_to(w.control, w.to(w.control_to), sync(a, now_us(), w.extra, first)) ?? 0
+    let _ = std.sys.Net.send_to(w.control, w.to(w.control_to), if w.precise is .Some(id) { precise_sync(id, a, now_us(), w.extra, first) } else { sync(a, now_us(), w.extra, first) }) ?? 0
 }
 
 /// Pairs once with a speaker that shows a code. `ask_code` is called when the code is on its

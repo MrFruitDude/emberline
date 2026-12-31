@@ -107,7 +107,7 @@ priv fn trouble(e: link.airplay.Error) -> str {
 /// Plays on one speaker until the music has ended, the room is switched off, or it fails.
 /// `was_ready` tells whether it got as far as playing.
 priv fn airplay_once(room: str, addr: std.sys.SocketAddr, plan: link.airplay.Plan, seen_order: u64, mut was_ready: bool)
-    needs { State, http.SseHub, Programme, CdRate, Rooms, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { link.airplay.Error } {
+    needs { State, http.SseHub, Programme, CdRate, Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { link.airplay.Error } {
     let feed = Feed.new()
     let seen = seen_order
     let last_wanted = std.sys.Clock.now()
@@ -148,7 +148,7 @@ priv const LOOK_AGAIN_NS: u64 = 30_000_000_000
 
 /// Looks after one speaker until the program stops.
 priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
-    needs { State, http.SseHub, Programme, CdRate, Rooms, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    needs { State, http.SseHub, Programme, CdRate, Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let who = if s.speaker.is_empty() { s.name.clone() } else { s.speaker.clone() }
     let failures: u64 = 0
     let try_at: u64 = 0
@@ -169,6 +169,7 @@ priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
         let addr = std.sys.SocketAddr.parse(s.addr) ?? std.sys.SocketAddr.unspecified(0)
         let ways: Vec<link.airplay.Way> = [.Classic, .Modern]
         let codec = link.airplay.Codec.Alac
+        let precise = true
         let known: Option<link.airplay.Pairing> = .None
         if s.addr.is_empty() {
             let .Some(found) = find_airplay(who) else {
@@ -183,6 +184,7 @@ priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
             addr = found.addr
             ways = found.ways()
             codec = found.codec()
+            precise = found.has_precise_clock()
             for p in pairings { if std.text.eq_ignore_ascii_case(p.speaker, found.id) { known = .Some(p.pairing.clone()) } }
             if known.is_none() && found.lock() != .Open {
                 std.sys.Stdio.eprintln("${s.name}: ${trouble(if found.lock() == .Code { .NeedsCode } else { .NeedsPassword })}")
@@ -196,7 +198,7 @@ priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
         let ready = false
         for way in ways {
             let o = Rooms.order(s.name, false)
-            let plan = link.airplay.Plan { way, codec, known: known.clone(), volume: if o.number > 0 { .Some(o.percent) } else { .None } }
+            let plan = link.airplay.Plan { way, codec, precise, known: known.clone(), volume: if o.number > 0 { .Some(o.percent) } else { .None } }
             result = try airplay_once(s.name, addr, plan, o.number, mut ready)
             if ready { worked = .Some(way) }
             // Only a speaker that said no is worth asking in the other way.
@@ -217,8 +219,10 @@ priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
 }
 
 pub fn keep_airplay(list: Vec<AirplaySpeaker>, pairings: Vec<AirplayPairing>)
-    needs { State, http.SseHub, Programme, CdRate, Rooms, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    needs { State, http.SseHub, Programme, CdRate, Rooms, link.airplay.PreciseClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
     if list.is_empty() { return }
     for s in list { publish([room_switch(s.name, "chosen", Rooms.is_in(s.name))], unix_ms()) }
-    std.tasks.for_n_unordered(list.len(), std.num.min(list.len(), 16), { i => keep_airplay_speaker(list[i], pairings) })
+    // One more place, for the clock they may share.
+    let places = std.num.min(list.len(), 16) + 1
+    std.tasks.for_n_unordered(list.len() + 1, places, { i => if i == 0 { link.airplay.keep_clock() } else { keep_airplay_speaker(list[i - 1], pairings) } })
 }
