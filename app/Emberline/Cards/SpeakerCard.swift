@@ -16,7 +16,7 @@ struct SpeakerCard: View {
                 Text("Volume shows once it plays").font(.footnote).foregroundStyle(.quiet).frame(maxWidth: .infinity)
             }
             Toggle("Play here", isOn: Binding { speaker.chosen } set: { ask(.init(order: "speaker", id: speaker.id, on: $0)) })
-                .tint(.ink)
+                .toggleStyle(InkToggle())
                 .font(.subheadline.weight(.medium))
             Stepper(value: Binding { card.delay } set: { ask(.init(order: "delay", id: speaker.id, number: $0)) }, in: -500...2500, step: 5) {
                 VStack(alignment: .leading, spacing: 2) {

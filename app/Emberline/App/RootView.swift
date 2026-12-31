@@ -27,7 +27,7 @@ struct RootView: View {
         }
         .overlay(alignment: .top) {
             if Measure.wanted, let started {
-                Text("\(started) \(store?.lateness ?? -1)").font(.caption2).accessibilityIdentifier("started")
+                Text(verbatim: "\(Measure.ownStart)/\(started) \(store?.lateness ?? -1)").font(.caption2).accessibilityIdentifier("started")
             }
         }
         .onChange(of: store?.screen?.link) { if store?.screen?.link == "up", started == nil { started = Measure.sinceStart() } }

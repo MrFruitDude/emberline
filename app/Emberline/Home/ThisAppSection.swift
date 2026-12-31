@@ -18,7 +18,7 @@ struct ThisAppSection: View {
                     Text("While something plays").font(.footnote).foregroundStyle(.quiet)
                 }
             }
-            .tint(.ink)
+            .toggleStyle(InkToggle())
             .padding(.leading, Look.row)
             .padding(.trailing, 14)
             .padding(.vertical, 12)

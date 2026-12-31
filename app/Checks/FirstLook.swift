@@ -35,7 +35,7 @@ final class FirstLook: XCTestCase {
     func testLampAnswersAtOnce() {
         let app = open()
         XCTAssertTrue(app.buttons["main-action"].waitForExistence(timeout: 10))
-        let lamp = app.buttons["lamp-lamp0"]
+        let lamp = app.descendants(matching: .any)["lamp-lamp0"].firstMatch
         scroll(app, to: lamp)
         let before = lamp.value as? String
         lamp.tap()
@@ -56,6 +56,11 @@ final class FirstLook: XCTestCase {
         XCTAssertTrue(app.buttons["Lyrics"].waitForExistence(timeout: 5))
         sleep(1)
         picture("now")
+        let heart = app.buttons["Favourite"]
+        XCTAssertTrue(heart.exists)
+        let before = heart.isSelected
+        heart.tap()
+        XCTAssertNotEqual(heart.isSelected, before)
         app.buttons["Lyrics"].tap()
         sleep(2)
         picture("lyrics")
@@ -159,8 +164,10 @@ final class FirstLook: XCTestCase {
     /// The music goes on in the Dynamic Island when somebody leaves the app.
     func testLockScreen() {
         let app = open()
-        XCTAssertTrue(app.buttons["main-action"].waitForExistence(timeout: 10))
-        sleep(2)
+        XCTAssertTrue(app.buttons["Next"].waitForExistence(timeout: 10))
+        // A song that has just begun.
+        app.buttons["Next"].firstMatch.tap()
+        sleep(3)
         XCUIDevice.shared.press(.home)
         sleep(3)
         picture("island")

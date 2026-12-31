@@ -37,7 +37,7 @@ struct LampCard: View {
                     }
                 }
                 Toggle(lamp.group ? "All lights" : "Light", isOn: Binding { lamp.on == true } set: { ask(.init(order: "lamp", id: lamp.id, group: lamp.group, on: $0)) })
-                    .tint(.ink)
+                    .toggleStyle(InkToggle())
                     .font(.subheadline.weight(.medium))
             }
         }

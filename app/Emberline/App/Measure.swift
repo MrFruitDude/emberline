@@ -1,7 +1,10 @@
 import Foundation
 
 /// How long this app has been running, for the checks that measure its start.
+@MainActor
 enum Measure {
+    /// When our own first line ran. Before that, the system loads the app.
+    static var ownStart = 0
     static var wanted: Bool { UserDefaults.standard.bool(forKey: "measure") }
 
     /// How long ago the change in this news happened, by the clock of the server.
