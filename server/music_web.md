@@ -14,6 +14,7 @@ What a command changes arrives through `/api/changes`, like everything else.
 | `music.title`, `music.artists` | what is heard now. For a station, the song it reports, if any |
 | `music.uri`, `music.album` | the item that is heard, by the name that `favourite`, `lyrics` and others take, and its album. Both empty for a clip, and the album when nobody knows it |
 | `music.favourite` | whether it is a favourite in our library. Follows every change, whoever makes it |
+| `music.favourites_in` | `here`, or `spotify` when a favourite is also a liked song there and the other way round |
 | `music.can_seek` | whether `seek` works for it: songs, recordings and episodes. Off for stations, ambient sounds and clips |
 | `music.led_by` | who chose the music: `queue` for our own, `spotify` for the Spotify app, empty when nobody did yet or another device took the app's music away |
 | `music.list` | the name of the playlist or album that the Spotify app plays, if it says one. Else empty |
@@ -90,8 +91,11 @@ it was given.
 - `POST /api/music/radio {every, blend, level_songs, level_clips}` changes how it all sounds, each on its own.
   `every` is from 0 to 50.
 - `POST /api/music/favourite {uri | playlist, on}`, and `POST /api/music/keep {uri, on}` for the library. A song
-  that only the Spotify app plays, or has coming, is put into the library by it. A favourite is ours alone: it is
-  neither read from Spotify nor written there.
+  that only the Spotify app plays, or has coming, is put into the library by it. The same recording
+  under another name counts as the same song.
+- `POST /api/music/favourites {place}` with `here` or `spotify` says where favourites are kept. `spotify` puts them
+  together with the liked songs there once, and removes nothing. From then on, a heart set or taken away on one side is
+  set or taken away on the other. `here` ends that, and both sides keep what they have. `409` without Spotify.
 - `POST /api/music/playlist {name, uris}` makes one. With `id`: `name` renames, `uris` replaces, `add`
   adds, `remove: true` removes it. Spotify's own playlists cannot be changed here (`409`).
 - `POST /api/sign-in/spotify-library {}` begins a sign-in, and `{address}` ends it with the address of

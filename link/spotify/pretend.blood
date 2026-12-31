@@ -33,13 +33,17 @@ pub struct Pretend {
     pub token: u64
     messages: u64
     pub goes_on: bool
+    /// Every like and unlike so far, in order. A mark is how many of them somebody has seen.
+    pub likes: Vec<link.spotify.Like>
+    /// Marks below this are too old to be known.
+    pub oldest_mark: u64
 }
 
 /// `ogg` is what the songs decrypt to, after Spotify's own page. `port` is where `serve` listens.
 pub fn Pretend.new(ogg: [u8], port: u16) -> Pretend {
     Pretend {
         ogg: ogg.to_vec(), port, clients: 0, logins: 0, refuse: [], missing: [], lists: Map.new(), log: [], keys_asked: 0, states: Map.new(), fault: .None
-        token_life: 3_600, token: 0, messages: 0, goes_on: false
+        token_life: 3_600, token: 0, messages: 0, goes_on: false, likes: [], oldest_mark: 0
     }
 }
 
@@ -353,6 +357,29 @@ priv fn Pretend.serve_api(mut p: Pretend, ask: link.web.Ask) -> (u16, str, Vec<u
     if path == "/context-resolve/v1/autoplay" {
         return (200, "", std.bytes.of_str("{\"uri\":\"spotify:station:x\",\"pages\":[{\"tracks\":[{\"uri\":\"${uri(900)}\"},{\"uri\":\"${uri(901)}\"}]}]}"))
     }
+    if path.starts_with("/collection/v2/") {
+        let m = link.spotify.Message.read(ask.bytes)?
+        if m.text(1)? != "somebody" || m.text(2)? != "collection" || !ask.kind.contains("collection-v2") { fail .Garbled }
+        let mark = "${p.likes.len()}"
+        if path.ends_with("/paging") {
+            // Two at a time, so that there are pages.
+            let all = p.liked()
+            let from = std.num.parse_u64(m.text(3)?) ?? 0
+            for i in from..std.num.min(from + 2, all.len()) { w.part(1, { mut x => x.text(1, all[i]); x.number(2, 1_700_000_000) }) }
+            if from + 2 < all.len() { w.text(2, "${from + 2}") } else { w.text(3, mark) }
+        } else if path.ends_with("/delta") {
+            let from = std.num.parse_u64(m.text(3)?) ?? 0
+            if from >= p.oldest_mark {
+                w.number(1, 1)
+                for l in p.likes.view_of()[std.num.min(from, p.likes.len())..p.likes.len()] { w.part(2, { mut x => x.text(1, l.uri); x.number(2, l.at); x.flag(3, l.gone) }) }
+                w.text(3, mark)
+            }
+        } else {
+            for i in m.parts(3)? { p.likes.push(link.spotify.Like { uri: i.text(1)?, at: i.number(2) ?? 0, gone: i.has(3) }) }
+            if m.text(4)?.len() != 16 { fail .Garbled }
+        }
+        return (200, "", link.spotify.Writer.done(move w))
+    }
     if path.starts_with("/connect-state/v1/devices/") {
         let id = "${path[26..path.len()]}"
         if ask.method == "DELETE" { let _ = p.states.remove(id); return (200, "", []) }
@@ -363,6 +390,19 @@ priv fn Pretend.serve_api(mut p: Pretend, ask: link.web.Ask) -> (u16, str, Vec<u
         return (200, "", link.spotify.Writer.done(move w))
     }
     (404, "", [])
+}
+
+/// What is liked now, the oldest first.
+pub fn Pretend.liked(p: Pretend) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in p.likes { if l.gone { out.retain { u => u != l.uri } } else if !out.contains(l.uri) { out.push(l.uri.clone()) } }
+    out
+}
+
+/// Somebody likes a song on their phone, or no longer. The speakers hear that there is something new.
+pub fn Pretend.like(mut p: Pretend, uri: str, on: bool) -> str {
+    p.likes.push(link.spotify.Like { uri: uri.clone(), at: 1_700_000_000, gone: !on })
+    message("hm://collection/collection/somebody/json", [])
 }
 
 /// The length of the songs, from the end of their last page.

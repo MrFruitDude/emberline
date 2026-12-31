@@ -191,7 +191,7 @@ pub fn read_access_token(body: [u8], who: Welcome, device: str, client: str) -> 
 pub struct Pass { access: str, client: str, country: str, service: str }
 
 /// A request to the main service. `more` are extra header lines.
-priv fn Pass.ask(p: Pass, method: str, path: str, move bytes: Vec<u8>, more: str) -> link.web.Ask {
+fn Pass.ask(p: Pass, method: str, path: str, move bytes: Vec<u8>, more: str) -> link.web.Ask {
     link.web.Ask {
         method: method.clone(), host: p.service.clone(), path: path.clone(), accept: "", agent: AGENT,
         kind: if bytes.is_empty() { "" } else { PROTOBUF }, bytes: move bytes,

@@ -1,0 +1,134 @@
+/// `likes_check FOLDER` counts the liked songs of a real login (`credentials.json` in FOLDER, which is only
+/// read). It changes nothing, and says no names.
+///
+/// `likes_check FOLDER --join COPY` puts them together with the library in COPY, a folder with a copy of
+/// `library.log`, and says what that would do. Nothing is sent.
+///
+/// `likes_check FOLDER --try spotify:track:ID` likes this one song, reads back, unlikes it and reads back. It
+/// refuses a song that is liked already, and does not end before the like is gone again.
+namespace server.likes_check
+
+struct Line { e: link.spotify.Engine, w: link.spotify.Wires, moved: u64 }
+
+/// Lets the player work until an answer about likes comes, for 15 seconds at most.
+fn Line.answer(mut l: Line) -> Option<link.spotify.News>
+    needs { link.tls.Native, link.spotify.Names, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let end = std.sys.Clock.now() + 15_000_000_000
+    while std.sys.Clock.now() < end {
+        l.e.tick(std.sys.Clock.now())
+        l.e.turn(std.sys.Clock.now(), server.unix_ms())
+        while l.e.news.pop_front() is .Some(n) {
+            match n {
+                .LikesMoved => { l.moved += 1 }
+                .SignedIn => return .Some(n)
+                .Likes { .. } | .LikesSince { .. } | .LikesKept(_) | .LikesFailed { .. } => return .Some(n)
+                _ => {}
+            }
+        }
+        l.w.wait(mut l.e, std.num.min(l.e.wake_at(), std.sys.Clock.now() + 200_000_000))
+    }
+    .None
+}
+
+/// All liked songs, and the mark for what comes later. `None` when that did not work.
+fn Line.all(mut l: Line) -> Option<(Vec<str>, str)>
+    needs { link.tls.Native, link.spotify.Names, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let songs: Vec<str> = []
+    let from = ""
+    for _ in 0..100u64 {
+        if !l.e.can_ask_likes() { std.sys.Clock.sleep(std.time.seconds(1)); continue }
+        l.e.read_likes(from)
+        let .Some(n) = l.answer() else { return .None }
+        let .Likes { likes, next, mark } = n else { std.sys.Stdio.eprintln("refused: $n"); return .None }
+        for x in likes { if !x.gone && x.uri.starts_with("spotify:track:") { songs.push(x.uri.clone()) } }
+        if next.is_empty() { return .Some((songs, mark.clone())) }
+        from = next.clone()
+    }
+    .None
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, link.spotify.Problem } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, link.spotify.Names.Queue } {
+        let args = std.os.args()
+        if args.len() != 1 && !(args.len() == 3 && (args[1] == "--try" || args[1] == "--join")) { std.sys.Stdio.eprintln("usage: likes_check FOLDER [--join COPY | --try spotify:track:ID]"); return 2 }
+        let login = link.spotify.Login.read(std.sys.Fs.read_text(std.path.join(args[0], "credentials.json"))?)?
+        let name = "Emberline test"
+        let speaker = link.spotify.Speaker { id: std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(name))), name }
+        let l = Line { e: link.spotify.Engine.new(move login, [speaker], 0, std.sys.Clock.now()), w: link.spotify.Wires.new(1, std.enc.hex_decode_vec(link.spotify.SPOTIFY_KEY) ?? [])?, moved: 0 }
+        let bell = l.w.bell()
+        defer std.sys.Waker.release(move bell)
+        let code: u8 = 1
+        scope {
+            let names = fork { link.spotify.look_up_names(bell) }
+            defer std.tasks.Task.cancel(move names)
+            if args.len() == 3 && args[1] == "--join" { code = l.rehearse(args[2]) catch { _ => 1 } } else if l.answer() is .Some(_) { code = l.run(if args.len() == 3 { args[2].clone() } else { "" }) } else { std.sys.Stdio.eprintln("not signed in") }
+            l.e.goodbye()
+            let last = std.sys.Clock.now() + 1_500_000_000
+            while l.e.is_waiting() && std.sys.Clock.now() < last { l.w.wait(mut l.e, last) }
+        }
+        let Line { w, .. } = move l
+        link.spotify.Wires.release(move w)
+        code
+    }
+}
+
+fn Line.run(mut l: Line, uri: str) -> u8
+    needs { link.tls.Native, link.spotify.Names, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(before) = l.all() else { return 1 }
+    std.sys.Stdio.eprintln("liked songs before: ${before.0.len()}")
+    if uri.is_empty() { return 0 }
+    if before.0.contains(uri) { std.sys.Stdio.eprintln("that song is liked already, so nothing is done"); return 1 }
+    std.sys.Stdio.eprintln("the song: $uri")
+    let at = (server.unix_ms() / 1_000).to_u64()
+    l.e.change_likes([link.spotify.Like { uri: uri.clone(), at }])
+    std.sys.Stdio.eprintln("like: ${if l.answer() is .Some(n) { "$n" } else { "no answer" }}")
+    std.sys.Clock.sleep(std.time.seconds(2))
+    l.e.read_likes_since(before.1)
+    std.sys.Stdio.eprintln("changes since the mark: ${if l.answer() is .Some(n) { "$n" } else { "no answer" }}")
+    let with = l.all()
+    if with is .Some(x) { std.sys.Stdio.eprintln("liked songs now: ${x.0.len()}, this one among them: ${x.0.contains(uri)}") }
+    // Whatever happened so far, it has to be gone in the end.
+    for _ in 0..20u64 {
+        while !l.e.can_ask_likes() { std.sys.Clock.sleep(std.time.millis(500)); l.e.tick(std.sys.Clock.now()) }
+        l.e.change_likes([link.spotify.Like { uri: uri.clone(), at: (server.unix_ms() / 1_000).to_u64(), gone: true }])
+        std.sys.Stdio.eprintln("unlike: ${if l.answer() is .Some(n) { "$n" } else { "no answer" }}")
+        std.sys.Clock.sleep(std.time.seconds(2))
+        let .Some(after) = l.all() else { continue }
+        std.sys.Stdio.eprintln("liked songs after: ${after.0.len()}, this one among them: ${after.0.contains(uri)}, the same songs as before: ${same(before.0, after.0)}")
+        std.sys.Stdio.eprintln("Spotify said ${l.moved} times by itself that something changed")
+        if !after.0.contains(uri) { return if same(before.0, after.0) { 0 } else { 1 } }
+    }
+    std.sys.Stdio.eprintln("THE LIKE IS STILL THERE")
+    1
+}
+
+priv fn same(a: Vec<str>, b: Vec<str>) -> bool {
+    let (x, y) = (a.clone(), b.clone())
+    x.sort()
+    y.sort()
+    x == y
+}
+
+fn Line.rehearse(mut l: Line, copy: str) -> u8
+    needs { link.tls.Native, link.spotify.Names, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, server.BadConfig } {
+    if l.answer().is_none() { return 1 }
+    let .Some(there) = l.all() else { return 1 }
+    let library = server.open_library(copy)?
+    provide { server.Library.File(move library) } {
+        let before = server.Library.search("", .Some(.Track), true, music.library.MOST_ITEMS)
+        let h = server.load_hearts("")
+        h.saved.on = true
+        h.reading = true
+        let began = std.sys.Clock.now()
+        let _ = h.hear(.Likes { likes: [link.spotify.Like { uri: u.clone() } for u in there.0], next: "", mark: "x" })
+        let took = (std.sys.Clock.now() - began) / 1_000_000
+        let after = server.Library.search("", .Some(.Track), true, music.library.MOST_ITEMS)
+        std.sys.Stdio.eprintln("${there.0.len()} liked there, ${before.len()} favourites here before and ${after.len()} after, in $took ms")
+        std.sys.Stdio.eprintln("favourites that would become likes: ${h.saved.to_tell.len()}, liked songs our library does not know: ${h.unknown.len()}")
+        for t in h.saved.to_tell { if server.Library.find(t.uri) is .Some(i) { std.sys.Stdio.eprintln("  ${i.title}, ${i.artists}, ${i.seconds} s, ${t.uri.split(":")[0]}") } }
+        let twins: u64 = 0
+        for u in there.0 { if server.Library.find(u) is .Some(i) { if !i.favourite { twins += 1 } } }
+        std.sys.Stdio.eprintln("liked songs without a heart of their own, because the same recording has one: $twins")
+    }
+    0
+}

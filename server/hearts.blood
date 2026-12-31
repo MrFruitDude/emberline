@@ -1,0 +1,270 @@
+/// Favourites here and liked songs in Spotify, kept the same if somebody wants that.
+///
+/// When it is switched on, both sides are put together once, and nothing is taken away on either. From then on
+/// only what people do is carried over: a heart set or taken away here, a song liked or no longer liked there.
+/// A comparison alone never takes anything away in Spotify.
+namespace server
+
+/// More songs than this are never taken away at once, whatever Spotify says. People do that one by one.
+priv const MOST_GONE: u64 = 5
+/// How many songs are asked about at once to learn what they are.
+priv const MOST_ASKED: u64 = 50
+/// Somebody may have liked something while nobody told us.
+priv const LOOK_AGAIN_NS: u64 = 3_600_000_000_000
+/// After changes came from elsewhere, others often follow at once.
+priv const GATHER_NS: u64 = 300_000_000
+
+/// What has to outlive a restart.
+@derive(std.Json)
+struct SavedHearts {
+    /// Whether a favourite here is a like in Spotify.
+    pub on: bool = false
+    /// Both sides have been put together.
+    pub joined: bool = false
+    /// Up to where the changes in Spotify are known here.
+    pub mark: str = ""
+    /// The songs that are liked in Spotify, by their names there.
+    pub liked: Vec<str> = []
+    /// Hearts that Spotify still has to hear of, newest last.
+    pub to_tell: Vec<HeartWish> = []
+}
+@derive(std.Json, Eq, Show)
+struct HeartWish { uri: str, on: bool }
+
+struct Hearts {
+    dir: str
+    saved: SavedHearts
+    liked: Set<str>
+    /// Something of `saved` is not stored yet.
+    fresh: bool
+    /// Pages of all likes that came so far, while they are read.
+    pages: Vec<str>
+    next_page: str
+    reading: bool
+    /// Likes to look at when there is time, on the steady clock in nanoseconds.
+    look_at: u64
+    /// Liked songs that our library does not know yet.
+    unknown: Vec<str>
+    asked: bool
+}
+
+priv const HEARTS: str = "hearts.json"
+
+fn load_hearts(dir: str) -> Hearts needs { std.sys.Fs, std.sys.Stdio } {
+    let text = if dir.is_empty() { "" } else { std.sys.Fs.read_text(std.path.join(dir, HEARTS)) catch { _ => "" } }
+    let saved = std.json.decode<SavedHearts>(text) catch { _ => {
+        if !text.is_empty() { std.sys.Stdio.eprintln("$HEARTS is damaged. Favourites are only kept here until they are connected to Spotify again") }
+        SavedHearts {}
+    } }
+    let liked: Set<str> = Set.new()
+    for u in saved.liked { let _ = liked.insert(u.clone()) }
+    Hearts { dir: dir.clone(), saved, liked, fresh: false, pages: [], next_page: "", reading: false, look_at: 0, unknown: [], asked: false }
+}
+
+fn Hearts.store(mut h: Hearts) needs { std.sys.Fs } {
+    if !h.fresh || h.dir.is_empty() { h.fresh = false; return }
+    h.saved.liked = h.liked.items()
+    h.saved.liked.sort()
+    // Without this, all is read once more after a restart.
+    if (try save_private_in(h.dir, HEARTS, std.json.encode(h.saved))).is_ok() { h.fresh = false }
+}
+
+fn Hearts.tell(h: Hearts) needs { State, http.SseHub, std.sys.Clock } { publish([now_text("favourites_in", "Favourites are kept", if h.saved.on { "spotify" } else { "here" })], unix_ms()) }
+
+/// Switches it on or off. Nothing is taken away by that, on neither side.
+fn Hearts.switch(mut h: Hearts, on: bool) needs { State, http.SseHub, std.sys.Clock } {
+    if on != h.saved.on {
+        h.saved = SavedHearts { on }
+        h.liked = Set.new()
+        h.unknown = []
+        h.pages = []
+        h.next_page = ""
+        h.reading = on
+        h.fresh = true
+    }
+    h.tell()
+}
+
+/// Asks Spotify the next question, if there is one and it may be asked now. Returns when to come again, on the
+/// steady clock in nanoseconds.
+fn Hearts.turn(mut h: Hearts, mut e: link.spotify.Engine) -> u64 needs { Library, std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let later = now + LOOK_AGAIN_NS
+    if !h.saved.on { return later }
+    if !e.can_ask_likes() { return later }
+    if !h.saved.joined || h.reading || h.saved.mark.is_empty() {
+        h.reading = true
+        e.read_likes(h.next_page)
+        return later
+    }
+    if !h.saved.to_tell.is_empty() {
+        let changes = h.changes()
+        if !changes.is_empty() { e.change_likes(changes); return later }
+        h.store()
+    }
+    if now >= h.look_at {
+        h.look_at = later
+        h.asked = false
+        e.read_likes_since(h.saved.mark)
+        return later
+    }
+    if !h.unknown.is_empty() && !h.asked {
+        h.asked = true
+        e.look_up(h.unknown.view_of()[0..std.num.min(h.unknown.len(), MOST_ASKED)].to_vec())
+    }
+    h.look_at
+}
+
+/// Every name that Spotify has for the recording of this item, as far as we know.
+priv fn names_there(i: music.library.Item) -> Vec<str> needs { Library } {
+    let out: Vec<str> = []
+    for x in Library.same(i) { let u = x.sound(); if is_spotify_uri(u, "track") && !out.contains(u) { out.push(u) } }
+    let own = i.sound()
+    if is_spotify_uri(own, "track") && !out.contains(own) { out.push(own) }
+    out
+}
+
+/// What Spotify has to change for the oldest hearts that it did not hear of. Wishes that are fulfilled already
+/// are dropped.
+priv fn Hearts.changes(mut h: Hearts) -> Vec<link.spotify.Like> needs { Library, std.sys.Clock } {
+    let out: Vec<link.spotify.Like> = []
+    let at = (unix_ms() / 1_000).to_u64()
+    while out.is_empty() && !h.saved.to_tell.is_empty() {
+        let w = h.saved.to_tell[0].clone()
+        let i = Library.find(w.uri) ?? music.library.Item { uri: w.uri.clone() }
+        let names = names_there(i)
+        let there = [n.clone() for n in names if h.liked.contains(n)]
+        if w.on {
+            // One of its names is enough, and a second one would show the song twice there.
+            if there.is_empty() && !names.is_empty() { out.push(link.spotify.Like { uri: if is_spotify_uri(i.sound(), "track") { i.sound() } else { names[0].clone() }, at }) }
+        } else if there.len() <= MOST_GONE { for n in there { out.push(link.spotify.Like { uri: n.clone(), at, gone: true }) } }
+        if out.is_empty() { let _ = h.saved.to_tell.remove(0) catch { _ => return [] }; h.fresh = true }
+    }
+    out
+}
+
+/// Somebody set a heart here, or took it away.
+fn Hearts.press(mut h: Hearts, uri: str, on: bool) {
+    if !h.saved.on { return }
+    // Only the last word about a song counts.
+    h.saved.to_tell.retain { w => w.uri != uri }
+    h.saved.to_tell.push(HeartWish { uri: uri.clone(), on })
+    h.fresh = true
+}
+
+/// Spotify answered. Returns whether favourites here changed.
+fn Hearts.hear(mut h: Hearts, n: link.spotify.News) -> bool needs { Library, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !h.saved.on { return false }
+    let moved = false
+    match n {
+        .Likes { likes, next, mark } => {
+            if !h.reading { return false }
+            for l in likes { if !l.gone && is_spotify_uri(l.uri, "track") { h.pages.push(l.uri.clone()) } }
+            // An answer that leads nowhere must not keep us asking for ever.
+            if !next.is_empty() && next != h.next_page && h.pages.len() < music.library.MOST_IN_LIST { h.next_page = next.clone(); return false }
+            h.next_page = ""
+            h.reading = false
+            let all = std.mem.take(mut h.pages)
+            h.saved.mark = mark.clone()
+            h.look_at = std.sys.Clock.now() + LOOK_AGAIN_NS
+            moved = if h.saved.joined { h.compare(all) } else { h.join(all) }
+            h.fresh = true
+        }
+        .LikesSince { is_known, likes, mark } => {
+            if !is_known || mark.is_empty() { h.reading = true; h.next_page = ""; h.pages = []; return false }
+            let (gone, new): (Vec<str>, Vec<str>) = ([], [])
+            // Only the last word about a song counts.
+            let last: Map<str, bool> = Map.new()
+            for l in likes { if is_spotify_uri(l.uri, "track") { last.insert(l.uri.clone(), l.gone) } }
+            last.for_each({ u, is_gone => if is_gone == h.liked.contains(u) { if is_gone { gone.push(u.clone()) } else { new.push(u.clone()) } } })
+            if mark != h.saved.mark { h.saved.mark = mark.clone(); h.fresh = true }
+            moved = h.follow(gone, new)
+        }
+        .LikesKept(likes) => {
+            for l in likes { if l.gone { let _ = h.liked.remove(l.uri) } else { let _ = h.liked.insert(l.uri.clone()) } }
+            // The wish is looked at once more, and then found to be fulfilled.
+            h.fresh = true
+        }
+        .LikesFailed { problem, is_final } => {
+            if h.reading { h.next_page = ""; h.pages = [] }
+            if is_final && !h.saved.to_tell.is_empty() && h.saved.joined && !h.reading {
+                std.sys.Stdio.eprintln("Spotify did not take over a favourite ($problem). It is kept here")
+                let _ = h.saved.to_tell.remove(0) catch { _ => return false }
+                h.fresh = true
+            }
+        }
+        .LikesMoved => { h.look_at = std.sys.Clock.now() + GATHER_NS }
+        .Facts { seed, songs } if seed.is_empty() && h.asked => {
+            let waiting = h.unknown.clone()
+            // The radio asks such questions, too.
+            if !(songs.any { s => waiting.contains(s.0) }) { return false }
+            h.asked = false
+            // What nobody knows is not asked about again.
+            h.unknown = waiting.slice(std.num.min(waiting.len(), MOST_ASKED), waiting.len())
+            let records: Vec<music.library.Record> = []
+            for s in songs {
+                if !waiting.contains(s.0) || !h.liked.contains(s.0) || Library.find(s.0).is_some() { continue }
+                records.push(music.library.Record.of(item_of_song(s.0, s.1)))
+            }
+            if records.is_empty() { return false }
+            let _ = Library.change(records)
+            moved = h.love([r.uri.clone() for r in records])
+        }
+        _ => return false
+    }
+    h.store()
+    moved
+}
+
+/// Puts both sides together. Only adds.
+priv fn Hearts.join(mut h: Hearts, all: Vec<str>) -> bool needs { Library, std.sys.Stdio } {
+    for u in all { let _ = h.liked.insert(u.clone()) }
+    let ours = [i.clone() for i in Library.search("", .Some(.Track), true, music.library.MOST_ITEMS) if i.is_song()]
+    let moved = h.love(all)
+    for i in ours { if !(names_there(i).any { n => h.liked.contains(n) }) { h.press(i.uri, true) } }
+    h.saved.joined = true
+    std.sys.Stdio.eprintln("Favourites are kept in Spotify from now on. ${all.len()} songs were liked there, and ${h.saved.to_tell.len()} favourites from here go there")
+    moved
+}
+
+/// All was read again, because too much time had passed. What differs is what somebody changed meanwhile.
+priv fn Hearts.compare(mut h: Hearts, all: Vec<str>) -> bool needs { Library, std.sys.Stdio } {
+    let there: Set<str> = Set.new()
+    for u in all { let _ = there.insert(u.clone()) }
+    let gone = [u.clone() for u in h.liked.items() if !there.contains(u)]
+    let new = [u.clone() for u in all if !h.liked.contains(u)]
+    h.follow(gone, new)
+}
+
+/// Carries over what somebody changed in Spotify.
+priv fn Hearts.follow(mut h: Hearts, gone: Vec<str>, new: Vec<str>) -> bool needs { Library, std.sys.Stdio } {
+    for u in gone { let _ = h.liked.remove(u) }
+    for u in new { let _ = h.liked.insert(u.clone()) }
+    let moved = h.love(new)
+    if gone.len() > MOST_GONE {
+        std.sys.Stdio.eprintln("${gone.len()} liked songs are gone in Spotify at once. The favourites here stay as they are")
+        return moved
+    }
+    let records: Vec<music.library.Record> = []
+    for u in gone {
+        let .Some(i) = Library.find(u) else { continue }
+        // It may still be liked under another name.
+        if names_there(i).any({ n => h.liked.contains(n) }) { continue }
+        for x in Library.same(i) { if x.favourite { records.push(music.library.Record { op: "love", uri: x.uri.clone(), on: .Some(false) }) } }
+    }
+    if records.is_empty() { return moved }
+    let _ = Library.change(records)
+    true
+}
+
+/// Makes these liked songs favourites here, unless the same recording is one already.
+priv fn Hearts.love(mut h: Hearts, uris: Vec<str>) -> bool needs { Library } {
+    let records: Vec<music.library.Record> = []
+    for u in uris {
+        let .Some(i) = Library.find(u) else { if !h.unknown.contains(u) { h.unknown.push(u.clone()) }; continue }
+        if !has_heart(i) { records.push(music.library.Record { op: "love", uri: u.clone(), on: .Some(true) }) }
+    }
+    if records.is_empty() { return false }
+    let _ = Library.change(records)
+    true
+}

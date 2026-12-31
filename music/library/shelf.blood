@@ -208,6 +208,29 @@ pub fn Shelf.out(s: Shelf, place: u32) -> Item {
     i
 }
 
+/// How far two of the same recording may be apart in length, in seconds. Services round differently.
+priv const SAME_LENGTH: u32 = 2
+
+/// All songs here that are the same recording as this one, itself among them if it is here. Spotify
+/// gives the same recording several names, and a song of another service has a twin there.
+pub fn Shelf.same(s: Shelf, i: Item) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !i.is_song() { return out }
+    let (title, artist) = (fold(i.title), fold(i.artists.split(", ")[0]))
+    let sound = i.sound()
+    for n in 0..s.items.len() {
+        let x = s.items[n]
+        if x.kind != .Track { continue }
+        let alike = x.uri == i.uri || x.uri == sound || (s.searches.get_view(n.to_u32()) is .Some(f) && !f.twin.is_empty() && f.twin == sound)
+        // The length first: it settles nearly all of them at no cost.
+        if !alike && i.seconds > 0 && std.num.max(x.seconds, i.seconds) - std.num.min(x.seconds, i.seconds) <= SAME_LENGTH && !title.is_empty() && !artist.is_empty() && x.is_song() {
+            alike = fold(x.title) == title && fold(x.artists.split(", ")[0]) == artist
+        }
+        if alike { out.push(n.to_u32()) }
+    }
+    out
+}
+
 pub fn Shelf.stop_in(s: Shelf, uri: str) -> Stop { s.stops.lookup(uri) ?? Stop { seconds: 0, done: false } }
 
 /// A song that still has to be looked for, the ones in the library first, and how many there are. `except`

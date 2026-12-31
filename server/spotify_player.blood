@@ -547,6 +547,8 @@ fn Turntable.on_news(mut s: Turntable, mut e: link.spotify.Engine, n: link.spoti
         }
         .Facts { seed, songs } => { let _ = Radio.tell(.Facts { seed: seed.clone(), songs: songs.clone() }) }
         .Found { .. } => {}
+        // See `Hearts.hear`.
+        .Likes { .. } | .LikesSince { .. } | .LikesKept(_) | .LikesFailed { .. } | .LikesMoved => {}
         .Pressed(back) => { let _ = MusicOrders.give(if back { .Back } else { .Next }) }
         .Finished => {
             s.paused = true
@@ -785,6 +787,17 @@ fn look_for(mut e: link.spotify.Engine, v: SpotifyEvent) needs { SpotifyInbox } 
     if !e.search(v.row, v.title) { SpotifyInbox.sought(Sought { id: v.row, songs: [], is_refused: true, wait: e.search_wait() }) }
 }
 
+/// Does what is about favourites, and says whether it was.
+fn care_for(mut h: Hearts, v: SpotifyEvent) -> bool needs { State, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    match v.kind {
+        "heart" => for u in v.uris { h.press(u, v.on) }
+        "favourites_in" => h.switch(v.on)
+        _ => return false
+    }
+    h.store()
+    true
+}
+
 fn tell_sought(n: link.spotify.News) needs { SpotifyInbox } {
     if n is .Found { id, songs, problem, wait } { SpotifyInbox.sought(Sought { id, songs: songs.clone(), is_refused: problem.is_some(), wait }) }
 }
@@ -818,12 +831,14 @@ priv fn our_speakers(name: str) -> (Vec<link.spotify.Speaker>, Vec<Option<Vec<st
 priv fn speaker_of(name: str) -> link.spotify.Speaker { link.spotify.Speaker { id: std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(name))), name: name.clone() } }
 
 priv fn run_player(setup: SpotifySetup, move login: link.spotify.Login, is_new: bool, spotify: str) -> Ended
-    needs { State, http.SseHub, Programme, Rooms, Groups, Library, Radio, Tap, SpotifyInbox, MusicOrders, link.tls.Native, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { link.spotify.Problem } {
+    needs { State, http.SseHub, Programme, Rooms, Groups, Library, Radio, Tap, SpotifyInbox, MusicOrders, link.tls.Native, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { link.spotify.Problem } {
     let (speakers, rooms) = our_speakers(setup.name)
     let seed: u64 = 0
     for b in std.sys.Random.bytes(8) catch { _ => fail .Stopped } { seed = seed << 8 | b.to_u64() }
     let e = link.spotify.Engine.new(move login, speakers, (Rooms.loudest() ?? 30) * 65_535 / 100, seed)
     let s = Turntable.new(rooms)
+    let hearts = load_hearts(setup.store)
+    hearts.tell()
     provide { link.spotify.Names.Queue } {
         let w = link.spotify.Wires.new(speakers.len(), std.enc.hex_decode_vec(spotify) ?? [])?
         defer link.spotify.Wires.release(move w)
@@ -861,6 +876,7 @@ priv fn run_player(setup: SpotifySetup, move login: link.spotify.Login, is_new: 
                     if v.kind == "stop" { return .Stopped }
                     if v.kind == "speakers" { renew = true }
                     if v.kind == "search" { look_for(mut e, v); continue }
+                    if care_for(mut hearts, v) { continue }
                     s.obey(mut e, v)
                 }
                 e.turn(std.sys.Clock.now(), unix_ms())
@@ -871,6 +887,7 @@ priv fn run_player(setup: SpotifySetup, move login: link.spotify.Login, is_new: 
                         if n is .SignedOut(p) { return .Refused(spotify_problem(p, "")) }
                         if n == .SignedIn && is_new && e.login_to_keep() is .Some(text) { let _ = try save_private_in(setup.store, "credentials.json", text) }
                         tell_sought(n)
+                        if hearts.hear(n) { tell_changed("library"); tell_heart() }
                         s.on_news(mut e, n)
                     }
                     wake = s.play(mut e)
@@ -882,7 +899,8 @@ priv fn run_player(setup: SpotifySetup, move login: link.spotify.Login, is_new: 
                     tidied = s.numbers
                     let _ = std.mem.trim_heap()
                 }
-                w.wait(mut e, std.num.min(e.wake_at(), std.num.max(wake, 0).to_u64() * 1000))
+                let look = hearts.turn(mut e)
+                w.wait(mut e, std.num.min(std.num.min(e.wake_at(), look), std.num.max(wake, 0).to_u64() * 1000))
             }
             .Stopped
         }

@@ -109,6 +109,10 @@ pub fn music_actions() -> Vec<Action> {
             ]
         }
         Action {
+            name: "music.keepFavouritesIn", about: "Says where favourites are kept: only here, or also as liked songs in the person's Spotify. Switching to spotify puts both together and removes nothing", effect: .Disruptive, path: "/api/music/favourites", route: 232, words: "like liked songs heart"
+            args: [Arg { name: "place", kind: .Text, required: true, words: ["here", "spotify"], form: "\"here\"|\"spotify\"" }]
+        }
+        Action {
             name: "music.keep", about: "Puts an item into the library, or takes it out", path: "/api/music/keep", route: 215, words: "save add"
             args: [Arg { name: "uri", kind: .Text, most: LONGEST_URI, required: true }, Arg { name: "on", kind: .Yes, required: true }]
         }
