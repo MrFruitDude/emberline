@@ -9,6 +9,8 @@ priv const HANDOVER_US: i64 = 300_000
 priv const FOLLOW_US: i64 = 2_000_000
 /// Sound is decoded this much at a time: a tenth of a second.
 priv const BATCH: u64 = 4_410
+/// How much is decoded before anything else gets a turn: half a second.
+priv const MOST_AT_ONCE: u64 = 22_050
 /// After filling up, the task rests until this much has been heard.
 priv const REST_US: i64 = 1_000_000
 
@@ -269,6 +271,7 @@ fn Stage.play(mut s: Stage, mut e: link.spotify.Engine) -> i64 needs { State, ht
     if s.mode != .Quiet && holder != .Spotify { s.step_back(mut e); return later }
     if s.mode == .Paused || s.paused { return later }
     let wake = later
+    let made: u64 = 0
     while true {
         let ahead = s.ahead()
         if s.mode == .Playing && ahead > AHEAD_US { wake = now + ahead - AHEAD_US + REST_US; break }
@@ -285,6 +288,10 @@ fn Stage.play(mut s: Stage, mut e: link.spotify.Engine) -> i64 needs { State, ht
         s.taken += s.pcm.len() / 2
         s.smooth.add_floats(s.pcm)
         s.deliver()
+        if !s.marks.is_empty() { e.tick(std.sys.Clock.now()); s.tell_heard(mut e) }
+        // The network has to be looked after between two pieces.
+        made += s.pcm.len() / 2
+        if !dry && made >= MOST_AT_ONCE { wake = now; break }
         if dry {
             if s.mode == .Playing {
                 // Late sound cannot be played in time, so after a gap everyone starts afresh together.
@@ -414,6 +421,7 @@ priv fn run_player(setup: SpotifySetup, move login: link.spotify.Login, is_new: 
             defer say_goodbye(mut e, mut w)
             let renew = false
             while !std.tasks.scope_cancelled() {
+                e.tick(std.sys.Clock.now())
                 while SpotifyInbox.take(0) is .Some(v) {
                     if v.kind == "stop" { return .Stopped }
                     if v.kind == "speakers" { renew = true }

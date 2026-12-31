@@ -1,0 +1,88 @@
+namespace link.spotify
+
+priv fn sample_packets() -> Vec<Vec<u8>> fails { Problem } {
+    let p = Pages.new()
+    p.rx.push_bytes(std.enc.base64_decode_vec(std.bytes.of_str(pretend.SAMPLE), .Standard) ?? [])
+    let all: Vec<Vec<u8>> = []
+    while true {
+        match p.next()? {
+            .Hungry => return all
+            .Here { from, to } => all.push(p.rx.view_of()[from..to].to_vec())
+            .Joined => all.push(p.whole.clone())
+        }
+    }
+    all
+}
+
+/// Changes a few bits or bytes, or cuts the end off.
+priv fn damage(mut p: Vec<u8>, mut s: u64) {
+    for _ in 0..1 + s % 4 {
+        s = step(s)
+        if p.is_empty() { return }
+        let at = (s >> 8) % p.len()
+        match s % 5 {
+            0 => p.truncate(at)
+            1 => { p[at] = (s >> 40).to_u8() }
+            2 => { p[at] = 0xff }
+            _ => { p[at] = p[at] ^ 1u8 << (s >> 40 & 7).to_u8() }
+        }
+    }
+}
+
+// This decoder runs inside Emberline itself. Whatever Spotify, or someone in between, sends: it
+// may sound wrong, but nothing may stop the program.
+test "damaged packets and headers never stop the program" (seed: u64) {
+    let good = sample_packets()?
+    let s = seed * 7_919 + 1_234_567
+    let refused: u64 = 0
+    let played: u64 = 0
+    for round in 0..150u64 {
+        let (id, setup) = (good[0].clone(), good[2].clone())
+        if round % 3 == 0 { damage(mut setup, mut s) }
+        if round % 7 == 0 { damage(mut id, mut s) }
+        let made = try new_decoder([id, [], setup])
+        let .Ok(d) = made else { refused += 1; continue }
+        let pcm: Vec<f32> = []
+        for i in 3..good.len() {
+            let packet = good[i].clone()
+            s = step(s)
+            if s % 3 == 0 { damage(mut packet, mut s) }
+            pcm.clear()
+            let count = d.feed(packet, mut pcm)
+            assert pcm.len() == count * d.info.format.channels.to_u64()
+            for x in pcm { assert x >= -4.0f32 && x <= 4.0f32 }
+        }
+        played += 1
+    }
+    // Both ways out were seen.
+    assert refused > 5 && played > 50
+}
+
+test "a damaged file is refused or skipped, wherever one goes in it" (seed: u64) {
+    let ogg = pretend.stretch(std.enc.base64_decode_vec(std.bytes.of_str(pretend.SAMPLE), .Standard) ?? [], 6)?
+    let s = seed * 104_729 + 99
+    for _ in 0..25u64 {
+        let file = Vec.filled(OWN_PAGE, 0u8)
+        file.push_bytes(ogg)
+        for _ in 0..1 + s % 6 { s = step(s); let at = (s >> 8) % file.len(); file[at] = (s >> 40).to_u8() }
+        let key: [u8; 16] = [3; 16]
+        let lock = Unlock.new(key, SONG_START)
+        lock.apply(mut file)
+        let t = Track.new(Song { id: key, title: "", artists: "", length_ms: 6_000, file: [], quality: 320 })
+        t.open(key)
+        let pcm: Vec<f32> = []
+        for _ in 0..200u64 {
+            s = step(s)
+            if s % 40 == 0 { t.go((s >> 8) % 7_000) }
+            if t.wants(true) is .Some(r) {
+                t.asked(r.1)
+                if t.size.is_none() { t.size = .Some(file.len()) }
+                let to = std.num.min(r.1, file.len())
+                if r.0 < to { t.take(file.view_of()[r.0..to].to_vec()) }
+            }
+            pcm.clear()
+            let made = try t.sound(mut pcm)
+            if made.is_err() || made == .Ok(.Over) { break }
+        }
+    }
+}

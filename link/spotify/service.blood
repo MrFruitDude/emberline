@@ -8,6 +8,7 @@ priv const CLIENT: str = "65b708073fc0480ea92a077233ca87bd"
 priv const CLIENT_VERSION_TEXT: str = "1.2.52.442"
 priv const AGENT: str = "Spotify/124200290 Linux/0 (librespot)"
 priv const PROTOBUF: str = "application/x-protobuf"
+const LOGIN_HOST: str = "login5.spotify.com"
 
 /// Where the services are for us: names with ports.
 @derive(std.Json, Eq, Show)
@@ -166,7 +167,7 @@ pub fn ask_access_token(who: Welcome, device: str, client: str, solved: (Vec<u8>
         c.bytes(2, who.secret)
     })
     link.web.Ask {
-        method: "POST", host: "login5.spotify.com", path: "/v3/login", accept: PROTOBUF, headers: "client-token: $client\r\n", bytes: Writer.done(move w), agent: AGENT,
+        method: "POST", host: LOGIN_HOST, path: "/v3/login", accept: PROTOBUF, headers: "client-token: $client\r\n", bytes: Writer.done(move w), agent: AGENT,
     }
 }
 

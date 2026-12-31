@@ -437,6 +437,7 @@ pub fn Wires.wait(mut w: Wires, mut e: Engine, until: u64)
     let events: Vec<std.sys.PollEvent> = []
     let _ = std.sys.Poll.wait(mut w.poller, mut events, .Some(deadline - std.num.min(deadline, now))) ?? 0
     now = std.sys.Clock.now()
+    e.tick(now)
     while Names.take() is .Some(n) {
         let _ = w.looking.remove(n.0)
         let all = std.sys.SocketAddr.from_dns(n.1, 443) ?? []

@@ -146,8 +146,17 @@ test "the next song is ready before anyone asks, and others start in three trips
     assert far > 80.0 && far < 105.0
     // The same again is here already.
     let _ = n.until(mut e, SECOND, { _e, _n => false })?
+    e.tick(n.now)
     e.play_here(pretend.uri(500), 0, [])
     assert time_to_sound(mut e, mut n)? < 5.0
+    // And so are songs that played a while ago.
+    for i in 501..506u64 {
+        e.play_here(pretend.uri(i), 0, [])
+        let _ = time_to_sound(mut e, mut n)?
+        let _ = n.until(mut e, SECOND, { _e, _n => false })?
+    }
+    e.play_here(pretend.uri(500), 0, [])
+    assert time_to_sound(mut e, mut n)? < 10.0
 }
 
 test "going to a place lands on the exact frame, with one or two questions" {

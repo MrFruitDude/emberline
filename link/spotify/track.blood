@@ -248,3 +248,24 @@ priv fn new_decoder(h: Vec<Vec<u8>>) -> korotkoff.vorbis.Decoder fails { Problem
     // The titles in the file are not needed, so they are not even read.
     korotkoff.vorbis.single(h[0], b"\x03vorbis", h[2]) catch { _ => fail .Garbled }
 }
+
+/// Lets go of all but the beginning, which is kept for the next time. Returns false if there is
+/// nothing worth keeping.
+pub fn Track.rest(mut t: Track) -> bool {
+    if !t.has_key || t.opening.len() < OPENING - OWN_PAGE { return false }
+    t.decoder = .None
+    t.headers.clear()
+    t.hunt = .None
+    t.scratch = []
+    t.pages.rx = std.bytes.Bytes.new()
+    t.pages.jump(false)
+    t.pages.rx.push_bytes(t.opening)
+    t.next = OWN_PAGE + t.opening.len()
+    t.asked_to = t.next
+    t.unlock.go(t.next)
+    t.at = .Some(0)
+    t.from = 0
+    t.over = false
+    t.jumps += 1
+    true
+}

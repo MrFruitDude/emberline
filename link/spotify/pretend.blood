@@ -536,6 +536,7 @@ pub fn Net.step(mut n: Net, mut e: link.spotify.Engine, until: u64) -> bool fail
     let .Some(f) = first else { return true }
     let ev = n.coming.remove(f) catch { _ => return true }
     n.now = std.num.max(n.now, ev.0)
+    e.tick(n.now)
     began = std.perf.now_ns()
     match move ev.2 {
         .Answer { id, status, headers, body, done } => e.answered(id, status, headers, body, done, .None)

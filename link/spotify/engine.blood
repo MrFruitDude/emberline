@@ -70,6 +70,8 @@ priv const PATIENCE: u64 = 10 * SECOND
 priv const GATHER: u64 = 200_000_000
 /// How long a song waits for a lost network.
 priv const MOST_DRY: u64 = 600 * SECOND
+/// How many songs are kept ready to begin again: 48 KB each.
+priv const MOST_PARKED: u64 = 8
 /// Songs that failed in a row before we give up.
 priv const MOST_FAILED: u64 = 5
 /// How many songs may be looked up ahead of time in ten minutes.
@@ -174,6 +176,8 @@ pub struct Engine {
     priv list_wanted: str
     /// The server that songs came from last.
     priv store: str
+    /// Songs that played lately, without what they need while they play. They can begin again at once.
+    priv parked: std.VecDeque<Track>
     priv slot: Option<Slot>
     priv ahead: Option<Slot>
     /// What our own queue wants to follow.
@@ -206,7 +210,7 @@ pub fn Engine.new(move login: Login, speakers: Vec<Speaker>, volume: u64, seed: 
         login, out: std.VecDeque.new(), news: std.VecDeque.new(), next_id: 1, asked: Map.new(), underway: Set.new(), later: Map.new(), places: .None, turn: 0
         point: .Down, point_since: 0, pong_at: .None, point_heard: 0, who: .None, account: .None, client: .None, access: .None, client_until: 0, access_until: 0
         pass: .None, signed_in: false, dead: false, seats, active: .None, shown: Shown { volume }, rows: Rows.new(), pending: .None, rest: std.VecDeque.new()
-        more_asked: "", list_wanted: "", store: "", slot: .None, ahead: .None, hint: "", serial: 0, unheard: std.VecDeque.new(), songs: Map.new(), keys: Map.new(), files: Map.new()
+        more_asked: "", list_wanted: "", store: "", parked: std.VecDeque.new(), slot: .None, ahead: .None, hint: "", serial: 0, unheard: std.VecDeque.new(), songs: Map.new(), keys: Map.new(), files: Map.new()
         key_number: 0, key_asked: Map.new(), wishes: std.VecDeque.new(), wishes_left: MOST_WISHES, wishes_until: 0, failed: 0, is_lost: false, seed: seed | 1, now: 0, wall_ms: 0
         times: Times {}
     }
@@ -287,6 +291,12 @@ priv fn Engine.hold_off(mut e: Engine, what: str, seconds: u64) {
 
 // What others do to it.
 
+/// Lets time pass. Call it before anything else that is told or asked, so that it counts from then.
+pub fn Engine.tick(mut e: Engine, now: u64) {
+    if e.now != 0 && now > e.now { e.wall_ms += (now / 1_000_000).to_i64() - (e.now / 1_000_000).to_i64() }
+    e.now = std.num.max(now, e.now)
+}
+
 /// Lets time pass, and does whatever has become possible or due. Call it after each event.
 pub fn Engine.turn(mut e: Engine, now: u64, wall_ms: i64) {
     e.now = now
@@ -319,6 +329,13 @@ pub fn Engine.wake_at(e: Engine) -> u64 {
 }
 
 priv fn Engine.sign_in(mut e: Engine) {
+    let device = e.seats[0].speaker.id.clone()
+    if (e.client.is_none() || e.now >= e.client_until) && e.may("client") {
+        let _ = e.underway.insert("client")
+        let _ = e.ask(ask_client_token(device), .Client, false)
+        // Needed next, by the time that all else is here.
+        if e.access.is_none() { e.out.push_back(.Warm(LOGIN_HOST)) }
+    }
     if e.places.is_none() {
         if e.may("places") {
             let _ = e.underway.insert("places")
@@ -342,11 +359,6 @@ priv fn Engine.sign_in(mut e: Engine) {
     if e.pong_at is .Some(at) && at <= e.now {
         e.pong_at = .None
         e.out.push_back(.Tell { kind: PONG, body: [0, 0, 0, 0] })
-    }
-    let device = e.seats[0].speaker.id.clone()
-    if (e.client.is_none() || e.now >= e.client_until) && e.may("client") {
-        let _ = e.underway.insert("client")
-        let _ = e.ask(ask_client_token(device), .Client, false)
     }
     if (e.access.is_none() || e.now >= e.access_until) && e.may("access") && e.who is .Some(w) && e.client is .Some(c) {
         let ask = ask_access_token(w, device, c.text, ([], []))
@@ -991,6 +1003,27 @@ priv fn Engine.read_lists(mut e: Engine) {
 
 // Songs.
 
+/// Keeps the beginning of a song that has played.
+priv fn Engine.park(mut e: Engine, move s: Slot) {
+    if s.part is .Some(id) {
+        let _ = e.asked.remove(id)
+        e.out.push_back(.Drop(id))
+    }
+    let Slot { track, .. } = move s
+    let .Some(t) = track else { return }
+    if !t.rest() { return }
+    if e.parked.len() >= MOST_PARKED { let _ = e.parked.pop_front() }
+    e.parked.push_back(t)
+}
+
+priv fn Engine.parked_track(mut e: Engine, file: Vec<u8>) -> Option<Track> {
+    let found: Option<Track> = .None
+    let kept: std.VecDeque<Track> = std.VecDeque.new()
+    while e.parked.pop_front() is .Some(t) { if found.is_none() && t.song.file == file { found = .Some(t) } else { kept.push_back(t) } }
+    e.parked = kept
+    found
+}
+
 priv fn Engine.new_slot(mut e: Engine, uri: str, uid: str, ms: u64, follows: bool) -> Slot {
     e.serial += 1
     Slot { uri: uri.clone(), uid: uid.clone(), serial: e.serial, ms, follows, times: Times { asked: e.now } }
@@ -1026,10 +1059,7 @@ priv fn Engine.begin(mut e: Engine, ms: u64, follows: bool) {
             fresh.track = x.track
             fresh.part = x.part
             fresh.part_jump = x.part_jump
-        } else if x.part is .Some(id) {
-            let _ = e.asked.remove(id)
-            e.out.push_back(.Drop(id))
-        }
+        } else { e.park(x) }
     }
     if std.mem.take(mut fresh.track) is .Some(t) {
         t.go(ms)
@@ -1056,6 +1086,7 @@ priv fn Engine.warm_up(mut e: Engine) {
 /// Goes on with this song once the last sound of the one before has been given out.
 priv fn Engine.begin_next(mut e: Engine, uri: str, uid: str) {
     let fresh = e.new_slot(uri, uid, 0, true)
+    if std.mem.take(mut e.slot) is .Some(old) { e.park(old) }
     if std.mem.take(mut e.ahead) is .Some(x) {
         if x.uri == uri {
             let y = x
@@ -1064,10 +1095,7 @@ priv fn Engine.begin_next(mut e: Engine, uri: str, uid: str) {
             e.slot = .Some(y)
             return
         }
-        if x.part is .Some(id) {
-            let _ = e.asked.remove(id)
-            e.out.push_back(.Drop(id))
-        }
+        e.park(x)
     }
     e.slot = .Some(fresh)
 }
@@ -1107,7 +1135,7 @@ priv fn Engine.supply(mut e: Engine, mut s: Slot, eager: bool) {
             }
             return
         }
-        let t = Track.new(known)
+        let t = e.parked_track(known.file) ?? Track.new(known)
         t.go(s.ms)
         s.track = .Some(t)
         s.times.song = e.now
@@ -1240,6 +1268,18 @@ priv fn Engine.look_ahead(mut e: Engine) {
     if e.slot.is_some() { for r in e.rows.coming() { if more.len() < 6 && r.source == .List { more.push(r.uri.clone()) } } }
     for i in 0..std.num.min(more.len(), 3) {
         let u = more[i]
+        // Where the likeliest one lies is asked, too. Then only its key and bytes are missing.
+        if i == 0 && e.songs.get_view(u) is .Some(known) {
+            let file = std.enc.hex_str(known.file)
+            let has = if e.files.get_view(file) is .Some(f) { f.1 > e.now } else { false }
+            if !has && e.may("file:$file") && e.pass.clone() is .Some(p) {
+                let ask = p.ask_file(known.file, e.random() % 4_294_967_296)
+                e.wishes_left -= 1
+                let _ = e.underway.insert("file:$file")
+                let _ = e.ask(ask, .File(file), false)
+                return
+            }
+        }
         if (try song_id(u)).is_err() || e.songs.contains(u) || !e.may("song:$u") { continue }
         e.wishes_left -= 1
         let _ = e.underway.insert("song:$u")

@@ -105,6 +105,7 @@ pub fn main() -> u8 fails { std.sys.IoError, link.spotify.Problem } {
         for _ in 0..runs {
             let h = home(ogg.clone(), delays)?
             let from = h.n.now
+            h.e.tick(h.n.now)
             // The wish is there before anyone has signed in.
             h.e.play_here(h.new_song(), 0, [])
             cold.push(h.start(from)?)
@@ -119,11 +120,13 @@ pub fn main() -> u8 fails { std.sys.IoError, link.spotify.Problem } {
             h.e.stop()
             h.rest(3_600_000 * MS)?
             let from = h.n.now
+            h.e.tick(h.n.now)
             h.e.play_here(h.new_song(), 0, [])
             rested.push(h.start(from)?)
             h.rest(3_000 * MS)?
 
             from = h.n.now
+            h.e.tick(h.n.now)
             h.e.play_here(h.new_song(), 0, [])
             others.push(h.start(from)?)
             h.rest(3_000 * MS)?
@@ -132,6 +135,7 @@ pub fn main() -> u8 fails { std.sys.IoError, link.spotify.Problem } {
             h.e.wish([seen.clone()])
             h.rest(3_000 * MS)?
             from = h.n.now
+            h.e.tick(h.n.now)
             h.e.play_here(seen, 0, [])
             found.push(h.start(from)?)
             let next = h.new_song()
@@ -139,15 +143,18 @@ pub fn main() -> u8 fails { std.sys.IoError, link.spotify.Problem } {
             h.rest(3_000 * MS)?
 
             from = h.n.now
+            h.e.tick(h.n.now)
             h.e.play_here(next, 0, [])
             skips.push(h.start(from)?)
             h.rest(3_000 * MS)?
 
             from = h.n.now
+            h.e.tick(h.n.now)
             h.e.seek((i * 37_123 + 20_000) % 170_000)
             seeks.push(h.start(from)?)
             h.rest(1_000 * MS)?
             from = h.n.now
+            h.e.tick(h.n.now)
             h.e.seek(0)
             again.push(h.start(from)?)
 
@@ -163,6 +170,7 @@ pub fn main() -> u8 fails { std.sys.IoError, link.spotify.Problem } {
                 if h.e.pull(mut pcm) == .Wait { let _ = h.n.step(mut h.e, h.n.now + 1_000 * MS)? }
             }
             from = h.n.now
+            h.e.tick(h.n.now)
             h.e.follow(after, [])
             queued.push(h.start(from)?)
         }
