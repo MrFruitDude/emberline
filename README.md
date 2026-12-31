@@ -35,9 +35,10 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
   speaker so far.
 - **AirPlay speakers:** they play along with all other rooms. Tested against an independent receiver
   program, sample by sample, and not yet on a real speaker.
-- **Spotify:** "All speakers" is a speaker in the Spotify app, through librespot. Real songs have
-  played on five speakers at once. Your library, search and starting songs from here are written, but
-  were only tested against a stand-in.
+- **Spotify:** "All speakers" is a speaker in the Spotify app, and a group can be one of its own.
+  Emberline can do this by itself, or through librespot. Through librespot, real songs have played on
+  five speakers at once. By itself, it has signed in and started real songs, so far without any speaker.
+  It needs Spotify Premium and is for personal use only.
 - **Speaker groups:** choose which rooms play together. "All speakers" always has every one.
 - **Music:** a queue of radio stations, recordings and ambient sounds, with favourites, playlists,
   history, even loudness and crossfade. Tested without speakers so far. [Its addresses
@@ -58,6 +59,7 @@ Room and scene buttons are in the page but have not been tried on real lights ye
 | `link/noise`, `link/speaker` | The encrypted connection to synchronised speakers |
 | `link/cast` | Opens the player on Google speakers, and sets their volume |
 | `link/stream` | Radio streams, their titles, and the playlist files that lead to them |
+| `link/spotify` | The Spotify speaker: a port of the needed parts of librespot. It asks for each song's key and stops if Spotify refuses it. Songs are never stored |
 | `link/decode` | Decodes sound with the system's FFmpeg, in a child process that can open no file and no connection |
 | `link/mdns` | Finds devices that announce themselves on the network |
 | `link/airplay` | Sound for AirPlay speakers of both generations |
@@ -147,6 +149,16 @@ tests that the archive can be restored.
 
 ## Music
 
+`spotify.json` in the settings folder makes Emberline a speaker in the Spotify app:
+
+```json
+{"engine": "blood", "name": "All speakers"}
+```
+
+With `"engine": "librespot"` and `"program": "/path/to/librespot"`, that program does it instead. Both use
+the same login. A group appears in the app too, as a speaker of its own, after
+`POST /api/group/NAME` with `{"spotify": true}`. That needs the engine `blood`.
+
 `music.json` in the settings folder names your own folders. `loops` holds sounds to repeat for ever:
 
 ```json
@@ -200,6 +212,9 @@ may use it to `access.json`:
 Emberline is under the [MIT licence](LICENSE), and so are its pictures. The page contains other people's work under
 their own licences, listed in [page/NOTICE.txt](page/NOTICE.txt).
 
+- `link/spotify` contains work from [librespot](https://github.com/librespot-org/librespot) and the `shannon`
+  crate by Paul Lietar ([MIT](link/spotify/LICENSE-librespot)), and decodes with
+  [korotkoff](https://github.com/sithtoast/korotkoff) by William Holt ([MIT](link/spotify/LICENSE-korotkoff)).
 ## Credits
 
 - Synchronised playback is compatible with the Sendspin protocol. It is written from the
@@ -214,4 +229,4 @@ their own licences, listed in [page/NOTICE.txt](page/NOTICE.txt).
 - Weather data is from [MET Norway](https://api.met.no), under CC BY 4.0.
 
 Emberline is an independent project. It is not affiliated with or endorsed by Philips Hue, Signify,
-Hilo, Hydro-Québec, Apple or Tailscale.
+Hilo, Hydro-Québec, Apple, Spotify or Tailscale.
