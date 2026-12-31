@@ -158,3 +158,14 @@ test "a whole run that is stopped in the middle gives every speaker its volume b
     }
     }
 }
+
+test "a second take is never louder than music at the volume that a room has anyway" {
+    // The sweep is then as strong as music, so what counts is the volume in the middle.
+    for own in 0..=100u64 {
+        let v = second_volumes(.Some(own))
+        assert v[2] <= std.num.max(own, 40) && v[2] <= 60 && v[0] < v[2] && v[2] < v[1]
+    }
+    assert second_volumes(.None)[2] == 40
+    // The high round is far softer in itself: at least 14 dB below music at half volume.
+    assert acoustic.tone.RUSH[1] * acoustic.tone.STRONGER < 0.04
+}

@@ -46,6 +46,14 @@ fn round_volumes(plan: [u64], most: u64) -> Vec<u64> {
     [if most >= top { v } else { std.num.max(v * most / top, 1) } for v in plan]
 }
 
+/// The volumes for the second take, for a speaker that somebody has set to `own` percent. It may be too
+/// faint only because it is behind a door, and then it is not faint for whoever is there. So its sweep
+/// is never louder than music at the volume that it has anyway, or at 40 %.
+fn second_volumes(own: Option<u64>) -> Vec<u64> {
+    let middle = std.num.clamp(own ?? 0, acoustic.tone.VOLUMES[acoustic.tone.MIDDLE], acoustic.tone.HIGHER[acoustic.tone.MIDDLE])
+    [std.num.min(acoustic.tone.HIGHER[0], middle * 2 / 3), acoustic.tone.HIGHER[1], middle]
+}
+
 priv fn most_for(name: str) -> u64 needs { Rooms, std.sys.Clock } {
     let b = Rooms.sound()
     let most: u64 = 100
@@ -75,12 +83,12 @@ priv fn script_chunk(s: acoustic.tone.Script, signals: [Vec<f32>], sweep: Vec<f3
 }
 
 /// Follows the script once. Returns what was heard, or `None` when it failed, which is then shown.
-priv fn play_script(mut t: Tuning, names: Vec<str>, gain: f64, plan: [u64]) -> Option<(acoustic.tone.RunHeard, Vec<Vec<f64>>)>
+priv fn play_script(mut t: Tuning, names: Vec<str>, gain: f64, plans: Vec<Vec<u64>>) -> Option<(acoustic.tone.RunHeard, Vec<Vec<f64>>)>
     needs { State, http.SseHub, Tuner, Programme, Rooms, std.sys.Clock } {
     let s = acoustic.tone.Script.new(Vec.filled(names.len(), gain))
     let signals: Vec<Vec<f32>> = [acoustic.signal(v) for v in 0..names.len()]
     let sweep = acoustic.tone.sweep(48_000)
-    let volumes: Vec<Vec<u64>> = [round_volumes(plan, most_for(n)) for n in names]
+    let volumes: Vec<Vec<u64>> = [round_volumes(plans[v], most_for(names[v])) for v in 0..names.len()]
     let turns: Vec<Option<str>> = [Option<str>.None for _ in 0..SETTLE]
     for n in 0..s.length {
         turns.push(match s.cue(n) { .Rush { who, .. } | .Sweep { who, .. } => .Some(names[who].clone()), .Silence => Option<str>.None })
@@ -130,6 +138,8 @@ priv fn own_volumes(names: Vec<str>) -> Vec<OwnVolume> needs { Rooms } {
     out
 }
 
+priv fn volume_in(own: Vec<OwnVolume>, name: str) -> Option<u64> { for v in own { if v.room == name { return .Some(v.percent) } }; .None }
+
 /// Gives the speakers their own volumes back.
 priv fn put_back(own: Vec<OwnVolume>, dir: str) needs { Rooms, std.sys.Fs } {
     for v in own { Rooms.set_own_volume(v.room, v.percent) }
@@ -163,7 +173,7 @@ priv fn measure_whole(o: TuneOrder, dir: str) -> Option<Tuning> needs { State, h
     let _ = save_sound(dir, kept)
     Rooms.hold_volumes(true)
     defer put_back(own, dir)
-    let .Some((first, volumes)) = play_script(mut t, names, 1.0, acoustic.tone.VOLUMES) else { return .None }
+    let .Some((first, volumes)) = play_script(mut t, names, 1.0, names.map { _ => acoustic.tone.VOLUMES.to_vec() }) else { return .None }
     let takes: Vec<SoundTake> = []
     for v in 0..names.len() { takes.push(SoundTake { room: names[v].clone(), place, heard: first.speakers[v].clone(), volumes: volumes[v].clone(), verdict: judge_take(first.speakers[v], volumes[v]) }) }
     if takes.all({ x => x.verdict == "changed" }) { show_stage(failed(t, "changed")); return .None }
@@ -174,7 +184,7 @@ priv fn measure_whole(o: TuneOrder, dir: str) -> Option<Tuning> needs { State, h
         t.take = 2
         Rooms.only(.Some(weak.clone()))
         Rooms.set_music(true)
-        let .Some((again, higher)) = play_script(mut t, weak, acoustic.tone.STRONGER, acoustic.tone.HIGHER) else { return .None }
+        let .Some((again, higher)) = play_script(mut t, weak, acoustic.tone.STRONGER, weak.map { n => second_volumes(volume_in(own, n)) }) else { return .None }
         for k in 0..weak.len() { for i in 0..takes.len() {
             if takes[i].room != weak[k] || again.speakers[k].verdict() == .Unheard { continue }
             // When it is heard counts from the first take, where the others are.

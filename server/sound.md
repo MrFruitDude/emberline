@@ -9,6 +9,8 @@ Open "Match the speakers" on the page, tick the rooms, hold the phone where you 
 button. Each speaker makes three soft rushes and one soft whistle from low to high. For six rooms that takes about
 45 seconds, and about 25 more when some were too faint and play once more.
 
+- The whistle is 9 dB softer than music at 40 %. A speaker that was too faint plays it as loud as music at the volume
+  it has anyway, or at 40 %. That can be a room behind a door, so somebody there may notice.
 - The speakers' own volumes change meanwhile: 40, 20 and 75 %. At 75 % the sound itself is made softer by as
   much, so it is not loud in the room. All volumes are back before the result shows, also when you stop it.
 - Only differences between speakers are used, because a phone is not calibrated: what it does to the sound, it does
