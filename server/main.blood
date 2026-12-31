@@ -4,7 +4,7 @@ namespace server
 pub const PORT: u16 = 8140
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
-    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, Programme.Memory, std.os.Libc, Relays.Memory, link.noise.Curve, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, TvInbox.Queue, Tap.Worker, MusicOrders.Queue, Errands.Queue, http.SseHub.Memory(http.SseHubConfig {}), http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, State.Memory, Programme.Memory, CdRate.Memory, link.airplay.PreciseClock.Memory, std.os.Libc, Relays.Memory, link.noise.Curve, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, TvInbox.Queue, Tap.Worker, MusicOrders.Queue, Errands.Queue, http.SseHub.Memory(http.SseHubConfig {}), http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
         // librespot runs this same program to report what it does.
         if std.sys.Env.arg(0) == .Some("spotify-event") {
             pass_on_event()
@@ -32,6 +32,8 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
         let casts = load_casts()?
         let left_out = load_rooms()?
         let groups = load_groups()?
+        let airplay = load_airplay()?
+        let airplay_keys = load_pairings()?
         let random = std.sys.Random.bytes(24) catch { _ => fail BadConfig { why: "no secure random numbers" } }
         let event_key = std.enc.hex_str(random)
         let spotify = load_spotify(event_key)?
@@ -64,6 +66,8 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
             defer std.tasks.Task.cancel(move speakers)
             let google = fork { keep_casts(casts) }
             defer std.tasks.Task.cancel(move google)
+            let air = fork { keep_airplay(airplay, airplay_keys) }
+            defer std.tasks.Task.cancel(move air)
             let connect = fork { keep_spotify(spotify, home) }
             defer std.tasks.Task.cancel(move connect)
             let worker = fork { run_tap(sources) }

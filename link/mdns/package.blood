@@ -1,0 +1,8 @@
+/// `link.mdns`: finds devices that announce themselves on the home network, such as AirPlay and
+/// Google speakers. Written from RFC 6762 and RFC 6763.
+Package {
+    name: "link.mdns"
+    caps: [.Clock, .Net, .Scheduler]
+    // Only to share the announcement port with other programs, which `std.sys.Net` cannot ask for.
+    ffi: Ffi {}
+}

@@ -1,0 +1,96 @@
+/// The programme at 44.1 kHz, the only rate that every AirPlay speaker takes. It is converted once,
+/// by whichever speaker needs a chunk first, and shared by all of them.
+namespace server
+
+/// 20 ms at 44.1 kHz. Both rates fit a whole number of samples in a chunk, so times never drift.
+pub const CD_FRAMES: u64 = 882
+priv const CD_BYTES: u64 = 3_528
+/// Speakers read about two seconds ahead, all at nearly the same place.
+priv const CD_KEPT: u64 = 125
+
+pub shareable service CdRate {
+    /// Chunk `number` of programme `run`, or the oldest one still here if that is gone. The end of
+    /// a chunk depends on the start of the next, so each is ready one chunk later than in
+    /// `Programme`.
+    fn chunk(run: u64, number: u64) -> Option<Chunk>
+}
+
+struct Turner {
+    run: u64
+    left: audio.MonoResampler
+    right: audio.MonoResampler
+    ready: std.bytes.Bytes
+    kept: Vec<Chunk>
+    /// The next chunk to read and the next to hand out.
+    reading: u64
+    making: u64
+    start: i64
+}
+
+priv fn new_turner() -> Shared<Mutex<Turner>> {
+    Shared.new_mutex(Turner {
+        run: 0, left: audio.MonoResampler.new(48_000, 44_100), right: audio.MonoResampler.new(48_000, 44_100)
+        ready: std.bytes.Bytes.new(), kept: [], reading: 0, making: 0, start: 0
+    })
+}
+
+priv fn Turner.restart(mut t: Turner, first: Chunk) {
+    t.left.reset()
+    t.right.reset()
+    t.ready.clear()
+    t.kept.clear()
+    t.reading = first.number
+    t.making = first.number
+    t.start = first.at - first.number.to_i64() * CHUNK_US
+}
+
+priv fn Turner.take(mut t: Turner, sound: [u8]) {
+    let frames = sound.len() / 4
+    let l: Vec<f32> = Vec.with_capacity(frames)
+    let r: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        l.push(sample(sound, i * 4))
+        r.push(sample(sound, i * 4 + 2))
+    }
+    let room = frames + 2
+    let lo: Vec<f32> = Vec.filled(room, 0.0f32)
+    let ro: Vec<f32> = Vec.filled(room, 0.0f32)
+    let a = t.left.process(l.view_of(), mut lo.slice_mut(0, room))
+    let _ = t.right.process(r.view_of(), mut ro.slice_mut(0, room))
+    for i in 0..a.written {
+        put_sample(mut t.ready, lo[i])
+        put_sample(mut t.ready, ro[i])
+    }
+    t.reading += 1
+    while t.ready.len() >= CD_BYTES {
+        if t.kept.len() >= CD_KEPT { let _ = t.kept.remove(0) ?? Chunk { number: 0, at: 0, sound: [] } }
+        t.kept.push(Chunk { number: t.making, at: t.start + t.making.to_i64() * CHUNK_US, sound: t.ready.view_of()[0..CD_BYTES].to_vec() })
+        t.ready.consume(CD_BYTES)
+        t.making += 1
+    }
+}
+
+pub layer CdRate.Memory: CdRate needs { Programme } {
+    let turner: Shared<Mutex<Turner>> = new_turner()
+
+    fn chunk(run: u64, number: u64) -> Option<Chunk> {
+        Shared.with_mutex(turner, { mut t =>
+            // Someone already follows a newer programme.
+            if run < t.run { return .None }
+            if run > t.run {
+                let .Some(first) = Programme.chunk(number) else { return .None }
+                t.run = run
+                t.restart(first)
+            }
+            // After a pause the first chunk has a later number than the one asked for.
+            while t.kept.is_empty() || t.making <= number {
+                let .Some(c) = Programme.chunk(t.reading) else { return .None }
+                // We fell behind, and what we should read next is gone.
+                if c.number != t.reading { t.restart(c) }
+                t.take(c.sound)
+            }
+            let oldest = t.kept[0].number
+            .Some(t.kept[std.num.max(number, oldest) - oldest].clone())
+        })
+    }
+}

@@ -1,0 +1,34 @@
+namespace link.airplay
+
+/// Made with Python's `plistlib`.
+const FROM_PYTHON: str = "62706c6973743030d8010203040506070809111213141516175773747265616d73546e616d65546c6f6e67536b6579526f6e536f666653626967556c6576656ca10ad30b0c0d0e0f1054747970655864617461506f72745b636f6e74726f6c506f7274106011c3cb11c3cc65004b00fc0063006800655f101478787878787878787878787878787878787878784f1020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f090813000001000000000023c027000000000000081921262b2f32363a4042494e576365686b768db0b1b2bb00000000000001010000000000000018000000000000000000000000000000c4"
+
+test "reads a list another program made" {
+    let p = read_plist(hex(FROM_PYTHON))?
+    assert p.get("name") == .Some(.Text("Küche")) && p.get("long") == .Some(.Text("x".repeat(20)))
+    assert p.get("on") == .Some(.Yes) && p.get("off") == .Some(.No)
+    assert p.whole("big") == .Some(1_099_511_627_776) && p.get("level") == .Some(.Real(-11.5))
+    assert p.get("key") == .Some(.Data(count_from(0, 32)))
+    let .Some(.List(streams)) = p.get("streams") else { fail std.NotFound {} }
+    assert streams[0].whole("dataPort") == .Some(50_123)
+}
+
+test "reads back what it writes" {
+    let p = Plist.Dict([
+        ("a", .Whole(0)), ("b", .Whole(300)), ("c", .Whole(70_000)), ("d", .Whole(5_000_000_000)), ("e", .Yes), ("f", .No)
+        ("g", .Text("fifteen letters")), ("h", .Data(count_from(0, 100))), ("i", .List([.Dict([("j", .Text(""))]), .List([])])), ("k", .Real(0.25))
+    ])
+    assert read_plist(p.encode())? == p
+}
+
+test "damaged lists are refused or harmless" {
+    let whole = hex(FROM_PYTHON)
+    for cut in 0..whole.len() { let _ = try read_plist(whole.view_of()[0..cut]) }
+    for i in 0..whole.len() {
+        for change in [0xffu8, 1, 0x80] {
+            let bent = whole.clone()
+            bent[i] = bent[i] ^ change
+            let _ = try read_plist(bent)
+        }
+    }
+}

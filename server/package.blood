@@ -2,7 +2,8 @@
 Package {
     name: "server"
     entry: "server.main"
-    // Only to ask who connected. See `Relays.claim`.
+    // Only to ask who connected (see `Relays.claim`), and to share the port that devices announce
+    // themselves on.
     ffi: Ffi {}
     deps: [
         Dep { name: "core", caps: [] }
@@ -16,6 +17,8 @@ Package {
         Dep { name: "link.hilo", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "link.noise", allow_ffi: true, caps: [] }
         Dep { name: "link.cast", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "link.mdns", allow_ffi: true, caps: [.Clock, .Net, .Scheduler] }
+        Dep { name: "link.airplay", allow_ffi: true, caps: [.Clock, .Net, .Random, .Scheduler] }
         Dep { name: "link.speaker", allow_ffi: true, caps: [] }
         Dep { name: "link.stream", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "link.decode", allow_ffi: true, caps: [.Process, .Clock] }

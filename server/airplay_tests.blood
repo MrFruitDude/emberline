@@ -1,0 +1,80 @@
+namespace server
+
+/// A 1 kHz tone, as chunks of the programme.
+priv fn tone_chunk(n: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    for i in 0..CHUNK_BYTES / 4 {
+        let v = std.f32.from_bits(std.f32.to_bits((std.f64.sin((n * 960 + i).to_f64() * 6.283185307179586 / 48.0) * 10_000.0).to_f32()))
+        put_sample(mut out, v)
+        put_sample(mut out, 0.0f32 - v)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "the programme at 44.1 kHz keeps its times and its sound" {
+    provide { Programme.Memory, CdRate.Memory } {
+        let run = Programme.begin(5_000_000)
+        for n in 0..12u64 { Programme.add(tone_chunk(n)) }
+        for n in 0..10u64 {
+            let c = CdRate.chunk(run, n) ?? fail std.NotFound {}
+            assert c.number == n && c.at == 5_000_000 + n.to_i64() * CHUNK_US && c.sound.len() == CD_FRAMES * 4
+            if n == 0 || n == 9 { continue }
+            for i in 0..CD_FRAMES {
+                let want = std.f64.sin((n * CD_FRAMES + i).to_f64() * 6283.185307179586 / 44_100.0) * 10_000.0
+                assert std.f64.abs(sample(c.sound, i * 4).to_f64() - want) < 30.0
+                assert std.f64.abs(sample(c.sound, i * 4 + 2).to_f64() + want) < 30.0
+            }
+        }
+        // The last chunk waits for the start of the one after it.
+        assert CdRate.chunk(run, 12).is_none()
+        // A second speaker reads the same.
+        let again = CdRate.chunk(run, 3) ?? fail std.NotFound {}
+        assert again.number == 3
+    }
+}
+
+test "a speaker is cut off when the programme changes, and follows the new one" {
+    provide { std.sys.Host, Programme.Memory, CdRate.Memory } {
+        let f = AirFeed.new()
+        let now = steady_us()
+        assert f.take(0, 0, now) == .None
+        let first = Programme.begin(now + 1_000_000)
+        for n in 0..10u64 { Programme.add(tone_chunk(n)) }
+        assert f.take(first, 0, now + 2_000_000) == .Cut
+        let .Piece { at, .. } = f.take(first, 0, now + 2_000_000) else { fail std.NotFound {} }
+        assert at == now + 1_000_000
+        // Nothing leaves before its time.
+        assert f.take(first, 0, now + 1_000_000) == .None
+        // A new delay starts over with the shifted times.
+        assert f.take(first, 50_000, now + 2_000_000) == .Cut
+        let .Piece { at: later, .. } = f.take(first, 50_000, now + 2_000_000) else { fail std.NotFound {} }
+        assert later == now + 1_050_000
+        assert f.take(0, 50_000, now + 2_000_000) == .Cut && f.take(0, 50_000, now + 2_000_000) == .None
+    }
+}
+
+test "a speaker that joins late skips what it cannot play in time" {
+    provide { std.sys.Host, Programme.Memory, CdRate.Memory } {
+        let f = AirFeed.new()
+        let now = steady_us()
+        let run = Programme.begin(now - 100_000)
+        for n in 0..50u64 { Programme.add(tone_chunk(n)) }
+        assert f.take(run, 0, now + 2_000_000) == .Cut
+        let .Piece { at, .. } = f.take(run, 0, now + 2_000_000) else { fail std.NotFound {} }
+        assert at >= now + LATE_US && at < now + LATE_US + 200_000
+    }
+}
+
+test "after a pause the sound goes on where it stopped" {
+    provide { Programme.Memory, CdRate.Memory } {
+        let run = Programme.begin(1_000_000)
+        for n in 0..20u64 { Programme.add(tone_chunk(n)) }
+        assert CdRate.chunk(run, 0).is_some()
+        Programme.pause(1_000_000 + 5 * CHUNK_US)
+        let next = Programme.resume(9_000_000)
+        let c = CdRate.chunk(next, 0) ?? fail std.NotFound {}
+        assert c.number == 5 && c.at == 9_000_000
+        // The old number gives nothing any more.
+        assert CdRate.chunk(run, 0).is_none()
+    }
+}

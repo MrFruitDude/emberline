@@ -1,0 +1,61 @@
+namespace link.mdns
+
+priv const PORT: u16 = 5353
+priv const GROUP: std.sys.Ipv4Addr = std.sys.Ipv4Addr { addr: 0xe000_00fb }
+priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+/// Answers may be lost, so the question is repeated.
+priv const AGAIN_NS: u64 = 700_000_000
+
+/// Devices answer to everyone, on one port that all programs share. Firewalls let that through,
+/// but not answers to a port of our own.
+priv fn open() -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    try {
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1)?
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(PORT))?
+    std.sys.Net.join_multicast_v4(fd, GROUP, std.sys.Ipv4Addr.UNSPECIFIED)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// Asks the home network for services of these kinds, such as `_airplay._tcp`, and listens for
+/// `wait_ns`, or until `enough` is content with what was found.
+pub fn find(kinds: Vec<str>, wait_ns: u64, enough: (Vec<Service>) -> bool) -> Vec<Service>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let fd = open()?
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), TOKEN, std.sys.Interest.of(.Readable))?
+    let all = std.sys.SocketAddr.v4(GROUP, PORT)
+    let _ = std.sys.Net.send_to(fd, all, ask(kinds))?
+    let began = std.sys.Clock.now()
+    let asked = began
+    let h = Heard.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.new()
+    while !std.tasks.scope_cancelled() {
+        let now = std.sys.Clock.now()
+        if now - began >= wait_ns { break }
+        if now - asked >= AGAIN_NS {
+            asked = now
+            let more = h.missing()
+            let _ = std.sys.Net.send_to(fd, all, if more.is_empty() { ask(kinds) } else { question(more) })?
+        }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(wait_ns - (now - began), 250_000_000)))?
+        if events.is_empty() { continue }
+        buf.clear()
+        let got = std.sys.Net.recv_from(fd, mut buf, 9_000) catch { _ => continue }
+        // Answers come from the shared port. Anything else was not sent by a device's announcer.
+        if got.addr.port() != PORT { continue }
+        h.hear(buf.view_of())
+        if enough(h.services()) { break }
+    }
+    let found = h.services()
+    found.retain({ s => kinds.contains(s.kind) })
+    found
+}

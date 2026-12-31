@@ -1,0 +1,142 @@
+/// Cuts sound into numbered packets, and keeps them for a speaker that missed one.
+namespace link.airplay
+
+/// Samples in one packet, about 8 ms.
+pub const FRAMES: u64 = 352
+priv const PCM_BYTES: u64 = 1_408
+/// Packets kept for sending again: four seconds, which is longer than any speaker waits.
+priv const KEPT: u64 = 512
+
+/// How the samples are written. Neither loses anything.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    /// Apple Lossless, in its form for sound that is not made smaller. It costs no work.
+    Alac
+    /// Plain samples.
+    Plain
+}
+
+pub struct Packer {
+    priv codec: Codec
+    priv key: Option<[u8; 32]>
+    priv sealed: u64
+    priv source: u32
+    /// The number of the next packet, and of its first sample.
+    pub number: u16
+    pub sample: u32
+    priv fresh: bool
+    /// Samples that do not fill a packet yet.
+    priv rest: std.bytes.Bytes
+    priv kept: Vec<std.bytes.Bytes>
+    priv made: u64
+}
+
+/// With a key, every packet is encrypted. The starting numbers should be random.
+pub fn Packer.new(codec: Codec, key: Option<[u8; 32]>, source: u32, number: u16, sample: u32) -> Packer {
+    Packer { codec, key, sealed: 0, source, number, sample, fresh: true, rest: std.bytes.Bytes.new(), kept: [], made: 0 }
+}
+
+/// Forgets unfinished sound. The next packet is marked as a new start.
+pub fn Packer.restart(mut p: Packer) {
+    p.rest.clear()
+    p.fresh = true
+}
+
+/// Takes 16-bit stereo samples, low byte first.
+pub fn Packer.add(mut p: Packer, pcm: [u8]) { p.rest.push_bytes(pcm) }
+
+/// Samples taken in but not yet in a packet.
+pub fn Packer.waiting(p: Packer) -> u64 { p.rest.len() / 4 }
+
+/// Writes 352 stereo samples as an uncompressed ALAC frame. Its header is 23 bits long, so every
+/// byte after it sits one bit to the left.
+priv fn put_alac(mut out: std.bytes.Bytes, pcm: [u8]) {
+    // A pair of channels, no odd size, nothing shifted, not compressed.
+    out.push_bytes([0x20, 0])
+    let at = out.len()
+    out.resize(at + PCM_BYTES + 2, 0)
+    let to = out.slice_mut(at, at + PCM_BYTES + 2)
+    let before: u8 = 1
+    for i in 0..PCM_BYTES {
+        let b = pcm[i ^ 1]
+        to[i] = (before & 127) << 1 | b >> 7
+        before = b
+    }
+    // Three set bits end the frame.
+    to[PCM_BYTES] = (before & 127) << 1 | 1
+    to[PCM_BYTES + 1] = 0xc0
+}
+
+/// Makes the next packet if there is enough sound, and returns its place for `Packer.packet`.
+pub fn Packer.next(mut p: Packer) -> Option<u64> fails { Error } {
+    if p.rest.len() < PCM_BYTES { return .None }
+    let slot = p.made % KEPT
+    if slot >= p.kept.len() { p.kept.push(std.bytes.Bytes.with_capacity(1_460)) }
+    let head = std.bytes.Bytes.with_capacity(12)
+    head.push_bytes([0x80, if p.fresh { 0xe0 } else { 0x60 }])
+    head.push_u16_be(p.number)
+    head.push_u32_be(p.sample)
+    head.push_u32_be(p.source)
+    let out = std.Vec.take(mut p.kept, slot) ?? std.bytes.Bytes.new()
+    out.clear()
+    out.push_bytes(head)
+    match p.key {
+        .None => put_sound(mut out, p.codec, p.rest.view_of()[0..PCM_BYTES])
+        .Some(key) => {
+            let plain = std.bytes.Bytes.with_capacity(PCM_BYTES + 8)
+            put_sound(mut plain, p.codec, p.rest.view_of()[0..PCM_BYTES])
+            let nonce = count_nonce(p.sealed)
+            std.crypto.chacha20_poly1305_seal(key, nonce, head.view_of()[4..12], plain, mut out) catch { _ => fail Error.Garbled }
+            out.push_u64_le(p.sealed)
+            p.sealed += 1
+        }
+    }
+    p.kept[slot] = move out
+    p.rest.consume(PCM_BYTES)
+    p.fresh = false
+    p.number = ((p.number.to_u64() + 1) & 0xffff).to_u16()
+    p.sample = step(p.sample, FRAMES.to_i64())
+    p.made += 1
+    .Some(slot)
+}
+
+priv fn put_sound(mut out: std.bytes.Bytes, codec: Codec, pcm: [u8]) {
+    match codec {
+        .Alac => put_alac(mut out, pcm)
+        .Plain => {
+            // On the network the high byte comes first.
+            let at = out.len()
+            out.resize(at + PCM_BYTES, 0)
+            let to = out.slice_mut(at, at + PCM_BYTES)
+            for i in 0..PCM_BYTES { to[i] = pcm[i ^ 1] }
+        }
+    }
+}
+
+pub fn Packer.packet(p: Packer, place: u64) -> [u8] { p.kept[place].view_of() }
+
+/// Which packets a speaker says it missed: the first and how many. Receivers in use send 8 bytes.
+/// The specification describes 12, with the same two numbers at the end.
+fn missed(request: [u8]) -> Option<(u64, u64)> {
+    if request.len() < 8 || request[1] & 127 != 85 { return .None }
+    let at: u64 = if request.len() < 12 { 4 } else { 8 }
+    .Some((request[at].to_u64() << 8 | request[at + 1].to_u64(), request[at + 2].to_u64() << 8 | request[at + 3].to_u64()))
+}
+
+/// The packets a speaker says it missed, ready to send. Too old ones are left out.
+fn Packer.again(p: Packer, request: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let .Some(which) = missed(request) else { return out }
+    let first = which.0
+    let count = std.num.min(which.1, KEPT)
+    for i in 0..count {
+        let number = (first + i) & 0xffff
+        // How long ago that number was used.
+        let ago = (p.number.to_u64() + 65_536 - number) & 0xffff
+        if ago == 0 || ago > p.kept.len() || ago > p.made { continue }
+        let reply: Vec<u8> = [0x80, 0xd6, request[2], request[3]]
+        reply.append_move(p.packet((p.made - ago) % KEPT).to_vec())
+        out.push(move reply)
+    }
+    out
+}

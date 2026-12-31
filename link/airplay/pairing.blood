@@ -1,0 +1,303 @@
+/// How a speaker of the second generation and we come to trust each other, and the encrypted
+/// channel that follows. The exchange is the one HomeKit accessories use.
+namespace link.airplay
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No connection, or no answer in time.
+    Unreachable
+    /// The speaker said something that makes no sense.
+    Garbled
+    /// The speaker said no, with this status.
+    Refused { status: u64 }
+    /// It wants a code from its screen first. Pair with it once.
+    NeedsCode
+    /// It wants a password, which Emberline does not support yet.
+    NeedsPassword
+    /// The code or the stored pairing is wrong.
+    NotTrusted
+}
+
+/// What pairing once with a code leaves behind. Keep it private.
+@derive(std.Json, Eq)
+pub struct Pairing {
+    /// Our name and secret, in hexadecimal.
+    pub us: str
+    pub secret: str
+    /// The speaker's name and public key.
+    pub them: str
+    pub key: str
+}
+
+/// Speakers that let anyone in all use this code.
+pub const OPEN_CODE: str = "3939"
+priv const USER: str = "Pair-Setup"
+
+// The numbers of the parts that a pairing message is made of.
+priv const METHOD: u8 = 0
+priv const WHO: u8 = 1
+priv const SALT: u8 = 2
+priv const KEY: u8 = 3
+priv const PROOF: u8 = 4
+priv const SEALED: u8 = 5
+priv const STATE: u8 = 6
+priv const ERROR: u8 = 7
+priv const SIGNATURE: u8 = 10
+priv const FLAGS: u8 = 19
+
+/// A message's parts, each with a number, a length and its bytes. Long ones are split.
+fn parts(list: Vec<(u8, Vec<u8>)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in list {
+        let at: u64 = 0
+        while true {
+            let n = std.num.min(p.1.len() - at, 255)
+            out.push(p.0)
+            out.push(n.to_u8())
+            out.append_move(p.1.view_of()[at..at + n].to_vec())
+            at += n
+            if at >= p.1.len() { break }
+        }
+    }
+    out
+}
+
+fn part(from: [u8], number: u8) -> Option<Vec<u8>> {
+    let out: Option<Vec<u8>> = .None
+    let at: u64 = 0
+    let last: u8 = 255
+    while at + 2 <= from.len() {
+        let n = from[at + 1].to_u64()
+        if at + 2 + n > from.len() { return .None }
+        if from[at] == number {
+            // Only pieces that follow each other belong together.
+            if out.is_some() && last != number { return out }
+            let so_far = out ?? []
+            so_far.append_move(from[at + 2..at + 2 + n].to_vec())
+            out = .Some(move so_far)
+        }
+        last = from[at]
+        at += 2 + n
+    }
+    out
+}
+
+/// Checks that the speaker is at this step and content, and returns nothing else.
+priv fn expect_state(from: [u8], state: u8) fails { Error } {
+    if part(from, ERROR).is_some() { fail .NotTrusted }
+    if part(from, STATE) != .Some([state]) { fail .Garbled }
+}
+
+fn hash(pieces: Vec<Vec<u8>>) -> Vec<u8> {
+    let h = std.crypto.Sha512.new()
+    for p in pieces { h.update(p) }
+    h.finish()[0..64].to_vec()
+}
+
+fn fixed32(b: [u8]) -> [u8; 32] fails { Error } {
+    if b.len() != 32 { fail .Garbled }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = b[i] }
+    out
+}
+
+/// A key for one purpose, made from a shared secret.
+fn derive(secret: [u8], salt: str, purpose: str) -> [u8; 32] {
+    let first = std.crypto.hkdf_sha512_extract(std.bytes.of_str(salt), secret)
+    let out: [u8; 32] = [0; 32]
+    let made = std.crypto.hkdf_sha512_expand(first, std.bytes.of_str(purpose), 32) ?? []
+    for i in 0..made.len() { out[i] = made[i] }
+    out
+}
+
+/// Encrypts a pairing message. Each has its own eight-letter label, so no nonce is used twice.
+priv fn label(text: str) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    for i in 0..8u64 { out[4 + i] = text.byte(i) }
+    out
+}
+
+priv fn seal(key: [u8; 32], name: str, plain: Vec<u8>) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(key, label(name), [], plain, mut out) catch { _ => fail Error.Garbled }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn unseal(key: [u8; 32], name: str, sealed: Vec<u8>) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(key, label(name), [], sealed, mut out) catch { _ => fail Error.NotTrusted }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Proves to a speaker that we know its code, without sending it (SRP, RFC 5054, with SHA-512).
+pub struct CodeProof { priv prime: std.bigint.BigInt, priv secret: std.bigint.BigInt, priv ours: Vec<u8>, priv proof: Vec<u8>, pub shared: Vec<u8> }
+
+/// `random` must be 32 bytes from a secure source.
+pub fn CodeProof.new(random: Vec<u8>) -> CodeProof {
+    let prime = std.bigint.BigInt.parse_radix(PRIME, 16) ?? std.bigint.BigInt.from_u64(0)
+    let secret = from_bytes(random)
+    let ours = to_bytes(power(std.bigint.BigInt.from_u64(5), secret, prime))
+    CodeProof { prime, secret, ours, proof: [], shared: [] }
+}
+
+/// The first message. Without a code to type in, the speaker keeps nothing (`forget`).
+pub fn first_setup(forget: bool) -> Vec<u8> {
+    let list: Vec<(u8, Vec<u8>)> = [(METHOD, [0]), (STATE, [1])]
+    if forget { list.push((FLAGS, [16])) }
+    parts(list)
+}
+
+/// Answers the speaker's salt and number. What the encryption keys come from is then in `shared`.
+pub fn CodeProof.answer(mut c: CodeProof, said: [u8], code: str) -> Vec<u8> fails { Error } {
+    expect_state(said, 2)?
+    let salt = part(said, SALT) ?? fail Error.Garbled
+    let theirs = part(said, KEY) ?? fail Error.Garbled
+    if theirs.len() > SIZE { fail Error.Garbled }
+    let b = from_bytes(theirs)
+    let n = c.prime.clone()
+    // The check that keeps a false speaker from choosing the result.
+    if b == std.bigint.BigInt.from_u64(0) || b >= n { fail Error.Garbled }
+    let wide = to_bytes(b)
+    let five = std.bigint.BigInt.from_u64(5)
+    let k = from_bytes(hash([to_bytes(n), to_bytes(five)]))
+    let u = from_bytes(hash([c.ours.clone(), wide.clone()]))
+    let x = from_bytes(hash([salt.clone(), hash([std.bytes.of_str("$USER:$code")])]))
+    let mask = k.mul(power(five, x, n)).rem(n) ?? fail Error.Garbled
+    let s = to_bytes(power(b.add(n).sub(mask), c.secret.add(u.mul(x)), n))
+    c.shared = hash([trim(s)])
+    let mixed = hash([to_bytes(n)])
+    let small = hash([[5]])
+    for i in 0..mixed.len() { mixed[i] = mixed[i] ^ small[i] }
+    c.proof = hash([mixed, hash([std.bytes.of_str(USER)]), salt.clone(), trim(c.ours), trim(wide), c.shared.clone()])
+    parts([(STATE, [3]), (KEY, c.ours.clone()), (PROOF, c.proof.clone())])
+}
+
+/// Without the zeros in front.
+priv fn trim(b: Vec<u8>) -> Vec<u8> {
+    for i in 0..b.len() { if b[i] != 0 { return b.view_of()[i..b.len()].to_vec() } }
+    []
+}
+
+/// Checks that the speaker knows the code too.
+pub fn CodeProof.check(c: CodeProof, said: [u8]) fails { Error } {
+    expect_state(said, 4)?
+    let want = hash([trim(c.ours), c.proof.clone(), c.shared.clone()])
+    if !std.crypto.ct_eq(part(said, PROOF) ?? [], want) { fail Error.NotTrusted }
+}
+
+/// Tells the speaker who we are, so it knows us next time. `secret` is 32 random bytes to keep.
+pub fn CodeProof.introduce(c: CodeProof, us: str, secret: Vec<u8>) -> Vec<u8> fails { Error } {
+    let seed = fixed32(secret)?
+    let public = std.crypto.ed25519_public(seed)[0..32].to_vec()
+    let name = std.bytes.of_str(us)
+    let claim = derive(c.shared, "Pair-Setup-Controller-Sign-Salt", "Pair-Setup-Controller-Sign-Info")[0..32].to_vec()
+    claim.append_move(name.clone())
+    claim.append_move(public.clone())
+    let signed = std.crypto.ed25519_sign_bytes(seed, claim)[0..64].to_vec()
+    let key = derive(c.shared, "Pair-Setup-Encrypt-Salt", "Pair-Setup-Encrypt-Info")
+    parts([(STATE, [5]), (SEALED, seal(key, "PS-Msg05", parts([(WHO, name), (KEY, public), (SIGNATURE, signed)]))?)])
+}
+
+/// Reads who the speaker is, which completes the pairing.
+pub fn CodeProof.finish(c: CodeProof, said: [u8], us: str, secret: Vec<u8>) -> Pairing fails { Error } {
+    expect_state(said, 6)?
+    let key = derive(c.shared, "Pair-Setup-Encrypt-Salt", "Pair-Setup-Encrypt-Info")
+    let inner = unseal(key, "PS-Msg06", part(said, SEALED) ?? fail Error.Garbled)?
+    let who = part(inner, WHO) ?? fail Error.Garbled
+    let public = part(inner, KEY) ?? fail Error.Garbled
+    let claim = derive(c.shared, "Pair-Setup-Accessory-Sign-Salt", "Pair-Setup-Accessory-Sign-Info")[0..32].to_vec()
+    claim.append_move(who.clone())
+    claim.append_move(public.clone())
+    if std.crypto.ed25519_verify_bytes(fixed32(public)?, claim, part(inner, SIGNATURE) ?? []) is .Invalid { fail Error.NotTrusted }
+    let them = std.bytes.to_str(who) catch { _ => fail Error.Garbled }
+    Pairing { us: us.clone(), secret: std.enc.hex_str(secret), them, key: std.enc.hex_str(public) }
+}
+
+priv fn unhex(text: str) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let _ = out.push_hex_decoded(text) catch { _ => fail Error.NotTrusted }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Shows a speaker that knows us that it is us, and checks that it is still the same speaker.
+pub struct Greeting { priv secret: [u8; 32], priv ours: Vec<u8>, pub shared: Vec<u8> }
+
+/// `random` must be 32 bytes from a secure source.
+pub fn Greeting.new(random: Vec<u8>) -> Greeting fails { Error } {
+    let secret = fixed32(random)?
+    Greeting { secret, ours: std.crypto.x25519_public(secret)[0..32].to_vec(), shared: [] }
+}
+
+pub fn Greeting.first(g: Greeting) -> Vec<u8> { parts([(STATE, [1]), (KEY, g.ours.clone())]) }
+
+pub fn Greeting.answer(mut g: Greeting, said: [u8], p: Pairing) -> Vec<u8> fails { Error } {
+    expect_state(said, 2)?
+    let theirs = part(said, KEY) ?? fail Error.Garbled
+    let shared = std.crypto.x25519_shared(g.secret, fixed32(theirs)?) catch { _ => fail Error.Garbled }
+    g.shared = shared[0..32].to_vec()
+    let key = derive(g.shared, "Pair-Verify-Encrypt-Salt", "Pair-Verify-Encrypt-Info")
+    let inner = unseal(key, "PV-Msg02", part(said, SEALED) ?? fail Error.Garbled)?
+    if part(inner, WHO) != .Some(std.bytes.of_str(p.them)) { fail Error.NotTrusted }
+    let claim = theirs.clone()
+    claim.append_move(std.bytes.of_str(p.them))
+    claim.append_move(g.ours.clone())
+    if std.crypto.ed25519_verify_bytes(fixed32(unhex(p.key)?)?, claim, part(inner, SIGNATURE) ?? []) is .Invalid { fail Error.NotTrusted }
+    let mine = g.ours.clone()
+    mine.append_move(std.bytes.of_str(p.us))
+    mine.append_move(theirs.clone())
+    let signed = std.crypto.ed25519_sign_bytes(fixed32(unhex(p.secret)?)?, mine)[0..64].to_vec()
+    parts([(STATE, [3]), (SEALED, seal(key, "PV-Msg03", parts([(WHO, std.bytes.of_str(p.us)), (SIGNATURE, signed)]))?)])
+}
+
+pub fn Greeting.check(said: [u8]) fails { Error } { expect_state(said, 4)? }
+
+/// One direction of the encrypted connection. The counter makes a repeated or moved piece fail.
+@derive(Copy)
+pub struct Lane { priv key: [u8; 32], priv count: u64 }
+
+/// The most a speaker takes in one piece.
+priv const PIECE: u64 = 1024
+
+priv fn Lane.nonce(mut l: Lane) -> [u8; 12] {
+    let out = count_nonce(l.count)
+    l.count += 1
+    out
+}
+
+fn count_nonce(count: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    for i in 0..8u64 { out[4 + i] = (count >> (8 * i) & 255).to_u8() }
+    out
+}
+
+/// What we send and what we hear, for commands or for the speaker's own events.
+pub fn command_lanes(shared: [u8]) -> (Lane, Lane) {
+    (Lane { key: derive(shared, "Control-Salt", "Control-Write-Encryption-Key"), count: 0 }, Lane { key: derive(shared, "Control-Salt", "Control-Read-Encryption-Key"), count: 0 })
+}
+
+/// The speaker is the one that asks on this connection, so its names are the other way round.
+pub fn event_lanes(shared: [u8]) -> (Lane, Lane) {
+    (Lane { key: derive(shared, "Events-Salt", "Events-Read-Encryption-Key"), count: 0 }, Lane { key: derive(shared, "Events-Salt", "Events-Write-Encryption-Key"), count: 0 })
+}
+
+pub fn Lane.seal(mut l: Lane, plain: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    let at: u64 = 0
+    while at < plain.len() {
+        let n = std.num.min(plain.len() - at, PIECE)
+        let size: Vec<u8> = [(n & 255).to_u8(), (n >> 8).to_u8()]
+        out.push_bytes(size)
+        std.crypto.chacha20_poly1305_seal(l.key, l.nonce(), size, plain[at..at + n], mut out) catch { _ => fail Error.Garbled }
+        at += n
+    }
+}
+
+/// Moves every whole piece from `sealed` to `out`.
+pub fn Lane.open(mut l: Lane, mut sealed: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { Error } {
+    while sealed.len() >= 2 {
+        let n = sealed.byte(0).to_u64() | sealed.byte(1).to_u64() << 8
+        if sealed.len() < 2 + n + 16 { return }
+        let v = sealed.view_of()
+        std.crypto.chacha20_poly1305_open(l.key, l.nonce(), v[0..2], v[2..18 + n], mut out) catch { _ => fail Error.Garbled }
+        sealed.consume(18 + n)
+    }
+}
