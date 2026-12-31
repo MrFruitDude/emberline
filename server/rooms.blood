@@ -31,6 +31,8 @@ pub shareable service Rooms {
     /// Makes all rooms that play louder or softer together, keeping their balance. Returns each
     /// room's new volume.
     fn set_all(percent: u64) -> Vec<(str, u64)>
+    /// What a room's speaker last said, or was told.
+    fn volume(name: str) -> Option<u64>
     /// The loudest room that plays, or `None` before any speaker reported.
     fn loudest() -> Option<u64>
     fn order(name: str, by_cast: bool) -> VolumeOrder
@@ -118,6 +120,12 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
                 out.push((p.rooms[i].name.clone(), p.rooms[i].order.percent))
             }
             out
+        })
+    }
+    fn volume(name: str) -> Option<u64> {
+        Shared.with_mutex(plan, { p =>
+            for r in p.rooms { if r.name == name { return r.volume } }
+            Option<u64>.None
         })
     }
     fn loudest() -> Option<u64> { Shared.with_mutex(plan, { p => p.loudest() }) }

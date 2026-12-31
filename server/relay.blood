@@ -59,7 +59,8 @@ pub shareable service Relays {
     fn stalled(token: str)
     /// Whether what is heard now should not be. `playing` is the present programme.
     fn quiet(token: str, now: i64, playing: u64) -> bool
-    fn account(token: str) -> Option<Account>
+    /// How the session with this token is going, or the one with the speaker at this address.
+    fn account(who: str) -> Option<Account>
 }
 
 /// The mute comes off this long after the unwanted sound has passed.
@@ -162,11 +163,12 @@ pub layer Relays.Memory: Relays needs { std.os.Libc } {
             all[i].quiet(now, playing)
         })
     }
-    fn account(token: str) -> Option<Account> {
+    fn account(who: str) -> Option<Account> {
         Shared.with_mutex(relays, { all =>
-            let i = find_relay(all, token) ?? return Option<Account>.None
-            let r = all[i]
-            .Some(Account { line: r.hearing.line, jumpy_us: r.hearing.jumpiness(), off_us: r.off_us, worst_us: r.worst_us, slid: r.slid, places: r.places, stalls: r.stalls })
+            for r in all {
+                if r.token == who || r.peer == who { return .Some(Account { line: r.hearing.line, jumpy_us: r.hearing.jumpiness(), off_us: r.off_us, worst_us: r.worst_us, slid: r.slid, places: r.places, stalls: r.stalls }) }
+            }
+            Option<Account>.None
         })
     }
 }

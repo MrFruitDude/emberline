@@ -67,5 +67,11 @@ pub fn keep_speakers()
         }
     }
     defer { std.sys.Net.close(move listener) ?? () }
+    serve_speakers(listener)
+}
+
+/// Serves whoever connects to `listener` until the program ends.
+pub fn serve_speakers(listener: std.os.Fd)
+    needs { State, http.SseHub, Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     std.tasks.for_n_unordered(PLACES, PLACES, { _ => serve_place(listener) })
 }

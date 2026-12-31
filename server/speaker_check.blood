@@ -22,7 +22,7 @@ priv fn chime(sample: u64) -> i64 {
     (out * 1_600.0).to_i64()
 }
 
-priv fn sound(n: u64, is_chime: bool) -> Vec<u8> {
+pub fn sound(n: u64, is_chime: bool) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(server.CHUNK_BYTES)
     let frames = server.CHUNK_BYTES / 4
     for i in 0..frames {
