@@ -2,7 +2,8 @@
 namespace server
 
 /// Open to the home network, unlike the web page. A speaker can only listen here: nothing it sends
-/// reaches the lights, the heating or the page.
+/// reaches the lights, the heating or the page. The exception is a display that was given the
+/// permission by hand, which proves itself with its key. See `tunnel.blood` and `displays.blood`.
 pub const SPEAKER_PORT: u16 = 8929
 /// Connections served at once. Each one costs a thread, but only while it is there.
 priv const PLACES: u64 = 32
@@ -16,11 +17,11 @@ priv fn why(e: link.speaker.Ended) -> str {
     }
 }
 
-priv fn serve_speaker(fd: std.os.Fd)
+priv fn serve_speaker(fd: std.os.Fd, web_port: u16)
     needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let who: Option<str> = .None
     let asked: Option<str> = .None
-    let end = run_guest(fd, "Emberline", { s, is_in =>
+    let end = run_guest(fd, "Emberline", web_port, { s, is_in =>
         if !is_in {
             asked = .Some(s.id.clone())
             tell_strangers(.None)
@@ -38,6 +39,7 @@ priv fn serve_speaker(fd: std.os.Fd)
         }
         who = .Some(s.name.clone())
         publish(now, unix_ms())
+        show_displays()
         tell_groups()
     }) catch {
         link.speaker.Ended.Broken => why(.Broken)
@@ -69,6 +71,12 @@ pub fn keep_speakers()
 /// Serves whoever connects to `listener` until the program ends.
 pub fn serve_speakers(listener: std.os.Fd)
     needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    serve_speakers_with(listener, PORT)
+}
+
+/// The same, with the web interface for displays on another port of this machine.
+pub fn serve_speakers_with(listener: std.os.Fd, web_port: u16)
+    needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
     // One place answers the door, and everyone who comes in gets a task of their own.
     let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1)
     defer std.sync.Channel.close_drain(move door, { move fd => std.sys.Net.close_quiet(move fd) })
@@ -80,7 +88,7 @@ pub fn serve_speakers(listener: std.os.Fd)
             match move came {
                 .Ok(fd) => {
                     if guests.len_linear() >= PLACES { std.sys.Net.close(move fd) ?? () } else {
-                        guests.push_linear(fork { serve_guest(door) })
+                        guests.push_linear(fork { serve_guest(door, web_port) })
                         if door.send(move fd) is .Err(e) { turn_away(move e) }
                     }
                 }
@@ -101,10 +109,10 @@ priv fn turn_away(move e: std.sync.SendError<std.os.Fd>) needs { std.sys.Net } {
 }
 
 /// Takes over whoever just came through the door.
-priv fn serve_guest(door: std.sync.Channel<std.os.Fd>)
+priv fn serve_guest(door: std.sync.Channel<std.os.Fd>, web_port: u16)
     needs { State, http.SseHub, Programme, Relays, Rooms, Groups, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let fd = door.recv() catch { _ => return }
-    serve_speaker(fd)
+    serve_speaker(fd, web_port)
     std.sys.Net.close(move fd) ?? ()
 }
 

@@ -1,0 +1,114 @@
+/// Which displays may see and control the home. A display is a speaker with a screen that knows the
+/// home role, such as a Portal with its own launcher. Everybody on the home network can say hello as
+/// one, so the permission belongs to a display's key and is only ever given by hand.
+namespace server
+
+@derive(std.Json, Eq, Show)
+pub struct ShownDisplay { pub name: str, pub code: str, pub control: bool }
+
+pub fn shown_displays() -> Vec<ShownDisplay> needs { Keyring } {
+    Keyring.displays().map { d => ShownDisplay { name: d.name.clone(), code: d.code.clone(), control: Keyring.may_control(d.id) } }
+}
+
+/// Tells the page which displays there are. Repeats cost nothing.
+pub fn show_displays() needs { State, http.SseHub, Keyring, std.sys.Clock } {
+    publish(shown_displays().map { d => core.Report { id: "display.${slug(d.name)}.control", name: .Some(d.name.clone()), value: .Switch(d.control) } }, unix_ms())
+}
+
+pub fn display_things() -> Vec<Thing> {
+    [
+        Thing {
+            name: "displays", one: "display", about: "A screen that can show and control this home, once a person allowed it", prefix: "display.", key: "control", words: "screen portal permission access"
+            fields: [Field { name: "control", from: "control", kind: .Yes, about: "Whether it may" }]
+        }
+    ]
+}
+
+pub fn display_actions() -> Vec<Action> {
+    [
+        Action {
+            name: "displays.setControl", about: "Lets a display see and control everything here, or takes that away", effect: .Disruptive, path: "/api/display/{name}", route: 241
+            args: [
+                Arg { name: "control", kind: .Yes, required: true }
+                Arg { name: "code", kind: .Text, about: "the six digits the display shows, needed when two have the same name" }
+            ]
+            words: "allow permission trust"
+        }
+        Action { name: "displays.list", about: "The displays that were here, with the six digits that each shows while it is connected", effect: .Read, gives: "{name: string, code: string, control: boolean}[]" }
+    ]
+}
+
+/// "418 203" and "418203" are the same code.
+priv fn digits(code: str) -> str { std.text.join(code.split(" "), "") }
+
+priv fn set_control(place: str, on: bool, code: str) -> Done needs { State, http.SseHub, Keyring, Rooms, std.sys.Clock } {
+    let fits = Keyring.displays().filter { d => slug(d.name) == slug(place) && (code.is_empty() || digits(d.code) == digits(code)) }
+    if fits.is_empty() { return Done.refused(404, "no display with that name${if code.is_empty() { "" } else { " and code" }} has been here") }
+    if fits.len() > 1 { return Done.refused(409, "several displays have that name. Give the code that the right one shows") }
+    let saved = Keyring.let_control(fits[0], on)
+    show_displays()
+    // It waits for something to happen.
+    Rooms.nudge()
+    if saved { Done.accepted() } else { Done.refused(500, "it works now, but could not be stored") }
+}
+
+/// Carries out the actions of this file.
+pub fn perform_display(name: str, target: str, args: std.json.Value) -> Done needs { State, http.SseHub, Keyring, Rooms, std.sys.Clock } {
+    match name {
+        "displays.list" => Done { status: 200, data: std.json.encode(shown_displays()) }
+        "displays.setControl" => {
+            let on = if args.get_view("control") is .Some(v) { v.as_bool() ?? false } else { false }
+            let code: str = if args.get_view("code") is .Some(v) { "${v.as_str() ?? ""}" } else { "" }
+            set_control(target, on, code)
+        }
+        _ => Done.refused(404, "there is no action \"$name\"")
+    }
+}
+
+/// The things and actions of this file, in front of those of `Actions` below it.
+pub layer Actions.Displays: Actions needs { Actions, State, http.SseHub, Keyring, Rooms, std.sys.Clock } {
+    fn things() -> Vec<Thing> {
+        let all = Actions.things()
+        all.append_move(display_things())
+        all
+    }
+    fn all() -> Vec<Action> {
+        let list = Actions.all()
+        list.append_move(display_actions())
+        list
+    }
+    fn perform(name: str, target: str, args: std.json.Value) -> Done {
+        if find_action(display_actions(), name).is_none() { return Actions.perform(name, target, args) }
+        perform_display(name, target, args)
+    }
+}
+
+priv const LIST: u32 = 240
+priv const SET: u32 = 241
+
+/// Adds the displays to the web interface below it.
+pub layer DisplayPages(access: view Access): http.Exchange needs { http.Exchange, State, http.SseHub, Keyring, Rooms, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        b.add(.Get, "/api/displays", LIST)?
+        b.add(.Post, "/api/display/{name}", SET)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if (meta.route_id != LIST && meta.route_id != SET) || http.unmatched_response(req).is_some() { return http.Exchange.handle(meta, mut req, body) }
+        if !is_allowed(req.header("host"), req.header("tailscale-user-login"), access.owner) {
+            return .Reply(http.Response.text(403, "this account may not use this home\n"))
+        }
+        // A display never decides who else may come in.
+        if req.header(FROM_DISPLAY).is_some() { return .Reply(http.Response.text(403, "a display cannot do this. Use a phone or the server itself\n")) }
+        if meta.route_id == LIST { return .Reply(http.Response.json(200, shown_displays()).with_header("Cache-Control", "no-store")) }
+        // As in `Web`: other websites cannot add this header.
+        if req.header("x-emberline").is_none() { return .Reply(http.Response.text(403, "missing X-Emberline header\n")) }
+        let action = display_actions()[0].clone()
+        let args = action.web_args(mut req) catch { http.Answered { answer } => return .Reply(answer) }
+        let target = ""
+        std.url.decode_segment(req.param(0) ?? "", mut target) catch { _ => return .Reply(http.Response.text(400, "that is not a name\n")) }
+        .Reply(perform_display(action.name, target, args).answer())
+    }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict { http.Exchange.check_head(meta, req) }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) { http.Exchange.on_close(meta, reason) }
+}

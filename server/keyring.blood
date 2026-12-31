@@ -5,8 +5,19 @@ namespace server
 @derive(std.Json)
 priv struct SavedKey { id: str, key: str }
 
+/// A display that shows Emberline, by its key and the name it goes by.
+@derive(std.Json, Eq, Show)
+pub struct Display {
+    pub id: str
+    pub name: str
+    /// Six digits that it shows too, new with every connection. Never stored.
+    @std.Json(omit_empty)
+    pub code: str = ""
+}
+
+/// `control` lists the displays that may control the home. New ones never may.
 @derive(std.Json)
-priv struct SavedKeys { identity: str, speakers: Vec<SavedKey> }
+priv struct SavedKeys { identity: str, speakers: Vec<SavedKey>, control: Vec<Display> = [] }
 
 pub shareable service Keyring {
     /// 88 secret bytes that make up our identity.
@@ -16,16 +27,28 @@ pub shareable service Keyring {
     fn expect(s: link.speaker.Secret)
     /// Stores a speaker's lasting key. Returns false if it could not be saved.
     fn keep(id: str, key: [u8; 32]) -> bool
+    /// Whether the display with this key may see and control the home.
+    fn may_control(id: str) -> bool
+    /// Gives or takes that permission. Returns false if it could not be saved, and then it holds
+    /// only until the program ends.
+    fn let_control(d: Display, on: bool) -> bool
+    /// Remembers that this display is here and could control the home. `code` is what it shows now.
+    fn meet(id: str, name: str, code: str)
+    /// The displays that were here since the start, and those that have the permission.
+    fn displays() -> Vec<Display>
 }
 
-pub struct Keys { priv identity: Vec<u8>, priv known: Vec<link.speaker.Secret> }
+pub struct Keys { priv identity: Vec<u8>, priv known: Vec<link.speaker.Secret>, priv control: Vec<Display>, priv met: Vec<Display> }
+
+/// Strangers can say hello too, so only so many are remembered.
+priv const MOST_MET: u64 = 32
 
 priv fn save_keys(k: Keys, dir: str) -> bool needs { std.sys.Fs } {
     let speakers: Vec<SavedKey> = []
     for s in k.known {
         if s.proof == .Lasting { speakers.push(SavedKey { id: s.id.clone(), key: std.enc.hex_32(s.key) }) }
     }
-    let all = SavedKeys { identity: std.enc.hex_str(k.identity), speakers }
+    let all = SavedKeys { identity: std.enc.hex_str(k.identity), speakers, control: k.control.clone() }
     (try save_private_in(dir, "speakers.json", std.json.encode(all))).is_ok()
 }
 
@@ -41,8 +64,11 @@ priv fn read_keys(text: str) -> Keys fails { std.json.Bad, std.Malformed } {
     }
     let identity = std.enc.hex_decode_vec(saved.identity)?
     if identity.len() != link.noise.IDENTITY_LEN { fail std.Malformed { at: 0 } }
-    Keys { identity, known }
+    Keys { identity, known, control: saved.control, met: [] }
 }
+
+/// No keys at all, for tests of other things.
+pub fn Keys.none() -> Keys { Keys { identity: [], known: [], control: [], met: [] } }
 
 /// Opens the stored keys, or makes a new identity the first time. A damaged file is an error, so
 /// that a mistake never silently replaces the identity every speaker trusts.
@@ -56,7 +82,7 @@ pub fn open_keys(dir: str) -> Keys needs { std.sys.Fs, std.sys.Random } fails { 
         return read_keys(text) catch { _ => fail BadConfig { why: "speakers.json is damaged" } }
     }
     let identity = std.sys.Random.bytes(link.noise.IDENTITY_LEN) catch { _ => fail BadConfig { why: "no secure random numbers" } }
-    let k = Keys { identity, known: [] }
+    let k = Keys { identity, known: [], control: [], met: [] }
     if !save_keys(k, dir) { fail BadConfig { why: "speakers.json could not be saved" } }
     k
 }
@@ -78,6 +104,28 @@ pub layer Keyring.File(move keys: Keys, move dir: str): Keyring needs { std.sys.
             k.known.retain { x => x.id != id }
             k.known.push(link.speaker.Secret { id: id.clone(), key, proof: .Lasting })
             save_keys(k, dir)
+        })
+    }
+    fn may_control(id: str) -> bool { Shared.with_mutex(held, { k => k.control.any({ d => d.id == id }) }) }
+    fn let_control(d: Display, on: bool) -> bool {
+        Shared.with_mutex(held, { mut k =>
+            k.control.retain { x => x.id != d.id }
+            if on { k.control.push(Display { id: d.id.clone(), name: d.name.clone() }) }
+            save_keys(k, dir)
+        })
+    }
+    fn meet(id: str, name: str, code: str) {
+        Shared.with_mutex(held, { mut k =>
+            k.met.retain { x => x.id != id }
+            if k.met.len() >= MOST_MET { let _ = try k.met.remove(0) }
+            k.met.push(Display { id: id.clone(), name: name.clone(), code: code.clone() })
+        })
+    }
+    fn displays() -> Vec<Display> {
+        Shared.with_mutex(held, { k =>
+            let all = k.met.clone()
+            for d in k.control { if !all.any({ x => x.id == d.id }) { all.push(d.clone()) } }
+            all
         })
     }
 }

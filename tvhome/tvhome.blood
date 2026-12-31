@@ -21,9 +21,10 @@ pub enum Action {
 /// The clock goes off by itself after this long, in case "stop" never arrives.
 pub const LONGEST_MS: i64 = 14_400_000
 
-pub struct Displays { priv since_ms: Option<i64> }
+/// `sure` is false until the first message: a clock may still be on from before Emberline started.
+pub struct Displays { priv since_ms: Option<i64>, priv sure: bool }
 
-pub fn Displays.new() -> Displays { Displays { since_ms: .None } }
+pub fn Displays.new() -> Displays { Displays { since_ms: .None, sure: false } }
 pub fn Displays.is_on(s: Displays) -> bool { s.since_ms.is_some() }
 
 /// Sound may only come from a plain address inside this home, `http://10.0.0.N:PORT/...`.
@@ -50,10 +51,12 @@ pub fn Displays.hear(mut s: Displays, m: Message, now_ms: i64) -> Option<Action>
         "start" => {
             if s.is_on() { return .None }
             s.since_ms = .Some(now_ms)
+            s.sure = true
             .Some(.Clock(true))
         }
         "stop" => {
-            if !s.is_on() { return .None }
+            if !s.is_on() && s.sure { return .None }
+            s.sure = true
             s.since_ms = .None
             .Some(.Clock(false))
         }

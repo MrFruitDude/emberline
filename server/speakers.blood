@@ -288,19 +288,20 @@ priv const SILENT_US: i64 = 40_000_000
 pub fn run_speaker(fd: std.os.Fd, name: str) -> str
     needs { Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { link.speaker.Ended, std.sys.IoError } {
-    run_speaker_with(fd, name, { _ => () })?
+    run_speaker_with(fd, name, PORT, { _ => () })?
 }
 
-/// The same, and calls `on_news` once the speaker can play and whenever its volume changes.
-pub fn run_speaker_with(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker) -> ()) -> str
+/// The same, and calls `on_news` once the speaker can play and whenever its volume changes. The web
+/// interface for displays is on `web_port` of this machine.
+pub fn run_speaker_with(fd: std.os.Fd, name: str, web_port: u16, on_news: (link.speaker.Speaker) -> ()) -> str
     needs { Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { link.speaker.Ended, std.sys.IoError } {
-    run_guest(fd, name, { s, is_in => if is_in { on_news(s) } })?
+    run_guest(fd, name, web_port, { s, is_in => if is_in { on_news(s) } })?
 }
 
 /// The same, and also calls `on_news` with `false` when the speaker has to wait until somebody lets
 /// it in.
-pub fn run_guest(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker, bool) -> ()) -> str
+pub fn run_guest(fd: std.os.Fd, name: str, web_port: u16, on_news: (link.speaker.Speaker, bool) -> ()) -> str
     needs { Programme, Relays, Rooms, Keyring, link.noise.Curve, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { link.speaker.Ended, std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
@@ -348,6 +349,10 @@ pub fn run_guest(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker, bool)
     let early: i64 = 0
     let writing = false
     let wake_at: i64 = opened
+    let home = Tunnel.new(web_port)
+    // What a display was last told about its permission.
+    let allowed: Option<bool> = .None
+    defer Tunnel.close(move home)
     while !std.tasks.scope_cancelled() {
         events.clear()
         // What does not fit in the socket waits here, until there is room.
@@ -365,6 +370,7 @@ pub fn run_guest(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker, bool)
             if got == 0 { return s.speaker.name.clone() }
             heard = arrived
         }
+        for f in home.hear(mut poller, events) { if s.has_home() { queue(mut tx, [s.home_piece(f.0, true, f.1)?]) } }
         if !joined {
             let seen: u64 = 0
             if (try http.scan_head(rx.view_of(), mut seen)) is .Ok(end) {
@@ -400,6 +406,9 @@ pub fn run_guest(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker, bool)
                     // The only messages with an answer, once it plays, are questions for the time.
                     if s.is_ready() && !out.is_empty() { asked = true }
                     queue(mut tx, out)
+                    for a in std.mem.take(mut s.asks) {
+                        if home.take(mut poller, a, s.speaker.name) is .Some(no) { queue(mut tx, [s.home_piece(no.0, true, no.1)?]) }
+                    }
                     if event == .Some(.Paired) {
                         let .Some(key) = s.new_key else { fail link.speaker.Ended.Broken }
                         // Only confirm what is really stored, or the speaker would trust a key we lost.
@@ -430,6 +439,7 @@ pub fn run_guest(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker, bool)
                 .Welcome(room) => {
                     welcome = true
                     s.speaker.name = room.clone()
+                    if s.offers_home { Keyring.meet(s.speaker.id, room, s.speaker.code) }
                     told = s.speaker.volume
                     on_news(s.speaker, true)
                     std.sys.Stdio.eprintln("Speaker joined: ${s.speaker.name}, free: ${s.speaker.available}, holds ${s.speaker.capacity} bytes")
@@ -446,6 +456,14 @@ pub fn run_guest(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker, bool)
             }
         }
         if welcome {
+            // Asked every time round, so that a permission counts from the moment it is given or taken.
+            let may = s.offers_home && Keyring.may_control(s.speaker.id)
+            if s.offers_home && allowed != .Some(may) {
+                allowed = .Some(may)
+                queue(mut tx, s.let_home(may)?)
+                if may { queue(mut tx, [s.tell_room(slug(s.speaker.name))?]) }
+                home.clear(mut poller)
+            }
             // Taken out while it was here.
             if !s.is_paired() && !(Rooms.knock(Stranger { id: s.speaker.id.clone(), name: s.speaker.name.clone(), code: "" }) is .Welcome { .. }) { return s.speaker.name.clone() }
             if s.speaker.volume != told {
@@ -527,6 +545,17 @@ pub fn run_guest(fd: std.os.Fd, name: str, on_news: (link.speaker.Speaker, bool)
             asked = false
         }
         flush(fd, mut tx)?
+        // The home's turn, once the sound has had what it can take. While music plays, only one piece
+        // goes out before the sound is looked after again.
+        while s.has_home() && tx.len() == 0 {
+            let .Some(piece) = home.next(mut poller, run != 0) else { break }
+            queue(mut tx, [s.home_piece(piece.id, piece.last, piece.bytes)?])
+            flush(fd, mut tx)?
+            if run != 0 {
+                wake_at = steady_us()
+                break
+            }
+        }
     }
     s.speaker.name.clone()
 }

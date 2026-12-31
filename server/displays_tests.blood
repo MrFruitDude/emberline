@@ -1,0 +1,121 @@
+namespace server
+
+test "a request from a display can only be what it looks like" {
+    let r = home_request("POST", "/api/room/den?x=1", "{}", "", false, false, "Living Room") ?? ""
+    assert r.starts_with("POST /api/room/den?x=1 HTTP/1.1\r\nHost: localhost\r\n") && r.contains("X-Emberline-Display: living-room\r\n") && r.ends_with("Content-Length: 2\r\n\r\n{}")
+    assert (home_request("GET", "/", "", "\"ab-br\"", true, true, "x") ?? "").contains("If-None-Match: \"ab-br\"\r\n")
+    for bad in ["", "api", "/a b", "/a\r\nHost: evil", "/é"] { assert home_request("GET", bad, "", "", false, false, "x").is_none() }
+    assert home_request("DELETE", "/", "", "", false, false, "x").is_none()
+    assert home_request("GET", "/", "", "a\r\nTailscale-User-Login: owner", false, false, "x").is_none()
+    assert home_request("POST", "/", "x".repeat(49_153), "", false, false, "x").is_none()
+}
+
+/// Gives back everything, much more than a display has room for.
+fn serve_much(listener: std.os.Fd, much: u64) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) catch { _ => return }
+    let rx = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv_upto(fd, mut rx, 4_096)
+    let _ = try std.sys.Net.send(fd, Vec.filled<u8>(much, 120).view_of())
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Everything that can be sent now, and whether the answer ended.
+fn drain(mut t: Tunnel, mut p: std.sys.Poller, in_music: bool, wait_ms: u64) -> (u64, bool) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let got: u64 = 0
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let news = std.sys.Poll.wait(mut p, mut events, .Some(wait_ms * 1_000_000))?
+        assert t.hear(mut p, events).is_empty()
+        let some = false
+        while t.next(mut p, in_music) is .Some(piece) {
+            some = true
+            assert piece.bytes.len() <= 16_384
+            got += piece.bytes.len()
+            if piece.last { return (got, true) }
+        }
+        if news == 0 && !some { return (got, false) }
+    }
+    (got, false)
+}
+
+test "an answer waits for the display to use it, and waits earlier while music plays" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let p = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut p) ?? () }
+        let t = Tunnel.new(std.sys.Net.local_port(listener)?)
+        defer Tunnel.close(move t)
+        scope {
+            let far = fork { serve_much(listener, 200_000) }
+            defer std.tasks.Task.cancel(move far)
+            assert t.take(mut p, .Fetch { id: 3, method: "GET", path: "/", body: "", tag: "", small: false, quiet: false }, "x").is_none()
+            assert drain(mut t, mut p, true, 100)? == (32_768, false)
+            assert drain(mut t, mut p, false, 100)? == (32_768, false)
+            let _ = t.take(mut p, .More { id: 3, bytes: 16_384 }, "x")
+            assert drain(mut t, mut p, false, 100)? == (16_384, false)
+            let left: u64 = 200_000 - 81_920
+            while left > 0 {
+                let _ = t.take(mut p, .More { id: 3, bytes: 1_000_000 }, "x")
+                let (got, done) = drain(mut t, mut p, false, 100)?
+                left -= got
+                assert got > 0 && done == (left == 0)
+            }
+            assert t.len() == 0
+        }
+        for i in 0..HOME_AT_ONCE { assert t.take(mut p, .Fetch { id: 10 + i, method: "GET", path: "/", body: "", tag: "", small: false, quiet: false }, "x").is_none() }
+        assert t.take(mut p, .Fetch { id: 99, method: "GET", path: "/", body: "", tag: "", small: false, quiet: false }, "x").is_some()
+        let _ = t.take(mut p, .Drop { id: 10 }, "x")
+        assert t.len() == HOME_AT_ONCE - 1
+        t.clear(mut p)
+        assert t.len() == 0
+    }
+}
+
+test "only a person lets a display in, by name and code, and it is remembered" {
+    let access = Access { owner: .None }
+    let page_files = Page.empty()
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("displays")?
+    let path = dir.path()
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let keys = open_keys(path)?
+    provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Keyring.File(move keys, path.clone()), Web("secret-name", "spotify-key", "", access, page_files), DisplayPages(access) } {
+        let page = http.TestServer.new()?
+        Keyring.meet("key-one", "Living Room", "418 203")
+        show_displays()
+        assert !Keyring.may_control("key-one") && State.has_switch("display.living-room.control", false)
+        let post = http.TestReq.post("/api/display/living-room").host("localhost").header("Content-Type", "application/json")
+        let on = r#"{"control":true}"#
+        assert page.call(post.clone().body_text(on)).status == 403
+        let ours = post.header("X-Emberline", "1")
+        assert page.call(ours.clone().header(FROM_DISPLAY, "living-room").body_text(on)).status == 403
+        assert page.call(http.TestReq.get("/api/displays").host("localhost").header(FROM_DISPLAY, "x")).status == 403
+        assert page.call(http.TestReq.get("/api/displays").host("evil.example")).status == 403
+        assert !Keyring.may_control("key-one")
+        // Somebody else took the same name.
+        Keyring.meet("key-two", "Living Room", "000 111")
+        assert page.call(ours.clone().body_text(on)).status == 409
+        assert page.call(ours.clone().body_text(r#"{"control":true,"code":"999 999"}"#)).status == 404
+        assert page.call(ours.clone().body_text(r#"{"control":true,"code":"418203"}"#)).status == 202
+        assert Keyring.may_control("key-one") && !Keyring.may_control("key-two")
+        let list = std.json.decode<Vec<ShownDisplay>>(page.call(http.TestReq.get("/api/displays").host("localhost")).body_text()?)?
+        assert list.len() == 2 && list.any({ d => d.code == "418 203" && d.control })
+    }
+    // After a restart, it still may, and nobody else does.
+    provide { Keyring.File(open_keys(path)?, path.clone()) } {
+        assert Keyring.may_control("key-one") && !Keyring.may_control("key-two") && Keyring.displays().len() == 1
+        assert Keyring.let_control(Display { id: "key-one", name: "Living Room" }, false) && !Keyring.may_control("key-one")
+    }
+    }
+}
+
+test "a settings file from before displays still opens, and nobody may control" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("older")?
+        let path = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write(std.path.join(path, "speakers.json"), std.bytes.of_str("{\"identity\":\"${"00".repeat(link.noise.IDENTITY_LEN)}\",\"speakers\":[]}"))?
+        provide { Keyring.File(open_keys(path)?, path.clone()) } { assert Keyring.displays().is_empty() }
+    }
+}

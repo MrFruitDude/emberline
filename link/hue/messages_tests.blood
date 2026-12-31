@@ -64,3 +64,21 @@ test "a room's light takes the name of its room" {
     let body = r#"{"data":[{"id":"g1","type":"grouped_light","owner":{"rid":"r1"},"on":{"on":true}},{"id":"r1","type":"room","metadata":{"name":"Kitchen"}}]}"#
     assert read_all(std.bytes.of_str(body))?[0].name == .Some("Kitchen")
 }
+
+priv fn held_by(h: core.Home, id: str) -> core.Value { match h.get(id) { .Some(e) => e.value, .None => .Unknown } }
+
+test "a scene says its room and its colours, and a group its lamps" {
+    let body = r#"{"data":[
+      {"id":"s1","type":"scene","metadata":{"name":"Dusk"},"group":{"rid":"r1","rtype":"room"},"status":{"active":"inactive"},
+       "palette":{"color":[{"color":{"xy":{"x":0.64,"y":0.33}}}],"color_temperature":[{"color_temperature":{"mirek":500}}]}},
+      {"id":"s2","type":"scene","metadata":{"name":"Plain"},"group":{"rid":"r1","rtype":"room"},
+       "actions":[{"target":{"rid":"l1"},"action":{"on":{"on":true},"color_temperature":{"mirek":153}}},{"target":{"rid":"l2"},"action":{"on":{"on":false}}}]},
+      {"id":"r1","type":"room","metadata":{"name":"Kitchen"}}]}"#
+    let home = core.Home.new(16)
+    let _ = home.apply(read_all(std.bytes.of_str(body))?, 1)
+    assert held_by(home, "hue.s1.scene_room") == .Text("Kitchen") && held_by(home, "hue.s1.colors") == .Text("#ff0000 #ffa646")
+    assert held_by(home, "hue.s2.colors") == .Text("#fff0e2")
+    let groups: Map<str, Vec<str>> = Map.new()
+    groups.insert("g1", ["l1", "l2"])
+    assert group_reports(groups)[0].id == "hue.g1.lamps" && group_reports(groups)[0].value == .Text("l1 l2")
+}

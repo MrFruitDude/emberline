@@ -54,6 +54,8 @@ priv fn read_resource(r: std.json.Cursor, mut out: Vec<core.Report>) fails { std
             if r.opt_field("status")? is .Some(st) {
                 if st.opt_str("active")? is .Some(a) { add(mut out, rid, "scene", name, .Switch(a != "inactive")) }
             }
+            let colours = scene_colours(r)?
+            if !colours.is_empty() { add(mut out, rid, "colors", name, .Text(std.text.join(colours, " "))) }
         }
         "behavior_instance" => {
             if r.opt_bool("enabled")? is .Some(on) { add(mut out, rid, "enabled", name, .Switch(on)) }
@@ -172,6 +174,13 @@ pub fn read_groups(body: [u8]) -> Map<str, Vec<str>> fails { std.json.Bad } {
         }
         out.insert(g.0.clone(), found)
     }
+    out
+}
+
+/// Says which lamps each group has, so that a room can be shown in the colour of its lamps.
+pub fn group_reports(groups: Map<str, Vec<str>>) -> Vec<core.Report> {
+    let out: Vec<core.Report> = []
+    for g in groups.keys_view() { add(mut out, g, "lamps", .None, .Text(std.text.join(groups.lookup(g) ?? [], " "))) }
     out
 }
 

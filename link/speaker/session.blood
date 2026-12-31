@@ -58,6 +58,24 @@ pub enum Event {
     Paired
 }
 
+/// The application-specific role of a display that shows and controls the home. Its messages are in
+/// `client/command` under `HOME_KEY`, and the answers are binary messages of the kind `HOME_KIND`.
+/// It is only ever switched on for a display that was allowed to, by its key.
+pub const HOME_ROLE: str = "_emberline_home@v1"
+priv const HOME_KEY: str = "_emberline_home"
+pub const HOME_KIND: u8 = 192
+
+/// What a display with that role wants.
+@derive(Eq, Show)
+pub enum HomeAsk {
+    /// One request to the web interface. `id` is the display's own number for it.
+    Fetch { id: u64, method: str, path: str, body: str, tag: str, small: bool, quiet: bool }
+    /// It has used this many bytes of an answer, and has room for as many more.
+    More { id: u64, bytes: u64 }
+    /// It does not want the rest.
+    Drop { id: u64 }
+}
+
 priv enum Stage {
     Greeting
     Securing { shake: link.noise.ServerHandshake }
@@ -105,6 +123,11 @@ pub struct Session {
     priv roles: Vec<str>
     priv group: str
     pub speaker: Speaker
+    /// It knows the home role, and whether it was allowed to have it.
+    pub offers_home: bool
+    priv has_home: bool
+    /// What the display asked for since these were last taken away.
+    pub asks: Vec<HomeAsk>
     /// Audio sent and not yet played: when each chunk finishes, and its size.
     priv sent: Vec<(i64, u64)>
 }
@@ -142,7 +165,7 @@ fn key_id(f: link.noise.Family, key: [u8; 32]) -> str { b64(labelled(f, "sendspi
 pub fn Session.new(me: link.noise.Identity, again: link.noise.Identity, secrets: Vec<Secret>, server_name: str, group: [u8]) -> Session {
     Session {
         secrets: secrets.clone(), proof: .Open, again: again.clone(), client_key: [], cipher: .ChaChaPoly, new_key: .None,
-        me: me.clone(), family: .X25519Sha256, server_name: server_name.clone(), stage: .Greeting, channel: .None, roles: [], group: b64(group), sent: [],
+        me: me.clone(), family: .X25519Sha256, server_name: server_name.clone(), stage: .Greeting, channel: .None, roles: [], group: b64(group), sent: [], offers_home: false, has_home: false, asks: [],
         speaker: Speaker {
             id: "", name: "", formats: [], capacity: 0, available: false, volume: .None, muted: false,
             can_set_volume: false, delay_ms: 0, lead_ms: 0, buffer_ms: 0, playing: .None,
@@ -326,6 +349,11 @@ priv fn Session.on_json(mut s: Session, body: [u8], arrived: i64, now: i64) -> (
             s.channel = .Some(channel)
             (s.activate()?, .None)
         }
+        // Without the role, whatever it says about the home is not even read.
+        "client/command" if s.stage is .Ready => {
+            if s.has_home { if p.opt_field(HOME_KEY)? is .Some(h) { s.asks.push(read_ask(h)?) } }
+            ([], .None)
+        }
         // Harmless leftovers while pairing.
         _ if s.stage is .Pairing | .Storing | .Rekeying => ([], .None)
         "client/goodbye" => fail .Goodbye
@@ -344,12 +372,53 @@ priv fn Session.on_json(mut s: Session, body: [u8], arrived: i64, now: i64) -> (
     }
 }
 
+priv fn read_ask(h: std.json.Cursor) -> HomeAsk fails { std.json.Bad } {
+    let id = h.field("id")?.as_u64()?
+    if h.opt_field("more")? is .Some(n) { return .More { id, bytes: n.as_u64()? } }
+    if h.bool_or("drop", false)? { return .Drop { id } }
+    .Fetch {
+        id, method: h.str_or("method", "GET")?, path: h.field("path")?.as_str()?, body: h.str_or("body", "")?, tag: h.str_or("tag", "")?,
+        small: h.bool_or("small", false)?, quiet: h.bool_or("quiet", false)?,
+    }
+}
+
+priv fn Session.activation(mut s: Session) -> Out fails { Ended } {
+    let roles = s.roles.clone()
+    if s.has_home { roles.push(HOME_ROLE.clone()) }
+    s.seal_json("server/activate", "{\"activities\":[\"playback\"],\"active_roles\":${std.json.encode(roles)}}")?
+}
+
 priv fn Session.activate(mut s: Session) -> Vec<Out> fails { Ended } {
     s.stage = .Settling
-    [
-        s.seal_json("server/activate", "{\"activities\":[\"playback\"],\"active_roles\":${std.json.encode(s.roles)}}")?,
-        s.group_update(false)?,
-    ]
+    [s.activation()?, s.group_update(false)?]
+}
+
+/// Gives a display the home role or takes it away. It is always told, also that it has not got it:
+/// until then a display does not know, and must not ask anybody else about the home.
+pub fn Session.let_home(mut s: Session, on: bool) -> Vec<Out> fails { Ended } {
+    if !s.offers_home || !s.is_ready() { return [] }
+    s.has_home = on
+    s.asks = []
+    [s.activation()?]
+}
+
+/// Tells a display which room it is, by the id that the room's values have. People may have given it
+/// another name than its own.
+pub fn Session.tell_room(mut s: Session, room: str) -> Out fails { Ended } {
+    s.seal_json("server/state", "{\"$HOME_KEY\":{\"room\":${std.json.encode(room)}}}")?
+}
+
+pub fn Session.has_home(s: Session) -> bool { s.has_home }
+
+/// The next piece of the answer to request `id`. `last` ends it.
+pub fn Session.home_piece(mut s: Session, id: u64, last: bool, piece: [u8]) -> Out fails { Ended } {
+    if !s.has_home { fail .Unsupported }
+    let body = std.bytes.Bytes.with_capacity(piece.len() + 5)
+    body.push_u32_be((id & 0xffff_ffff).to_u32())
+    let end: [u8; 1] = [if last { 1 } else { 0 }]
+    body.push_bytes(end)
+    body.push_bytes(piece)
+    s.seal(HOME_KIND, body.view_of())?
 }
 
 /// Tells the speaker that its lasting key is stored, and changes over to it.
@@ -399,7 +468,11 @@ priv fn Session.meet(mut s: Session, p: std.json.Cursor) fails { Ended, std.json
     if p.bool_or("shows_join_code", false)? { if s.channel is .Some(c) { s.speaker.code = join_code(s.family, c.handshake_hash()) } }
     let roles = p.field("supported_roles")?
     let plays = false
-    while roles.next_elem()? is .Some(r) { if r.as_str()? == "player@v1" { plays = true } }
+    while roles.next_elem()? is .Some(r) {
+        let role = r.as_str()?
+        if role == "player@v1" { plays = true }
+        if role == HOME_ROLE { s.offers_home = true }
+    }
     let .Some(support) = p.opt_field("player@v1_support")? else { fail .Unsupported }
     if !plays { fail .Unsupported }
     s.roles = ["player@v1"]

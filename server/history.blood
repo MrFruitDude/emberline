@@ -57,7 +57,7 @@ pub fn Item.value(i: Item) -> core.Value {
 /// new stays out until it is added here.
 pub fn is_kept(id: str) -> bool {
     if id.starts_with("hue.") {
-        for end in [".color_x", ".color_y", ".mirek", ".group_on", ".group_brightness", ".scene_room"] { if id.ends_with(end) { return false } }
+        for end in [".color_x", ".color_y", ".mirek", ".group_on", ".group_brightness", ".scene_room", ".lamps", ".colors"] { if id.ends_with(end) { return false } }
         return true
     }
     if id.starts_with("room.") { return id.ends_with(".chosen") || id.ends_with(".volume") }

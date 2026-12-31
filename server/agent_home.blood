@@ -122,7 +122,7 @@ priv fn Visit.field(v: Visit, t: Thing, id: str, f: Field) -> script.Plain needs
             if p is .Text(_) { return p }
             let .Num(x) = p else { return p }
             let .Some(other) = v.item(t, id, "color_y") else { return .Null }
-            .Text(hex_of(i.number ?? x, other.number ?? 0.33))
+            .Text(link.hue.hex_of(i.number ?? x, other.number ?? 0.33))
         }
         .Time => if p is .Text(s) { .Text(local_time(s)) } else { p }
         .Names => {

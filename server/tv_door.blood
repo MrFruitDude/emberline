@@ -1,0 +1,121 @@
+/// The one address that the TV launcher knows: `/api/webhook/SECRET` on port 8123, where Home
+/// Assistant used to answer. Emberline answers there from the moment the port is free.
+///
+/// This is the only thing on that port. It hears callers from the home network only, one at a time,
+/// and says the same to everybody, so a stranger cannot learn whether a secret was right.
+namespace server
+
+/// While another program has the port, it is tried again this often. Nothing tells us when it is free.
+priv const TRY_AGAIN_S: i64 = 10
+priv const LONGEST_CALL_MS: u64 = 3_000
+priv const MOST_CALL: u64 = 8_192
+priv const CALL: std.sys.Token = std.sys.Token { raw: 1 }
+priv const HEARD: str = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+priv const NOTHING: str = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+
+/// What has arrived of a call so far.
+@derive(Eq, Show)
+pub enum Call {
+    /// More has to come.
+    Open
+    /// It is not for this place.
+    Wrong
+    /// It is for a webhook. The message is there if the secret and the words were right.
+    Told { message: Option<tvhome.Message> }
+}
+
+pub fn read_call(all: [u8], hook: str) -> Call {
+    let seen: u64 = 0
+    let end = http.scan_head(all, mut seen) catch { _ => return if all.len() > MOST_CALL { Call.Wrong } else { Call.Open } }
+    let head = std.bytes.to_str(all[0..end]) catch { _ => return .Wrong }
+    let lines = head.split("\r\n")
+    let words = lines[0].split(" ")
+    let place = "/api/webhook/"
+    if words.len() != 3 || words[0] != "POST" || !words[1].starts_with(place) { return .Wrong }
+    let length: u64 = 0
+    for l in lines {
+        let colon = l.find(":") catch { _ => continue }
+        if !std.text.eq_ignore_ascii_case("${l[0..colon]}", "content-length") { continue }
+        length = std.num.parse_u64("${l[colon + 1..l.len()].trim()}") catch { _ => return .Wrong }
+    }
+    if length > MOST_CALL { return .Wrong }
+    if all.len() < end + length { return .Open }
+    let given = std.bytes.of_str(words[1])
+    if hook.is_empty() || !std.crypto.ct_eq(given, std.bytes.of_str("$place$hook")) { return .Told(.None) }
+    let text = std.bytes.to_str(all[end..end + length]) catch { _ => return .Told(.None) }
+    .Told((try std.json.decode<tvhome.Message>(text)).ok())
+}
+
+/// Hears one caller out. The caller closes the connection.
+priv fn hear_call(fd: std.os.Fd, hook: str) needs { TvInbox, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), CALL, std.sys.Interest.of(.Readable))?
+    let deadline = std.sys.Clock.now() + LONGEST_CALL_MS * 1_000_000
+    let rx = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))? == 0 { continue }
+        let got = std.sys.Net.recv_upto(fd, mut rx, 4_096) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => continue
+            e => fail e
+        }
+        match read_call(rx.view_of(), hook) {
+            .Open => { if got == 0 { return } }
+            .Wrong => {
+                std.sys.Net.send(fd, std.bytes.of_str(NOTHING))?
+                return
+            }
+            .Told(message) => {
+                std.sys.Net.send(fd, std.bytes.of_str(HEARD))?
+                if message is .Some(m) {
+                    std.sys.Stdio.eprintln("TV launcher: ${one_line(m.event.clone() ?? "nothing")}")
+                    let _ = TvInbox.give(m.clone())
+                }
+                return
+            }
+        }
+    }
+}
+
+/// Whether this address is in the home. Other private networks, such as Tailscale's, are not.
+pub fn is_neighbour(ip: str) -> bool { link.web.is_home_addr(std.sys.SocketAddr.parse("$ip:1") catch { _ => return false }) }
+
+/// Answers whoever calls at `listener` until the program ends.
+pub fn answer_door(listener: std.os.Fd, hook: str) needs { TvInbox, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    while !std.tasks.scope_cancelled() {
+        match move (try std.sys.Net.accept(listener)) {
+            .Ok(fd) => {
+                let bits = std.os.peer_addr(fd) ?? 0
+                if is_neighbour(std.sys.Ipv4Addr.from_bits(bits).text()) { let _ = try hear_call(fd, hook) }
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(_) => { if !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(200)) } }
+        }
+    }
+}
+
+/// Waits for the port and then keeps it.
+pub fn keep_tv_door(config: Option<TvConfig>) needs { TvInbox, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    let .Some(c) = config else { return }
+    if c.port == 0 { return }
+    let told = false
+    while !std.tasks.scope_cancelled() {
+        match move (try std.sys.Net.listen(std.sys.SocketAddr.unspecified(c.port), .{})) {
+            .Ok(listener) => {
+                std.sys.Stdio.eprintln("Listening for the TV launcher on port ${c.port}")
+                answer_door(listener, c.hook)
+                std.sys.Net.close(move listener) ?? ()
+                return
+            }
+            .Err(_) => {
+                if !told { std.sys.Stdio.eprintln("Port ${c.port} is in use, probably by Home Assistant. Emberline answers the TV launcher there as soon as it is free") }
+                told = true
+                std.tasks.sleep(std.time.seconds(TRY_AGAIN_S)) catch { std.tasks.Cancelled { .. } => return }
+            }
+        }
+    }
+}
