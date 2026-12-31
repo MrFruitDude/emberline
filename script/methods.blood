@@ -6,9 +6,10 @@ const LIST_WORDS: [str; 36] = [
     "push", "pop", "shift", "unshift", "slice", "splice", "concat", "join", "includes", "indexOf", "flat", "flatMap", "at", "fill",
     "keys", "values", "entries", "with", "lastIndexOf", "findLastIndex", "reduceRight", "toString",
 ]
-const TEXT_WORDS: [str; 25] = [
+const TEXT_WORDS: [str; 28] = [
     "length", "includes", "startsWith", "endsWith", "indexOf", "lastIndexOf", "slice", "substring", "toLowerCase", "toUpperCase", "trim", "trimStart",
     "trimEnd", "split", "replace", "replaceAll", "padStart", "padEnd", "repeat", "charAt", "at", "concat", "localeCompare", "toString", "normalize",
+    "match", "matchAll", "search",
 ]
 const NUMBER_WORDS: [str; 3] = ["toFixed", "toString", "toLocaleString"]
 const TABLE_WORDS: [str; 11] = ["size", "get", "set", "has", "add", "delete", "clear", "forEach", "keys", "values", "entries"]
@@ -58,6 +59,15 @@ fn call_method(t: Tree, mut r: Run, v: Value, name: u32, args: Vec<Value>, maybe
                     if word == "hasOwnProperty" {
                         let key = to_text(mut r, arg(args, 0))?
                         return .Yes(keys_of(mut r, v)?.contains(r.symbol(key)?))
+                    }
+                    if word == "toString" { return r.text(to_text(mut r, v)?)? }
+                }
+                .Pattern(which) => {
+                    if word == "test" || word == "exec" {
+                        let s = text_arg(mut r, args, 0, word)?
+                        let hits = matches(mut r, which, s, .First)?
+                        if word == "test" { return .Yes(!hits.is_empty()) }
+                        return matched(mut r, which, s, hits)?
                     }
                     if word == "toString" { return r.text(to_text(mut r, v)?)? }
                 }
@@ -432,8 +442,71 @@ fn text_arg(mut r: Run, args: Vec<Value>, i: u64, word: str) -> str needs { Outs
     to_text(mut r, v)?
 }
 
-fn text_method(t: Tree, mut r: Run, me: Value, s: str, word: str, args: Vec<Value>) -> Value needs { Outside } fails { Halt } {
+/// The number of a pattern, if the value is one.
+fn pattern_in(r: Run, v: Value) -> Option<u32> {
+    let .Cell(at) = v else { return .None }
+    if r.shape(at) is .Pattern(which) { .Some(which) } else { .None }
+}
+
+/// What `match` gives: the texts that were found, or null.
+fn matched(mut r: Run, which: u32, s: str, hits: Vec<(u64, u64)>) -> Value fails { Halt } {
+    if hits.is_empty() { return .Null }
+    if r.matchers[which.to_u64()].has_groups && !r.matchers[which.to_u64()].every { fail r.trouble("the groups of a pattern cannot be read here. Write (?:...) for a group, and take the text apart with split or slice") }
+    let out: Vec<Value> = []
+    for h in hits { out.push(r.text(s[h.0..h.1].clone())?) }
+    r.list(move out)?
+}
+
+/// The methods of a text that were given a pattern.
+fn pattern_method(t: Tree, mut r: Run, s: str, which: u32, word: str, args: Vec<Value>) -> Value needs { Outside } fails { Halt } {
+    let every = r.matchers[which.to_u64()].every || word == "replaceAll" || word == "matchAll"
+    let hits = matches(mut r, which, s, if word == "split" { Wanted.Cuts } else if every && word != "search" { Wanted.All } else { Wanted.First })?
     match word {
+        "search" => .Num(if hits.is_empty() { -1.0 } else { units(s[0..hits[0].0]).to_f64() })
+        "match" | "matchAll" => matched(mut r, which, s, hits)?
+        "split" => {
+            let out: Vec<Value> = []
+            let from: u64 = 0
+            // Nothing is left of an empty text that matches.
+            if s.is_empty() && !matches(mut r, which, s, .First)?.is_empty() { return r.list(move out)? }
+            for h in hits {
+                out.push(r.text(s[from..h.0].clone())?)
+                from = h.1
+            }
+            out.push(r.text(s[from..s.len()].clone())?)
+            r.list(move out)?
+        }
+        "replace" | "replaceAll" => {
+            let with = arg(args, 1)
+            let same: Option<str> = if is_function(r, with) { Option<str>.None } else { Option<str>.Some(text_arg(mut r, args, 1, word)?) }
+            if same is .Some(by) { if by.contains("$$1") || by.contains("$$&") { fail r.trouble("the parts of a match cannot be put into the new text. Give $word a function: text.$word(pattern, x => ...)") } }
+            let out = std.bytes.Bytes.new()
+            let from: u64 = 0
+            for h in hits {
+                out.push_str(s[from..h.0])
+                let by = if same is .Some(x) { x.clone() } else {
+                    let whole = r.text(s[h.0..h.1].clone())?
+                    let v = call(t, mut r, with, [whole])?
+                    to_text(mut r, v)?
+                }
+                r.take(by.len())?
+                out.push_str(by)
+                from = h.1
+            }
+            out.push_str(s[from..s.len()])
+            r.text(std.text.from_utf8_lossy(out.view_of()))?
+        }
+        _ => fail r.trouble("$word needs a text, not a pattern")
+    }
+}
+
+fn text_method(t: Tree, mut r: Run, me: Value, s: str, word: str, args: Vec<Value>) -> Value needs { Outside } fails { Halt } {
+    if pattern_in(r, arg(args, 0)) is .Some(which) { return pattern_method(t, mut r, s, which, word, args)? }
+    match word {
+        "match" | "matchAll" | "search" => {
+            let p = pattern(mut r, text_arg(mut r, args, 0, word)?, if word == "matchAll" { "g" } else { "" })?
+            pattern_method(t, mut r, s, pattern_in(r, p) ?? 0, word, args)?
+        }
         "toString" | "normalize" => me
         "toLowerCase" => r.text(std.text.lower(s))?
         "toUpperCase" => r.text(std.text.upper(s))?

@@ -3,9 +3,9 @@
 namespace script
 
 /// Everything a script finds without declaring it, apart from `home`.
-const BUILT_IN: [str; 19] = [
+const BUILT_IN: [str; 20] = [
     "Math", "JSON", "Object", "Array", "Number", "String", "Boolean", "Date", "Promise", "console", "parseInt", "parseFloat", "isNaN", "isFinite",
-    "Error", "TypeError", "RangeError", "Map", "Set",
+    "Error", "TypeError", "RangeError", "Map", "Set", "RegExp",
 ]
 const BUILT_IN_PARTS: [str; 46] = [
     "Math.round", "Math.floor", "Math.ceil", "Math.trunc", "Math.abs", "Math.sign", "Math.sqrt", "Math.min", "Math.max", "Math.pow", "Math.hypot",
@@ -106,6 +106,7 @@ fn native(t: Tree, mut r: Run, name: str, args: Vec<Value>) -> Value needs { Out
         }
         "Promise.resolve" => first
         "Promise.reject" => fail thrown(mut r, first)?
+        "RegExp" => make(mut r, name, args)?
         "Map" | "Set" => fail r.trouble("write: new $name()")
         _ => fail r.trouble("\"$name\" is not a function")
     }
@@ -336,7 +337,7 @@ fn make(mut r: Run, name: str, args: Vec<Value>) -> Value needs { Outside } fail
             r.list(args.clone())?
         }
         "Promise" => fail r.trouble("\"new Promise\" is not available, and not needed: every call gives its answer at once. To wait, write: await home.sleep(seconds)")
-        "RegExp" => fail r.trouble("regular expressions are not available. Use includes, startsWith, endsWith, split or indexOf")
+        "RegExp" => pattern(mut r, text_arg(mut r, args, 0, "RegExp")?, if arg(args, 1) is .Undefined { "" } else { text_arg(mut r, args, 1, "RegExp")? })?
         _ => fail r.trouble("\"new $name\" is not available")
     }
 }

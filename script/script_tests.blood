@@ -53,6 +53,13 @@ priv fn same_as_javascript() -> Vec<(str, str)> {
         ("let s = 'b', r = []; switch (s) { case 'a': r.push(1); case 'b': r.push(2); case 'c': r.push(3); break; default: r.push(4) } r", "[2,3]")
         ("let a = null; a ??= 5; a ||= 6; a &&= 7; a -= 2; a *= 3; a", "15")
         ("let a = 1\nlet b = 2\n;[a, b]", "[1,2]")
+        // Patterns.
+        ("[/bed/i.test('Bedroom'), /^bed$/.test('bedroom'), /kitchen|office/i.test('My Office'), !/x/.test('abc')]", "[true,false,true,true]")
+        ("[/a.c/.test('abc'), /a\\.c/.test('abc'), /\\d+ ?%/.test('20 %'), /[^a-c]/.test('abc'), /(ab)+c/.test('ababc'), /a{2,3}b/.test('ab')]", "[true,false,true,false,true,false]")
+        ("['a1b22'.replace(/\\d+/g, '#'), 'a1b22'.replace(/\\d+/, '#'), 'a, b;c'.split(/[,;]\\s*/), 'x9y10'.match(/\\d+/g), 'abc'.match(/z/)]", r#"["a#b#","a#b22",["a","b","c"],["9","10"],null]"#)
+        ("['aaa'.match(/a+?/)[0], 'aaa'.match(/a+/)[0], 'xaay'.search(/a/), 'Émile'.replace(/é/i, 'e')]", r#"["a","aaa",1,"emile"]"#)
+        ("['the cat'.replace(/\\b[a-z]/g, c => c.toUpperCase()), 6 / 2 / 3, [8][0] / 4, 'a|b'.split('|')]", r#"["The Cat",1,2,["a","b"]]"#)
+        ("['a-b'.replace(/a|ab/, 'x'), 'abcd'.replace(/(?:b|bc)d?/, '-'), new RegExp('B', 'i').test('abc'), /[/]/.test('/')]", r#"["x-b","a-cd",true,true]"#)
         // Lists.
         ("[3, 1, 2].sort((a, b) => a - b)", "[1,2,3]")
         ("[1, 2, 3, 4].filter(x => x % 2 === 0).map(x => x * x).reduce((a, b) => a + b, 0)", "20")
@@ -126,7 +133,11 @@ priv fn mistakes() -> Vec<(str, str)> {
         ("b = 2", "1: \"b\" is not declared. Write: let b = ...")
         ("var a = 1", "1: write let or const instead of var")
         ("class A {}", "1: there are no classes. Use functions and plain objects")
-        ("if (/ab/.test('ab')) 1", "1: regular expressions are not available. Use includes, startsWith, endsWith, split or indexOf")
+        ("/(a/.test('a')", "1: a ( in the pattern is not closed")
+        ("/*a/.test('a')", "1: a comment is not closed")
+        ("if (true) /a/.test(1)", "1: a pattern cannot begin right after \")\". Put it into a variable first, or the statement into {}")
+        ("/a(?=b)/.test('ab')", "1: (?...) is not available in patterns, except for (?:...)")
+        ("'ab'.match(/(a)b/)[1]", "1: the groups of a pattern cannot be read here. Write (?:...) for a group, and take the text apart with split or slice")
         ("const x: number = 1", "1: write plain JavaScript, without types")
         ("import x from 'y'", "1: a script cannot load anything. Everything it can use is in \"home\"")
         ("fetch('http://x')", "1: a script cannot reach the network. Everything it can use is in \"home\"")
@@ -198,6 +209,11 @@ test "nothing a script does can go on or grow without end" {
         assert is_stopped("const o = {}; let i = 0; while (true) o['k' + i++] = i", "too much")
         assert is_stopped("const f = []; while (true) f.push(() => f)", "too much")
         assert is_stopped("const m = new Map(); let i = 0; while (true) m.set(i++, i)", "too much")
+        // A pattern that would take other engines longer than the universe lasts.
+        assert answer("/^(a|a|aa)*$/.test('a'.repeat(200) + 'b')") == "false"
+        assert answer("/(x+x+)+y/.test('x'.repeat(2000))") == "false"
+        assert is_stopped("const s = 'a'.repeat(100000); while (true) { /(a|b)*c/.test(s) }", "too much work")
+        assert answer("/(((a{30}){30}){30})/.test('a')").contains("the pattern is too large")
         assert is_stopped("[3, 2, 1].sort(() => { while (true) {} })", "too much work")
         assert is_stopped("const a = Array.from({length: 9000}, (_, i) => i); while (true) a.sort(() => 1)", "too much")
         assert is_stopped("const a = ['x'.repeat(9000)]; while (true) a.push(a.join('y'))", "too much")

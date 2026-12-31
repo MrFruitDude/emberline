@@ -20,6 +20,28 @@ test "fuzz: pieces in any order" (seed: u64, mut random: std.Tape) {
     }
 }
 
+priv const BITS: [str; 24] = ["a", "b", "ab", "x", ".", "*", "+", "?", "|", "(", ")", "(?:", "[ab]", "[^a]", "{2}", "{1,3}", "^", "$$", "\\b", "\\w", "\\d", "\\", "[", "{"]
+
+/// Whether `s` as a whole is what the pattern describes, by trying out every way. Slow but plain.
+test "fuzz: patterns end, and find what is there" (seed: u64, mut random: std.Tape) {
+    let source = ""
+    for _ in 0..random.pick(12) { source.push(BITS[random.pick(24)]) }
+    let s = ""
+    for _ in 0..random.pick(20) { s.push(["a", "b", "x", " ", "é"][random.pick(5)]) }
+    let m = Matcher.new(source, if random.pick(2) == 0 { "g" } else { "gi" }) catch { _ => return }
+    let budget: u64 = 1_000_000
+    let hits = m.find_all(s, false, mut budget)
+    assert budget > 0
+    let last: u64 = 0
+    for h in hits {
+        assert h.0 >= last && h.1 >= h.0 && h.1 <= s.len()
+        last = h.1
+        // The same place is found again when the search begins there, so nothing is made up.
+        let again: u64 = 1_000_000
+        assert !m.find_all(s, true, mut again).is_empty()
+    }
+}
+
 test "fuzz: any bytes" (seed: u64, mut random: std.Tape) {
     let bytes = std.bytes.Bytes.new()
     for _ in 0..random.pick(40) { bytes.push_byte(random.pick(256).to_u8()) }

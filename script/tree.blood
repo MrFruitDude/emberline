@@ -62,6 +62,7 @@ pub enum Node {
     Yes { b: bool }
     Number { n: f64 }
     Text { s: str }
+    Pattern { source: str, flags: str }
     Template { pieces: Vec<str>, holes: Vec<u32> }
     Name { name: u32 }
     List { items: Vec<u32> }

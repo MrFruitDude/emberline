@@ -56,7 +56,7 @@ test "a script controls everything a person can" {
         // Groups of speakers: made, changed, chosen and removed. A room may stand for its name.
         assert ask("home.addSpeakerGroup('Evening', [home.room('Kitchen')])", .Act) == r#"Done: home: name "Evening", rooms ["Kitchen"]"#
         assert Groups.all() == [Group { name: "Evening", rooms: ["Kitchen"] }]
-        assert ask("home.speakerGroup('evening').setRooms(['Office']); home.speakerGroup('evening').choose(); return home.rooms.filter(r => r.chosen).map(r => r.name)", .Act).starts_with(r#"["Office"]"#)
+        assert ask("home.speakerGroup('evening').setRooms(['office']); home.speakerGroup('evening').choose(); return home.rooms.filter(r => r.chosen).map(r => r.name)", .Act).starts_with(r#"["Office"]"#)
         assert ask("home.speakerGroup('evening').remove(); return home.speakerGroups.map(g => g.name)", .Act).starts_with(r#"["All speakers"]"#)
         assert ask("home.speakerGroup('all speakers').remove()", .Act).contains("always has every speaker")
         assert ask("home.speakerGroup('all speakers').choose(); return home.rooms.every(r => r.chosen)", .Act).starts_with("true")

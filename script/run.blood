@@ -39,6 +39,8 @@ enum Shape {
     /// `keys[i]` stands for `items[i]`, or for nothing in a set.
     Map
     Set
+    /// A regular expression, by its place in `Run.matchers`.
+    Pattern { at: u32 }
 }
 
 struct Cell { shape: Shape, items: Vec<Value>, names: Vec<u32>, keys: Vec<Value> }
@@ -73,6 +75,7 @@ struct Run {
     broke: bool
     printed: Vec<str>
     printed_len: u64
+    matchers: Vec<Matcher>
 }
 
 /// Calls inside calls, and values inside values. Each takes stack, of which a task has 8 MiB.
@@ -191,6 +194,7 @@ fn Run.kind(r: Run, v: Value) -> str {
             .Closure { .. } => "a function"
             .Date(_) => "a date"
             .Map | .Set => "a Map or Set"
+            .Pattern(_) => "a pattern"
         }
     }
 }
@@ -293,6 +297,30 @@ fn exec_list(t: Tree, mut r: Run, scope: u32, list: [u32]) -> Flow needs { Outsi
         if !(flow is .Next) { return flow }
     }
     .Next
+}
+
+/// A pattern as a value. One that was used before is not prepared again.
+fn pattern(mut r: Run, source: str, flags: str) -> Value fails { Halt } {
+    for i in 0..r.matchers.len() { if r.matchers[i].source == source && r.matchers[i].flags == flags { return r.cell(.Pattern(i.to_u32()), [], []) } }
+    r.take(4_000)?
+    let m = Matcher.new(source, flags) catch { BadPattern { why } => fail r.trouble(why) }
+    r.matchers.push(move m)
+    r.cell(.Pattern((r.matchers.len() - 1).to_u32()), [], [])
+}
+
+/// What is asked of a pattern: its first match, all of them, or where to cut a text.
+@derive(Copy)
+enum Wanted { First, All, Cuts }
+
+/// Where a pattern matches, counted as work.
+fn matches(mut r: Run, which: u32, s: str, wanted: Wanted) -> Vec<(u64, u64)> needs { Outside } fails { Halt } {
+    let left = r.limits.steps.saturating_sub(r.steps) + 1
+    let budget = left
+    let m = r.matchers[which.to_u64()]
+    let found = if wanted is .Cuts { m.cuts(s, mut budget) } else { m.find_all(s, wanted is .First, mut budget) }
+    r.work(left - budget)?
+    r.take(16 * found.len())?
+    found
 }
 
 fn closure(mut r: Run, f: u32, scope: u32) -> Value fails { Halt } {
@@ -500,6 +528,7 @@ fn eval(t: Tree, mut r: Run, scope: u32, id: u32) -> Value needs { Outside } fai
         .Yes(b) => .Yes(b)
         .Number(n) => .Num(n)
         .Text(s) => r.text(s.clone())?
+        .Pattern { source, flags } => pattern(mut r, source, flags)?
         .Name(name) => {
             r.line = t.lines[id.to_u64()]
             read_name(mut r, scope, name)?
@@ -572,7 +601,6 @@ fn read_name(mut r: Run, scope: u32, name: u32) -> Value needs { Outside } fails
         "waitFor" => fail r.trouble("\"waitFor\" is not defined. Write home.waitFor(() => condition, seconds)")
         "fetch" | "XMLHttpRequest" | "WebSocket" => fail r.trouble("a script cannot reach the network. Everything it can use is in \"home\"")
         "process" | "require" | "module" | "global" | "globalThis" | "window" | "document" | "Bun" | "Deno" | "eval" | "Function" => fail r.trouble("\"$word\" is not available. Everything a script can use is in \"home\"")
-        "RegExp" => fail r.trouble("regular expressions are not available. Use includes, startsWith, endsWith, split or indexOf")
         _ => {}
     }
     let near: Vec<str> = []
@@ -929,7 +957,7 @@ pub fn run(source: str, limits: Limits) -> Ended needs { Outside } {
     let t = read(source) catch { Fault { line, why } => return Ended { result: .None, is_cut: false, fault: .Some(Fault { line, why }), printed: [], steps: 0, memory: 0 } }
     let r = Run {
         limits, steps: 0, used: 0, deep: 0, line: 1, waited_ms: 0, texts: [], cells: [], things: [], scopes: [Scope { up: 0, vars: [] }],
-        names: t.names.clone(), known: Map.new(), closures: 0, broke: false, printed: [], printed_len: 0,
+        names: t.names.clone(), known: Map.new(), closures: 0, broke: false, printed: [], printed_len: 0, matchers: [],
     }
     for i in 0..t.names.len() { r.known.insert(t.names[i].clone(), i.to_u32()) }
     let result: Option<str> = .None

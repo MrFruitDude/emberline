@@ -25,6 +25,7 @@ fn Run.missing(r: Run, v: Value, name: str) -> str needs { Outside } {
         .Cell(at) => match r.shape(at) {
             .List => "a list has no \"$name\".${hint(name, words_of(LIST_WORDS))} To pick one item, use find(...)"
             .Date(_) => "a date has no \"$name\".${hint(name, words_of(DATE_WORDS))}"
+            .Pattern(_) => "a pattern has no \"$name\". It has test(text)"
             .Map | .Set => "a Map or Set has no \"$name\".${hint(name, words_of(TABLE_WORDS))}"
             .Record => {
                 let names: Vec<str> = []
@@ -237,6 +238,7 @@ fn calculate(mut r: Run, op: Op, a: Value, b: Value) -> Value needs { Outside } 
                     .Set => what == "Set"
                     .Record => what == "Object" || (what == "Error" && r.cells[at.to_u64()].names.any({ n => r.names[n.to_u64()] == "message" }))
                     .Closure { .. } => what == "Function"
+                    .Pattern(_) => what == "RegExp"
                 })
             }
             return .Yes(false)
@@ -444,6 +446,11 @@ fn write_json(mut r: Run, v: Value, mut p: Paper) needs { Outside } fails { Halt
                 .Record => { keys = r.cells[at.to_u64()].names.clone() }
                 .Date(ms) => {
                     p.put("\"${iso(ms)}\"")
+                    r.deep -= 1
+                    return
+                }
+                .Pattern(at) => {
+                    p.put(std.json.encode("/${r.matchers[at.to_u64()].source}/${r.matchers[at.to_u64()].flags}"))
                     r.deep -= 1
                     return
                 }

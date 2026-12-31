@@ -240,6 +240,11 @@ priv fn set_group(place: str, args: std.json.Value, dir: str) -> Done needs { St
     // An address stands for the group that has it, which keeps its name.
     let name = place.clone()
     for g in Groups.all() { if slug(g.name) == place { name = g.name.clone() } }
+    // "kitchen" is the Kitchen.
+    if want.rooms is .Some(rooms) {
+        let known = Rooms.known()
+        want.rooms = .Some(rooms.map { r => if known.find_index({ k => slug(k) == slug(r) }) is .Some(i) { known[i].clone() } else { r.clone() } })
+    }
     Done.from_answer(change_group(name, want, dir))
 }
 

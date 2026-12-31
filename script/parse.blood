@@ -15,6 +15,7 @@ priv fn Token.told(t: Token) -> str {
         .Number(n) => "the number ${number_text(n)}"
         .Text(_) => "a text"
         .Piece { .. } => "a `text`"
+        .Pattern { .. } => "a pattern"
         .End => "the end of the script"
     }
 }
@@ -303,6 +304,11 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { Fault } {
             p.tree.add(.Text(s), line)
         }
         .Piece { .. } => p.template(line)?
+        .Pattern { source, flags } => {
+            let _ = Matcher.new(source, flags) catch { BadPattern { why } => fail p.wrong(why) }
+            p.step()
+            p.tree.add(.Pattern { source, flags }, line)
+        }
         .Word(w) => p.word(w, line)?
         .Sign(s) => {
             if s == "(" {
@@ -323,7 +329,7 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { Fault } {
                 return p.tree.add(.List { items }, line)
             }
             if s == "{" { return p.object(line)? }
-            if s == "/" || s == "/=" { fail p.wrong("regular expressions are not available. Use includes, startsWith, endsWith, split or indexOf") }
+            if s == "/" { fail p.wrong("a pattern cannot begin right after \")\". Put it into a variable first, or the statement into {}") }
             fail p.wrong("expected a value but found \"$s\"")
         }
         .End => fail p.wrong("the script ends in the middle of something. Is a bracket not closed?")

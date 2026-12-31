@@ -38,6 +38,9 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
   history, even loudness and crossfade. Tested without speakers so far. The page has no buttons for it
   yet: [its addresses are described here](server/music_web.md).
 
+- **AI agents:** an assistant such as Claude can see and control all of this, [with short
+  scripts](#ai-agents). Tried with a made-up home so far.
+
 Room and scene buttons are in the page but have not been tried on real lights yet. History, rules and
 the shopping list have addresses (below) but no place in the page yet.
 
@@ -56,6 +59,7 @@ the shopping list have addresses (below) but no place in the page yet.
 | `sky` | Sun times and forecasts |
 | `history` | Packs changes into less than 1 MB a month, thins them for charts and tells them in words |
 | `rules` | Decides when a rule is due |
+| `script` | Runs small scripts from agents in a strict part of JavaScript, with hard limits. No I/O |
 | `tvhome` | Shows a clock on displays while a TV launcher runs |
 | `music` | Audio analysis and mixing, the library and queue, ambient sounds, and moving a library here |
 | `server`, `page` | The program, its HTTP API and the web page |
@@ -146,6 +150,47 @@ adds the result when it next starts:
 blood build music.bring.main -o bring
 ./bring copy-of-library.db ~/.config/emberline
 ```
+
+## AI agents
+
+Emberline is a server for the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), at
+`/mcp`. Ask your assistant for something like "dim the bedroom to 20 % and turn the heating down a
+degree, unless music is playing", and it writes one short script that does it all:
+
+```js
+const bedroom = home.lightGroup("bedroom");
+if (!home.music.playing) {
+  bedroom.set({on: true, percent: 20});
+  const t = home.thermostat("bedroom");
+  t.setTarget(t.target - 1);
+}
+```
+
+A program on the same machine shows the secret in `~/.config/emberline/agent-token`, which Emberline
+makes when it first starts. For Claude Code:
+
+```sh
+claude mcp add --transport http emberline http://localhost:8140/mcp \
+  --header "Authorization: Bearer $(cat ~/.config/emberline/agent-token)"
+```
+
+A program that can only start another one runs `emberline mcp`. Through Tailscale, the owner needs no
+token.
+
+There are three tools: `run_script` acts, `read_home` runs the same scripts but only says what they
+would change, and `find_actions` searches what there is.
+
+**What a script can do.** Everything a person can do on the page, within the same limits, except
+signing in to Spotify. It cannot reach files, the network or your keys, and it is stopped when it
+works for more than 2 seconds, waits for more than 45, or grows too large. Actions that would disturb
+people or lose something need your word each time. Every script leaves one line in Emberline's log
+that says who ran it and what it did.
+
+**Adding something new.** Describe it once in a list like `server/home_actions.blood`, and agents have
+it. `server/actions.blood` says how. A test fails when an address changes something but is in no list.
+
+To try agents without touching a real device, `blood build server.made_up.main -o made_up` makes a
+home that does not exist.
 
 ## Access
 

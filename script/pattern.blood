@@ -1,0 +1,399 @@
+/// Regular expressions, as far as scripts for a home use them. All ways to match are followed side
+/// by side, so no pattern takes longer than its size times the length of the text.
+namespace script
+
+pub struct BadPattern { pub why: str }
+
+/// One step of a compiled pattern.
+@derive(Copy)
+enum Step {
+    Char { c: u32 }
+    Any
+    Class { at: u32 }
+    /// Start and end of the text, or of a line with the `m` flag.
+    Start
+    End
+    /// Between a word and something else, or not.
+    Edge { yes: bool }
+    /// Try `a` first, then `b`.
+    Both { a: u32, b: u32 }
+    Go { to: u32 }
+    Found
+}
+
+/// `[a-z_]`, as pairs of the first and last character.
+struct Class { ranges: Vec<(u32, u32)>, not: bool }
+
+enum Part2 {
+    One { s: Step }
+    All { list: Vec<u32> }
+    Either { list: Vec<u32> }
+    Again { of: u32, least: u64, most: u64, lazy: bool }
+}
+
+pub struct Matcher {
+    pub source: str
+    pub flags: str
+    priv steps: Vec<Step>
+    priv classes: Vec<Class>
+    priv any_case: bool
+    priv lines: bool
+    pub every: bool
+    /// Whether it has `(...)`, whose parts cannot be read here.
+    pub has_groups: bool
+}
+
+priv const MOST_STEPS: u64 = 1_000
+priv const DEEPEST_GROUP: u64 = 20
+/// Stands for "without an end" in `*` and `+`.
+priv const NO_END: u64 = 1_000_000
+
+struct Maker { c: Vec<u32>, at: u64, parts: Vec<Part2>, classes: Vec<Class>, any_case: bool, deep: u64, has_groups: bool, steps: Vec<Step> }
+
+/// A text as its characters, and where each begins.
+struct Chars { list: Vec<u32>, starts: Vec<u64> }
+
+fn chars_of(s: str) -> Chars {
+    let out = Chars { list: [], starts: [] }
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c: u32 = d.c
+        out.list.push(c)
+        out.starts.push(i)
+        i += std.num.max(1, d.len)
+    }
+    out.starts.push(s.len())
+    out
+}
+
+/// A character without its capital form.
+fn small(c: u32) -> u32 {
+    if c < 128 { return if c >= 65 && c <= 90 { c + 32 } else { c } }
+    let low = std.text.lower(std.text.from_scalar(c))
+    if low.is_empty() { return c }
+    let first: u32 = std.text.decode_char(low, 0).c
+    first
+}
+
+fn is_wordy(c: u32) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+
+priv fn Maker.peek(m: Maker) -> u32 { if m.at < m.c.len() { m.c[m.at] } else { 0 } }
+priv fn Maker.is(m: Maker, c: u8) -> bool { m.at < m.c.len() && m.c[m.at] == c.to_u32() }
+priv fn Maker.keep(mut m: Maker, move p: Part2) -> u32 {
+    m.parts.push(move p)
+    (m.parts.len() - 1).to_u32()
+}
+priv fn Maker.class(mut m: Maker, move ranges: Vec<(u32, u32)>, not: bool) -> Step {
+    m.classes.push(Class { ranges, not })
+    .Class((m.classes.len() - 1).to_u32())
+}
+
+/// The ranges of `\d`, `\w` and `\s`.
+priv fn known_class(c: u32) -> Option<Vec<(u32, u32)>> {
+    if c == 100 || c == 68 { return .Some([(48, 57)]) }
+    if c == 119 || c == 87 { return .Some([(48, 57), (65, 90), (95, 95), (97, 122)]) }
+    if c == 115 || c == 83 { return .Some([(9, 13), (32, 32), (160, 160), (0x2000, 0x200A), (0x2028, 0x2029), (0x3000, 0x3000)]) }
+    .None
+}
+
+/// A character after a backslash that stands for itself, or for a tab or line.
+priv fn plain_escape(c: u32) -> u32 fails { BadPattern } {
+    if c == 110 { return 10 }
+    if c == 116 { return 9 }
+    if c == 114 { return 13 }
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { fail BadPattern { why: "\\${std.text.from_scalar(c)} is not available in patterns" } }
+    c
+}
+
+priv fn Maker.either(mut m: Maker) -> u32 fails { BadPattern } {
+    m.deep += 1
+    if m.deep > DEEPEST_GROUP { fail BadPattern { why: "the pattern nests too deeply" } }
+    let list: Vec<u32> = [m.all()?]
+    while m.is('|') {
+        m.at += 1
+        list.push(m.all()?)
+    }
+    m.deep -= 1
+    m.keep(.Either { list })
+}
+
+priv fn Maker.all(mut m: Maker) -> u32 fails { BadPattern } {
+    let list: Vec<u32> = []
+    while m.at < m.c.len() && !m.is('|') && !m.is(')') { list.push(m.again()?) }
+    m.keep(.All { list })
+}
+
+priv fn Maker.number(mut m: Maker) -> Option<u64> {
+    let from = m.at
+    let n: u64 = 0
+    while m.peek() >= 48 && m.peek() <= 57 && n < MOST_STEPS {
+        n = n * 10 + (m.peek() - 48).to_u64()
+        m.at += 1
+    }
+    if m.at == from { .None } else { .Some(n) }
+}
+
+priv fn Maker.again(mut m: Maker) -> u32 fails { BadPattern } {
+    let of = m.atom()?
+    while true {
+        let (least, most): (u64, u64) = if m.is('*') { (0, NO_END) } else if m.is('+') { (1, NO_END) } else if m.is('?') { (0, 1) } else if m.is('{') {
+            let back = m.at
+            m.at += 1
+            let a = m.number()
+            let b = a
+            if m.is(',') {
+                m.at += 1
+                b = .Some(m.number() ?? NO_END)
+            }
+            if a.is_none() || !m.is('}') {
+                // Not a count after all, so the brace stands for itself.
+                m.at = back
+                return of
+            }
+            (a ?? 0, b ?? 0)
+        } else { break }
+        m.at += 1
+        if most < least { fail BadPattern { why: "the numbers in {} are the wrong way round" } }
+        let lazy = m.is('?')
+        if lazy { m.at += 1 }
+        of = m.keep(.Again { of, least, most, lazy })
+    }
+    of
+}
+
+priv fn Maker.atom(mut m: Maker) -> u32 fails { BadPattern } {
+    let c = m.peek()
+    m.at += 1
+    let step: Step = if c == 46 { .Any } else if c == 94 { .Start } else if c == 36 { .End } else if c == 91 { m.brackets()? } else if c == 40 {
+        if m.is('?') {
+            m.at += 1
+            if m.is(':') { m.at += 1 } else { fail BadPattern { why: "(?...) is not available in patterns, except for (?:...)" } }
+        } else { m.has_groups = true }
+        let inner = m.either()?
+        if !m.is(')') { fail BadPattern { why: "a ( in the pattern is not closed" } }
+        m.at += 1
+        return inner
+    } else if c == 42 || c == 43 || c == 63 {
+        fail BadPattern { why: "there is nothing to repeat before ${std.text.from_scalar(c)} in the pattern" }
+    } else if c == 92 {
+        if m.at >= m.c.len() { fail BadPattern { why: "the pattern ends with a backslash" } }
+        let e = m.peek()
+        m.at += 1
+        if e == 98 || e == 66 { .Edge(e == 98) } else if known_class(e) is .Some(ranges) { m.class(ranges.clone(), e < 97) } else { .Char(plain_escape(e)?) }
+    } else { .Char(if m.any_case { small(c) } else { c }) }
+    m.keep(.One(step))
+}
+
+priv fn Maker.brackets(mut m: Maker) -> Step fails { BadPattern } {
+    let not = m.is('^')
+    if not { m.at += 1 }
+    let ranges: Vec<(u32, u32)> = []
+    while !m.is(']') {
+        if m.at >= m.c.len() || ranges.len() > 200 { fail BadPattern { why: "a [ in the pattern is not closed" } }
+        let a = m.peek()
+        m.at += 1
+        if a == 92 {
+            let e = m.peek()
+            m.at += 1
+            if known_class(e) is .Some(more) {
+                if e < 97 { fail BadPattern { why: "\\${std.text.from_scalar(e)} is not available inside []" } }
+                for r in more { ranges.push(r) }
+                continue
+            }
+            a = plain_escape(e)?
+        }
+        let b = a
+        if m.is('-') && m.at + 1 < m.c.len() && m.c[m.at + 1] != 93 {
+            m.at += 1
+            b = m.peek()
+            m.at += 1
+            if b < a { fail BadPattern { why: "a range in [] is the wrong way round" } }
+        }
+        ranges.push((a, b))
+    }
+    m.at += 1
+    m.class(move ranges, not)
+}
+
+priv fn Maker.put(mut m: Maker, s: Step) -> u64 fails { BadPattern } {
+    if m.steps.len() >= MOST_STEPS { fail BadPattern { why: "the pattern is too large" } }
+    m.steps.push(s)
+    m.steps.len() - 1
+}
+
+/// Writes the steps for a part.
+priv fn Maker.write(mut m: Maker, part: u32) fails { BadPattern } {
+    match m.parts[part.to_u64()] {
+        .One(s) => { let _ = m.put(s)? }
+        .All { list } => { for p in list.clone() { m.write(p)? } }
+        .Either { list } => {
+            let all = list.clone()
+            let ends: Vec<u64> = []
+            for i in 0..all.len() {
+                if i + 1 == all.len() {
+                    m.write(all[i])?
+                    break
+                }
+                let fork_at = m.put(.Found)?
+                m.write(all[i])?
+                ends.push(m.put(.Found)?)
+                m.steps[fork_at] = .Both { a: (fork_at + 1).to_u32(), b: m.steps.len().to_u32() }
+            }
+            for e in ends { m.steps[e] = .Go(m.steps.len().to_u32()) }
+        }
+        .Again { of, least, most, lazy } => {
+            // Copies of something empty would never reach the limit on steps.
+            if least > MOST_STEPS || (most != NO_END && most > MOST_STEPS) { fail BadPattern { why: "the pattern is too large" } }
+            for _ in 0..least {
+                let _ = m.put(.Go((m.steps.len() + 1).to_u32()))?
+                m.write(of)?
+            }
+            if most == NO_END {
+                let top = m.put(.Found)?
+                m.write(of)?
+                let _ = m.put(.Go(top.to_u32()))?
+                m.steps[top] = both(top + 1, m.steps.len(), lazy)
+            } else {
+                let forks: Vec<u64> = []
+                for _ in least..most {
+                    forks.push(m.put(.Found)?)
+                    m.write(of)?
+                }
+                for f in forks { m.steps[f] = both(f + 1, m.steps.len(), lazy) }
+            }
+        }
+    }
+}
+
+priv fn both(first: u64, second: u64, swapped: bool) -> Step { if swapped { .Both { a: second.to_u32(), b: first.to_u32() } } else { .Both { a: first.to_u32(), b: second.to_u32() } } }
+
+pub fn Matcher.new(source: str, flags: str) -> Matcher fails { BadPattern } {
+    for i in 0..flags.len() { if !"gimsuy".contains(flags[i..i + 1]) { fail BadPattern { why: "\"$flags\" are not flags of a pattern" } } }
+    if source.len() > 500 { fail BadPattern { why: "the pattern is too long" } }
+    let m = Maker { c: chars_of(source).list, at: 0, parts: [], classes: [], any_case: flags.contains("i"), deep: 0, has_groups: false, steps: [] }
+    let root = m.either()?
+    if m.at < m.c.len() { fail BadPattern { why: "a ) in the pattern closes nothing" } }
+    m.write(root)?
+    let _ = m.put(.Found)?
+    let Maker { steps, classes, any_case, has_groups, .. } = move m
+    Matcher { source: source.clone(), flags: flags.clone(), steps, classes, any_case, lines: flags.contains("m"), every: flags.contains("g"), has_groups }
+}
+
+priv fn Matcher.fits(m: Matcher, s: Step, c: u32) -> bool {
+    match s {
+        .Any => c != 10 && c != 13
+        .Char(x) => (if m.any_case { small(c) } else { c }) == x
+        .Class(at) => {
+            let k = m.classes[at.to_u64()]
+            let inside = false
+            for r in k.ranges { if (c >= r.0 && c <= r.1) || (m.any_case && in_other_case(c, r)) { inside = true } }
+            inside != k.not
+        }
+        _ => false
+    }
+}
+
+priv fn in_other_case(c: u32, r: (u32, u32)) -> bool {
+    let low = small(c)
+    let up = if low >= 97 && low <= 122 { low - 32 } else { low }
+    (low >= r.0 && low <= r.1) || (up >= r.0 && up <= r.1)
+}
+
+/// The first match from character `from` on, as its first character and the one after its last.
+/// `budget` goes down with the work, and at zero the search stops.
+fn Matcher.find(m: Matcher, text: Chars, from: u64, mut budget: u64) -> Option<(u64, u64)> {
+    let n = text.list.len()
+    // The ways that are open at this character, best first: a step, and where the match began.
+    let now: Vec<(u32, u64)> = []
+    let next: Vec<(u32, u64)> = []
+    let seen: Vec<u64> = Vec.filled(m.steps.len(), 0)
+    let best: Option<(u64, u64)> = .None
+    let at = from
+    while at <= n {
+        // A later start only counts while no earlier one has matched or is still under way.
+        if best.is_none() { m.open(mut now, mut seen, 0, at, at, text) }
+        if now.is_empty() && best.is_some() { break }
+        budget = budget.saturating_sub(1 + now.len())
+        if budget == 0 { return .None }
+        for w in now {
+            let s = m.steps[w.0.to_u64()]
+            if s is .Found {
+                best = .Some((w.1, at))
+                // Everything after this in the list is a worse way.
+                break
+            }
+            if at < n && m.fits(s, text.list[at]) { m.open(mut next, mut seen, w.0 + 1, w.1, at + 1, text) }
+        }
+        std.mem.swap(mut now, mut next)
+        next.clear()
+        at += 1
+    }
+    best
+}
+
+/// Adds a way, following the steps that take no character. `seen` holds the last place, plus one,
+/// for which a step was added, so each is added once.
+priv fn Matcher.open(m: Matcher, mut list: Vec<(u32, u64)>, mut seen: Vec<u64>, step: u32, began: u64, at: u64, text: Chars) {
+    let todo: Vec<u32> = [step]
+    while !todo.is_empty() {
+        let s = todo.pop() ?? 0
+        let i = s.to_u64()
+        if seen[i] == at + 1 { continue }
+        seen[i] = at + 1
+        match m.steps[i] {
+            .Go(to) => todo.push(to)
+            .Both { a, b } => {
+                todo.push(b)
+                todo.push(a)
+            }
+            .Start => { if at == 0 || (m.lines && text.list[at - 1] == 10) { todo.push(s + 1) } }
+            .End => { if at == text.list.len() || (m.lines && text.list[at] == 10) { todo.push(s + 1) } }
+            .Edge(yes) => {
+                let before = at > 0 && is_wordy(text.list[at - 1])
+                let after = at < text.list.len() && is_wordy(text.list[at])
+                if (before != after) == yes { todo.push(s + 1) }
+            }
+            _ => list.push((s, began))
+        }
+    }
+}
+
+/// Where `split` cuts. A match that takes nothing cuts between two characters, but never where the
+/// last cut was, nor at the end.
+pub fn Matcher.cuts(m: Matcher, s: str, mut budget: u64) -> Vec<(u64, u64)> {
+    let text = chars_of(s)
+    let n = text.list.len()
+    let out: Vec<(u64, u64)> = []
+    let last: u64 = 0
+    let from: u64 = 0
+    budget = budget.saturating_sub(1 + n / 4)
+    while from < n && budget > 0 {
+        let .Some(hit) = m.find(text, from, mut budget) else { break }
+        if hit.0 >= n { break }
+        if hit.1 == last {
+            from = hit.0 + 1
+            continue
+        }
+        out.push((text.starts[hit.0], text.starts[hit.1]))
+        last = hit.1
+        from = hit.1
+    }
+    out
+}
+
+/// Every match, or the first one, as places in the text's bytes.
+pub fn Matcher.find_all(m: Matcher, s: str, only_first: bool, mut budget: u64) -> Vec<(u64, u64)> {
+    let text = chars_of(s)
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    budget = budget.saturating_sub(1 + text.list.len() / 4)
+    while from <= text.list.len() && budget > 0 {
+        let .Some(hit) = m.find(text, from, mut budget) else { break }
+        out.push((text.starts[hit.0], text.starts[hit.1]))
+        if only_first { break }
+        // After an empty match, go on one further.
+        from = if hit.1 == hit.0 { hit.1 + 1 } else { hit.1 }
+    }
+    out
+}

@@ -9,6 +9,8 @@ pub enum Token {
     /// A stretch of a `template`. With `more`, an expression in `${...}` follows.
     Piece { s: str, starts: bool, more: bool }
     Sign { s: str }
+    /// `/abc/i`
+    Pattern { source: str, flags: str }
     End
 }
 
@@ -126,6 +128,41 @@ priv fn Reader.number(mut r: Reader, b: [u8], fresh: bool) fails { Fault } {
     r.put(.Number(n), fresh)
 }
 
+/// Whether a `/` here begins a pattern, and does not divide: after a value, it divides.
+priv fn Reader.wants_value(r: Reader) -> bool {
+    if r.out.list.is_empty() { return true }
+    match r.out.list[r.out.list.len() - 1] {
+        .Sign(s) => s != ")" && s != "]" && s != "}" && s != "++" && s != "--"
+        .Word(w) => ["return", "typeof", "case", "in", "of", "else", "do", "await", "delete", "instanceof"].any { k => k == w }
+        .Piece { more, .. } => more
+        _ => false
+    }
+}
+
+/// Reads `/abc/i`.
+priv fn Reader.pattern(mut r: Reader, b: [u8], fresh: bool) fails { Fault } {
+    let open = Fault { line: r.line, why: "a pattern is not closed" }
+    let from = r.at + 1
+    let i = from
+    let in_class = false
+    while i < b.len() && (b[i] != '/' || in_class) {
+        if b[i] == '\n' { fail open }
+        if b[i] == '\\' {
+            i += 2
+            continue
+        }
+        if b[i] == '[' { in_class = true }
+        if b[i] == ']' { in_class = false }
+        i += 1
+    }
+    if i >= b.len() { fail open }
+    let end = i
+    i += 1
+    while i < b.len() && is_letter(b[i]) { i += 1 }
+    r.at = i
+    r.put(.Pattern { source: text_of(b, from, end), flags: text_of(b, end + 1, i) }, fresh)
+}
+
 pub fn read_tokens(source: str) -> Tokens fails { Fault } {
     let b: [u8] = source
     let r = Reader { at: 0, line: 1, out: Tokens { list: [], lines: [], fresh: [] } }
@@ -199,6 +236,10 @@ pub fn read_tokens(source: str) -> Tokens fails { Fault } {
         if c == '}' && !holes.is_empty() && holes[holes.len() - 1] == 0 {
             r.at += 1
             if !r.piece(b, false, false)? { let _ = holes.pop() ?? 0 }
+            continue
+        }
+        if c == '/' && r.wants_value() {
+            r.pattern(b, starts)?
             continue
         }
         let found = ""
