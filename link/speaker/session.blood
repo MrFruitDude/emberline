@@ -393,11 +393,11 @@ priv fn Session.activate(mut s: Session) -> Vec<Out> fails { Ended } {
     [s.activation()?, s.group_update(false)?]
 }
 
-/// Gives a display the home role or takes it away, now or as soon as it has introduced itself.
+/// Gives a display the home role or takes it away. It is always told, also that it has not got it:
+/// until then a display does not know, and must not ask anybody else about the home.
 pub fn Session.let_home(mut s: Session, on: bool) -> Vec<Out> fails { Ended } {
-    let has = on && s.offers_home
-    if has == s.has_home || !(s.stage is .Settling | .Ready) { return [] }
-    s.has_home = has
+    if !s.offers_home || !s.is_ready() { return [] }
+    s.has_home = on
     s.asks = []
     [s.activation()?]
 }

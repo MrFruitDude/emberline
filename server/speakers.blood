@@ -350,6 +350,8 @@ pub fn run_guest(fd: std.os.Fd, name: str, web_port: u16, on_news: (link.speaker
     let writing = false
     let wake_at: i64 = opened
     let home = Tunnel.new(web_port)
+    // What a display was last told about its permission.
+    let allowed: Option<bool> = .None
     defer Tunnel.close(move home)
     while !std.tasks.scope_cancelled() {
         events.clear()
@@ -455,9 +457,11 @@ pub fn run_guest(fd: std.os.Fd, name: str, web_port: u16, on_news: (link.speaker
         }
         if welcome {
             // Asked every time round, so that a permission counts from the moment it is given or taken.
-            if s.offers_home && Keyring.may_control(s.speaker.id) != s.has_home() {
-                queue(mut tx, s.let_home(!s.has_home())?)
-                if s.has_home() { queue(mut tx, [s.tell_room(slug(s.speaker.name))?]) }
+            let may = s.offers_home && Keyring.may_control(s.speaker.id)
+            if s.offers_home && allowed != .Some(may) {
+                allowed = .Some(may)
+                queue(mut tx, s.let_home(may)?)
+                if may { queue(mut tx, [s.tell_room(slug(s.speaker.name))?]) }
                 home.clear(mut poller)
             }
             // Taken out while it was here.

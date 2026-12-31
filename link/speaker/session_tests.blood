@@ -215,11 +215,13 @@ test "a display is not heard about the home until it may, and no longer afterwar
         let _ = f.hear(out[1])?
         let _ = s.on_binary(f.say(STATE)?, 0, 0)?
         assert s.offers_home && !s.has_home()
+        let told = text_of(f.hear(s.let_home(false)?[0])?)
+        assert told.contains("server/activate") && !told.contains("_emberline_home")
         let _ = s.on_binary(f.say(ASK)?, 0, 0)?
         assert s.asks.is_empty() && (try s.home_piece(7, true, b"x")).is_err()
 
         let given = s.let_home(true)?
-        assert text_of(f.hear(given[0])?).contains(r#""active_roles":["player@v1","_emberline_home@v1"]"#) && s.let_home(true)?.is_empty()
+        assert text_of(f.hear(given[0])?).contains(r#""active_roles":["player@v1","_emberline_home@v1"]"#)
         let _ = s.on_binary(f.say(ASK)?, 0, 0)?
         let _ = s.on_binary(f.say(r#"{"type":"client/command","payload":{"_emberline_home":{"id":7,"more":500}}}"#)?, 0, 0)?
         let _ = s.on_binary(f.say(r#"{"type":"client/command","payload":{"_emberline_home":{"id":7,"drop":true}}}"#)?, 0, 0)?
