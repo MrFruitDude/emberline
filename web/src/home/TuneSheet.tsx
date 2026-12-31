@@ -1,7 +1,9 @@
-/** Puts the rooms in time by ear: the phone listens while the speakers take turns. */
+/** Puts the rooms in time and makes them equally loud and alike in tone, by ear: the phone listens
+ * while the speakers take turns. */
 import { Check, Mic } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/obsidian/button';
+import { Choice } from '@/components/bits';
 import { Dot } from '@/components/Dot';
 import { SheetFrame, useSheet } from '@/components/Sheet';
 import { MicrophoneError, Recorder } from '@/lib/recorder';
@@ -10,7 +12,9 @@ import { useFetched } from '@/lib/useFetched';
 import { cn } from '@/lib/utils';
 import * as act from './actions';
 import { CHIP } from './GroupChips';
+import { Matched } from './Matched';
 import * as m from './model';
+import { fromElsewhere, isMatched, isReady, loudWords } from './sound';
 
 const PILL = 'press h-13 w-full rounded-full text-[17px] tracking-[-0.015em]';
 const MOST_ROOMS = 12;
@@ -23,6 +27,12 @@ export default function TuneSheet({ home }: { home: Home }) {
   const { data } = useFetched<m.Tuning>('/api/tune', `${stage} ${turn}`);
   const [ticked, setTicked] = useState<string[]>([]);
   const [fixed, setFixed] = useState<string | null>(null);
+  const [whole, setWhole] = useState(true);
+  /** Somebody wants to measure although it was done before. */
+  const [afresh, setAfresh] = useState(false);
+  const [meddles, setMeddles] = useState(false);
+  /** What was asked for last, for the moment before the server has said so. */
+  const wholly = useRef(false);
   /** This phone started what is going on, so what the server says is about us. */
   const [mine, setMine] = useState(false);
   const [asking, setAsking] = useState(false);
@@ -67,9 +77,11 @@ export default function TuneSheet({ home }: { home: Home }) {
     if (stage === 'playing') recorder.current?.keep();
     if (stage === 'waiting' && recorder.current) {
       const r = recorder.current;
-      recorder.current = null;
-      void r.finish().then(async ({ rate, pcm }) => {
-        setOpen(false);
+      // Speakers that were too faint may play once more, so then it stays open until the result.
+      const last = !wholly.current;
+      if (last) recorder.current = null;
+      void (last ? r.finish() : r.take()).then(async ({ rate, pcm }) => {
+        if (last) setOpen(false);
         const said = await act.sendRecording(rate, pcm);
         if (said) setProblem(said);
       });
@@ -78,13 +90,18 @@ export default function TuneSheet({ home }: { home: Home }) {
   }, [stage, mine]);
 
   const reference = fixed && ticked.includes(fixed) ? fixed : (ticked[0] ?? null);
-  const start = async () => {
+  const start = async (rooms = ticked, more = false) => {
     setProblem('');
     setAsking(true);
+    wholly.current = whole || more;
     try {
       recorder.current = await Recorder.open();
       setOpen(true);
-      if (await send('/api/tune', { rooms: ticked, reference })) return setBegun(true);
+      setMeddles(recorder.current.meddles);
+      if (await send('/api/tune', { rooms, reference: more ? null : reference, ...(wholly.current ? { whole: true } : {}), ...(more ? { more } : {}) })) {
+        setMine(false);
+        return setBegun(true);
+      }
       shut();
     } catch (e) {
       setProblem(e instanceof MicrophoneError ? e.message : 'The microphone could not be opened.');
@@ -93,6 +110,7 @@ export default function TuneSheet({ home }: { home: Home }) {
   };
   const again = () => {
     setMine(false);
+    setAfresh(true);
     setProblem('');
   };
   const music = m.nowPlaying(home).playing;
@@ -109,10 +127,15 @@ export default function TuneSheet({ home }: { home: Home }) {
         <div className="grid min-h-[15rem] content-center pt-6 pb-8 text-center">
           {microphone}
           {stage === 'playing' ? (
-            <Countdown seconds={data?.stage === 'playing' ? data.seconds : null} />
+            <Countdown key={data?.take ?? 1} seconds={data?.stage === 'playing' ? data.seconds : null} />
           ) : (
             <p aria-live="polite" className="text-[22px] font-semibold tracking-[-0.025em]">
               {stage === 'waking' ? 'Waking the speakers' : 'One moment'}
+            </p>
+          )}
+          {stage === 'playing' && data?.stage === 'playing' && data.whole && (
+            <p className="mx-auto mt-5 max-w-[32ch] text-[14px] leading-5 text-balance text-muted-foreground">
+              {data.take === 2 ? 'The faint ones play once more, a little stronger.' : 'Each speaker makes a few soft sounds. Keep the phone still.'}
             </p>
           )}
           {stage === 'waking' && <p className="mt-2 text-[14px] text-muted-foreground">This takes up to half a minute. Stay where you usually listen.</p>}
@@ -131,10 +154,73 @@ export default function TuneSheet({ home }: { home: Home }) {
         <p className="mx-auto max-w-[32ch] py-14 text-center text-[16px] leading-6 text-balance">
           {data?.stage === 'failed' ? m.tuneWhy(data.why) : 'One moment'}
           {data?.clipped && ` ${LOUD}`}
+          {data?.why === 'changed' && meddles && ' It says that it evens out loudness or removes noise.'}
         </p>
         <Button className={PILL} onClick={again}>
           Try again
         </Button>
+      </SheetFrame>
+    );
+  }
+
+  const undo = () => void send('/api/tune/undo').then((ok) => { if (ok) again(); setTurn((n) => n + 1); });
+
+  if (mine && stage === 'done' && data?.stage === 'done' && data.whole && !data.applied) {
+    const missing = fromElsewhere(data.rooms);
+    const good = data.rooms.filter((r) => r.sound === 'good');
+    return (
+      <SheetFrame title="Match the speakers" about={good.length > 1 ? 'This is how they reach you now.' : 'Only one room was heard well enough to match.'}>
+        <ul className="mb-5">
+          {data.rooms.map((r) => {
+            const loud = loudWords(r);
+            const time = m.tuneResult(r, data.reference);
+            return (
+              <li key={r.room} className="flex min-h-13 items-center justify-between gap-3 border-t border-border py-2 first:border-t-0">
+                <span className="min-w-0 text-[15px] font-medium [overflow-wrap:anywhere]">{r.name}</span>
+                <span className="shrink-0 text-right text-[14px] text-muted-foreground tabular-nums">
+                  <span className="flex items-center justify-end gap-1.5">
+                    <Dot tone={!loud.good ? 'down' : loud.words === 'As loud as most' ? 'up' : 'none'} />
+                    {loud.words}
+                  </span>
+                  {loud.good && (time.off || r.tone === false) && <span className="block text-[13px]">{[time.off && time.words, r.tone === false && 'tone not clear'].filter(Boolean).join(', ')}</span>}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+        {data.clipped && <p className="mb-5 text-center text-[13px] leading-[18px] text-balance text-muted-foreground">{LOUD}</p>}
+        {missing.length > 0 && (
+          <div className="mb-5 rounded-xl bg-secondary p-4">
+            <p className="text-[15px] leading-5 font-medium">{m.list(missing.map((r) => r.name))} could not be heard well here.</p>
+            <p className="mt-1 text-[13px] leading-[18px] text-muted-foreground">Take the phone to where you listen there, and measure again. What was heard here still counts.</p>
+            <Button variant="outline" className="mt-3 h-11 rounded-full px-4 text-[14px]" disabled={asking} onClick={() => void start(missing.map((r) => r.room), true)}>
+              I am there now
+            </Button>
+          </div>
+        )}
+        <div className="grid gap-2">
+          {good.length > 1 ? (
+            <Button className={PILL} onClick={() => void send('/api/tune/apply').then(() => setTurn((n) => n + 1))}>
+              Match them
+            </Button>
+          ) : (
+            <Button className={PILL} onClick={again}>Try again</Button>
+          )}
+          {good.length > 1 && <Button variant="ghost" className="h-11 text-[15px]" onClick={again}>Not now</Button>}
+        </div>
+      </SheetFrame>
+    );
+  }
+
+  if ((mine && stage === 'done' && data?.stage === 'done' && data.whole) || (isReady(home) && !afresh && !mine && !begun && !m.tuneRuns(stage))) {
+    return (
+      <SheetFrame title="Match the speakers" about={isMatched(home) ? `${mine ? 'Done. ' : ''}The same volume is equally loud in every room.` : 'The rooms play as they did before.'} tone={mine && isMatched(home) ? 'up' : undefined}>
+        <Matched home={home} near={mine ? data?.near?.[0] : undefined} />
+        <div className="mt-6 grid gap-2">
+          {mine && <Button className={PILL} onClick={close}>Done</Button>}
+          <Button variant={mine ? 'ghost' : 'secondary'} className={mine ? 'h-11 text-[15px]' : PILL} onClick={again}>Measure again</Button>
+          {data?.can_undo && <Button variant="ghost" className="h-11 text-[15px]" onClick={undo}>Undo everything</Button>}
+        </div>
       </SheetFrame>
     );
   }
@@ -168,7 +254,7 @@ export default function TuneSheet({ home }: { home: Home }) {
             <Button className={PILL} onClick={again}>
               Check again
             </Button>
-            <Button variant="ghost" className="h-11 text-[15px]" onClick={() => void send('/api/tune/undo').then((ok) => { if (ok) again(); setTurn((n) => n + 1); })}>
+            <Button variant="ghost" className="h-11 text-[15px]" onClick={undo}>
               Undo
             </Button>
           </div>
@@ -191,7 +277,7 @@ export default function TuneSheet({ home }: { home: Home }) {
   }
 
   return (
-    <SheetFrame title="Match the speakers" about="Hold your phone where you usually listen. Sound takes about 3 ms per metre, so the rooms will be in time at that spot.">
+    <SheetFrame title="Match the speakers" about="Hold your phone where you usually listen. It hears how loud each speaker is, how it sounds and when it is heard.">
       <h3 className="text-[13px] font-medium text-muted-foreground">Rooms that play a soft sound</h3>
       <ul className="mt-1">
         {speakers.map((s) => {
@@ -230,6 +316,9 @@ export default function TuneSheet({ home }: { home: Home }) {
           </div>
         </>
       )}
+      {ticked.length > 1 && (
+        <Choice label="What to match" className="mt-5" value={whole ? 'all' : 'time'} options={[['all', 'Everything'], ['time', 'Only the time']]} onChange={(v) => setWhole(v === 'all')} />
+      )}
       {problem && (
         <p role="alert" className="mt-5 text-center text-[14px] leading-5 text-balance text-status-down">
           {problem}
@@ -252,12 +341,12 @@ export default function TuneSheet({ home }: { home: Home }) {
           </>
         ) : (
           <Button className={PILL} disabled={ticked.length < 2 || asking} onClick={() => void start()}>
-            {ticked.length < 2 ? 'Choose two rooms or more' : asking ? 'Allow the microphone' : 'Start'}
+            {ticked.length < 2 ? 'Choose two rooms or more' : asking ? 'Allow the microphone' : whole ? 'Match loudness and sound' : 'Start'}
           </Button>
         )}
       </div>
       <p className="mt-4 text-center text-[13px] leading-[18px] text-balance text-muted-foreground">
-        The microphone opens when you press Start. The recording stays in memory on your home server and is deleted right after it is measured.
+        The microphone opens only when you press the button. The recording stays in memory on your home server and is deleted right after it is measured.
       </p>
       {data?.can_undo && !m.tuneRuns(stage) && (
         <Button variant="link" className="mt-1 h-11 w-full text-muted-foreground" onClick={() => void send('/api/tune/undo').then(() => setTurn((n) => n + 1))}>

@@ -14,6 +14,7 @@ import { cn } from '@/lib/utils';
 import * as act from './actions';
 import { GroupChips } from './GroupChips';
 import * as m from './model';
+import { SpeakerSound } from './Matched';
 import { Measure, STAGE } from './pieces';
 import { Stepper } from './Stepper';
 
@@ -97,6 +98,7 @@ export function SpeakerSheet({ home, speaker: s, song }: { home: Home; speaker: 
           <Stepper label="Delay" value={s.delay ?? 0} step={5} min={-500} max={2500} say={(n) => (n ? `${Math.abs(n)} ms ${n > 0 ? 'later' : 'earlier'}` : 'With the others')} onChange={(ms) => void act.setDelay(s.id, ms)} />
           <p className="mt-3 text-[13px] leading-[18px] text-muted-foreground">Later when this room is heard too early. {timeWords(about)}</p>
         </Fold>
+        <SpeakerSound home={home} id={s.id} />
         <div className="flex min-h-13 items-center justify-between gap-3 border-t border-border">
           <span className="text-[15px] font-medium">One of “All speakers”</span>
           <Switch on={s.withAll} onChange={(on) => void act.putWithAll(s.id, on)} label="One of All speakers" />

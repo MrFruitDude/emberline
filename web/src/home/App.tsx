@@ -16,6 +16,7 @@ import { Art } from './music/Art';
 import { PlayButton } from './music/PlayButton';
 import { useRadio } from './music/useRadio';
 import * as m from './model';
+import { isMatched } from './sound';
 import { useFetched } from '@/lib/useFetched';
 
 const loadSheets = () => import('./sheets');
@@ -269,7 +270,7 @@ function Music({ home, now, speakers, groups, song, onOpen }: { home: Home; now:
             />
           ))}
           {speakers.length > 1 && (
-            <Row id="tune" plain tone="none" name="Match the speakers" state="Put the rooms in time with your phone" onOpen={() => onOpen({ kind: 'tune' })} />
+            <Row id="tune" plain tone="none" name="Match the speakers" state={isMatched(home) ? 'Matched' : 'Equally loud and in time, with your phone'} onOpen={() => onOpen({ kind: 'tune' })} />
           )}
           <Row id="find" plain tone="none" name="Add a speaker" state="Look for speakers and TVs at home" onOpen={() => onOpen({ kind: 'find' })} />
         </ul>

@@ -630,6 +630,10 @@ export interface TunedRoom {
   name: string;
   heard: boolean;
   late_ms?: number | null;
+  /** How well its loudness and tone were heard, when they were measured: see `sound.ts`. */
+  sound?: string;
+  louder_db?: number | null;
+  tone?: boolean;
 }
 export interface Tuning {
   stage: string;
@@ -640,6 +644,11 @@ export interface Tuning {
   applied: boolean;
   can_undo: boolean;
   rooms: TunedRoom[];
+  /** Loudness and tone were measured too. */
+  whole?: boolean;
+  take?: number;
+  places?: number;
+  near?: string[][];
 }
 
 export const tuneStage = (h: View) => text(h, 'tune.stage') ?? 'idle';
@@ -655,6 +664,7 @@ const WHY: Record<string, string> = {
   silent: 'The microphone recorded nothing. Check that this page may use it.',
   unheard: 'Fewer than two rooms were heard. Turn them up a little, or stand where you can hear them.',
   unsteady: 'The recording has gaps. Keep the phone still and the page open.',
+  changed: 'This phone changes the sound that it records, or it was moved. Keep it still, close other apps that use the microphone, or try another phone.',
 };
 export const tuneWhy = (why: string) => WHY[why] ?? 'That did not work.';
 

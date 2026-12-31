@@ -1,9 +1,9 @@
 /** The phone's microphone as raw samples. Nothing is kept until `keep`, and nothing leaves the page
  * by itself. */
 
-/** The server takes 60 seconds and 4.5 MB at most. */
-const MOST_BYTES = 4_400_000;
-const MOST_SECONDS = 59;
+/** The server takes 110 seconds and 10.6 MB at most. */
+const MOST_BYTES = 10_500_000;
+const MOST_SECONDS = 109;
 
 export class MicrophoneError extends Error {}
 
@@ -67,12 +67,28 @@ export class Recorder {
     }
   }
 
+  /** Whether the phone changes the sound although it was asked not to. */
+  get meddles(): boolean {
+    const now = this.stream.getAudioTracks()[0]?.getSettings();
+    return [now?.autoGainControl, now?.noiseSuppression, now?.echoCancellation].some((on) => on === true);
+  }
+
+  /** Begins afresh. What was kept before is dropped. */
   keep() {
+    this.kept = [];
+    this.size = 0;
     this.keeping = true;
   }
 
   /** Closes the microphone and gives what was kept, as 16-bit samples. */
-  async finish(): Promise<{ rate: number; pcm: Int16Array<ArrayBuffer> }> {
+  async finish() {
+    const sound = await this.take();
+    this.close();
+    return sound;
+  }
+
+  /** Gives what was kept and stops keeping. The microphone stays open for another take. */
+  async take(): Promise<{ rate: number; pcm: Int16Array<ArrayBuffer> }> {
     await Promise.race([
       new Promise<void>((done) => {
         this.flushed = done;
@@ -80,7 +96,7 @@ export class Recorder {
       }),
       new Promise((done) => setTimeout(done, 500)),
     ]);
-    this.close();
+    this.keeping = false;
     const pcm = new Int16Array(this.size);
     let at = 0;
     for (const block of this.kept) for (const s of block) pcm[at++] = Math.max(-1, Math.min(1, s)) * 32767;
