@@ -58,9 +58,6 @@ pub fn read_casts(text: str) -> Vec<CastSpeaker> fails { BadConfig } {
 /// the time, and a change takes effect while the music plays: small ones slide in unheard.
 pub fn heard_late_us(s: CastSpeaker) -> f64 needs { Rooms } { s.late_ms * 1_000.0 - Rooms.shift(s.name).to_f64() }
 
-/// How well a speaker kept time, from its own reports.
-priv struct Kept { measured: u64, total: f64, worst: f64 }
-
 /// What one session with a speaker knows.
 priv struct Watch {
     nature: Nature
@@ -99,30 +96,32 @@ priv fn Watch.next(mut w: Watch, s: CastSpeaker, says_busy: u64, now: i64) -> li
 }
 
 /// Returns whether somebody else took the speaker over.
-priv fn page_once(s: CastSpeaker, port: u16, n: Nature) -> bool needs { State, http.SseHub, Rooms, Keyring, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { link.cast.Error } {
+priv fn page_once(s: CastSpeaker, port: u16, n: Nature) -> bool needs { State, http.SseHub, Programme, Rooms, Keyring, link.tls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { link.cast.Error } {
     let addr = std.sys.SocketAddr.parse("${s.addr}:${s.port}") catch { _ => fail .Unreachable }
     let .Some(us) = link.cast.our_address(s.addr) else { fail .Unreachable }
     let w = Watch.new(n)
     let busy = Slot.new()
     let ear = Slot.new()
     defer Rooms.leave(ear.get())
-    let k = Kept { measured: 0, total: 0.0, worst: 0.0 }
+    let k = Steady.new(steady_us())
+    let clues: Option<Clues> = .None
     let says_playing = false
-    defer {
-        if k.measured > 0 { std.sys.Stdio.eprintln("${s.name} kept time to ${k.total / k.measured.to_f64()} ms on average, ${k.worst} ms at worst") }
-    }
+    defer { if k.told().reports > 0 { std.sys.Stdio.eprintln("${s.name} ${k.told().line()}") } }
     link.cast.run(addr, .Page { server: "ws://$us:$port", name: s.name.clone() }, { bell => ear.put(Rooms.listen(.Waker(bell.share()))) }, { news =>
         match news {
             .Busy(on) => busy.put(if on { 2 } else { 1 })
             .Token(token) => { if link.speaker.read_token(token) is .Some(secret) { Keyring.expect(secret) } }
             .Volume(percent) => { if Rooms.heard_volume(s.name, percent) { publish([room_volume(s.name, percent)], unix_ms()) } }
             .Plays(on) => { if on && !says_playing { Rooms.note(s.name, .Plays, steady_us()) }; says_playing = on }
+            .Doing { clock_ms, output_ms, jumps } => { clues = .Some(Clues { clock_ms, output_ms, jumps }) }
             .Timing(off) => {
-                let ms = std.f64.abs(off)
-                Rooms.note(s.name, .Off((off * 1_000.0).to_i64()), steady_us())
-                k.measured += 1
-                k.total += ms
-                k.worst = std.num.max(k.worst, ms)
+                let now = steady_us()
+                k.look(Programme.current(), Rooms.shift(s.name), Programme.store(), now)
+                // It goes on repeating its last word when nothing plays.
+                if !says_playing || Programme.current() == 0 { return }
+                Rooms.note(s.name, .Off((off * 1_000.0).to_i64()), now)
+                if k.report(off, clues, now, unix_ms()) is .Some(line) { std.sys.Stdio.eprintln("${s.name} $line") }
+                Rooms.keep_time(s.name, k.told())
             }
             _ => {}
         }
@@ -150,6 +149,7 @@ priv fn stream_once(s: CastSpeaker, port: u16, n: Nature) -> bool needs { State,
     let music_ear = Slot.new()
     defer Programme.leave(music_ear.get())
     let told = std.sys.Clock.now()
+    let k = Steady.new(steady_us())
     link.cast.run(addr, .Stream { url: relay_url(us, port, token), kind: RELAY_KIND, title: "Emberline" }, { bell =>
         ear.put(Rooms.listen(.Waker(bell.share())))
         music_ear.put(Programme.listen(.Waker(bell.share())))
@@ -159,7 +159,13 @@ priv fn stream_once(s: CastSpeaker, port: u16, n: Nature) -> bool needs { State,
             .Volume(percent) => { if Rooms.heard_volume(s.name, percent) { publish([room_volume(s.name, percent)], unix_ms()) } }
             .Position { seconds, asked } => {
                 if asked != 0 { Relays.heard(token, (asked / 1000).to_i64(), steady_us(), seconds * 1_000_000.0) }
-                if Relays.is_sure(token) && Programme.current() != 0 { if Relays.account(token) is .Some(a) { Rooms.note(s.name, .Off(a.off_us.to_i64()), steady_us()) } }
+                let now = steady_us()
+                k.look(Programme.current(), Rooms.shift(s.name), Programme.store(), now)
+                if Relays.is_sure(token) && Programme.current() != 0 && Relays.account(token) is .Some(a) {
+                    Rooms.note(s.name, .Off(a.off_us.to_i64()), now)
+                    if k.report(a.off_us / 1_000.0, .None, now, unix_ms()) is .Some(line) { std.sys.Stdio.eprintln("${s.name} $line") }
+                    Rooms.keep_time(s.name, k.told())
+                }
             }
             .Playing => {
                 if !playing {

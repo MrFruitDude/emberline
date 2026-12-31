@@ -115,6 +115,10 @@ test "a room keeps everything when its name changes" {
             Rooms.note("Speaker 1", .Off(-1_500), steady_us())
             Rooms.note("Speaker 1", .Off(500), steady_us())
             assert speakers_told(dir).rooms[0].off_ms == .Some(1.0) && speakers_told(dir).rooms[0].worst_ms == .Some(1.5)
+            // Once it is known how it does while it plays on, that is what counts.
+            Rooms.keep_time("Speaker 1", SteadyTold { reports: 9, off_ms: 0.5, worst: .Some(SlipTold { ms: 31.0, at_ms: 5, after: "a start", after_seconds: 60.0 }), slipped_seconds: 2.0, slips: 1, settling: .None })
+            let steady = std.json.decode<SpeakersTold>(page.call(http.TestReq.get("/api/speakers").host("localhost")).body_text()?)?.rooms[0].clone()
+            assert steady.worst_ms == .Some(31.0) && steady.off_ms == .Some(0.5) && steady.steady.is_some() && told.rooms[0].steady.is_none()
             assert page.call(http.TestReq.post("/api/room/den/remove").host("localhost")).status == 403
         }
         // After a restart it has its name again.

@@ -72,6 +72,7 @@ test "answers heartbeats and reads timing" {
     let t = Talk.new()
     assert t.hear(from_speaker(HEARTBEAT, "{\"type\":\"PING\"}"))?.0[0].body == "{\"type\":\"PONG\"}"
     assert t.hear(from_page("{\"type\":\"status\",\"state\":\"playing\",\"syncInfo\":{\"syncErrorMs\":-1.5}}"))?.1 == [.Plays(true), .Timing(-1.5)]
+    assert t.hear(from_page("{\"type\":\"status\",\"state\":\"playing\",\"sync\":{\"synced\":true,\"offset\":-40,\"error\":1},\"syncInfo\":{\"syncErrorMs\":2,\"resyncCount\":3,\"outputLatencyMs\":61.5}}"))?.1 == [.Plays(true), .Doing { clock_ms: -40.0, output_ms: 61.5, jumps: 3 }, .Timing(2.0)]
     assert t.hear(from_page("{\"type\":\"status\",\"state\":\"idle\",\"syncInfo\":{\"syncErrorMs\":null}}"))?.1 == []
     assert (try t.hear(from_speaker(RECEIVER, "{\"type\":\"LAUNCH_ERROR\",\"requestId\":2}"))) is .Err(.Refused)
 }

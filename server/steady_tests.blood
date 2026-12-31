@@ -1,0 +1,121 @@
+namespace server
+
+/// What one make-believe Google speaker believed about our clock, in milliseconds: at worst after its
+/// first and second look, and how long until the sound after a skip was there.
+@derive(Copy, Show)
+struct Judged { worst: i64, looks: u64, dropouts: u64, skip_ms: i64 }
+
+/// Makes this much sound ahead, as a source does.
+fn make_ahead(ahead_ms: i64) needs { Programme, std.sys.Clock } {
+    while Programme.end_at() < steady_us() + ahead_ms * 1_000 { Programme.add(Vec.filled(CHUNK_BYTES, (Programme.end_at() / CHUNK_US % 199).to_u8())) }
+}
+
+/// Plays to a speaker on a crowded network that judges our clock as Google's page does. `ahead_ms` of
+/// sound is made at once. A skip comes right before the speaker looks at our clock again.
+fn judge_on_crowded_air(ahead_ms: i64) -> Judged
+    needs { server.pretend.Stage, Programme, Relays, Rooms, Keyring, link.noise.Curve, State, Groups, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let k = server.pretend.Kind { name: "Page", lead_ms: 250, buffer_ms: 250, least_us: 1_000, most_us: 6_000, open_us: 100_000, output_us: 60_000, slower: 20.0, air_mbit: 6, air_bytes: 65_536, page_clock: true }
+    let out = Judged { worst: 0, looks: 0, dropouts: 0, skip_ms: 0 }
+    scope {
+        let serving = fork { serve_speakers(listener) }
+        defer std.tasks.Task.cancel(move serving)
+        let page = fork { server.pretend.play(0, k, port, false) catch { _ => {} } }
+        defer std.tasks.Task.cancel(move page)
+        while !server.pretend.Stage.since(0).any({ m => m.what == .Clock }) { std.sys.Clock.sleep(std.time.millis(5)) }
+        let first = steady_us()
+        let _ = Programme.begin(first + 500_000)
+        while steady_us() < first + 8_850_000 {
+            make_ahead(ahead_ms)
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        let press = steady_us()
+        Programme.end()
+        let _ = Programme.begin(press + Programme.lead())
+        while steady_us() < press + 3_000_000 {
+            make_ahead(ahead_ms)
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        for m in server.pretend.Stage.since(0) {
+            match m.what {
+                .Clock => { out.looks += 1; out.worst = std.num.max(out.worst, std.num.max(m.off, -m.off) / 1_000) }
+                .Dropout { .. } => { out.dropouts += 1 }
+                .Heard => { if m.at > press && out.skip_ms == 0 { out.skip_ms = (m.at - press) / 1_000 } }
+                _ => {}
+            }
+        }
+        Programme.end()
+    }
+    out
+}
+
+// Over real sockets and in real time, on a network with 6 million bits a second.
+test "a skip does not make a speaker misjudge our clock" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, link.noise.Curve, State.Memory, Programme.Memory, Relays.Memory, Rooms.Memory([]), Groups.Memory([]), http.SseHub.Memory(http.SseHubConfig {}), server.pretend.Stage.Memory } {
+        let dir = std.r#test.TempDir.with_prefix("emberline-steady")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        let keys = open_keys(path)?
+        provide { Keyring.File(move keys, move path) } {
+            let j = judge_on_crowded_air(9_500)?
+            // With all that was made sent at once it was wrong by 110.
+            assert j.looks > 8 && j.worst < 10 && j.dropouts == 0 && j.skip_ms < 600
+        }
+    }
+}
+
+const S: i64 = 1_000_000
+
+/// One report every second from `from` on, each off by the next number.
+fn tell_all(mut s: Steady, from: i64, offs: Vec<f64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..offs.len() {
+        let now = from + i.to_i64() * S
+        s.look(s.run, s.shift, s.store, now)
+        if s.report(offs[i], .None, now, now / 1_000) is .Some(line) { out.push(line) }
+    }
+    out
+}
+
+test "the first seconds after a start or a skip count apart" {
+    let s = Steady.new(0)
+    s.look(1, 0, 4 * S, 10 * S)
+    assert tell_all(mut s, 11 * S, [276.0, 90.0, 12.0, 1.0]).is_empty()
+    let t = s.told()
+    assert t.reports == 0 && t.slips == 0 && t.worst.is_none()
+    assert t.settling == .Some(SlipTold { ms: 276.0, at_ms: 11_000, after: "a start", after_seconds: 1.0 })
+    // Later it is a slip, and says so when it begins and when it is over.
+    let lines = tell_all(mut s, 20 * S, [1.0, -45.0, -182.4, -30.0, 2.0])
+    assert lines.len() == 2 && lines[0] == "is -45.0 ms off, 11.0 s after a start" && lines[1] == "is back in time after 3.0 s, and was 182.4 ms off at most"
+    let after = s.told()
+    assert after.slips == 1 && after.slipped_seconds == 3.0 && after.reports == 5
+    assert after.worst == .Some(SlipTold { ms: 182.4, at_ms: 22_000, after: "a start", after_seconds: 12.0 })
+}
+
+test "it knows what happened before, and silence is no slip" {
+    let s = Steady.new(0)
+    s.look(1, 0, 4 * S, 0)
+    assert tell_all(mut s, 10 * S, [50.0]).len() == 1
+    s.look(0, 0, 4 * S, 11 * S)
+    assert tell_all(mut s, 12 * S, [50.0, 50.0]).is_empty()
+    s.look(2, 0, 4 * S, 60 * S)
+    assert s.upset == .Resumed && tell_all(mut s, 61 * S, [80.0]).is_empty()
+    s.look(3, 0, 4 * S, 70 * S)
+    assert s.upset == .Skipped
+    // A room that joins needs more made ahead. That is no excuse for the others.
+    s.look(3, 0, 9 * S, 80 * S)
+    let lines = tell_all(mut s, 81 * S, [25.0])
+    assert lines.len() == 1 && lines[0].contains("1.0 s after a change of how far ahead sound is made")
+    s.look(3, 20_000, 9 * S, 90 * S)
+    assert s.upset == .Delay && s.told().slips == 2
+}
+
+test "a slip says what the speaker itself saw change" {
+    let s = Steady.new(0)
+    s.look(1, 0, 4 * S, 0)
+    assert s.report(1.0, .Some(Clues { clock_ms: -500.0, output_ms: 60.0, jumps: 1 }), 10 * S, 0).is_none()
+    let line = s.report(-110.0, .Some(Clues { clock_ms: -610.0, output_ms: 61.0, jumps: 2 }), 11 * S, 0) ?? ""
+    assert line.contains("its idea of our clock moved by -110.0 ms") && line.contains("delay by 1.0 ms") && line.contains("jumped 1 times")
+}

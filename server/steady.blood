@@ -1,0 +1,164 @@
+/// Says how well a room keeps time, from what its speaker reports, about once a second.
+///
+/// Right after a start or a skip a speaker is still finding its place, so those reports are counted
+/// apart. What counts as a slip is being off by more than people may notice while the music simply
+/// plays on. Each one gets a line in the log when it begins and when it is over, with what happened
+/// before it and what the speaker itself says about the reason.
+namespace server
+
+/// What may upset a speaker.
+@derive(Copy, Eq, Show)
+pub enum Upset { Joined, Started, Skipped, Resumed, Delay, Store }
+
+pub fn Upset.word(u: Upset) -> str {
+    match u {
+        .Joined => "it joined"
+        .Started => "a start"
+        .Skipped => "a skip, seek or new song"
+        .Resumed => "going on after a pause or a stop"
+        .Delay => "a new delay for the room"
+        .Store => "a change of how far ahead sound is made"
+    }
+}
+
+/// After the first four, a speaker gets this long to find its place.
+pub const SETTLE_US: i64 = 5_000_000
+/// Two rooms that far apart can be told from each other.
+pub const SLIP_MS: f64 = 20.0
+/// A report speaks for the time since the one before it, but for no longer than this.
+priv const SPAN_US: i64 = 2_000_000
+
+/// What the speaker says besides, if it does: how far it believes our clock to be ahead of its own, how
+/// long its output takes, and how often it has jumped to the right place since the last start.
+@derive(Copy, Eq, Show)
+pub struct Clues { pub clock_ms: f64, pub output_ms: f64, pub jumps: u64 }
+
+@derive(Copy, Eq, Show)
+priv struct Worst { ms: f64, at_unix_ms: i64, upset: Upset, after_us: i64 }
+
+pub struct Steady {
+    priv upset: Upset
+    priv upset_at: i64
+    /// The last programme, and whether it was paused or ended.
+    priv run: u64
+    priv last_run: u64
+    priv shift: i64
+    priv store: i64
+    priv last_at: i64
+    /// While it plays steadily.
+    priv count: u64
+    priv sum: f64
+    priv worst: Option<Worst>
+    priv off_us: i64
+    priv slips: u64
+    /// Right after a start or a skip.
+    priv unsettled: Option<Worst>
+    /// The present slip: when it began, and how far it went.
+    priv slip_at: i64
+    priv slip_most: f64
+    priv before: Option<Clues>
+}
+
+/// As in `GET /api/speakers`. Times are in seconds, except `at_ms`, which counts from 1970.
+@derive(std.Json, Eq, Show)
+pub struct SlipTold { pub ms: f64, pub at_ms: i64, pub after: str, pub after_seconds: f64 }
+
+@derive(std.Json, Eq, Show)
+pub struct SteadyTold {
+    /// How often it reported while it played steadily, and how far off it was on average.
+    pub reports: u64
+    pub off_ms: f64
+    pub worst: Option<SlipTold>
+    /// How long and how often it was more than 20 ms off.
+    pub slipped_seconds: f64
+    pub slips: u64
+    /// The worst within five seconds after a start or a skip, which is not counted above.
+    pub settling: Option<SlipTold>
+}
+
+pub fn Steady.new(now: i64) -> Steady {
+    Steady { upset: .Joined, upset_at: now, run: 0, last_run: 0, shift: 0, store: 0, last_at: 0, count: 0, sum: 0.0, worst: .None, off_us: 0, slips: 0, unsettled: .None, slip_at: 0, slip_most: 0.0, before: .None }
+}
+
+priv fn Steady.hit(mut s: Steady, what: Upset, now: i64) {
+    s.upset = what
+    s.upset_at = now
+}
+
+/// How things are now: the present programme, the room's delay, and how far ahead sound is made. Called
+/// with every report, also in silence, so a pause of less than a second looks like a skip.
+pub fn Steady.look(mut s: Steady, run: u64, shift: i64, store: i64, now: i64) {
+    if s.store != 0 && store != s.store { s.hit(.Store, now) }
+    s.store = store
+    if shift != s.shift && s.run != 0 && run == s.run { s.hit(.Delay, now) }
+    s.shift = shift
+    if run == s.run { return }
+    if run != 0 { s.hit(if s.run != 0 { .Skipped } else if s.last_run != 0 { .Resumed } else { .Started }, now) }
+    if s.run != 0 { s.last_run = s.run }
+    s.run = run
+    // Silence is no slip.
+    s.slip_at = 0
+    s.last_at = 0
+}
+
+priv fn worse(old: Option<Worst>, new: Worst) -> Option<Worst> { if old is .Some(w) && w.ms >= new.ms { old } else { .Some(new) } }
+
+priv fn short(ms: f64) -> f64 { std.f64.round(ms * 10.0) / 10.0 }
+
+/// The speaker is `off_ms` from where it should be. Gives a line for the log, if it is worth one.
+pub fn Steady.report(mut s: Steady, off_ms: f64, clues: Option<Clues>, now: i64, unix_ms: i64) -> Option<str> {
+    if s.run == 0 { return .None }
+    let ms = std.f64.abs(off_ms)
+    let after = now - s.upset_at
+    let w = Worst { ms, at_unix_ms: unix_ms, upset: s.upset, after_us: after }
+    let span = if s.last_at == 0 { 0 } else { std.num.min(now - s.last_at, SPAN_US) }
+    s.last_at = now
+    let was = s.before
+    if clues.is_some() { s.before = clues }
+    // More sound in hand or not is no excuse.
+    if after < SETTLE_US && s.upset != .Store {
+        s.unsettled = worse(s.unsettled, w)
+        return .None
+    }
+    s.count += 1
+    s.sum += ms
+    s.worst = worse(s.worst, w)
+    if ms <= SLIP_MS {
+        if s.slip_at == 0 { return .None }
+        let long = (now - s.slip_at).to_f64() / 1_000_000.0
+        let most = s.slip_most
+        s.slip_at = 0
+        return .Some("is back in time after ${short(long)} s, and was ${short(most)} ms off at most")
+    }
+    s.off_us += span
+    if s.slip_at != 0 {
+        s.slip_most = std.f64.max(s.slip_most, ms)
+        return .None
+    }
+    s.slip_at = now
+    s.slip_most = ms
+    s.slips += 1
+    let line = "is ${short(off_ms)} ms off, ${short(after.to_f64() / 1_000_000.0)} s after ${s.upset.word()}"
+    if clues is .Some(d) && was is .Some(b) { line.push(". Since its report before, its idea of our clock moved by ${short(d.clock_ms - b.clock_ms)} ms and its output's delay by ${short(d.output_ms - b.output_ms)} ms, and it jumped ${d.jumps - std.num.min(b.jumps, d.jumps)} times") }
+    .Some(line)
+}
+
+priv fn Worst.told(w: Worst) -> SlipTold { SlipTold { ms: short(w.ms), at_ms: w.at_unix_ms, after: w.upset.word(), after_seconds: short(w.after_us.to_f64() / 1_000_000.0) } }
+
+pub fn Steady.told(s: Steady) -> SteadyTold {
+    SteadyTold {
+        reports: s.count, off_ms: if s.count == 0 { 0.0 } else { std.f64.round(s.sum / s.count.to_f64() * 100.0) / 100.0 }
+        worst: if s.worst is .Some(w) { .Some(w.told()) } else { .None }
+        slipped_seconds: short(s.off_us.to_f64() / 1_000_000.0), slips: s.slips
+        settling: if s.unsettled is .Some(w) { .Some(w.told()) } else { .None }
+    }
+}
+
+/// For the log when a connection ends.
+pub fn SteadyTold.line(t: SteadyTold) -> str {
+    let out = "kept time to ${t.off_ms} ms on average while it played steadily"
+    if t.worst is .Some(w) { out.push(", at worst ${w.ms} ms, ${w.after_seconds} s after ${w.after}") }
+    out.push(". It was more than 20 ms off ${t.slips} times, for ${t.slipped_seconds} s in all")
+    if t.settling is .Some(w) { out.push(". Right after a start or a skip it was ${w.ms} ms off at worst, ${w.after_seconds} s after ${w.after}") }
+    out
+}
