@@ -611,7 +611,7 @@ fn text_method(t: Tree, mut r: Run, me: Value, s: str, word: str, args: Vec<Valu
     }
 }
 
-fn number_method(mut r: Run, n: f64, word: str, args: Vec<Value>) -> Value needs { Outside } fails { Halt } {
+fn number_method(mut r: Run, n: f64, word: str, args: Vec<Value>) -> Value fails { Halt } {
     if word == "toFixed" {
         let digits = if arg(args, 0) is .Undefined { 0 } else { place(to_number(r, args[0])?) ?? 99 }
         if digits > 18 { fail r.trouble("toFixed takes from 0 to 18 digits") }

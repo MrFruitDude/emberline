@@ -220,7 +220,14 @@ pub layer AgentDesk(move server: mcp.http.Server, owner: Option<str>, token: str
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let caller = check_caller(req, owner, token) catch { t => return .Reply(turn_away(t)) }
         let broken = http.Response.text(500, "the message could not be handled\n")
-        let taken = try { Shared.with_mutex(held, { mut s => s.handle_http(req)? }) } catch { _ => return .Reply(broken) }
+        let taken = try { Shared.with_mutex(held, { mut s => s.handle_http(req)? }) } catch {
+            mcp.http.Error { message, .. } => {
+                std.sys.Stdio.eprintln(one_line("A message from an agent could not be handled: $message"))
+                return .Reply(broken)
+            }
+            // Only a machine without secure random numbers gets here.
+            _ => return .Reply(broken)
+        }
         let mcp.http.Outcome { response, event, stream_id, .. } = move taken
         if event is .Some(e) {
             let id = stream_id ?? 0

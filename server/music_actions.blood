@@ -167,7 +167,7 @@ priv fn searched(id: u64) -> Done needs { State, Errands, std.sys.Clock } {
 }
 
 /// The actions of this file that only read.
-priv fn read_music(name: str, args: std.json.Value, setup: MusicSetup) -> Done needs { State, Library, Errands, std.sys.Fs, std.sys.Clock } {
+priv fn read_music(name: str, args: std.json.Value, setup: MusicSetup) -> Done needs { Library, Errands, std.sys.Fs, std.sys.Clock } {
     let data = match name {
         "music.library" => {
             let kind = word_of(args, "kind")

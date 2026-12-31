@@ -1,7 +1,7 @@
 namespace server
 
 /// A home with a few of everything, and one secret that nobody may see.
-priv fn furnish() needs { State, Rooms, Groups, Forecast, http.SseHub, std.sys.Clock } {
+priv fn furnish() needs { State, Rooms, Groups, http.SseHub, std.sys.Clock } {
     publish([
         core.Report { id: "hue.l1.on", name: .Some("Desk lamp"), value: .Switch(true) }
         core.Report { id: "hue.l1.brightness", name: .Some("Desk lamp"), value: .Number(90.004) }
