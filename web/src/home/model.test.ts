@@ -148,9 +148,9 @@ test('a measured room is late, early, in time or not heard', () => {
 test('playlists that can be played come before those that cannot', () => {
   const list = (name: string, from: 'spotify' | 'apple' | '', favourite = false) => ({ name, from, favourite });
   const all = [list('A', 'apple', true), list('S', 'spotify'), list('F', 'spotify', true), list('Own', '')];
-  expect(inOrder(all, 'ready').map((p) => p.name)).toEqual(['F', 'Own', 'S', 'A']);
+  expect(inOrder(all, 'ready').map((p) => p.name)).toEqual(['A', 'F', 'Own', 'S']);
   expect(inOrder(all, 'none').map((p) => p.name)).toEqual(['Own', 'A', 'F', 'S']);
-  expect(canPlayList('apple', 'ready')).toBe(false);
+  expect(canPlayList('apple', 'none')).toBe(false);
 });
 
 test('that a playlist hides its songs is not a problem of the music', () => {

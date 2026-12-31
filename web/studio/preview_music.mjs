@@ -1,11 +1,11 @@
 // The made-up answers for the radio, automatic lists, podcasts, artists and lyrics, as described in
 // server/music_web.md. `preview.mjs` brings the library and tells the page what changed.
-export function more({ songs, music, shelf, put, change, home, heard, queue, playlists }) {
+export function more({ songs, music, shelf, put, change, home, heard, queue, playlists, radio }) {
   const NOTES = ["Not on Spotify", "Not looked for yet", "Only another version is on Spotify"];
   // Most songs of the other service were found, and each of the others says why not.
   songs.filter(s => s.uri.startsWith("apple:")).forEach((s, i) => { s.note = i % 6 === 2 ? NOTES[(i / 6 | 0) % 3] : ""; });
   for (const i of shelf.values()) i.note ??= "";
-  put("music.facts", "Facts", 1); put("music.to_match", "Songs to look for", 56);
+  put("music.to_match", "Songs to look for", 56);
 
   const stations = [["harbour", "Harbour FM"], ["neon", "Neon City"], ["vinyl", "Vinyl House"], ["northern", "Northern Lights"], ["cafe", "Corner Café"], ["static", "Static"], ["sunday", "Sunday Drive"], ["orbit", "Orbit One"], ["paper", "Paper Radio"]].map(([id, name], i) => ({ id, name, clips: 40 + i * 13 }));
   const set = { every: 5, blend: true, level_songs: true, level_clips: false };
@@ -25,7 +25,7 @@ export function more({ songs, music, shelf, put, change, home, heard, queue, pla
 
   return {
     answer(place, id, ask) {
-      if (place === "radio") return { stations, station: home.get("music.radio").text, ...set };
+      if (place === "radio") return { stations: radio ? stations : [], station: home.get("music.radio").text, ...set };
       if (place === "lists") return { lists };
       if (place === "list") { const l = lists.find(l => l.id === id), seed = Number(ask.get("seed") ?? 412); return { ...l, seed, items: songs.slice(seed % 700, seed % 700 + (l.endless ? 25 : Math.min(l.items, 50))) }; }
       if (place === "podcasts") return { podcasts: shows };

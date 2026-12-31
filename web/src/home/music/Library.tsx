@@ -33,12 +33,11 @@ const HINT: Partial<Record<Place, string>> = { Playlists: 'Find a playlist', Son
 export function Library({ home, where, go, onSignIn }: { home: Home; where: Where; go: (to: Partial<Where>) => void; onSignIn: () => void }) {
   const account = m.songStart(home);
   const signedIn = m.libraryAccount(home) === 'ready';
-  const matches = m.canMatch(home);
   const artist = (name: string) => go({ artist: name });
   if (where.artist) return <Artist key={where.artist} home={home} name={where.artist} back={() => go({ artist: null })} open={artist} />;
   if (where.list) return <List home={home} id={where.list} back={() => go({ list: null })} open={artist} />;
   if (where.podcast) return <OnePodcast home={home} uri={where.podcast} back={() => go({ podcast: null })} />;
-  if (where.playlist !== null) return <Playlist home={home} id={where.playlist} back={() => go({ playlist: null })} onArtist={matches ? artist : undefined} />;
+  if (where.playlist !== null) return <Playlist home={home} id={where.playlist} back={() => go({ playlist: null })} onArtist={artist} />;
   const { place } = where;
   const left = m.toMatch(home);
   const hint = HINT[place];
@@ -46,7 +45,7 @@ export function Library({ home, where, go, onSignIn }: { home: Home; where: Wher
     <>
       {place === 'Playlists' && !where.text && <RadioCard home={home} />}
       <div role="group" aria-label="Library" className="scroll-quiet -mx-6 flex gap-2 overflow-x-auto px-6 py-1">
-        {PLACES.filter((p) => matches || (p !== 'Lists' && p !== 'Podcasts')).map((p) => (
+        {PLACES.map((p) => (
           <Button key={p} variant="outline" aria-pressed={p === place} className={CHIP} onClick={() => go({ place: p, text: '', path: '' })}>
             {p}
           </Button>
@@ -85,8 +84,8 @@ export function Library({ home, where, go, onSignIn }: { home: Home; where: Wher
         {place === 'Lists' && <Lists home={home} open={(list) => go({ list })} />}
         {place === 'Podcasts' && <Podcasts home={home} open={(podcast) => go({ podcast })} />}
         {place === 'Playlists' && <Playlists home={home} text={where.text} open={(playlist) => go({ playlist })} />}
-        {place === 'Songs' && <Found home={home} query="kind=track" text={where.text} account={account} onSignIn={onSignIn} onArtist={matches ? artist : undefined} elsewhere={signedIn ? 'spotify' : undefined} spotify />}
-        {place === 'Favourites' && <Found home={home} query="favourites=1" text={where.text} account={account} onSignIn={onSignIn} onArtist={matches ? artist : undefined} spotify />}
+        {place === 'Songs' && <Found home={home} query="kind=track" text={where.text} account={account} onSignIn={onSignIn} onArtist={artist} elsewhere={signedIn ? 'spotify' : undefined} spotify />}
+        {place === 'Favourites' && <Found home={home} query="favourites=1" text={where.text} account={account} onSignIn={onSignIn} onArtist={artist} spotify />}
         {place === 'Stations' && <Found home={home} query="kind=station" text={where.text} account={account} onSignIn={onSignIn} elsewhere="stations" />}
         {place === 'Recordings' && <Browse place="recordings" path={where.path} go={go} account={account} />}
         {place === 'Ambient' && <Browse place="ambient" path={where.path} go={go} account={account} />}
@@ -199,11 +198,9 @@ function Playlists({ home, text, open }: { home: Home; text: string; open: (id: 
   const words = useDeferredValue(text.trim().toLowerCase());
   if (!data) return <Unread of={lists} pictures />;
   const start = m.songStart(home);
-  const matches = m.canMatch(home);
   const all = m.inOrder(
     data.playlists.filter((p) => p.name.toLowerCase().includes(words)),
-    start,
-    matches
+    start
   );
   if (!all.length) return <Note>{words ? 'No playlist has that name.' : 'No playlists yet. Touch the three dots beside a song to make one.'}</Note>;
   return (
@@ -215,9 +212,9 @@ function Playlists({ home, text, open }: { home: Home; text: string; open: (id: 
               <ListMusic className="size-[18px]" strokeWidth={1.7} aria-hidden />
             </span>
             <span className="grid min-w-0 flex-1 gap-0.5">
-              <span className={cn('truncate text-[15px] leading-5 font-medium', !m.canPlayList(p.from, start, matches) && 'text-muted-foreground')}>{p.name}</span>
+              <span className={cn('truncate text-[15px] leading-5 font-medium', !m.canPlayList(p.from, start) && 'text-muted-foreground')}>{p.name}</span>
               <span className="text-[13px] leading-[18px] text-muted-foreground">
-                {p.from === 'apple' && !(matches && p.items) ? 'From Apple Music' : p.items ? `${p.items} ${p.items === 1 ? 'song' : 'songs'}` : p.from === 'spotify' ? 'From Spotify' : 'Empty'}
+                {p.from === 'apple' && !p.items ? 'From Apple Music' : p.items ? `${p.items} ${p.items === 1 ? 'song' : 'songs'}` : p.from === 'spotify' ? 'From Spotify' : 'Empty'}
               </span>
             </span>
             {p.favourite && <Heart className="size-4 shrink-0 text-muted-foreground" fill="currentColor" aria-label="Favourite" />}
@@ -283,7 +280,7 @@ function Playlist({ home, id, back, onArtist }: { home: Home; id: number; back: 
             </>
           )}
           {apple && (
-            <p className="mb-3 rounded-xl bg-[var(--bg-quinary)] px-4 py-3 text-[14px] leading-5">{m.canMatch(home) ? 'This playlist is from Apple Music. None of its songs was found in Spotify yet.' : 'This playlist is from Apple Music. Emberline cannot play Apple Music yet.'}</p>
+            <p className="mb-3 rounded-xl bg-[var(--bg-quinary)] px-4 py-3 text-[14px] leading-5">This playlist is from Apple Music. None of its songs was found in Spotify yet.</p>
           )}
           {only && (
             <p className="mb-3 rounded-xl bg-[var(--bg-quinary)] px-4 py-3 text-[13px] leading-[18px]">

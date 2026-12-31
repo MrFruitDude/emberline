@@ -30,12 +30,11 @@ export function Playing({ home, onRooms, onArtist }: { home: Home; onRooms: () =
   const item = now.source === 'spotify' ? undefined : queue?.rows[queue.now]?.item;
   const [loved, setLoved] = useState<Record<string, boolean>>({});
   const [words, setWords] = useState(false);
-  const knows = m.canMatch(home);
   // A song without a picture may have one in an open directory.
-  const bare = knows && !now.art && item?.kind === 'track';
+  const bare = !now.art && item?.kind === 'track';
   const { data: found } = useFetched<{ state: string; art: string }>(bare ? `/api/music/art?uri=${encodeURIComponent(item.uri)}` : null, m.val(home, 'music.facts'));
   const radio = m.radio(home);
-  const canSing = knows && ['track', 'spotify', 'station'].includes(now.source);
+  const canSing = ['track', 'spotify', 'station'].includes(now.source);
   const love = item && (loved[item.uri] ?? item.favourite);
   const mode = 'press size-11 rounded-full text-muted-foreground aria-pressed:text-foreground aria-pressed:bg-secondary';
   if (!now.title) {
@@ -69,7 +68,7 @@ export function Playing({ home, onRooms, onArtist }: { home: Home; onRooms: () =
           <p id="now-title" className="text-[22px] leading-7 font-semibold tracking-[-0.025em] text-balance [overflow-wrap:anywhere]">
             {now.title}
           </p>
-          {knows && now.artists ? (
+          {now.artists ? (
             <p className="-ml-1 flex flex-wrap text-[15px] leading-5 text-muted-foreground">
               {m.artistsOf(now).map((name) => (
                 <button key={name} type="button" onClick={() => onArtist(name)} aria-label={`About ${name}`} className="min-h-11 rounded-md px-1 text-left underline-offset-4 outline-none [overflow-wrap:anywhere] hover:underline focus-visible:ring-2 focus-visible:ring-foreground">

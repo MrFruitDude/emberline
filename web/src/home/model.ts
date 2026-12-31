@@ -550,19 +550,17 @@ export function blocked(i: Pick<MusicItem, 'uri' | 'note'>, account: LibraryAcco
 
 /** The names in an item's artists. */
 export const artistsOf = (i: { artists: string }) => i.artists.split(', ').filter(Boolean);
-/** Whether songs of another service are looked for in Spotify. */
-export const canMatch = (h: View) => h.items.has('music.facts');
 export const toMatch = (h: View) => num(h, 'music.to_match') ?? 0;
 
 /** Where a playlist lives. Empty for one made here. */
 export type PlaylistHome = 'spotify' | 'apple' | '';
-export const canPlayList = (from: PlaylistHome, start: LibraryAccount, matches = false) => from === '' || (start === 'ready' && (from === 'spotify' || matches));
+export const canPlayList = (from: PlaylistHome, start: LibraryAccount) => from === '' || start === 'ready';
 
 /** Playlists that can be played come first, then favourites, then the ones made here. */
-export const inOrder = <T extends { from: PlaylistHome; favourite: boolean }>(all: T[], start: LibraryAccount, matches = false) =>
+export const inOrder = <T extends { from: PlaylistHome; favourite: boolean }>(all: T[], start: LibraryAccount) =>
   [...all].sort(
     (a, b) =>
-      Number(canPlayList(b.from, start, matches)) - Number(canPlayList(a.from, start, matches)) ||
+      Number(canPlayList(b.from, start)) - Number(canPlayList(a.from, start)) ||
       Number(b.favourite) - Number(a.favourite) ||
       Number(a.from !== '') - Number(b.from !== '')
   );

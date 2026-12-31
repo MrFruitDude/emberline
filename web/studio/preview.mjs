@@ -112,10 +112,9 @@ function heard(playing) {
 }
 if (mood !== "signin") for (const [id, v] of Object.entries(heard(playing))) put(id, id, v);
 
-// An older server knows nothing of these, as in the quiet home.
-const extra = local === "ready" ? more({ songs, music, shelf, put, change: (id, v) => change(id, v), home, heard, queue, playlists }) : null;
+const extra = more({ songs, music, shelf, put, change: (id, v) => change(id, v), home, heard, queue, playlists, radio: local === "ready" });
 function musicCommand(what, b) {
-  const done = extra?.command(what, b);
+  const done = extra.command(what, b);
   if (done !== undefined) return done;
   if (what === "control" && b.op === "stop") { for (const [id, v] of Object.entries({ "music.playing": null, "music.title": "", "music.station": "" })) change(id, v); return true; }
   const tell = playing => { for (const [id, v] of Object.entries(heard(playing))) change(id, v); };
@@ -164,7 +163,7 @@ function musicCommand(what, b) {
 }
 function musicAnswer(path, ask) {
   const [place, id] = path.split("/").slice(3);
-  const found = extra?.answer(place, id, ask);
+  const found = extra.answer(place, id, ask);
   if (found !== undefined) return found;
   if (place === "library") {
     const words = (ask.get("text") ?? "").toLowerCase(), kind = ask.get("kind");
