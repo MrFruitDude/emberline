@@ -145,7 +145,12 @@ test "a whole run that is stopped in the middle gives every speaker its volume b
             assert highest == 75 && saved_sound(dir).put_back.len() == 3
             Tuner.stop()
             assert wait_until_over().why == "stopped"
-            std.sys.Clock.sleep(std.time.millis(500))
+            // The volumes follow at once.
+            for _ in 0..500 {
+                for b in mut all { let _ = b.box.obey() }
+                if saved_sound(dir).put_back.is_empty() { break }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
             for b in mut all { let _ = b.box.obey() }
             assert all[0].box.percent == 40 && all[1].box.percent == 30 && all[2].box.percent == 55
             assert saved_sound(dir).put_back.is_empty() && Programme.current() == 0

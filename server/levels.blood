@@ -460,6 +460,17 @@ fn Levels.use_book(mut l: Levels, b: SoundBook) {
     l.refresh()
 }
 
+/// A room was taken out. If its name is used again, that is another speaker.
+fn Levels.forget(mut l: Levels, name: str) {
+    let i = l.find(name) ?? return
+    let _ = try l.book.rooms.remove(i)
+    let _ = try l.live.remove(i)
+    for a in mut l.book.areas { a.retain { n => n != name } }
+    l.book.areas.retain { a => a.len() > 1 }
+    l.changed = true
+    l.refresh()
+}
+
 /// What the book says now.
 fn Levels.book(l: Levels) -> SoundBook { l.book.clone() }
 

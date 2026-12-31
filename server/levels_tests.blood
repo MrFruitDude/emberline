@@ -340,3 +340,20 @@ test "no correction makes a speaker louder than it could be before" {
         assert !v.is_plain() && acoustic.tone.change_by(v, Vec.filled(acoustic.tone.BANDS, 0.0f64)) < 0.01
     }
 }
+
+test "a speaker that is taken out leaves nothing to another one of the same name" {
+    let all = made_up_boxes()
+    provide { Rooms.Memory([]) } {
+        greet(all)
+        let b = made_up_book(all)
+        b.areas = [["Kitchen", "Desk"]]
+        Rooms.use_sound(b)
+        Rooms.match_rooms(true)
+        Rooms.remove("Desk")
+        assert !Rooms.sound().rooms.any({ r => r.room == "Desk" }) && Rooms.sound().areas.is_empty() && Rooms.take_sound_change()
+        Rooms.settle("Desk", true, false)
+        let _ = Rooms.heard_volume("Desk", 33)
+        assert Rooms.volume("Desk") == .Some(33) && Rooms.version("Desk").is_plain()
+        assert Rooms.is_matched()
+    }
+}

@@ -283,6 +283,7 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
             if !p.gone.contains(name) { p.gone.push(name.clone()) }
             p.names.retain { n => n.room != name }
             p.delays.retain { d => d.name != name }
+            p.levels.forget(name)
             p.rooms.retain { r => r.name != name }
             p.apart.retain { n => n != name }
             p.places.retain { x => x.0 != name }
