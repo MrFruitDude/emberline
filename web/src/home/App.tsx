@@ -4,6 +4,7 @@ import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from
 import { Button } from '@/components/obsidian/button';
 import { Skeleton } from '@/components/obsidian/skeleton';
 import { Dot } from '@/components/Dot';
+import { Notice } from '@/components/Notice';
 import { Switch } from '@/components/Switch';
 import { Thing } from '@/components/Thing';
 import { useHome, type Home } from '@/lib/home';
@@ -21,8 +22,8 @@ const OpenSheet = lazy(loadSheets);
 const Weather = lazy(() => import('./Weather'));
 
 export type Open =
-  | { kind: 'light' | 'group' | 'speaker' | 'thermostat' | 'join' | 'power'; id: string }
-  | { kind: 'music' | 'sign-in' | 'library-sign-in' | 'shopping' | 'log' | 'rules' | 'tune' };
+  | { kind: 'light' | 'group' | 'speaker' | 'thermostat' | 'join' | 'power' | /** An empty id is a new one. */ 'rule'; id: string }
+  | { kind: 'music' | 'sign-in' | 'library-sign-in' | 'shopping' | 'log' | 'rules' | 'tune' | 'backup' | 'weather' };
 
 export function App() {
   const home = useHome();
@@ -68,7 +69,7 @@ export function App() {
             <Music now={m.nowPlaying(home)} speakers={speakers} groups={m.groups(home, speakers)} song={song} onOpen={setOpen} />
             <Lights lamps={lamps} rooms={m.lightRooms(home)} scenes={m.scenes(home)} onOpen={setOpen} />
             <Heating home={home} onOpen={setOpen} />
-            <Outdoors home={home} />
+            <Outdoors home={home} onOpen={setOpen} />
             <House home={home} onOpen={setOpen} />
           </>
         ) : (
@@ -81,12 +82,7 @@ export function App() {
           <OpenSheet open={open} onOpen={setOpen} onClosed={closed} />
         </Suspense>
       )}
-      <p
-        role="status"
-        className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 z-10 w-max max-w-[calc(100%-2rem)] -translate-x-1/2 rounded-xl bg-foreground px-4 py-3 text-center text-[14px] leading-5 text-balance text-background empty:hidden"
-      >
-        {home.notice}
-      </p>
+      {!open && <Notice />}
     </div>
   );
 }
@@ -278,7 +274,7 @@ function Lights({
 }: {
   lamps: m.Lamp[];
   rooms: m.Lamp[];
-  scenes: { id: string; name: string; on: boolean }[];
+  scenes: ReturnType<typeof m.scenes>;
   onOpen: (o: Open) => void;
 }) {
   if (!lamps.length && !rooms.length) return null;
@@ -296,7 +292,7 @@ function Lights({
               onClick={() => void act.playScene(s.id)}
               className={CHIP}
             >
-              {s.name}
+              {s.label}
             </Button>
           ))}
         </Chips>
@@ -420,7 +416,7 @@ function Heating({ home, onOpen }: { home: Home; onOpen: (o: Open) => void }) {
   );
 }
 
-function Outdoors({ home }: { home: Home }) {
+function Outdoors({ home, onOpen }: { home: Home; onOpen: (o: Open) => void }) {
   const [hours, setHours] = useState<m.Hour[]>([]);
   const { temperature, sky, sun } = m.outside(home);
   // The server's own reading changes when it has a new forecast, so no clock is needed here.
@@ -444,10 +440,11 @@ function Outdoors({ home }: { home: Home }) {
     <Section title="Outside" aside={sun}>
       <div className={cn(CARD, 'overflow-visible')}>
         {/* Swedish writes a true minus sign, and whole numbers look the same otherwise. */}
-        <p className="flex items-baseline gap-3 px-[18px] pt-4 pb-3">
+        <button type="button" id="weather" aria-haspopup="dialog" onClick={() => onOpen({ kind: 'weather' })} className={cn(ROW, 'w-full items-baseline gap-3 rounded-t-2xl px-[18px] pt-4 pb-3')}>
           <NumberFlow className="text-[40px] leading-none font-medium tracking-[-0.045em]" value={Math.round(temperature)} suffix="°" locales="sv" />
-          <span className="text-[15px] text-muted-foreground first-letter:uppercase">{sky}</span>
-        </p>
+          <span className="flex-1 text-[15px] text-muted-foreground first-letter:uppercase">{sky}</span>
+          <ChevronRight aria-hidden className="size-4 shrink-0 self-center text-muted-foreground/60" />
+        </button>
         <div className="min-h-[16rem]">
           {hours.length > 0 && (
             <Suspense>
@@ -467,19 +464,24 @@ function House({ home, onOpen }: { home: Home; onOpen: (o: Open) => void }) {
   const open = data?.items.filter((i) => !i.done).length ?? 0;
   const rules = m.rulesOn(home);
   const failed = m.val(home, 'backup.good') === false;
+  const last = m.val(home, 'backup.last');
   return (
     <Section title="Home">
       <ul className={CARD}>
         <Row id="shopping" plain tone="none" name="Shopping list" state={open ? `${open} to buy` : 'Nothing to buy'} onOpen={() => onOpen({ kind: 'shopping' })} />
         <Row id="log" plain tone="none" name="What happened" state="Everything that changed, newest first" onOpen={() => onOpen({ kind: 'log' })} />
         <Row id="rules" plain tone="none" name="Rules" state={rules.all ? `${rules.on} of ${rules.all} on` : 'None yet'} onOpen={() => onOpen({ kind: 'rules' })} />
+        {last !== null && (
+          <Row
+            id="backup"
+            plain={!failed}
+            tone="down"
+            name="Backups"
+            state={failed ? 'The last one failed' : last ? `${m.dayName(String(last))} at ${m.clock(String(last))}` : 'None yet'}
+            onOpen={() => onOpen({ kind: 'backup' })}
+          />
+        )}
       </ul>
-      {failed && (
-        <p className="mt-3 flex items-center gap-2 px-1 text-[13px] leading-[18px]">
-          <Dot tone="down" />
-          The daily backup failed. Check that its disk has space.
-        </p>
-      )}
     </Section>
   );
 }

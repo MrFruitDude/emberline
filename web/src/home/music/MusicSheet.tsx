@@ -15,7 +15,7 @@ import { Queue } from './Queue';
 const TABS = ['Playing', 'Queue', 'Library', 'Rooms'] as const;
 type Tab = (typeof TABS)[number];
 
-export function MusicSheet({ home, rooms, onSignIn }: { home: Home; rooms: ReactNode; onSignIn: () => void }) {
+export default function MusicSheet({ home, rooms, onSignIn }: { home: Home; rooms: ReactNode; onSignIn: () => void }) {
   const now = m.nowPlaying(home);
   const [tab, setTab] = useState<Tab>(now.title ? 'Playing' : 'Library');
   const [where, setWhere] = useState<Where>(START);

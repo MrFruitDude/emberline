@@ -1,31 +1,41 @@
 /** What is inside each card. This file loads after the first screen. */
 import { Minus, Plus } from 'lucide-react';
 import NumberFlow from '@number-flow/react';
-import { useRef, useState } from 'react';
+import { lazy, Suspense, useRef, useState } from 'react';
+import { PILL, Unread, Waiting } from '@/components/bits';
 import { Button } from '@/components/obsidian/button';
-import { SegmentSlider } from '@/components/SegmentSlider';
 import { Sheet, SheetFrame, useSheet } from '@/components/Sheet';
-import { Switch } from '@/components/Switch';
-import { Thing, type ThingKind } from '@/components/Thing';
+import { Thing } from '@/components/Thing';
 import { useHome, type Home } from '@/lib/home';
 import { cn } from '@/lib/utils';
 import * as act from './actions';
 import * as m from './model';
-import { LogSheet, RulesSheet, ShoppingSheet } from './house';
-import { MusicSheet } from './music/MusicSheet';
+import { BackupSheet, LogSheet, RulesSheet, ShoppingSheet, useRules } from './house';
+import { LampSheet } from './LampSheet';
 import { Past } from './Past';
-import { TuneSheet } from './TuneSheet';
-import { GroupChips } from './GroupChips';
+import { STAGE } from './pieces';
+import { JoinSheet, Rooms, SpeakerSheet } from './speakers';
+import { WeatherSheet } from './WeatherSheet';
 import type { Open } from './App';
 
-const STAGE = 'my-1 w-[min(17.5rem,72vw,36vh)]';
-const PILL = 'press h-13 w-full rounded-full text-[17px] tracking-[-0.015em]';
+// Larger cards have files of their own, so that a lamp's card does not wait for the music library.
+const MusicSheet = lazy(() => import('./music/MusicSheet'));
+const TuneSheet = lazy(() => import('./TuneSheet'));
+const RuleSheet = lazy(() => import('./RuleSheet').then((x) => ({ default: x.RuleSheet })));
 
 export default function OpenSheet({ open, onOpen, onClosed }: { open: Open; onOpen: (o: Open) => void; onClosed: () => void }) {
   const home = useHome();
   return (
     <Sheet onClosed={onClosed} tall={open.kind === 'music'}>
-      <Content open={open} home={home} onOpen={onOpen} />
+      <Suspense
+        fallback={
+          <SheetFrame title="One moment">
+            <Waiting />
+          </SheetFrame>
+        }
+      >
+        <Content open={open} home={home} onOpen={onOpen} />
+      </Suspense>
     </Sheet>
   );
 }
@@ -36,15 +46,15 @@ function Content({ open, home, onOpen }: { open: Open; home: Home; onOpen: (o: O
   switch (open.kind) {
     case 'light': {
       const lamp = m.lamps(home).find((l) => l.id === open.id);
-      return lamp ? <LampSheet lamp={lamp} /> : <Gone />;
+      return lamp ? <LampSheet home={home} lamp={lamp} /> : <Gone />;
     }
     case 'group': {
       const lamp = m.lightRooms(home).find((l) => l.id === open.id);
-      return lamp ? <LampSheet lamp={lamp} /> : <Gone />;
+      return lamp ? <LampSheet home={home} lamp={lamp} /> : <Gone />;
     }
     case 'speaker': {
       const s = m.speakers(home).find((x) => x.id === open.id);
-      return s ? <SpeakerSheet speaker={s} song={m.song(home)} /> : <Gone />;
+      return s ? <SpeakerSheet home={home} speaker={s} song={m.song(home)} /> : <Gone />;
     }
     case 'thermostat': {
       const t = m.thermostats(home).find((x) => x.id === open.id);
@@ -59,7 +69,13 @@ function Content({ open, home, onOpen }: { open: Open; home: Home; onOpen: (o: O
     case 'log':
       return <LogSheet />;
     case 'rules':
-      return <RulesSheet home={home} />;
+      return <RulesSheet home={home} onOpen={onOpen} />;
+    case 'rule':
+      return <OneRule key={open.id} home={home} id={open.id} back={() => onOpen({ kind: 'rules' })} />;
+    case 'backup':
+      return <BackupSheet home={home} />;
+    case 'weather':
+      return <WeatherSheet home={home} />;
     case 'power':
       return <PowerSheet home={home} id={open.id} />;
     case 'sign-in':
@@ -71,112 +87,22 @@ function Content({ open, home, onOpen }: { open: Open; home: Home; onOpen: (o: O
   }
 }
 
+/** A rule is read afresh, so that nobody changes an old copy. */
+function OneRule({ home, id, back }: { home: Home; id: string; back: () => void }) {
+  const rules = useRules(home);
+  if (!id) return <RuleSheet home={home} back={back} />;
+  if (!rules.data) {
+    return (
+      <SheetFrame title="Rule">
+        <Unread of={rules} />
+      </SheetFrame>
+    );
+  }
+  const item = rules.data.find((r) => r.id === id);
+  return item ? <RuleSheet home={home} item={item} back={back} /> : <Gone />;
+}
+
 const Gone = () => <SheetFrame title="Not here any more" about="This was just removed from your home." />;
-
-function LampSheet({ lamp }: { lamp: m.Lamp }) {
-  const lost = lamp.on === null;
-  const room = lamp.kind === 'group';
-  return (
-    <SheetFrame
-      title={lamp.name}
-      stage={<Thing kind="lamp" eager className={cn(STAGE, lost && 'opacity-35')} light={m.lampLight(lamp)} colour={lamp.colour} />}
-      tone={lost ? 'down' : lamp.on ? 'up' : 'none'}
-      about={
-        lost
-          ? 'Out of reach. Check that it has power.'
-          : room
-            ? 'Changes here reach every lamp in the room.'
-            : lamp.on
-              ? 'On'
-              : 'Off'
-      }
-      footer={
-        !lost && (
-          <>
-            <span className="text-[15px] font-medium">{room ? 'All lights' : 'Light'}</span>
-            <Switch on={lamp.on === true} onChange={(on) => act.switchLamp(lamp, on)} label={room ? `All lights in ${lamp.name}` : lamp.name} />
-          </>
-        )
-      }
-    >
-      {!lost && (
-        <div className="grid gap-6">
-          {lamp.level !== null && (
-            <Measure label="Brightness" value={lamp.on ? lamp.level : 0}>
-              <SegmentSlider
-                label="Brightness"
-                min={1}
-                value={lamp.on ? Math.max(1, lamp.level) : null}
-                fill={lamp.on ? lamp.colour : undefined}
-                onChange={(v) => void act.dimLamp(lamp, v)}
-              />
-            </Measure>
-          )}
-          {lamp.hasColour && (
-            <div className="flex justify-between" role="group" aria-label="Colour">
-              {act.COLOURS.map(([name, tint, colour]) => (
-                <button
-                  key={name}
-                  type="button"
-                  aria-label={name}
-                  title={name}
-                  onClick={() => void act.tintLamp(lamp, tint)}
-                  className="press size-11 rounded-full shadow-[inset_0_0_0_1px_rgb(0_0_0/0.14)] outline-none focus-visible:ring-2 focus-visible:ring-foreground focus-visible:ring-offset-2 focus-visible:ring-offset-card"
-                  style={{ background: colour }}
-                />
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-    </SheetFrame>
-  );
-}
-
-function Measure({ label, value, children }: { label: string; value: number; children: React.ReactNode }) {
-  return (
-    <div className="grid gap-2">
-      <div className="flex items-baseline justify-between text-[13px] font-medium text-muted-foreground">
-        <span>{label}</span>
-        <NumberFlow className="text-foreground tabular-nums" value={Math.round(value)} suffix="%" />
-      </div>
-      {children}
-    </div>
-  );
-}
-
-function SpeakerSheet({ speaker: s, song }: { speaker: m.Speaker; song: ReturnType<typeof m.song> }) {
-  return (
-    <SheetFrame
-      title={s.name}
-      stage={<Thing kind={s.kind} eager className={cn(STAGE, s.kind === 'soundbar' && '-mt-14')} light={s.playing ? 1 : 0} />}
-      tone={s.playing ? 'up' : 'none'}
-      about={
-        !s.chosen
-          ? 'Stays quiet while the other rooms play.'
-          : s.playing && song.title
-            ? `Playing ${song.title}`
-            : song.playing
-              ? 'Waiting for the speaker to connect.'
-              : 'Plays along when music starts.'
-      }
-      footer={
-        <>
-          <span className="text-[15px] font-medium">Play here</span>
-          <Switch on={s.chosen} onChange={(on) => void act.chooseSpeaker(s.id, on)} label={`Play in ${s.name}`} />
-        </>
-      }
-    >
-      {s.volume === null ? (
-        s.chosen && <p className="pb-2 text-center text-[13px] text-muted-foreground">Volume shows once it plays</p>
-      ) : (
-        <Measure label="Volume" value={s.volume}>
-          <SegmentSlider label="Volume" value={s.volume} onChange={(v) => void act.setVolume(s.id, v)} />
-        </Measure>
-      )}
-    </SheetFrame>
-  );
-}
 
 function ThermostatSheet({ of: t }: { of: m.Thermostat }) {
   const [want, setWant] = useState<number | null>(null);
@@ -232,7 +158,7 @@ function ThermostatSheet({ of: t }: { of: m.Thermostat }) {
         </div>
       )}
       <div className="mt-7 border-t border-border pt-5">
-        <Past id={`hilo.${t.id}.temperature`} label="Last 24 hours" say={(n) => m.degrees(n)} />
+        <Past title="Temperature" series={{ id: `hilo.${t.id}.temperature`, goal: `hilo.${t.id}.target` }} say={m.degrees} />
       </div>
     </SheetFrame>
   );
@@ -246,92 +172,8 @@ function PowerSheet({ home, id }: { home: Home; id: string }) {
       <p className="mb-7 text-center text-[52px] leading-none font-medium tracking-[-0.05em]">
         {typeof watts === 'number' ? <NumberFlow value={watts / 1000} suffix=" kW" format={{ minimumFractionDigits: 1, maximumFractionDigits: 1 }} /> : '\u2013'}
       </p>
-      <Past id={`hilo.${id}.power`} label="Last 24 hours" say={kw} floor={0} />
+      <Past title="Power" series={{ id: `hilo.${id}.power` }} say={kw} floor={0} />
     </SheetFrame>
-  );
-}
-
-function Rooms({ home }: { home: Home }) {
-  const rooms = m.speakers(home);
-  const { playing } = m.song(home);
-  return (
-    <>
-      <Groups home={home} speakers={rooms} />
-      <ul>
-        {rooms.map((s) => (
-          <li key={s.id} className="border-t border-border py-3 first:border-t-0 first:pt-0">
-            <div className="flex items-center justify-between gap-3">
-              <span className="min-w-0 text-[15px] font-medium [overflow-wrap:anywhere]">{s.name}</span>
-              <span className="ml-auto text-[13px] text-muted-foreground tabular-nums">
-                {s.chosen && s.volume !== null ? <NumberFlow value={Math.round(s.volume)} suffix="%" /> : m.speakerState(s, playing)}
-              </span>
-              <Switch on={s.chosen} onChange={(on) => void act.chooseSpeaker(s.id, on)} label={`Play in ${s.name}`} className="-mr-1.5" />
-            </div>
-            {s.chosen && s.volume !== null && (
-              <SegmentSlider className="mt-1 h-11" label={`Volume in ${s.name}`} value={s.volume} onChange={(v) => void act.setVolume(s.id, v)} />
-            )}
-          </li>
-        ))}
-      </ul>
-    </>
-  );
-}
-
-/** Choosing a group, and keeping the rooms that play now as a new one. */
-function Groups({ home, speakers }: { home: Home; speakers: m.Speaker[] }) {
-  const groups = m.groups(home, speakers);
-  const [name, setName] = useState<string | null>(null);
-  const chosen = speakers.filter((s) => s.chosen);
-  const known = groups.find((g) => g.chosen);
-  const [busy, setBusy] = useState(false);
-  if (!groups.length) return null;
-  return (
-    <div className="mb-4 border-b border-border pb-4">
-      <div role="group" aria-label="Groups" className="scroll-quiet -mx-6 flex gap-2 overflow-x-auto px-6 py-1">
-        <GroupChips groups={groups} speakers={speakers} />
-      </div>
-      {name !== null ? (
-        <form
-          className="mt-3 grid gap-2"
-          onSubmit={async (e) => {
-            e.preventDefault();
-            setBusy(true);
-            if (await act.saveGroup(name.trim(), chosen.map((s) => s.name))) setName(null);
-            setBusy(false);
-          }}
-        >
-          <label htmlFor="group-name" className="text-[13px] font-medium text-muted-foreground">
-            Name for these {chosen.length} rooms
-          </label>
-          <div className="flex gap-2">
-            <input
-              id="group-name"
-              autoFocus
-              autoComplete="off"
-              maxLength={40}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className="h-11 min-w-0 flex-1 rounded-xl bg-secondary px-4 text-[16px] outline-none focus-visible:ring-2 focus-visible:ring-foreground"
-            />
-            <Button className="press h-11 rounded-full px-5 text-[15px]" disabled={busy || !/[a-z0-9]/i.test(name)}>
-              Save
-            </Button>
-          </div>
-        </form>
-      ) : known ? (
-        !known.fixed && (
-          <Button variant="link" className="mt-1 -mb-2 h-11 px-1 text-muted-foreground" onClick={() => void act.removeGroup(known)}>
-            Remove the group {known.name}
-          </Button>
-        )
-      ) : (
-        chosen.length > 1 && (
-          <Button variant="link" className="mt-1 -mb-2 h-11 px-1 text-foreground" onClick={() => setName('')}>
-            Save these {chosen.length} rooms as a group
-          </Button>
-        )
-      )}
-    </div>
   );
 }
 
@@ -412,35 +254,6 @@ function SignInSheet({ what, song }: { what: act.SignIn; song: { account: string
           </Button>
         </form>
       )}
-    </SheetFrame>
-  );
-}
-
-function JoinSheet({ id, name, code, kind }: { id: string; name: string; code: string | null; kind: ThingKind }) {
-  const { close } = useSheet();
-  const [state, setState] = useState<'asked' | 'busy' | 'done'>('asked');
-  return (
-    <SheetFrame
-      title={name}
-      stage={<Thing kind={kind} eager className={STAGE} light={state === 'done' ? 1 : 0} />}
-      about={
-        state === 'done'
-          ? 'Connected. It is ready to play in time with your other rooms.'
-          : `This new speaker wants to join your home.${code ? ' Check that it shows the same number.' : ''}`
-      }
-    >
-      {code && state !== 'done' && <p className="mb-6 text-center font-mono text-[34px] leading-none tracking-[0.12em]">{code}</p>}
-      <Button
-        className={PILL}
-        disabled={state === 'busy'}
-        onClick={async () => {
-          if (state === 'done') return close();
-          setState('busy');
-          setState((await act.letJoin(id)) ? 'done' : 'asked');
-        }}
-      >
-        {state === 'done' ? 'Done' : state === 'busy' ? 'Connecting' : 'Connect'}
-      </Button>
     </SheetFrame>
   );
 }

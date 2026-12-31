@@ -18,8 +18,9 @@ const flag = (h: View, id: string) => {
   return typeof v === 'boolean' ? v : null;
 };
 
-const upper = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
-const list = (names: string[]) =>
+export const signed = (n: number) => `${n > 0 ? '+' : n < 0 ? '\u2212' : ''}${Math.abs(Math.round(n))}`;
+export const upper = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+export const list = (names: string[]) =>
   names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
 const WORDS = ['no', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'];
 const count = (n: number, one: string) => `${WORDS[n] ?? n} ${one}${n === 1 ? '' : 's'}`;
@@ -60,6 +61,32 @@ export function screenColour(mirek: number | null, x: number | null, y: number |
   return `rgb(${rgb.map((c) => Math.round(255 * (c / top) ** (1 / 2.2))).join(' ')})`;
 }
 
+/** The full colour of an angle on the colour wheel, as CIE x and y, for the lamps. */
+export function xyOf(hue: number) {
+  const part = (n: number) => {
+    const k = (n + hue / 60) % 6;
+    const c = 1 - Math.max(0, Math.min(k, 4 - k, 1));
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  const [r, g, b] = [part(5), part(3), part(1)];
+  const X = 0.4124 * r + 0.3576 * g + 0.1805 * b;
+  const Y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  const Z = 0.0193 * r + 0.1192 * g + 0.9505 * b;
+  const round = (n: number) => Math.round((n / (X + Y + Z)) * 1e4) / 1e4;
+  return { x: round(X), y: round(Y) };
+}
+
+/** Where a colour is on the colour wheel, from 0 to 360. */
+export function hueOf(x: number | null, y: number | null) {
+  if (!x || !y) return null;
+  const [r, g, b] = (screenColour(null, x, y).match(/\d+/g) as string[]).map(Number);
+  const top = Math.max(r, g, b);
+  const d = top - Math.min(r, g, b);
+  if (!d) return null;
+  const h = top === r ? ((g - b) / d) % 6 : top === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return Math.round((h * 60 + 360) % 360);
+}
+
 export interface Lamp {
   id: string;
   name: string;
@@ -70,6 +97,12 @@ export interface Lamp {
   hasColour: boolean;
   /** One lamp, or every lamp in a room. */
   kind: 'light' | 'group';
+  /** It can show warmer and colder white. */
+  hasWarmth: boolean;
+  /** The white it shows, while it shows one. */
+  mirek: number | null;
+  /** Its colour, from 0 to 360, while it shows one. */
+  hue: number | null;
 }
 
 export function lamps(h: View): Lamp[] {
@@ -83,6 +116,9 @@ export function lamps(h: View): Lamp[] {
       colour: screenColour(num(h, `${k}.mirek`), num(h, `${k}.color_x`), num(h, `${k}.color_y`)),
       hasColour: h.items.has(`${k}.color_x`),
       kind: 'light',
+      hasWarmth: h.items.has(`${k}.mirek`),
+      mirek: num(h, `${k}.mirek`),
+      hue: num(h, `${k}.mirek`) === null ? hueOf(num(h, `${k}.color_x`), num(h, `${k}.color_y`)) : null,
     };
   });
   // Lamps without power go last, so they do not sit between the ones that work.
@@ -100,10 +136,23 @@ export const lightRooms = (h: View): Lamp[] =>
       colour: WARM,
       hasColour: true,
       kind: 'group',
+      hasWarmth: true,
+      mirek: null,
+      hue: null,
     }));
 
-export const scenes = (h: View) =>
-  each(h, 'hue.', '.scene').map((s) => ({ ...s, on: flag(h, `hue.${s.id}.scene`) === true }));
+export interface Scene {
+  id: string;
+  name: string;
+  on: boolean;
+  /** Whose lamps it is for, or empty when that is not known. */
+  room: string;
+}
+/** Rooms often have scenes of the same name, so those say which room they are for. */
+export function scenes(h: View): (Scene & { label: string })[] {
+  const all = each(h, 'hue.', '.scene').map((s) => ({ ...s, on: flag(h, `hue.${s.id}.scene`) === true, room: text(h, `hue.${s.id}.scene_room`) ?? '' }));
+  return all.map((s) => ({ ...s, label: s.room && all.some((o) => o.id !== s.id && o.name === s.name) ? `${s.name}, ${s.room}` : s.name }));
+}
 
 export const lampState = (l: Lamp) =>
   l.on === null ? 'Out of reach' : !l.on ? 'Off' : l.level === null ? 'On' : `${Math.max(1, Math.round(l.level))}%`;
@@ -137,7 +186,10 @@ export interface Speaker {
 }
 
 export const speakers = (h: View): Speaker[] =>
-  each(h, 'room.', '.chosen').map(({ id, name }) => {
+  each(h, 'room.', '.chosen')
+    // One that was taken out leaves an empty value behind until the next start.
+    .filter(({ id }) => flag(h, `room.${id}.chosen`) !== null)
+    .map(({ id, name }) => {
     const chosen = flag(h, `room.${id}.chosen`) === true;
     const connected = flag(h, `room.${id}.connected`) !== false;
     return {
@@ -185,6 +237,8 @@ export interface Group {
   chosen: boolean;
   /** "All speakers" always exists and cannot be changed. */
   fixed: boolean;
+  /** It is a speaker of its own in the Spotify app. */
+  spotify: boolean;
 }
 
 export function groups(h: View, all = speakers(h)): Group[] {
@@ -195,7 +249,7 @@ export function groups(h: View, all = speakers(h)): Group[] {
       // A speaker's name may itself contain a comma, so look for names instead of cutting at commas.
       const names = `, ${text(h, `group.${g.id}.rooms`)}, `;
       const rooms = all.filter((s) => names.includes(`, ${s.name}, `)).map((s) => s.id);
-      return { ...g, rooms, chosen: rooms.length > 0 && rooms.join() === now.join(), fixed: g.id === 'all-speakers' };
+      return { ...g, rooms, chosen: rooms.length > 0 && rooms.join() === now.join(), fixed: g.id === 'all-speakers', spotify: flag(h, `group.${g.id}.spotify`) === true };
     })
     .sort((a, b) => Number(b.fixed) - Number(a.fixed));
 }
@@ -278,81 +332,10 @@ export function dayName(at: string | number, now = new Date()) {
   return new Date(at).toLocaleDateString('en-CA', { weekday: 'long', month: 'long', day: 'numeric' });
 }
 
-export interface Point {
-  at_ms: number;
-  number?: number;
-}
-
-/** Cuts a stretch of time into equal parts, each with its average. Points come when something
- * changed, and each counts until the next. `null` is a part about which nothing is known. */
-export function evenly(points: Point[], from: number, to: number, parts: number) {
-  const step = (to - from) / parts;
-  const sums = Array.from({ length: parts }, () => ({ time: 0, sum: 0 }));
-  points.forEach((p, i) => {
-    if (p.number === undefined) return;
-    let at = Math.max(from, p.at_ms);
-    const end = Math.min(to, points[i + 1]?.at_ms ?? to);
-    while (at < end) {
-      const part = Math.min(parts - 1, Math.floor((at - from) / step));
-      const stop = Math.min(end, from + (part + 1) * step);
-      if (stop <= at) break;
-      sums[part].time += stop - at;
-      sums[part].sum += (stop - at) * p.number;
-      at = stop;
-    }
-  });
-  return sums.map((s, i) => ({ from: from + i * step, to: from + (i + 1) * step, value: s.time ? s.sum / s.time : null }));
-}
-
 // ---- rules
 
-export interface RuleItem {
-  id: string;
-  rule: {
-    name: string;
-    at?: string | null;
-    offset_min?: number | null;
-    days?: string[] | null;
-    when?: { id: string; on?: boolean | null; above?: number | null; below?: number | null; text?: string | null } | null;
-  };
-  on: boolean;
-  next_ms?: number | null;
-  problem?: string | null;
-}
-
-const DAYS: Record<string, string> = { mon: 'Mon', tue: 'Tue', wed: 'Wed', thu: 'Thu', fri: 'Fri', sat: 'Sat', sun: 'Sun' };
-
-/** When a rule runs, in plain words. */
-export function ruleWords(h: View, { rule: r }: RuleItem) {
-  const days = r.days?.length ? `, ${list(r.days.map((d) => DAYS[d] ?? d))}` : '';
-  if (r.at) {
-    const off = r.offset_min ?? 0;
-    const base = /^\d/.test(r.at) ? `At ${r.at}` : off ? `${Math.abs(off)} minutes ${off < 0 ? 'before' : 'after'} ${r.at}` : `At ${r.at}`;
-    return base + days;
-  }
-  const w = r.when;
-  if (!w) return '';
-  const name = h.items.get(w.id)?.name ?? 'something';
-  const what = w.id.split('.').at(-1);
-  const change =
-    typeof w.above === 'number'
-      ? `goes above ${w.above}`
-      : typeof w.below === 'number'
-        ? `goes below ${w.below}`
-        : typeof w.on === 'boolean'
-          ? what === 'motion'
-            ? w.on
-              ? 'sees movement'
-              : 'sees no more movement'
-            : `turns ${w.on ? 'on' : 'off'}`
-          : what === 'button'
-            ? 'is pressed'
-            : `says \u201C${w.text}\u201D`;
-  return `When ${name} ${change}${days}`;
-}
-
 export const rulesOn = (h: View) => {
-  const all = each(h, 'rule.', '.on');
+  const all = each(h, 'rule.', '.on').filter((r) => flag(h, `rule.${r.id}.on`) !== null);
   return { all: all.length, on: all.filter((r) => flag(h, `rule.${r.id}.on`)).length };
 };
 
@@ -385,11 +368,46 @@ export function outside(h: View) {
   };
 }
 
+/** The rest of what is known about the weather now. */
+export function weatherFacts(h: View): [name: string, value: string][] {
+  const out: [string, string][] = [];
+  const add = (name: string, id: string, unit: string) => {
+    const n = num(h, id);
+    if (n !== null) out.push([name, `${Math.round(n)}${unit}`]);
+  };
+  const time = (name: string, id: string) => {
+    const t = text(h, id);
+    if (t) out.push([name, clock(t)]);
+  };
+  add('Wind', 'weather.wind', ' km/h');
+  add('Humidity', 'weather.humidity', '%');
+  add('Clouds', 'weather.cloud', '%');
+  time('Sunrise', 'sun.rise');
+  time('Sunset', 'sun.set');
+  time('Dusk', 'sun.dusk');
+  return out;
+}
+
 export interface Hour {
   time: string;
   temperature: number;
   symbol: string;
   rain?: number | null;
+}
+
+/** The forecast by days, each with the weather most of its hours have. */
+export function byDay(hours: Hour[], now = new Date()) {
+  const days = new Map<string, Hour[]>();
+  for (const x of hours) {
+    if (Date.parse(x.time) + 3600e3 <= now.getTime()) continue;
+    const day = dayName(x.time, now);
+    days.set(day, [...(days.get(day) ?? []), x]);
+  }
+  return [...days].map(([day, all]) => {
+    const words = all.map((x) => sky(x.symbol));
+    const most = [...new Set(words)].sort((a, b) => words.filter((w) => w === b).length - words.filter((w) => w === a).length)[0];
+    return { day, sky: upper(most), low: Math.min(...all.map((x) => x.temperature)), high: Math.max(...all.map((x) => x.temperature)), wet: all.reduce((n, x) => n + (x.rain ?? 0), 0) };
+  });
 }
 
 /** Hours in a row with the same weather become one, so a change stands out. */
@@ -567,3 +585,20 @@ export function tuneResult(r: TunedRoom, reference = ''): { words: string; tone:
   if (ms < 5) return { words: 'In time', tone: 'up', off: false };
   return { words: `${ms} ms ${r.late_ms > 0 ? 'late' : 'early'}`, tone: 'none', off: true };
 }
+
+// ---- the shopping list
+
+/** The lines of a list from a message or a note, without its bullets, boxes and numbers. */
+export const pastedList = (text: string) =>
+  text
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^\s*(?:[-*\u2022\u25E6\u2013]\s+|\d+[.)]\s+)?(?:\[[ xX]?\]\s*|[\u2610\u2611\u2705]\s*)?/, '').trim().slice(0, 200))
+    .filter(Boolean)
+    .slice(0, 500);
+
+// ---- the light bridge's own automations
+
+export const automations = (h: View) => each(h, 'hue.', '.enabled').map((a) => ({ ...a, on: flag(h, `hue.${a.id}.enabled`) }));
+
+const HUES: [upTo: number, name: string][] = [[15, 'Red'], [45, 'Orange'], [70, 'Yellow'], [165, 'Green'], [200, 'Teal'], [255, 'Blue'], [290, 'Purple'], [345, 'Pink'], [361, 'Red']];
+export const colourName = (hue: number) => (HUES.find(([to]) => hue < to) ?? HUES[0])[1];

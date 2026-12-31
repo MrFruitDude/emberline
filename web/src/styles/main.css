@@ -197,6 +197,22 @@
   mask: linear-gradient(90deg, #000 calc(100% - 3px), transparent 0) 0 0 / var(--cell) 100%;
 }
 
+/* The arrow of a list to choose from. */
+.picker {
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--text-tertiary) 0), linear-gradient(-45deg, transparent 50%, var(--text-tertiary) 0);
+  background-position:
+    right 21px top 50%,
+    right 16px top 50%;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+.picker option,
+.picker optgroup {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}
+
 .scroll-quiet {
   scrollbar-width: none;
 }
@@ -236,5 +252,16 @@ dialog.sheet::backdrop {
 @media (prefers-color-scheme: dark) {
   :root {
     --lamp-mask: url('/things/lamp-night-light.avif?2');
+  }
+}
+
+/* Comes by itself when an answer takes long. */
+.slow {
+  /* Waiting is no movement, so it also counts for whoever wants less of that. */
+  animation: slow 1ms 5s both !important;
+}
+@keyframes slow {
+  from {
+    visibility: hidden;
   }
 }
