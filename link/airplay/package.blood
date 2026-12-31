@@ -1,0 +1,11 @@
+/// `link.airplay`: plays sound on AirPlay speakers, of the first generation and the second.
+///
+/// Written from the Unofficial AirPlay Specification (openairplay.github.io/airplay-spec), the
+/// protocol notes of pyatv (pyatv.dev/documentation/protocols), RFC 3550, RFC 5054, RFC 5869 and
+/// RFC 8439, the published ALAC bitstream layout, and answers from real devices. No code was
+/// taken from other AirPlay programs. Not made or endorsed by Apple.
+Package {
+    name: "link.airplay"
+    caps: [.Clock, .Net, .Random, .Scheduler]
+    deps: [Dep { name: "link.mdns", allow_ffi: true, caps: [.Clock, .Net, .Scheduler] }]
+}

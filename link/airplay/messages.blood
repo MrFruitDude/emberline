@@ -1,0 +1,100 @@
+/// The requests and answers on a speaker's control connection. They look like HTTP (RFC 2326).
+namespace link.airplay
+
+@derive(Eq, Show)
+pub struct Message {
+    /// The line that says what it is, such as `RTSP/1.0 200 OK`.
+    pub first: str
+    /// Names are in lower case.
+    pub notes: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// No speaker sends more than this in one message.
+priv const MAX_HEAD: u64 = 16_384
+priv const MAX_BODY: u64 = 1_048_576
+
+/// The status of an answer, or 0 when it is not an answer.
+pub fn Message.status(m: Message) -> u64 {
+    if !m.first.starts_with("RTSP/1.") && !m.first.starts_with("HTTP/1.") { return 0 }
+    if m.first.len() < 12 { return 0 }
+    std.num.parse_u64(m.first[9..12]) ?? 0
+}
+
+pub fn Message.note(m: Message, name: str) -> Option<str> {
+    for n in m.notes { if n.0 == name { return .Some(n.1.clone()) } }
+    .None
+}
+
+/// Reads the first whole message in `from`, and how many bytes it took. `None` means more must
+/// arrive first.
+pub fn read_message(from: [u8]) -> Option<(Message, u64)> fails { Error } {
+    let end: u64 = 0
+    for i in 3..std.num.max(from.len(), 3) {
+        if from[i] == 10 && from[i - 1] == 13 && from[i - 2] == 10 && from[i - 3] == 13 {
+            end = i + 1
+            break
+        }
+    }
+    if end == 0 {
+        if from.len() > MAX_HEAD { fail .Garbled }
+        return .None
+    }
+    let head = std.bytes.to_str(from[0..end]) catch { _ => fail Error.Garbled }
+    let lines = head.split("\r\n")
+    let notes: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") catch { _ => continue }
+        notes.push((std.text.ascii_lower_str("${lines[i][0..colon].trim()}"), "${lines[i][colon + 1..lines[i].len()].trim()}"))
+    }
+    let m = Message { first: lines[0].clone(), notes: move notes, body: [] }
+    let size: u64 = 0
+    if m.note("content-length") is .Some(n) { size = std.num.parse_u64(n) catch { _ => fail Error.Garbled } }
+    if size > MAX_BODY { fail .Garbled }
+    if from.len() < end + size { return .None }
+    m.body = from[end..end + size].to_vec()
+    .Some((m, end + size))
+}
+
+/// What every request on one connection has in common.
+pub struct Asker {
+    /// Such as `rtsp://192.0.2.1/1234`.
+    pub place: str
+    /// Sixteen hexadecimal digits that name this connection to the speaker.
+    pub us: str
+    pub count: u64
+}
+
+/// `kind` and `body` are empty when there is nothing to send along.
+pub fn Asker.request(mut a: Asker, method: str, place: str, more: Vec<(str, str)>, kind: str, body: [u8]) -> Vec<u8> {
+    a.count += 1
+    let head = "$method ${if place.is_empty() { a.place.clone() } else { place.clone() }} RTSP/1.0\r\nCSeq: ${a.count}\r\nUser-Agent: AirPlay/550.10\r\nDACP-ID: ${a.us}\r\nActive-Remote: 1\r\nClient-Instance: ${a.us}\r\n"
+    for m in more { head.push("${m.0}: ${m.1}\r\n") }
+    if !kind.is_empty() { head.push("Content-Type: $kind\r\nContent-Length: ${body.len()}\r\n") }
+    head.push("\r\n")
+    let out = std.bytes.of_str(head)
+    out.append_move(body.to_vec())
+    out
+}
+
+/// A port number from an answer such as `RTP/AVP/UDP;unicast;server_port=6000;control_port=6001`.
+fn port_in(transport: str, name: str) -> Option<u16> {
+    for p in transport.split(";") {
+        let eq = p.find("=") catch { _ => continue }
+        if p[0..eq].trim() == name {
+            let n = std.num.parse_u64("${p[eq + 1..p.len()].trim()}") catch { _ => return .None }
+            return if n > 0 && n < 65_536 { .Some(n.to_u16()) } else { .None }
+        }
+    }
+    .None
+}
+
+/// A slider from 0 to 100 as the loudness speakers understand: -30 to 0, and -144 for silence.
+pub fn loudness(percent: u64) -> f64 {
+    if percent == 0 { -144.0 } else { std.num.min(percent, 100).to_f64() * 0.3 - 30.0 }
+}
+
+/// The slider for a loudness that a speaker reported.
+pub fn slider(loudness: f64) -> u64 {
+    if !(loudness > -30.0) { 0 } else { std.num.min(((loudness + 30.0) / 0.3 + 0.5).to_u64(), 100) }
+}

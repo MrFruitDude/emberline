@@ -1,0 +1,317 @@
+/// Tries AirPlay speakers one at a time.
+///
+/// `airplay_check find` lists the speakers on the network and plays nothing.
+/// `airplay_check chime NAME [classic|modern]` plays a few soft notes for twelve seconds on one
+/// speaker, quietly, and puts its volume back. It takes the same path as music.
+/// `airplay_check pair NAME` pairs with a speaker that shows a code. Type the code when asked.
+/// `airplay_check prove ADDRESS PIPE classic|modern|plain [LOSS]` is for a test receiver that
+/// writes what it plays to a pipe. It sends numbered samples, loses and swaps LOSS percent of the
+/// packets, and reports what came out and when.
+namespace server.airplay_check
+
+/// 15% of the slider.
+const QUIET: u64 = 15
+const PROOF_SECONDS: u64 = 20
+
+shareable service Mishaps {
+    /// What happens to the next packet of sound: 0 nothing, 1 it is lost, 2 it swaps places.
+    fn next() -> u8
+    fn hold(packet: [u8])
+    fn held() -> Option<Vec<u8>>
+    fn count() -> (u64, u64)
+}
+
+struct Fate { seed: u64, lost: u64, swapped: u64, held: Option<Vec<u8>> }
+
+priv fn new_fate() -> Shared<Mutex<Fate>> { Shared.new_mutex(Fate { seed: 1, lost: 0, swapped: 0, held: .None }) }
+
+layer Mishaps.Percent(loss: u64): Mishaps {
+    let fate: Shared<Mutex<Fate>> = new_fate()
+
+    fn next() -> u8 {
+        Shared.with_mutex(fate, { mut f =>
+            // A fixed sequence, so that every run is the same.
+            f.seed = (f.seed * 1_103_515_245 + 12_345) % 2_147_483_648
+            let roll = (f.seed >> 12) % 100
+            if roll < loss {
+                f.lost += 1
+                1u8
+            } else if roll < loss * 2 {
+                f.swapped += 1
+                2u8
+            } else {
+                0u8
+            }
+        })
+    }
+    fn hold(packet: [u8]) { Shared.with_mutex(fate, { mut f => f.held = .Some(packet.to_vec()) }) }
+    fn held() -> Option<Vec<u8>> { Shared.with_mutex(fate, { mut f => std.mem.replace(mut f.held, .None) }) }
+    fn count() -> (u64, u64) { Shared.with_mutex(fate, { f => (f.lost, f.swapped) }) }
+}
+
+/// The real network, except that sound and repeated sound meet with mishaps.
+layer Rough: std.sys.Net needs { std.sys.Net, Mishaps } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let kind = if bytes.len() > 100 { bytes[1] & 127 } else { 0 }
+        if kind != 96 && kind != 86 { return std.sys.Net.send_to(fd, addr, bytes)? }
+        match Mishaps.next() {
+            1 => return bytes.len()
+            // Only sound itself swaps, because repeated sound goes out from another socket.
+            2 if kind == 96 => {
+                Mishaps.hold(bytes)
+                return bytes.len()
+            }
+            _ => {}
+        }
+        let n = std.sys.Net.send_to(fd, addr, bytes)?
+        if kind == 96 && Mishaps.held() is .Some(late) { let _ = std.sys.Net.send_to(fd, addr, late)? }
+        n
+    }
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.socket(family, kind)? }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.listen(addr, options)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept(listener)? }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept_nonblocking(listener)? }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.connect(addr, timeout)? }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { std.sys.Net.connect_start(addr)? }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.connect_finish(fd)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { std.sys.Net.set_nonblocking(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { std.sys.Net.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Net.send(fd, bytes)? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, r#from: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.send_from(fd, tx, r#from)? }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_vectored2(fd, a, b)? }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.recv_upto(fd, mut into, max_bytes)? }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Net.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.shutdown_write(fd)? }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.bind(fd, addr)? }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { std.sys.Net.recv_from(fd, mut into, max)? }
+    fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } { std.sys.Net.local_addrs()? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.close(move fd)? }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+priv fn way_name(w: link.airplay.Way) -> str { if w == .Classic { "classic" } else { "modern" } }
+
+priv fn hex(n: u64) -> str { "0x${std.bigint.BigInt.from_u64(n).to_str_radix(16)}" }
+
+/// Lists the speakers without their addresses, so that the output can be shared.
+priv fn find() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let found = link.mdns.find(link.airplay.KINDS, 4_000_000_000, { _ => false }) catch {
+        std.sys.IoError { kind, .. } => {
+            say("cannot look for speakers: $kind")
+            return 1
+        }
+    }
+    for s in link.airplay.speakers(found) {
+        let ways = std.text.join(s.ways().map { w => way_name(w) }, ", ")
+        let lock = match s.lock() { .Open => "open", .Code => "shows a code to pair", .Password => "wants a password" }
+        say("${s.name}\n  model ${s.model}, ways: ${if ways.is_empty() { "none" } else { ways }}, $lock${if s.has_precise_clock() { ", also has the precise clock" } else { "" }}\n  formats ${s.codecs}, encryption ${s.ciphers}, features ${hex(s.features)}, flags ${hex(s.flags)}")
+    }
+    0
+}
+
+priv fn pair(who: str) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fails { server.BadConfig, std.sys.IoError } {
+    let .Some(s) = server.find_airplay(who) else {
+        say("no speaker is called $who")
+        return 1
+    }
+    let known = server.load_pairings()?
+    let made = link.airplay.pair(s.addr, { =>
+        say("Type the code that ${s.name} shows, then press Enter:")
+        let line = std.bytes.Bytes.new()
+        while !line.view_of().any({ b => b == 10 }) { if (std.sys.Stdio.read_in(mut line) ?? 0) == 0 { break } }
+        line.to_str() ?? ""
+    }) catch {
+        e => {
+            say("pairing failed: $e")
+            return 1
+        }
+    }
+    known.retain({ k => k.speaker != s.id })
+    known.push(server.AirplayPairing { speaker: s.id.clone(), pairing: made })
+    if !server.save_pairings(server.config_dir()?, known) {
+        say("paired, but the key could not be saved")
+        return 1
+    }
+    say("Paired and saved.")
+    0
+}
+
+/// Plays the chime the way music plays: a programme at 48 kHz, converted once, and a feed.
+priv fn chime(who: str, only: Option<link.airplay.Way>) -> u8
+    needs { server.Programme, server.CdRate, server.Rooms, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { server.BadConfig, std.sys.IoError } {
+    let addr = std.sys.SocketAddr.parse(who) ?? std.sys.SocketAddr.unspecified(0)
+    let ways: Vec<link.airplay.Way> = [.Classic, .Modern]
+    let codec = link.airplay.Codec.Alac
+    let known: Option<link.airplay.Pairing> = .None
+    if addr.port() == 0 {
+        let .Some(s) = server.find_airplay(who) else {
+            say("no speaker is called $who")
+            return 1
+        }
+        addr = s.addr
+        ways = s.ways()
+        codec = s.codec()
+        for p in server.load_pairings()? { if p.speaker == s.id { known = .Some(p.pairing.clone()) } }
+        if known.is_none() && s.lock() == .Code {
+            say("${s.name} shows a code first. Run: airplay_check pair \"${s.name}\"")
+            return 1
+        }
+    }
+    if only is .Some(w) { ways = [w] }
+    for way in ways {
+        say("trying the ${way_name(way)} way")
+        let began: u64 = 0
+        let feed = server.Feed.new()
+        let quiet = false
+        let result = try link.airplay.run(addr, link.airplay.Plan { way, codec, known: known.clone(), volume: .None }, { news =>
+            match news {
+                .Step(what) => say("  it $what")
+                .Volume(percent) => {
+                    let _ = server.Rooms.heard_volume(who, percent)
+                    say("  its volume is $percent. Setting $QUIET for the test")
+                }
+                .Ready => {
+                    let _ = server.Programme.begin(server.steady_us() + 2_000_000)
+                    // Twelve seconds of sound, all made at once.
+                    for n in 0..500u64 { server.Programme.add(server.speaker_check.sound(n, true)) }
+                    say("  playing: two soft notes, every two seconds")
+                }
+                .Lost { asked, sent } => say("  it missed $asked packets, and $sent were sent again")
+            }
+        }, { now =>
+            if began == 0 && server.Programme.current() != 0 { began = now }
+            if !quiet {
+                quiet = true
+                link.airplay.Order.Volume(QUIET)
+            } else if began == 0 {
+                link.airplay.Order.Nothing
+            } else if now - began > 12_000_000_000 && server.Programme.current() != 0 {
+                server.Programme.end()
+                link.airplay.Order.Volume(server.Rooms.loudest() ?? QUIET)
+            } else if now - began > 13_000_000_000 {
+                link.airplay.Order.Stop
+            } else {
+                link.airplay.Order.Nothing
+            }
+        }, { until => feed.take(server.Programme.current(), 0, until) })
+        match result {
+            .Ok(_) => {
+                say("done. The ${way_name(way)} way works if you heard the notes")
+                return 0
+            }
+            .Err(e) => say("  this way failed: $e")
+        }
+    }
+    1
+}
+
+/// Sends samples that each hold their own number, from 1.
+priv fn send_numbers(addr: std.sys.SocketAddr, plan: link.airplay.Plan, start: i64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let total = PROOF_SECONDS * 50
+    let next: u64 = 0
+    let result = try link.airplay.run(addr, plan, { news => say("  $news") }, { _ =>
+        if server.steady_us() > start + (PROOF_SECONDS.to_i64() + 2) * 1_000_000 { link.airplay.Order.Stop } else { link.airplay.Order.Nothing }
+    }, { until =>
+        let at = start + next.to_i64() * server.CHUNK_US
+        if at > until || next >= total {
+            link.airplay.Sound.None
+        } else {
+            let pcm = std.bytes.Bytes.with_capacity(server.CD_FRAMES * 4)
+            for i in 0..server.CD_FRAMES { pcm.push_u32_le((next * server.CD_FRAMES + i + 1).to_u32()) }
+            next += 1
+            link.airplay.Sound.Piece { at, pcm: std.bytes.Bytes.into_vec(move pcm) }
+        }
+    })
+    if result is .Err(e) { say("sending failed: $e") }
+}
+
+/// Reads what the receiver plays until the last number, and compares each with its time.
+priv fn read_numbers(pipe: str, start: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(pipe, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let last = (PROOF_SECONDS * 44_100).to_u32()
+    // The last packet is only sent when full, so up to one packet stays behind.
+    let full = last - last % 352
+    let expected: u32 = 1
+    let right: u64 = 0
+    let gaps: u64 = 0
+    let missing: u64 = 0
+    let strange: u64 = 0
+    let early: Vec<i64> = []
+    let buf = std.bytes.Bytes.new()
+    while expected <= full {
+        let got = std.sys.Fs.read_some(fd, mut buf)?
+        if got == 0 { break }
+        let now = server.steady_us()
+        let frames = buf.len() / 4
+        let v = buf.view_of()
+        let first = true
+        for i in 0..frames {
+            let n = v[i * 4].to_u32() | v[i * 4 + 1].to_u32() << 8 | v[i * 4 + 2].to_u32() << 16 | v[i * 4 + 3].to_u32() << 24
+            if n == 0 { continue }
+            if first {
+                first = false
+                early.push(start + (n.to_i64() - 1) * 1_000_000 / 44_100 - now)
+            }
+            if n == expected {
+                right += 1
+                expected += 1
+            } else if n > expected && n <= last {
+                gaps += 1
+                missing += (n - expected).to_u64()
+                expected = n + 1
+                right += 1
+            } else {
+                strange += 1
+            }
+        }
+        buf.consume(frames * 4)
+    }
+    early.sort()
+    if early.is_empty() {
+        say("RESULT nothing arrived")
+        return
+    }
+    say("RESULT samples right: $right of $full, missing: $missing in $gaps gaps, wrong or repeated: $strange")
+    let mid = early[early.len() / 2]
+    say("RESULT handed to the output before their time, in microseconds: median $mid, least ${early[0]}, most ${early[early.len() - 1]}")
+}
+
+priv fn prove(addr: std.sys.SocketAddr, pipe: str, way: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let start = server.steady_us() + 3_000_000
+    let plan = link.airplay.Plan { way: server.way_named(way) ?? .Classic, codec: if way == "plain" { .Plain } else { .Alac }, known: .None, volume: .Some(100) }
+    std.tasks.for_n_unordered(2, 2, { i =>
+        if i == 0 { send_numbers(addr, plan, start) } else { read_numbers(pipe, start) catch { std.sys.IoError { kind, .. } => say("the pipe cannot be read: $kind") } }
+    })
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, server.BadConfig } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, server.Programme.Memory, server.CdRate.Memory, server.Rooms.Memory([]) } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "find" { return find() }
+        if args.len() == 2 && args[0] == "pair" { return pair(args[1])? }
+        if args.len() >= 2 && args.len() <= 3 && args[0] == "chime" {
+            let way = if args.len() == 3 { server.way_named(args[2]) } else { Option<link.airplay.Way>.None }
+            if args.len() == 3 && way.is_none() { return 2 }
+            return chime(args[1], way)?
+        }
+        if args.len() >= 4 && args.len() <= 5 && args[0] == "prove" {
+            let addr = std.sys.SocketAddr.parse(args[1])?
+            let loss = if args.len() == 5 { std.num.parse_u64(args[4])? } else { 0 }
+            provide { Mishaps.Percent(loss), Rough } {
+                prove(addr, args[2], args[3])
+                let (lost, swapped) = Mishaps.count()
+                say("lost $lost and swapped $swapped packets on purpose")
+            }
+            return 0
+        }
+        say("usage: airplay_check find | chime NAME [classic|modern] | pair NAME | prove ADDRESS PIPE classic|modern|plain [LOSS]")
+        2
+    }
+}

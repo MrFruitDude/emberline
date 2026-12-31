@@ -1,0 +1,582 @@
+/// Plays on one speaker over the network: commands over TCP, and sound, clock and lost packets
+/// over UDP.
+namespace link.airplay
+
+@derive(Copy, Eq, Show)
+pub enum Order {
+    Nothing
+    /// From 0 to 100.
+    Volume { percent: u64 }
+    /// Let the speaker go and end.
+    Stop
+}
+
+@derive(Eq, Show)
+pub enum News {
+    /// The speaker accepted this step. For check programs.
+    Step { what: str }
+    /// It is ready for sound.
+    Ready
+    /// Its volume, from 0 to 100.
+    Volume { percent: u64 }
+    /// How many packets it asked for again, and how many of those we still had.
+    Lost { asked: u64, sent: u64 }
+}
+
+/// What to play next.
+@derive(Eq, Show)
+pub enum Sound {
+    /// Nothing more for now.
+    None
+    /// 44.1 kHz, 16-bit stereo, whose first sample is heard at `at` microseconds on our clock.
+    Piece { at: i64, pcm: Vec<u8> }
+    /// Be silent at once, and forget what was sent.
+    Cut
+}
+
+/// How long before it is heard the sound leaves. Speakers hold about two seconds.
+pub const AHEAD_US: i64 = 2_000_000
+priv const AHEAD: u64 = 88_200
+/// Speakers' own packets come to these ports, two for each speaker. A fixed range, so that one
+/// firewall rule can cover it. Usually none is needed, because we always speak first.
+priv const FIRST_PORT: u16 = 8930
+priv const PORTS: u16 = 64
+
+priv const COMMANDS: std.sys.Token = std.sys.Token { raw: 1 }
+priv const CONTROL: std.sys.Token = std.sys.Token { raw: 2 }
+priv const CLOCK: std.sys.Token = std.sys.Token { raw: 3 }
+priv const EVENTS: std.sys.Token = std.sys.Token { raw: 4 }
+
+priv const CONNECT_S: i64 = 5
+priv const ANSWER_US: i64 = 8_000_000
+/// A speaker that has answered nothing for this long is gone.
+priv const SILENT_US: i64 = 20_000_000
+/// How often to send sound while playing, and to look for orders while quiet.
+priv const PLAYING_NS: u64 = 40_000_000
+priv const QUIET_NS: u64 = 250_000_000
+priv const SYNC_US: i64 = 1_000_000
+/// Speakers of the second generation leave when they hear nothing for half a minute.
+priv const ALIVE_US: i64 = 2_000_000
+priv const CLASSIC_ALIVE_US: i64 = 8_000_000
+
+priv linear struct Wire {
+    tcp: std.os.Fd
+    control: std.os.Fd
+    clock: std.os.Fd
+    sound: std.os.Fd
+    events: Option<std.os.Fd>
+    poller: std.sys.Poller
+    peer: std.sys.SocketAddr
+    /// Where the speaker takes sound, sync and clock packets. Port 0 until it said so.
+    sound_to: u16
+    control_to: u16
+    clock_to: u16
+    asker: Asker
+    lanes: Option<(Lane, Lane)>
+    event_lanes: Option<(Lane, Lane)>
+    /// Commands to send, as they come and as they leave.
+    raw_in: std.bytes.Bytes
+    plain_in: std.bytes.Bytes
+    out: std.bytes.Bytes
+    event_raw: std.bytes.Bytes
+    event_plain: std.bytes.Bytes
+    packer: Packer
+    heard_us: i64
+    asked_time: bool
+    /// Samples between when a sound is due and when the speaker lets it be heard.
+    extra: i64
+    lost: u64
+    resent: u64
+}
+
+priv fn now_us() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1000).to_i64() }
+
+priv fn udp() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    for p in FIRST_PORT..FIRST_PORT + PORTS {
+        if (try std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(p))) is .Ok(_) { return fd }
+    }
+    std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(0))?
+    fd
+}
+
+priv fn open_wire(peer: std.sys.SocketAddr, asker: Asker, packer: Packer) -> Wire
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let tcp = std.sys.Net.connect(peer, .Some(std.os.Timespec { sec: CONNECT_S, nsec: 0 }))?
+    errdefer std.sys.Net.close_quiet(move tcp)
+    std.sys.Net.set_nonblocking(tcp, true)?
+    let control = udp()?
+    errdefer std.sys.Net.close_quiet(move control)
+    let clock = udp()?
+    errdefer std.sys.Net.close_quiet(move clock)
+    let sound = std.sys.Net.socket(.V4, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move sound)
+    let poller = std.sys.Poll.open()?
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, tcp.borrow().raw_fd(), COMMANDS, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut poller, control.borrow().raw_fd(), CONTROL, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut poller, clock.borrow().raw_fd(), CLOCK, std.sys.Interest.of(.Readable))?
+    Wire {
+        tcp: move tcp, control: move control, clock: move clock, sound: move sound, events: .None, poller: move poller, peer
+        sound_to: 0, control_to: 0, clock_to: 0, asker: asker.clone(), lanes: .None, event_lanes: .None
+        raw_in: std.bytes.Bytes.new(), plain_in: std.bytes.Bytes.new(), out: std.bytes.Bytes.new()
+        event_raw: std.bytes.Bytes.new(), event_plain: std.bytes.Bytes.new()
+        packer: packer.clone(), heard_us: now_us(), asked_time: false, extra: 0, lost: 0, resent: 0
+    }
+}
+
+priv fn Wire.close(move w: Wire) needs { std.sys.Net, std.sys.Poll } {
+    let Wire { tcp, control, clock, sound, events, poller, .. } = move w
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move tcp)
+    std.sys.Net.close_quiet(move control)
+    std.sys.Net.close_quiet(move clock)
+    std.sys.Net.close_quiet(move sound)
+    if move events is .Some(e) { std.sys.Net.close_quiet(move e) }
+}
+
+priv fn Wire.to(w: Wire, port: u16) -> std.sys.SocketAddr { w.peer.with_port(port) }
+
+/// Sends what is queued for the command connection, as far as it will go.
+priv fn Wire.flush(mut w: Wire) needs { std.sys.Net } fails { Error } {
+    while w.out.len() > 0 {
+        let sent = std.sys.Net.send_from(w.tcp, w.out, 0) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => return
+            _ => fail Error.Unreachable
+        }
+        w.out.consume(sent)
+    }
+}
+
+priv fn Wire.say(mut w: Wire, request: Vec<u8>) needs { std.sys.Net } fails { Error } {
+    match w.lanes {
+        .None => w.out.push_bytes(request)
+        .Some(pair) => {
+            let (ours, theirs) = pair
+            ours.seal(request, mut w.out)?
+            w.lanes = .Some((ours, theirs))
+        }
+    }
+    w.flush()?
+}
+
+/// The next whole answer, if one has arrived.
+priv fn Wire.answer(mut w: Wire) -> Option<Message> fails { Error } {
+    match w.lanes {
+        .None => {
+            w.plain_in.push_bytes(w.raw_in)
+            w.raw_in.clear()
+        }
+        .Some(pair) => {
+            let (ours, theirs) = pair
+            theirs.open(mut w.raw_in, mut w.plain_in)?
+            w.lanes = .Some((ours, theirs))
+        }
+    }
+    let .Some(got) = read_message(w.plain_in.view_of())? else { return .None }
+    w.plain_in.consume(got.1)
+    .Some(got.0.clone())
+}
+
+/// Reads what has arrived on a connection. Returns false when the other side has closed it.
+priv fn drain(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut into, 65_536) catch {
+            std.sys.IoError { kind, .. } => return kind is .WouldBlock
+        }
+        if got == 0 { return false }
+        if got < 65_536 { return true }
+    }
+}
+
+/// Waits until something arrives or `ns` have passed, and deals with everything but answers.
+priv fn Wire.wait(mut w: Wire, ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut w.poller, mut events, .Some(ns)) catch { _ => fail Error.Unreachable }
+    let now = now_us()
+    for e in events {
+        match e.token {
+            t if t == COMMANDS => {
+                if !drain(w.tcp, mut w.raw_in) { fail .Unreachable }
+                w.heard_us = now
+            }
+            t if t == CLOCK => w.tell_time(now)
+            t if t == CONTROL => w.send_again()
+            _ => w.on_events()?
+        }
+    }
+}
+
+priv fn Wire.tell_time(mut w: Wire, arrived: i64) needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..8 {
+        buf.clear()
+        let got = std.sys.Net.recv_from(w.clock, mut buf, 2_048) catch { _ => return }
+        if got.addr.ip() != w.peer.ip() { continue }
+        if time_answer(buf.view_of(), arrived, now_us()) is .Some(a) {
+            w.asked_time = true
+            let _ = std.sys.Net.send_to(w.clock, got.addr, a) ?? 0
+        }
+    }
+}
+
+priv fn Wire.send_again(mut w: Wire) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..32 {
+        buf.clear()
+        let got = std.sys.Net.recv_from(w.control, mut buf, 2_048) catch { _ => return }
+        if got.addr.ip() != w.peer.ip() || buf.len() < 12 || buf.byte(1) & 127 != 85 { continue }
+        w.lost += buf.byte(10).to_u64() << 8 | buf.byte(11).to_u64()
+        for p in w.packer.again(buf.view_of()) {
+            let _ = std.sys.Net.send_to(w.control, got.addr, p) ?? 0
+            w.resent += 1
+        }
+    }
+}
+
+/// The speaker reports changes on a connection of its own, and leaves when nobody answers.
+priv fn Wire.on_events(mut w: Wire) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let .Some(fd) = w.events else { return }
+    let open = drain(fd, mut w.event_raw)
+    if w.event_lanes is .Some(pair) {
+        let (ours, theirs) = pair
+        theirs.open(mut w.event_raw, mut w.event_plain)?
+        while read_message(w.event_plain.view_of())? is .Some(got) {
+            let id = got.0.note("cseq") ?? "0"
+            w.event_plain.consume(got.1)
+            let reply = std.bytes.Bytes.new()
+            ours.seal(std.bytes.of_str("RTSP/1.0 200 OK\r\nCSeq: $id\r\nContent-Length: 0\r\n\r\n"), mut reply)?
+            std.sys.Net.send(fd, reply) ?? ()
+        }
+        w.event_lanes = .Some((ours, theirs))
+    }
+    // A closed connection would wake us for ever.
+    if !open { std.sys.Poll.deregister(mut w.poller, fd.borrow().raw_fd()) ?? () }
+}
+
+/// Sends a request and waits for its answer. The speaker's clock questions are answered
+/// meanwhile, because some speakers settle their clock before they answer.
+priv fn Wire.ask(mut w: Wire, request: Vec<u8>) -> Message
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let id = "${w.asker.count}"
+    w.say(request)?
+    let until = now_us() + ANSWER_US
+    while now_us() < until {
+        if std.tasks.scope_cancelled() { fail .Unreachable }
+        while w.answer()? is .Some(m) {
+            // Late answers to earlier requests are of no interest any more.
+            if (m.note("cseq") ?? id) == id { return m }
+        }
+        w.flush()?
+        w.open_way()
+        w.wait(QUIET_NS)?
+    }
+    fail .Unreachable
+}
+
+priv fn Wire.must(mut w: Wire, request: Vec<u8>) -> Message
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let m = w.ask(request)?
+    if m.status() == 200 { return m }
+    if m.status() == 401 { fail .NeedsPassword }
+    fail .Refused(m.status())
+}
+
+/// Our firewall lets the speaker's clock questions in once we have sent something to it.
+priv fn Wire.open_way(w: Wire) needs { std.sys.Net, std.sys.Clock } {
+    if w.asked_time || w.clock_to == 0 { return }
+    let _ = std.sys.Net.send_to(w.clock, w.to(w.clock_to), time_question(now_us())) ?? 0
+}
+
+priv fn our_port(fd: std.os.Fd) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(fd) catch { _ => fail Error.Unreachable }
+}
+
+/// The address the speaker sees us at.
+priv fn our_address(peer: std.sys.SocketAddr) -> str needs { std.sys.Net } {
+    let them = peer.ip().text()
+    let dot = them.rfind(".") catch { _ => return "0.0.0.0" }
+    for a in std.sys.Net.local_addrs() ?? [] { if a.text().starts_with(them[0..dot + 1]) { return a.text() } }
+    "0.0.0.0"
+}
+
+/// Opens a first-generation connection.
+priv fn Wire.open_classic(mut w: Wire, us: str, session: str, on_news: (News) -> ())
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let _ = w.ask(w.asker.request("OPTIONS", "*", [], "", []))?
+    on_news(.Step("answered"))
+    let form = match w.packer.codec {
+        // The numbers are the frame size, version, sample size, three tuning values that only
+        // matter for smaller sound, channels, two limits left open, and the rate.
+        .Alac => "a=rtpmap:96 AppleLossless\r\na=fmtp:96 $FRAMES 0 16 40 10 14 2 255 0 0 $RATE\r\n"
+        .Plain => "a=rtpmap:96 L16/$RATE/2\r\n"
+    }
+    let about = "v=0\r\no=Emberline $session 0 IN IP4 $us\r\ns=Emberline\r\nc=IN IP4 ${w.peer.ip().text()}\r\nt=0 0\r\nm=audio 0 RTP/AVP 96\r\n$form"
+    let _ = w.must(w.asker.request("ANNOUNCE", "", [], "application/sdp", std.bytes.of_str(about)))?
+    on_news(.Step("accepted the sound format"))
+    let ours = "RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port=${our_port(w.control)?};timing_port=${our_port(w.clock)?}"
+    let m = w.must(w.asker.request("SETUP", "", [("Transport", ours)], "", []))?
+    let theirs = m.note("transport") ?? fail Error.Garbled
+    w.sound_to = port_in(theirs, "server_port") ?? fail Error.Garbled
+    w.control_to = port_in(theirs, "control_port") ?? 0
+    w.clock_to = port_in(theirs, "timing_port") ?? 0
+    w.open_way()
+    on_news(.Step("opened its ports"))
+    let start: Vec<(str, str)> = [("Session", m.note("session") ?? "1"), ("Range", "npt=0-"), ("RTP-Info", w.position())]
+    let started = w.must(w.asker.request("RECORD", "", start, "", []))?
+    w.extra = read_extra(started, USUAL_EXTRA)
+    on_news(.Step("is ready to play, and adds ${w.extra} samples of its own"))
+}
+
+/// A quarter of a second, which first-generation speakers have added since the first one.
+priv const USUAL_EXTRA: i64 = 11_025
+
+priv fn read_extra(answer: Message, usual: i64) -> i64 {
+    let n = std.num.parse_i64(answer.note("audio-latency") ?? "") catch { _ => return usual }
+    if n < 0 || n > RATE.to_i64() { usual } else { n }
+}
+
+priv fn Wire.position(w: Wire) -> str { "seq=${w.packer.number};rtptime=${w.packer.sample}" }
+
+priv const PLIST: str = "application/x-apple-binary-plist"
+
+/// Proves who we are and turns on encryption. Returns the secret both sides now share.
+priv fn Wire.join(mut w: Wire, known: Option<Pairing>) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let random = std.sys.Random.bytes(32) catch { _ => fail Error.Unreachable }
+    let bytes = "application/octet-stream"
+    let shared: Vec<u8> = []
+    match known {
+        .Some(p) => {
+            let g = Greeting.new(random)?
+            let how: Vec<(str, str)> = [("X-Apple-HKP", "3")]
+            let one = w.must(w.asker.request("POST", "/pair-verify", how, bytes, g.first()))?
+            let two = w.must(w.asker.request("POST", "/pair-verify", how, bytes, g.answer(one.body, p)?))?
+            Greeting.check(two.body)?
+            shared = g.shared.clone()
+        }
+        .None => {
+            let c = CodeProof.new(random)
+            // 4 stands for a pairing that the speaker forgets afterwards.
+            let how: Vec<(str, str)> = [("X-Apple-HKP", "4")]
+            let one = w.must(w.asker.request("POST", "/pair-setup", how, bytes, first_setup(true)))?
+            let two = w.must(w.asker.request("POST", "/pair-setup", how, bytes, c.answer(one.body, OPEN_CODE)?))?
+            c.check(two.body)?
+            shared = c.shared.clone()
+        }
+    }
+    w.lanes = .Some(command_lanes(shared))
+    shared
+}
+
+priv fn upper_hex(b: [u8]) -> str { std.enc.hex_str(b).replace("a", "A").replace("b", "B").replace("c", "C").replace("d", "D").replace("e", "E").replace("f", "F") }
+
+/// Opens a second-generation connection, with the clock of the first.
+priv fn Wire.open_modern(mut w: Wire, us: str, known: Option<Pairing>, key: Vec<u8>, on_news: (News) -> ())
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let shared = w.join(known)?
+    on_news(.Step("trusts us"))
+    let r = std.sys.Random.bytes(16) catch { _ => fail Error.Unreachable }
+    let h = upper_hex(r)
+    let session = "${h[0..8]}-${h[8..12]}-4${h[13..16]}-A${h[17..20]}-${h[20..32]}"
+    let id = w.asker.us
+    let mac = "${id[4..6]}:${id[6..8]}:${id[8..10]}:${id[10..12]}:${id[12..14]}:${id[14..16]}"
+    let first = Plist.Dict([
+        ("deviceID", .Text(mac.clone())), ("macAddress", .Text(mac.clone())), ("sessionUUID", .Text(session)), ("timingPort", .Whole(our_port(w.clock)?.to_u64()))
+        ("timingProtocol", .Text("NTP")), ("isMultiSelectAirPlay", .Yes), ("groupContainsGroupLeader", .No), ("senderSupportsRelay", .No)
+        ("name", .Text("Emberline")), ("model", .Text("Emberline1,1")), ("sourceVersion", .Text("550.10")), ("osName", .Text("Linux"))
+    ])
+    let a = read_plist(w.must(w.asker.request("SETUP", "", [], PLIST, first.encode()))?.body)?
+    w.clock_to = (a.whole("timingPort") ?? 0).to_u16()
+    w.open_way()
+    if a.whole("eventPort") is .Some(port) { w.follow_events(port.to_u16(), shared)? }
+    on_news(.Step("opened a session"))
+    let started = w.must(w.asker.request("RECORD", "", [("Range", "npt=0-"), ("RTP-Info", w.position())], "", []))?
+    w.extra = read_extra(started, 0)
+    let stream = Plist.Dict([
+        // 96 is a live stream. 262144 stands for Apple Lossless, 44.1 kHz, 16-bit stereo.
+        ("type", .Whole(96)), ("audioFormat", .Whole(262_144)), ("ct", .Whole(2)), ("sr", .Whole(RATE)), ("spf", .Whole(FRAMES)), ("shk", .Data(key.clone()))
+        ("audioMode", .Text("default")), ("controlPort", .Whole(our_port(w.control)?.to_u64())), ("isMedia", .Yes)
+        ("latencyMin", .Whole(11_025)), ("latencyMax", .Whole(AHEAD)), ("supportsDynamicStreamID", .No), ("streamConnectionID", .Whole(w.packer.sample.to_u64()))
+    ])
+    let b = read_plist(w.must(w.asker.request("SETUP", "", [], PLIST, Plist.Dict([("streams", .List([stream]))]).encode()))?.body)?
+    let .Some(.List(streams)) = b.get("streams") else { fail Error.Garbled }
+    if streams.is_empty() { fail .Garbled }
+    w.sound_to = (streams[0].whole("dataPort") ?? fail Error.Garbled).to_u16()
+    w.control_to = (streams[0].whole("controlPort") ?? 0).to_u16()
+    on_news(.Step("is ready to play, and adds ${w.extra} samples of its own"))
+}
+
+priv fn Wire.follow_events(mut w: Wire, port: u16, shared: Vec<u8>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if port == 0 { return }
+    let fd = std.sys.Net.connect(w.to(port), .Some(std.os.Timespec { sec: CONNECT_S, nsec: 0 })) catch { _ => fail Error.Unreachable }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    std.sys.Poll.register(mut w.poller, fd.borrow().raw_fd(), EVENTS, std.sys.Interest.of(.Readable)) ?? ()
+    let before = std.mem.replace(mut w.events, .Some(move fd))
+    if move before is .Some(old) { std.sys.Net.close_quiet(move old) }
+    w.event_lanes = .Some(event_lanes(shared))
+}
+
+/// Asks for the speaker's volume. Not every speaker tells.
+priv fn Wire.volume(mut w: Wire) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let m = w.ask(w.asker.request("GET_PARAMETER", "", [], "text/parameters", std.bytes.of_str("volume\r\n")))?
+    if m.status() != 200 { return .None }
+    let text = std.bytes.to_str(m.body) ?? ""
+    if !text.starts_with("volume:") { return .None }
+    let level = std.num.parse_f64("${text[7..text.len()].trim()}") catch { _ => return .None }
+    .Some(slider(level))
+}
+
+priv fn volume_request(mut a: Asker, percent: u64) -> Vec<u8> {
+    a.request("SET_PARAMETER", "", [], "text/parameters", std.bytes.of_str("volume: ${loudness(percent)}\r\n"))
+}
+
+/// What to know before connecting.
+pub struct Plan {
+    pub way: Way
+    pub codec: Codec
+    /// From pairing once with a code.
+    pub known: Option<Pairing>
+    /// The volume to start with. `None` keeps the speaker's own, or a quiet one if it won't tell.
+    pub volume: Option<u64>
+}
+
+/// For a speaker that neither tells its volume nor was given one.
+priv const CAREFUL: u64 = 20
+
+priv fn number(r: [u8], at: u64) -> u32 { r[at].to_u32() << 24 | r[at + 1].to_u32() << 16 | r[at + 2].to_u32() << 8 | r[at + 3].to_u32() }
+
+priv fn new_asker(us: str, session: str, r: [u8]) -> Asker {
+    Asker { place: "rtsp://$us/$session", us: upper_hex(r[0..8]), count: 0 }
+}
+
+/// Connects to a speaker and plays until `next_order` says to stop, the speaker leaves, or the
+/// program ends. `next_order` is given the steady time in nanoseconds. `next_sound` is given the
+/// time in microseconds up to which sound should leave now, and is called until it has no more.
+pub fn run(peer: std.sys.SocketAddr, plan: Plan, on_news: (News) -> (), next_order: (u64) -> Order, next_sound: (i64) -> Sound)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let r = std.sys.Random.bytes(64) catch { _ => fail Error.Unreachable }
+    let session = "${number(r, 8)}"
+    let us = our_address(peer)
+    let key = r.view_of()[32..64].to_vec()
+    let packer = Packer.new(if plan.way == .Modern { .Alac } else { plan.codec }, if plan.way == .Modern { .Some(fixed32(key)?) } else { .None }, number(r, 12), (number(r, 16) & 0xffff).to_u16(), number(r, 20))
+    let w = open_wire(peer, new_asker(us, session, r), packer) catch { _ => fail Error.Unreachable }
+    defer Wire.close(move w)
+    match plan.way {
+        .Classic => w.open_classic(us, session, on_news)?
+        .Modern => w.open_modern(us, plan.known, key, on_news)?
+    }
+    let begin = plan.volume
+    if begin.is_none() { begin = w.volume()? }
+    let _ = w.ask(volume_request(mut w.asker, begin ?? CAREFUL))?
+    on_news(.Volume(begin ?? CAREFUL))
+    on_news(.Ready)
+    w.play(plan.way, on_news, next_order, next_sound) catch {
+        e => {
+            // Even then, try to leave the speaker free for others.
+            w.say(w.asker.request("TEARDOWN", "", [], "", [])) ?? ()
+            fail e
+        }
+    }
+    let _ = w.ask(w.asker.request("TEARDOWN", "", [], "", []))?
+}
+
+priv fn Wire.play(mut w: Wire, way: Way, on_news: (News) -> (), next_order: (u64) -> Order, next_sound: (i64) -> Sound)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let anchor: Option<Anchor> = .None
+    let fresh = true
+    let synced: i64 = 0
+    let alive: i64 = now_us()
+    let told: u64 = 0
+    while true {
+        match if std.tasks.scope_cancelled() { Order.Stop } else { next_order(std.sys.Clock.now()) } {
+            .Nothing => {}
+            .Volume(percent) => w.say(volume_request(mut w.asker, percent))?
+            .Stop => return
+        }
+        let sent = false
+        while true {
+            match next_sound(now_us() + AHEAD_US) {
+                .None => break
+                .Cut => {
+                    if anchor.is_some() {
+                        w.packer.restart()
+                        let _ = w.ask(w.asker.request("FLUSH", "", [("RTP-Info", w.position())], "", []))?
+                    }
+                    anchor = .None
+                }
+                .Piece { at, pcm } => {
+                    let next = step(w.packer.sample, w.packer.waiting().to_i64())
+                    let in_line = false
+                    if anchor is .Some(a) {
+                        let off = (next.to_i64() - step(a.sample, a.passed(at)).to_i64()) & 0xffff_ffff
+                        in_line = off <= 2 || off >= 0xffff_fffe
+                    }
+                    if !in_line {
+                        // Sound that does not follow on starts a new count.
+                        w.packer.restart()
+                        anchor = .Some(Anchor { sample: w.packer.sample, at_us: at })
+                        fresh = true
+                    }
+                    w.packer.add(pcm)
+                    // The speaker must know the time of a sample before the sample arrives.
+                    if fresh && anchor is .Some(a) {
+                        w.send_sync(a, true)
+                        fresh = false
+                        synced = now_us()
+                    }
+                    while w.packer.next()? is .Some(place) {
+                        let _ = std.sys.Net.send_to(w.sound, w.to(w.sound_to), w.packer.packet(place)) ?? 0
+                    }
+                    sent = true
+                }
+            }
+        }
+        let now = now_us()
+        if now - synced >= SYNC_US {
+            synced = now
+            w.open_way()
+            if anchor is .Some(a) { w.send_sync(a, false) }
+        }
+        if now - alive >= (if way == .Modern { ALIVE_US } else { CLASSIC_ALIVE_US }) {
+            alive = now
+            w.say(if way == .Modern { w.asker.request("POST", "/feedback", [], "", []) } else { w.asker.request("OPTIONS", "*", [], "", []) })?
+        }
+        while w.answer()?.is_some() {}
+        if now - w.heard_us > SILENT_US { fail .Unreachable }
+        if w.lost != told {
+            told = w.lost
+            on_news(.Lost { asked: w.lost, sent: w.resent })
+        }
+        w.flush()?
+        w.wait(if sent || anchor.is_some() { PLAYING_NS } else { QUIET_NS })?
+    }
+}
+
+priv fn Wire.send_sync(w: Wire, a: Anchor, first: bool) needs { std.sys.Net, std.sys.Clock } {
+    if w.control_to == 0 { return }
+    let _ = std.sys.Net.send_to(w.control, w.to(w.control_to), sync(a, now_us(), w.extra, first)) ?? 0
+}
+
+/// Pairs once with a speaker that shows a code. `ask_code` is called when the code is on its
+/// screen.
+pub fn pair(peer: std.sys.SocketAddr, ask_code: () -> str) -> Pairing
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let r = std.sys.Random.bytes(96) catch { _ => fail Error.Unreachable }
+    let w = open_wire(peer, new_asker(our_address(peer), "1", r), Packer.new(.Alac, .None, 0, 0, 0)) catch { _ => fail Error.Unreachable }
+    defer Wire.close(move w)
+    let bytes = "application/octet-stream"
+    let how: Vec<(str, str)> = [("X-Apple-HKP", "3")]
+    let _ = w.must(w.asker.request("POST", "/pair-pin-start", how, "", []))?
+    let code = "${ask_code().trim()}"
+    let c = CodeProof.new(r.view_of()[32..64].to_vec())
+    let secret = r.view_of()[64..96].to_vec()
+    let name = "emberline-${std.enc.hex_str(r.view_of()[8..16])}"
+    let one = w.must(w.asker.request("POST", "/pair-setup", how, bytes, first_setup(false)))?
+    let two = w.must(w.asker.request("POST", "/pair-setup", how, bytes, c.answer(one.body, code)?))?
+    c.check(two.body)?
+    let three = w.must(w.asker.request("POST", "/pair-setup", how, bytes, c.introduce(name, secret)?))?
+    c.finish(three.body, name, secret)?
+}
