@@ -106,9 +106,9 @@ priv fn Overlay.best_near(o: Overlay, x: f64, within: f64) -> f64 {
 /// is how late speaker `i` was, in seconds, and it may have moved by up to `within`. Returns how
 /// late each is now. Only differences mean anything.
 ///
-/// Peaks in a recording carry no names, so this only works while the speakers are further apart
-/// than they can have moved. Those that are not are `None`, and so is everyone once all rooms are
-/// in time. Let rooms play alone for a moment instead.
+/// Peaks in a recording carry no names, and an echo of one speaker looks like another. So this only
+/// works for speakers that are at least 40 ms from all others. The rest are `None`, and so is
+/// everyone once all rooms are in time. Let rooms play alone for a moment instead.
 pub fn follow_music(h: Hearing, p: Programme, s: Solo, known: Vec<f64>, within: f64) -> Vec<Option<f64>> {
     let out: Vec<Option<f64>> = [Option<f64>.None for _ in known]
     let (shapes, part) = p.pieces(s)
@@ -141,7 +141,7 @@ pub fn follow_music(h: Hearing, p: Programme, s: Solo, known: Vec<f64>, within: 
     let most = o.fit(loudest)
     for i in 0..known.len() {
         let alone = true
-        for k in 0..known.len() { if k != i && std.f64.abs(known[k] - known[i]) < within * 2.0 { alone = false } }
+        for k in 0..known.len() { if k != i && std.f64.abs(known[k] - known[i]) < std.f64.max(within * 2.0, ECHO) { alone = false } }
         if !alone { continue }
         let want = loudest - known[guess] + known[i]
         let top = o.best_near(want, within)

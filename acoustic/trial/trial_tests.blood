@@ -61,3 +61,13 @@ test "in quiet rooms a silent speaker is not imagined, whichever it is" {
     assert t.imagined == 0 && t.heard == t.asked
     for e in errors { assert e < 0.5 }
 }
+
+test "speakers that play the same music nearly in time are never told apart by guessing" {
+    for n in 0..3u64 {
+        let d = acoustic.Dice.new(n + 20)
+        let t = Tally {}
+        let errors: Vec<f64> = []
+        one_tune(TuneSetting { speakers: 2, at_once: true, late: 0.03 }, song(8.1, false, mut d), n + 40, mut t, mut errors)?
+        assert t.heard == 0
+    }
+}
