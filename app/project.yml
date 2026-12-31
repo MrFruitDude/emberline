@@ -1,0 +1,82 @@
+# xcodegen makes Emberline.xcodeproj from this. Nobody's account is in here. To put the app on a phone,
+# pass your own to xcodebuild: EMBERLINE_ID=com.you.emberline DEVELOPMENT_TEAM=...
+name: Emberline
+options:
+  deploymentTarget: { iOS: "26.0" }
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    EMBERLINE_ID: com.example.emberline
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOLS: YES
+    ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: YES
+targets:
+  Emberline:
+    type: application
+    platform: iOS
+    sources:
+      - path: Emberline
+      - path: ../page/things
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(EMBERLINE_ID)
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: Emberline
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Emberline listens for a moment to hear when each speaker plays, and puts the rooms in time.
+        SWIFT_OBJC_BRIDGING_HEADER: build/face/face.h
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        OTHER_LDFLAGS: "$(inherited) -lface"
+        "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(SRCROOT)/build/face/ios"
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(SRCROOT)/build/face/simulator"
+  EmberlineWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Widgets
+      - Emberline/Face
+      - Emberline/Assets.xcassets
+      - Emberline/PrivacyInfo.xcprivacy
+      - Emberline/Look/Hex.swift
+      - Emberline/Home/HomeOnce.swift
+      - Emberline/Home/HomeAddress.swift
+      - Emberline/Home/NowAttributes.swift
+      - { path: Emberline/Intents, excludes: [EmberlineShortcuts.swift] }
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(EMBERLINE_ID).widgets
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: Widgets/Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: Emberline
+        SKIP_INSTALL: YES
+        SWIFT_OBJC_BRIDGING_HEADER: build/face/face.h
+        OTHER_LDFLAGS: "$(inherited) -lface"
+        "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(SRCROOT)/build/face/ios"
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(SRCROOT)/build/face/simulator"
+  EmberlineChecks:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [Checks]
+    dependencies: [{ target: Emberline }]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: $(EMBERLINE_ID).checks
+schemes:
+  Emberline:
+    build: { targets: { Emberline: all, EmberlineChecks: [test] } }
+    test: { targets: [EmberlineChecks] }
+  EmberlineWidgets:
+    build: { targets: { EmberlineWidgets: all } }

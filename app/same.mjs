@@ -1,13 +1,16 @@
 // Holds the page and the app to the same words: for each made-up home it reads what the page really
 // shows and compares it, in order, with what `face` tells the app.
 //
-//     blood build --dev face.tell.main -o tell && node app/same.mjs ./tell
+//     blood build --dev face.tell.main -o tell && node app/same.mjs ./tell [WORDS]
 //
+// WORDS is what the running app showed: the attachment `words` of the check `testWords`. It has every text
+// of the page then, in any order, because a row is read as a whole there.
 import { execFileSync, spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { browser, wait } from "../web/studio/look.mjs";
 
-const tell = process.argv[2];
+const [tell, shown] = process.argv.slice(2);
 if (!tell) throw new Error("say where `tell` is");
 const PORT = 8238, address = `http://localhost:${PORT}/`;
 
@@ -104,8 +107,15 @@ for (const mood of ["playing", "quiet", "signin", "join"]) {
   const get = async (path) => (await fetch(`${address}${path}`)).text();
   const answers = async () => [await get("api/home"), `hours ${await get("api/forecast")}`, `list ${await get("api/list")}`, `radio ${await get("api/music/radio")}`].map((t) => t.replaceAll("\n", " ")).join("\n");
   const told = async (...card) => JSON.parse(execFileSync(tell, [String(Date.now()), JSON.stringify(shifts()), ...card], { input: await answers() }));
-  compare(mood, await read(SCREEN), words(await told()).map(plain));
+  const page = await read(SCREEN);
+  compare(mood, page, words(await told()).map(plain));
   if (mood === "playing") {
+    if (shown) {
+      const app = plain(readFileSync(shown, "utf8"));
+      // The time and the hours go on between the two readings.
+      const missing = page.filter((t) => !app.includes(t) && !/\d+:\d\d|^\d+%$|° to /.test(t));
+      if (missing.length) { console.log("the running app does not show:", missing); wrong++; }
+    }
     for (const [card, id, row, say] of CARDS) {
       await p.tap(row);
       const want = say(await told(card, id)).map(plain);
