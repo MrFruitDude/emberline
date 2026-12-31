@@ -1,0 +1,100 @@
+/** Every command the page can give, in one place. */
+import { say, send, type Hope } from '@/lib/home';
+import { degrees, type Group, type Lamp, type Speaker, type Thermostat } from './model';
+
+const lampKey = (l: Lamp, what: 'on' | 'brightness') => `hue.${l.id}.${l.kind === 'group' ? 'group_' : ''}${what}`;
+
+export function switchLamp(l: Lamp, on: boolean) {
+  if (l.on === null) return say(`${l.name} is out of reach. Check that it has power.`);
+  void send(`/api/hue/${l.kind}/${l.id}`, { on }, [[lampKey(l, 'on'), on]]);
+}
+export const dimLamp = (l: Lamp, percent: number) =>
+  send(`/api/hue/${l.kind}/${l.id}`, { on: true, percent }, [
+    [lampKey(l, 'on'), true],
+    [lampKey(l, 'brightness'), percent],
+  ]);
+
+export type Tint = { mirek: number } | { x: number; y: number };
+export const COLOURS: [name: string, tint: Tint, colour: string][] = [
+  ['Candle', { mirek: 454 }, '#ffb45e'],
+  ['Warm white', { mirek: 366 }, '#ffd6a0'],
+  ['Daylight', { mirek: 200 }, '#fff1e4'],
+  ['Rose', { x: 0.45, y: 0.24 }, '#ff6fa5'],
+  ['Teal', { x: 0.18, y: 0.34 }, '#3fd9c4'],
+  ['Blue', { x: 0.17, y: 0.1 }, '#4a6bff'],
+];
+export function tintLamp(l: Lamp, tint: Tint) {
+  const hopes: Hope[] = [[lampKey(l, 'on'), true]];
+  if (l.kind === 'light') {
+    if ('mirek' in tint) hopes.push([`hue.${l.id}.mirek`, tint.mirek]);
+    else hopes.push([`hue.${l.id}.mirek`, null], [`hue.${l.id}.color_x`, tint.x], [`hue.${l.id}.color_y`, tint.y]);
+  }
+  return send(`/api/hue/${l.kind}/${l.id}`, { on: true, ...tint }, hopes);
+}
+export const playScene = (id: string) => send(`/api/hue/scene/${id}`);
+
+export const chooseSpeaker = (id: string, on: boolean) => send(`/api/room/${id}`, { on }, [[`room.${id}.chosen`, on]]);
+export const setVolume = (id: string, volume: number) =>
+  send(`/api/room/${id}`, { volume }, [[`room.${id}.volume`, volume]]);
+
+export async function setHeat(t: Thermostat, celsius: number) {
+  if (await send(`/api/hilo/target/${t.id}`, { celsius }, [[`hilo.${t.id}.target`, celsius]])) {
+    say(`${t.name} is set to ${degrees(celsius)}`);
+  }
+}
+
+/** `spotify` makes the speaker appear in the Spotify app. `spotify-library` lets this page find and
+ * start songs. */
+export type SignIn = 'spotify' | 'spotify-library';
+export const startSignIn = (what: SignIn) => send(`/api/sign-in/${what}`);
+export const finishSignIn = (what: SignIn, address: string) => send(`/api/sign-in/${what}`, { address });
+export const letJoin = (id: string) => send(`/api/join/${id}`, { accept: true });
+
+export const chooseGroup = (g: Group, all: Speaker[]) =>
+  send(`/api/group/${g.id}`, { choose: true }, all.map((s): Hope => [`room.${s.id}.chosen`, g.rooms.includes(s.id)]));
+export const saveGroup = (name: string, rooms: string[]) =>
+  send(`/api/group/${encodeURIComponent(name)}`, { rooms, choose: true });
+export const removeGroup = (g: Group) => send(`/api/group/${g.id}`, { rooms: [] });
+
+export const changeList = (order: object) => send('/api/list', order);
+export const switchRule = (id: string, enabled: boolean) => send(`/api/rule/${id}`, { enabled }, [[`rule.${id}.on`, enabled]]);
+export const runRule = async (id: string, name: string) => {
+  if (await send(`/api/rule/${id}/run`)) say(`${name} is running`);
+};
+
+// ---- music
+export type Control = 'play' | 'pause' | 'next' | 'previous';
+export const control = (op: Control) =>
+  send('/api/music/control', { op }, op === 'play' || op === 'pause' ? [['music.playing', op === 'play']] : []);
+export const seek = (seconds: number) => send('/api/music/control', { op: 'seek', seconds });
+export const crossfade = (seconds: number) =>
+  send('/api/music/control', { op: 'crossfade', seconds }, [['music.crossfade', seconds]]);
+export const shuffle = (on: boolean) => send('/api/music/queue', { op: 'shuffle', on }, [['music.shuffle', on]]);
+export const repeat = (how: 'off' | 'all' | 'one') =>
+  send('/api/music/queue', { op: 'repeat', how }, [['music.repeat', how]]);
+export const changeQueue = (order: { op: 'go' | 'remove' | 'move' | 'clear'; id?: number; to?: number }) =>
+  send('/api/music/queue', order);
+export async function play(what: { uris: string[]; first?: number } | { address: string }, when: 'now' | 'next' | 'last' = 'now') {
+  const done = await send('/api/music/play', { ...what, when });
+  if (done && when !== 'now') say(when === 'next' ? 'Plays next' : 'Added to the queue');
+  return done;
+}
+export const love = (what: { uri: string } | { playlist: number }, on: boolean) => send('/api/music/favourite', { ...what, on });
+export const keep = (uri: string, on: boolean) => send('/api/music/keep', { uri, on });
+export const changePlaylist = (order: { id?: number; name?: string; add?: string[]; uris?: string[]; remove?: true }) =>
+  send('/api/music/playlist', order);
+/** Starts a search outside this home. Its answer is ready when `music.found` has the number. */
+export async function look(place: 'stations' | 'spotify', text: string): Promise<number | null> {
+  try {
+    const r = await fetch('/api/music/look', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Emberline': '1' },
+      body: JSON.stringify({ place, text }),
+    });
+    if (r.ok) return ((await r.json()) as { look: number }).look;
+    say((await r.text()).trim());
+  } catch {
+    say('The server did not answer. Check that this phone is on your Tailscale network.');
+  }
+  return null;
+}
