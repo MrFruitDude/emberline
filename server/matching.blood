@@ -2,11 +2,11 @@
 /// be played here. `music.match` decides what the same recording is.
 ///
 /// It works while nobody waits for anything else, and rests completely once every song had its turn.
+/// `spotify_calm.blood` says when it may.
 namespace server
 
-/// How long to wait between two songs. Spotify counts what is asked in half a minute, and people who
-/// search come first.
-priv const MATCH_EVERY_NS: u64 = 15_000_000_000
+/// How long to wait between two songs. People who search come first.
+priv const MATCH_EVERY_NS: u64 = 20_000_000_000
 /// After no answer at all.
 priv const MATCH_LATER_NS: u64 = 900_000_000_000
 /// The page is told after this many songs, as each time it loads its lists again.
@@ -49,8 +49,8 @@ priv fn questions(i: music.library.Item) -> Vec<str> {
     ["track:\"$title\" artist:\"$artist\"", "$title $artist"]
 }
 
-/// The record that says how the search for this song ended.
-fn SpotifyAccount.find_twin(mut a: SpotifyAccount, i: music.library.Item, s: music.library.Search) -> music.library.Record
+/// Looks for a song under its codes, through the Web API.
+fn SpotifyAccount.twin_by_code(mut a: SpotifyAccount, i: music.library.Item, s: music.library.Search) -> music.library.Record
     needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
     let want = known_song(i, s.explicit)
     let asked: u64 = 0
@@ -60,54 +60,123 @@ fn SpotifyAccount.find_twin(mut a: SpotifyAccount, i: music.library.Item, s: mus
         let offers = a.offers("isrc:$c")?
         if music.match.by_code(want, offers) is .Same(at) { return match_record(i.uri, offers[at].uri) }
     }
+    gap_record(i.uri, .NotThere)
+}
+
+/// The same with codes and then names, for a home whose player cannot search.
+fn SpotifyAccount.find_twin(mut a: SpotifyAccount, i: music.library.Item, s: music.library.Search) -> music.library.Record
+    needs { link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
+    let want = known_song(i, s.explicit)
+    let coded = a.twin_by_code(i, s)?
+    if !coded.uris.is_empty() { return coded }
     let gap = music.library.Gap.NotThere
     for q in questions(i) {
         let offers = a.offers(q)?
         match music.match.by_name(want, offers) {
             .Same(at) => return match_record(i.uri, offers[at].uri)
-            .CleanOrExplicit => return music.library.Record { op: "match", uri: i.uri.clone(), title: music.library.Gap.CleanOrExplicit.word() }
+            .CleanOrExplicit => return gap_record(i.uri, .CleanOrExplicit)
             .OtherVersion => { gap = .OtherVersion }
             .NotThere => {}
         }
     }
-    music.library.Record { op: "match", uri: i.uri.clone(), title: gap.word() }
+    gap_record(i.uri, gap)
 }
 
 fn match_record(uri: str, twin: str) -> music.library.Record { music.library.Record { op: "match", uri: uri.clone(), uris: [twin.clone()] } }
 
+/// What our own player finds for a song: its twin, or why there is none. `None` when it cannot search
+/// now. It cannot search by code, but it says the code of each song it finds.
+fn SpotifyAccount.twin_here(mut a: SpotifyAccount, i: music.library.Item, s: music.library.Search) -> Option<music.library.Record>
+    needs { SpotifyInbox, std.sys.Fs, std.sys.Clock } {
+    let want = known_song(i, s.explicit)
+    let codes = std.text.ascii_lower_str(s.codes).split(",")
+    let end = i.artists.find(", ") catch { _ => i.artists.len() }
+    let artist = i.artists[0..end].clone()
+    let gap = music.library.Gap.NotThere
+    let words = ["${i.title} $artist", "${music.match.name_only(i.title)} $artist"]
+    for n in 0..2u64 {
+        if n == 1 && music.match.plain(words[0]) == music.match.plain(words[1]) { break }
+        let .Some(songs) = a.find_here(words[n]) else { return .None }
+        let all = songs.map { x => known_song(found_item(x), .Some(x.1.explicit)) }
+        let coded = [all[k].clone() for k in 0..all.len() if !songs[k].1.code.is_empty() && codes.contains(std.text.ascii_lower_str(songs[k].1.code))]
+        if music.match.by_code(want, coded) is .Same(at) { return .Some(match_record(i.uri, coded[at].uri)) }
+        match music.match.by_name(want, all) {
+            .Same(at) => return .Some(match_record(i.uri, all[at].uri))
+            .CleanOrExplicit => { gap = .CleanOrExplicit }
+            .OtherVersion => { if gap == .NotThere { gap = .OtherVersion } }
+            .NotThere => {}
+        }
+    }
+    .Some(gap_record(i.uri, gap))
+}
+
+fn gap_record(uri: str, gap: music.library.Gap) -> music.library.Record { music.library.Record { op: "match", uri: uri.clone(), title: gap.word() } }
+
 /// Looks for the next song. Returns how long to wait before the one after it, or `None` when there is
 /// nothing left to do.
+///
+/// Our own player does nearly all of it. Songs that it does not find wait until the end. Then the Web
+/// API is asked for their codes, which only it can look up, whenever it allows that.
 fn SpotifyAccount.match_next(mut a: SpotifyAccount) -> Option<u64>
-    needs { State, http.SseHub, Library, Radio, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
-    if a.refresh.is_empty() { return .None }
-    let (next, left) = Library.next_search()
-    let .Some(n) = next else { return .None }
-    let now = std.sys.Clock.now()
-    if now < a.away_until { return .Some(a.away_until - now) }
-    match (try a.find_twin(n.0, n.1)) {
+    needs { State, http.SseHub, Library, Radio, SpotifyInbox, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let has_web = !a.refresh.is_empty()
+    let (next, left) = Library.next_search(a.set_aside.map { r => r.uri.clone() })
+    if next is .Some(n) && SpotifyInbox.takes_songs() {
+        let wait = a.player_wait_ns()
+        if wait > 0 { return .Some(wait) }
+        let .Some(r) = a.twin_here(n.0, n.1) else { return .Some(std.num.max(a.player_wait_ns(), MATCH_LATER_NS)) }
+        if r.uris.is_empty() && has_web && !n.1.codes.is_empty() {
+            a.set_aside.push(r)
+            return .Some(a.match_pace())
+        }
+        return a.matched(r, left + a.set_aside.len())
+    }
+    if !has_web {
+        // Nobody can look at their codes, so what the player said is all there is.
+        if next.is_some() || a.set_aside.is_empty() { return .None }
+        let r = a.set_aside.remove(0) catch { _ => return .None }
+        return a.matched(r, a.set_aside.len() + 1)
+    }
+    let wait = a.pause_ns()
+    let n = if next is .Some(x) { x } else {
+        if a.set_aside.is_empty() { return .None }
+        let others = [a.set_aside[k].uri.clone() for k in 1..a.set_aside.len()]
+        let (first, _) = Library.next_search(others)
+        let .Some(x) = first else { a.set_aside = []; return .None }
+        x
+    }
+    if wait > 0 { return .Some(wait) }
+    let known = a.set_aside.find_index({ r => r.uri == n.0.uri })
+    let found = if known.is_some() { try a.twin_by_code(n.0, n.1) } else { try a.find_twin(n.0, n.1) }
+    match found {
         .Ok(r) => {
-            let _ = Library.change([r.clone()])
-            if (left - 1) % MATCH_TELL == 0 {
-                tell_to_match(left - 1)
-                tell_changed("library")
-            }
-            if left > 1 { return .Some(MATCH_EVERY_NS) }
-            // The radio may play them too from now on.
-            let _ = Radio.tell(.Kept)
-            .None
+            let count = left + a.set_aside.len()
+            // Without a song under one of its codes, what the player said stands.
+            let last = if known is .Some(k) { let said = a.set_aside[k].clone(); let _ = a.set_aside.remove(k) catch { _ => said }; if r.uris.is_empty() { said } else { r } } else { r }
+            a.matched(last, count)
         }
         .Err(.SignedOut) => .None
-        .Err(.TooMuch) => .Some(std.num.max(a.away_until, now + MATCH_EVERY_NS) - now)
+        .Err(.TooMuch) => .Some(std.num.max(a.pause_ns(), MATCH_EVERY_NS))
         .Err(_) => .Some(MATCH_LATER_NS)
     }
 }
 
-fn tell_to_match(n: u64) needs { State, http.SseHub, std.sys.Clock } {
-    publish([core.Report { id: "music.to_match", name: .Some("Songs to look for"), value: .Number(n.to_f64()) }], unix_ms())
+/// Slower each time that it was too much lately.
+priv fn SpotifyAccount.match_pace(a: SpotifyAccount) -> u64 needs { std.sys.Clock } { MATCH_EVERY_NS << std.num.min(a.strikes(), 4).to_u32() }
+
+/// Stores how the search for a song ended. `left` counts this one too.
+priv fn SpotifyAccount.matched(a: SpotifyAccount, r: music.library.Record, left: u64) -> Option<u64> needs { State, http.SseHub, Library, Radio, std.sys.Clock } {
+    let _ = Library.change([r.clone()])
+    if (left - 1) % MATCH_TELL == 0 {
+        tell_to_match(left - 1)
+        tell_changed("library")
+    }
+    if left > 1 { return .Some(a.match_pace()) }
+    // The radio may play them too from now on.
+    let _ = Radio.tell(.Kept)
+    .None
 }
 
-/// The same, as a moment on the steady clock.
-fn SpotifyAccount.match_later(mut a: SpotifyAccount) -> Option<u64>
-    needs { State, http.SseHub, Library, Radio, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
-    if a.match_next() is .Some(ns) { .Some(std.sys.Clock.now() + ns) } else { .None }
+fn tell_to_match(n: u64) needs { State, http.SseHub, std.sys.Clock } {
+    publish([core.Report { id: "music.to_match", name: .Some("Songs to look for"), value: .Number(n.to_f64()) }], unix_ms())
 }

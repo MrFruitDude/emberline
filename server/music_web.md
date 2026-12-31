@@ -63,7 +63,8 @@ it was given.
 ## Doing
 
 - `POST /api/music/look {place: "stations"|"spotify", text}` answers `{look}`. When `music.found` has that
-  number, `found` has the answer. Not for every letter: Spotify limits how often it may be asked.
+  number, `found` has the answer. Not for every letter: Spotify limits how often it may be asked. When it allows
+  no more, `problem` says at what time a search will work again, so show it as it is.
 - `POST /api/music/play` with one of `{uris}`, `{playlist}`, `{list}` or `{address}` (a stream someone typed), and
   optionally `when`: `now` (default, replaces the queue), `next` or `last`, and `first`, the position to
   begin at.

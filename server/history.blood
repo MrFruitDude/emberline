@@ -5,7 +5,7 @@ namespace server
 
 /// About 13 months, so that a month can be compared with the same one a year before.
 priv const KEEP_DAYS: i64 = 400
-priv const DAY_MS: i64 = 86_400_000
+const DAY_MS: i64 = 86_400_000
 /// How long a change may wait before it is written.
 priv const WAIT_MS: i64 = 900_000
 /// Written sooner if this much is waiting.

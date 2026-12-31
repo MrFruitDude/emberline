@@ -193,6 +193,10 @@ For your Spotify library, make an app for yourself in
 `http://127.0.0.1:5589/callback`, and put its client id into `spotify.json` as `client_id`. This needs
 Spotify Premium, and is for personal use only. The sign-in has to be renewed every six months.
 
+Your library comes over once a day. Emberline asks at most five questions in half a minute by itself, and none
+for a while after you used Spotify. If Spotify still asks to be left alone, the log says until when, and
+`spotify_calm.json` keeps that over a restart. Searches go through the built-in player when it is signed in.
+
 To move a Music Assistant library here, once, give a copy of its `library.db` to `music.bring`. Emberline
 adds the result when it next starts:
 
@@ -202,7 +206,7 @@ blood build music.bring.main -o bring
 ```
 
 The copy of `.cache/cache.db` may be left out. It holds the songs of Apple Music's playlists and where you
-stopped in podcasts. Emberline then looks for songs of Apple Music in Spotify, one every 15 seconds.
+stopped in podcasts. Emberline then looks for songs of Apple Music in Spotify, one every 20 seconds.
 
 Lyrics, artists and missing pictures are fetched when you look at them, and kept in `facts.cache` in the
 settings folder, at most 3 MB. The directories learn the name of the song or artist and your network

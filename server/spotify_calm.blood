@@ -1,0 +1,363 @@
+/// Stays within what Spotify allows. A person comes first: whatever Emberline wants to know by itself
+/// is asked in single steps, a few in half a minute, and pauses when somebody uses Spotify.
+///
+/// When Spotify asks to be left alone, that is written down with the clock's time, so that a restart
+/// does not forget it. Searches have a limit of their own there: other questions are still answered
+/// while searches are refused. So a person's other questions go on then, and only our own work rests.
+namespace server
+
+/// What has to outlive a restart. All times are in milliseconds since 1970.
+@derive(std.Json)
+pub struct Manners {
+    /// No question at all before this, and no search through the Web API or through our player.
+    pub away_ms: i64 = 0
+    pub search_ms: i64 = 0
+    pub player_ms: i64 = 0
+    /// How often it was too much lately, and when that was last.
+    pub strikes: u64 = 0
+    pub struck_ms: i64 = 0
+    /// When the library last came over completely, and how many saved songs there were.
+    pub synced_ms: i64 = 0
+    pub saved: Option<u64> = .None
+    /// In which state the playlists are whose songs are here.
+    pub lists: Vec<ListMark> = []
+}
+@derive(std.Json)
+pub struct ListMark { pub uri: str, pub mark: str }
+
+priv const MANNERS: str = "spotify_calm.json"
+/// Spotify counts what is asked within this time.
+priv const WINDOW_NS: u64 = 30_000_000_000
+/// How many questions our own work may ask in it, and how many after it was too much once, twice or
+/// more often within a day. People may ask far more.
+priv const BUDGET: [u64; 4] = [5, 3, 2, 1]
+/// How long our own work rests after a person used Spotify here.
+priv const PERSON_NS: u64 = 30_000_000_000
+/// After no answer at all.
+priv const LATER_NS: u64 = 900_000_000_000
+/// Nobody waits longer than this. A larger number is a mistake, or the clock was wrong.
+priv const LONGEST_REST_S: u64 = 7 * 86_400
+priv const MOST_BACKLOG: u64 = 200
+
+fn load_manners(dir: str) -> Manners needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(dir, MANNERS)) catch { _ => return Manners {} }
+    std.json.decode<Manners>(text) ?? Manners {}
+}
+
+fn SpotifyAccount.keep_manners(a: SpotifyAccount) needs { std.sys.Fs } {
+    if !a.dir.is_empty() { let _ = try save_private_in(a.dir, MANNERS, std.json.encode(a.manners)) }
+}
+
+/// Whether a moment is still to come. One that is too far away came from a wrong clock.
+priv fn ahead(ms: i64, now: i64) -> i64 { if ms > now && ms - now <= LONGEST_REST_S.to_i64() * 1_000 { ms - now } else { 0 } }
+
+/// How many milliseconds a question has to wait, or 0.
+fn SpotifyAccount.must_wait(a: SpotifyAccount, is_search: bool) -> i64 needs { std.sys.Clock } {
+    let now = unix_ms()
+    std.num.max(ahead(a.manners.away_ms, now), if is_search { ahead(a.manners.search_ms, now) } else { 0 })
+}
+
+fn SpotifyAccount.strikes(a: SpotifyAccount) -> u64 needs { std.sys.Clock } { if unix_ms() - a.manners.struck_ms < DAY_MS { a.manners.strikes } else { 0 } }
+
+priv enum Limit { All, Search, Player }
+
+priv fn SpotifyAccount.was_too_much(mut a: SpotifyAccount, what: Limit, seconds: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let now = unix_ms()
+    a.manners.strikes = std.num.min(a.strikes() + 1, 10)
+    a.manners.struck_ms = now
+    // Without a number, longer each time.
+    let wait = if seconds > 0 { std.num.min(seconds, LONGEST_REST_S) } else { 60u64 << std.num.min(a.manners.strikes, 6).to_u32() }
+    let until = now + wait.to_i64() * 1_000
+    match what {
+        .All => { a.manners.away_ms = until }
+        .Search => { a.manners.search_ms = until }
+        .Player => { a.manners.player_ms = until }
+    }
+    a.keep_manners()
+}
+
+/// Spotify answered 429.
+fn SpotifyAccount.told_to_wait(mut a: SpotifyAccount, is_search: bool, seconds: u64) needs { std.sys.Fs, std.sys.Clock } { a.was_too_much(if is_search { .Search } else { .All }, seconds) }
+
+/// Counts one question to the Web API.
+fn SpotifyAccount.count_question(mut a: SpotifyAccount) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    a.recent.retain { t => now - std.num.min(t, now) < WINDOW_NS }
+    a.recent.push(now)
+}
+
+/// How long our own work has to wait before its next question to the Web API. It also rests while only
+/// searches are refused, so as not to make things worse.
+fn SpotifyAccount.pause_ns(a: SpotifyAccount) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let wait = a.must_wait(true).to_u64() * 1_000_000
+    if a.quiet_until > now { wait = std.num.max(wait, a.quiet_until - now) }
+    if a.retry_at > now { wait = std.num.max(wait, a.retry_at - now) }
+    let most = BUDGET[std.num.min(a.strikes(), 3)]
+    let recent = [t for t in a.recent if now - std.num.min(t, now) < WINDOW_NS]
+    if recent.len() >= most { wait = std.num.max(wait, recent[recent.len() - most] + WINDOW_NS - now) }
+    wait
+}
+
+/// The time on the clock here, with the date when that is not today.
+fn clock_words(ms: i64) -> str needs { std.sys.Clock } {
+    let (then, today) = (local_ms(ms), local_ms(unix_ms()))
+    if then.len() < 16 || today.len() < 16 { return "later" }
+    if then[0..10] == today[0..10] { then[11..16].clone() } else { "${then[11..16]} on ${then[0..10]}" }
+}
+
+/// One line for people, with the time when it will work again.
+fn SpotifyAccount.words(a: SpotifyAccount, t: SpotifyTrouble, is_search: bool) -> str needs { std.sys.Clock } {
+    let wait = a.must_wait(is_search)
+    if t != .TooMuch || wait == 0 { return spotify_words(t) }
+    // Rounded up, or somebody would try a few seconds too early.
+    let when = clock_words(unix_ms() + wait + 59_000)
+    if is_search { "Spotify allows no more searches here until $when" } else { "Spotify allows no more questions from here until $when" }
+}
+
+/// Says in the log, once for each time, until when Spotify wants to be left alone.
+fn SpotifyAccount.say_wait(mut a: SpotifyAccount) needs { std.sys.Clock, std.sys.Stdio } {
+    let m = a.manners
+    for (what, ms) in [("any question to its Web API", m.away_ms), ("searches through its Web API", m.search_ms), ("searches through our player", m.player_ms)] {
+        let wait = ahead(ms, unix_ms())
+        if wait == 0 || a.said.contains(ms) { continue }
+        if a.said.len() > 20 { a.said.clear() }
+        a.said.push(ms)
+        std.sys.Stdio.eprintln("Spotify refuses $what until ${clock_words(ms)}, for another ${wait / 1_000 + 1} seconds. Emberline waits until then, also after a restart")
+    }
+}
+
+// Searching.
+
+/// How long the player may take to answer a search.
+priv const FIND_NS: u64 = 10_000_000_000
+
+/// How long our player's search has to rest.
+fn SpotifyAccount.player_wait_ns(a: SpotifyAccount) -> u64 needs { std.sys.Clock } { ahead(a.manners.player_ms, unix_ms()).to_u64() * 1_000_000 }
+
+/// Has our own player search. `None` when it cannot do that now.
+fn SpotifyAccount.find_here(mut a: SpotifyAccount, words: str) -> Option<Vec<(str, link.spotify.Song)>> needs { SpotifyInbox, std.sys.Fs, std.sys.Clock } {
+    if a.player_wait_ns() > 0 { return .None }
+    let .Some(s) = SpotifyInbox.find(words, FIND_NS) else { return .None }
+    if s.wait > 0 { a.was_too_much(.Player, s.wait) }
+    if s.is_refused { .None } else { .Some(s.songs.clone()) }
+}
+
+fn found_item(s: (str, link.spotify.Song)) -> music.library.Item {
+    music.library.Item {
+        uri: s.0.clone(), title: tidy(.Some(s.1.title.clone())), artists: tidy(.Some(s.1.artists.clone())), album: tidy(.Some(s.1.album.clone())), art: safe_picture(s.1.art())
+        seconds: std.num.min(s.1.length_ms / 1_000, 86_400).to_u32()
+    }
+}
+
+/// Looks for songs for a person: with our own player, or else with the Web API. The text says why
+/// nothing came.
+fn SpotifyAccount.find_songs(mut a: SpotifyAccount, text: str) -> (Vec<music.library.Item>, str)
+    needs { SpotifyInbox, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    if a.find_here(text) is .Some(songs) { return (songs.map { s => found_item(s) }, "") }
+    match (try a.search(text)) {
+        .Ok(items) => (items, "")
+        .Err(t) => ([], a.words(t, true))
+    }
+}
+
+// The library, one question at a time.
+
+@derive(Copy, Eq, Show)
+priv enum VisitStage { Songs, Lists, Refill, Shows }
+
+/// A visit to the library at Spotify that is under way.
+pub struct Visiting {
+    priv stage: VisitStage
+    priv page: u64
+    priv songs: Vec<music.library.Item>
+    /// Nothing was saved or removed since the last visit.
+    priv is_same: bool
+    priv total: Option<u64>
+    priv lists: Vec<ListEntry>
+    /// Playlists whose songs are here and changed there: our number, and the new state.
+    priv stale: Vec<(u64, ListMark)>
+}
+
+priv fn Visiting.next(mut v: Visiting, s: VisitStage) { v.stage = s; v.page = 0; v.songs = [] }
+
+
+fn SpotifyAccount.begin_visit(mut a: SpotifyAccount) {
+    if a.visiting.is_none() { a.visiting = .Some(Visiting { stage: .Songs, page: 0, songs: [], is_same: false, total: .None, lists: [], stale: [] }) }
+}
+
+/// When the library is to be looked at next, in milliseconds from now.
+fn SpotifyAccount.visit_due(a: SpotifyAccount) -> i64 needs { std.sys.Clock } {
+    let since = unix_ms() - a.manners.synced_ms
+    if since < 0 { 0 } else { std.num.max(DAY_MS - since, 0) }
+}
+
+/// Asks one question of the visit. Returns whether there is more to do. A question that failed is
+/// asked again next time.
+fn SpotifyAccount.visit_step(mut a: SpotifyAccount) -> bool
+    needs { Library, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
+    let .Some(v) = a.visiting.clone() else { return false }
+    let done = false
+    match v.stage {
+        .Songs => {
+            let page = read_entries(a.ask("GET", "/me/tracks?limit=50&offset=${v.page * 50}", "")?)?
+            let songs = page.songs()
+            if v.page == 0 {
+                v.total = page.total
+                // The newest come first. If those are known and there are as many as before, nothing changed.
+                v.is_same = page.total.is_some() && page.total == a.manners.saved && songs.all { s => if Library.find(s.uri) is .Some(i) { i.kept } else { false } }
+            }
+            v.songs.append_move(songs)
+            v.page += 1
+            if v.is_same || page.next.is_none() || v.page >= MOST_PAGES {
+                if !v.is_same { let _ = Library.change(saved_songs(v.songs)) }
+                v.next(.Lists)
+            }
+        }
+        .Lists => {
+            let page = read_lists(a.ask("GET", "/me/playlists?limit=50&offset=${v.page * 50}", "")?)?
+            for l in page.items { if l is .Some(e) { v.lists.push(e.clone()) } }
+            v.page += 1
+            if page.next.is_none() || v.page >= MOST_PAGES {
+                let _ = Library.change(known_lists(v.lists))
+                a.compare_lists(mut v)
+                v.next(if v.stale.is_empty() { .Shows } else { .Refill })
+            }
+        }
+        .Refill => {
+            let (id, mark) = v.stale[0].clone()
+            let over = true
+            match (try a.ask("GET", "/playlists/${mark.uri[17..mark.uri.len()]}/items?limit=50&offset=${v.page * 50}", "")) {
+                .Ok(text) => {
+                    let page = read_entries(text)?
+                    v.songs.append_move(page.songs())
+                    v.page += 1
+                    over = page.next.is_none() || v.page >= MOST_PAGES
+                    if over && Library.list(id) is .Some(l) {
+                        let _ = Library.change(list_songs(l.0, v.songs))
+                        a.mark_list(mark)
+                    }
+                }
+                // Spotify does not show this one any more. The others go on.
+                .Err(.NoDevice | .NotNow) => {}
+                .Err(t) => fail t
+            }
+            if over {
+                let _ = v.stale.remove(0) catch { _ => (0u64, mark) }
+                v.next(if v.stale.is_empty() { .Shows } else { .Refill })
+            }
+        }
+        .Shows => {
+            // An account without podcasts, or an app that may not ask for them, still has its songs.
+            match (try a.podcast_page(v.page)) {
+                .Ok(more) => { v.page += 1; done = !more || v.page >= 20 }
+                .Err(.TooMuch) => fail .TooMuch
+                .Err(_) => { done = true }
+            }
+        }
+    }
+    if done {
+        a.visiting = .None
+        a.manners.saved = v.total
+        a.manners.synced_ms = unix_ms()
+        a.keep_manners()
+    } else { a.visiting = .Some(v) }
+    !done
+}
+
+priv fn SpotifyAccount.mark_list(mut a: SpotifyAccount, m: ListMark) {
+    a.manners.lists.retain { x => x.uri != m.uri }
+    a.manners.lists.push(m.clone())
+}
+
+/// Finds the playlists that changed at Spotify, among those whose songs are here. The others are
+/// fetched when somebody opens them.
+priv fn SpotifyAccount.compare_lists(mut a: SpotifyAccount, mut v: Visiting) needs { Library } {
+    let ours = Library.lists()
+    let still: Vec<ListMark> = []
+    for l in v.lists {
+        let (uri, mark) = ((l.uri ?? "").clone(), (l.snapshot_id ?? "").clone())
+        let .Some(i) = ours.find_index({ o => o.uri == uri && o.items > 0 }) else { continue }
+        if mark.is_empty() { continue }
+        let new = ListMark { uri: uri.clone(), mark }
+        let old = a.manners.lists.find_index({ x => x.uri == uri })
+        if old is .Some(k) && a.manners.lists[k].mark != new.mark {
+            v.stale.push((ours[i].id, new))
+            still.push(a.manners.lists[k].clone())
+        } else { still.push(new) }
+    }
+    a.manners.lists = still
+}
+
+// The worker.
+
+/// Whether a person waits for this.
+priv fn is_for_person(e: Errand) -> bool { !(e is .Genres { .. } || e is .SyncSpotify || e is .Match) }
+
+/// How long until our own work may go on, or `None` when there is none before tomorrow.
+fn SpotifyAccount.next_work(a: SpotifyAccount) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let day: u64 = 86_400_000_000_000
+    let wait = day
+    if !a.refresh.is_empty() {
+        wait = if a.visiting.is_some() || !a.backlog.is_empty() { a.pause_ns() } else { std.num.max(a.visit_due().to_u64() * 1_000_000, a.pause_ns()) }
+    }
+    if a.match_at is .Some(at) { wait = std.num.min(wait, std.num.max(std.num.max(at, a.quiet_until), now) - now) }
+    wait
+}
+
+/// Does one small piece of our own work.
+fn SpotifyAccount.work(mut a: SpotifyAccount)
+    needs { State, http.SseHub, Library, Radio, SpotifyInbox, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    if !a.refresh.is_empty() && a.pause_ns() == 0 {
+        if a.visiting.is_none() && a.visit_due() == 0 { a.begin_visit() }
+        if a.visiting.is_some() {
+            match (try a.visit_step()) {
+                .Ok(more) => if !more { tell_changed("library"); let _ = Radio.tell(.Kept) }
+                .Err(.TooMuch) => {}
+                .Err(_) => { a.retry_at = now + LATER_NS }
+            }
+            return
+        }
+        if a.backlog.pop_front() is .Some(e) {
+            if e is .Genres { artist, id } {
+                match (try a.genres(id)) {
+                    // Without an answer, the radio goes by what else it knows.
+                    .Ok(genres) => { let _ = Radio.tell(.Genres { artist: artist.clone(), genres: genres.clone() }) }
+                    .Err(.TooMuch) => a.backlog.push_front(e)
+                    .Err(_) => {}
+                }
+            }
+            return
+        }
+    }
+    if a.match_at is .Some(at) && at <= now { a.match_at = if a.match_next() is .Some(ns) { .Some(std.sys.Clock.now() + ns) } else { .None } }
+}
+
+/// Answers errands until the program ends. In between, it goes on with its own work.
+pub fn run_errands(account: SpotifyAccount, reach: link.stream.Reach)
+    needs { State, http.SseHub, Library, Radio, Errands, Facts, MusicOrders, SpotifyInbox, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let a = account.clone()
+    a.tell("")
+    // When to look for the next song of another service, if any is left.
+    let (_, left) = Library.next_search([])
+    tell_to_match(left)
+    if left > 0 { a.match_at = .Some(std.sys.Clock.now() + PERSON_NS) }
+    while !std.tasks.scope_cancelled() {
+        a.say_wait()
+        let came = Errands.take(std.num.max(a.next_work(), 1_000_000))
+        if std.tasks.scope_cancelled() { return }
+        let .Some(e) = came else { a.work(); continue }
+        if is_for_person(e) {
+            let was = a.refresh.clone()
+            a.run(e, reach)
+            // The login may have ended on the way.
+            if was != a.refresh && !(e is .SpotifySignedIn(_)) { a.tell("") }
+            if !(e is .FindStations { .. }) { a.quiet_until = std.sys.Clock.now() + PERSON_NS }
+        } else if e is .Genres { .. } { if a.backlog.len() < MOST_BACKLOG { a.backlog.push_back(e) } } else if e is .SyncSpotify { a.begin_visit() } else {
+            a.set_aside = []
+            a.match_at = .Some(std.sys.Clock.now())
+        }
+    }
+}

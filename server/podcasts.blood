@@ -64,22 +64,21 @@ fn SpotifyAccount.open_podcast(mut a: SpotifyAccount, uri: str, from: u64) -> st
     std.json.encode(talks_of(a.ask("GET", "/shows/$id/episodes?limit=50&offset=$from", "")?, title, about)?)
 }
 
-/// Brings the shows that somebody follows at Spotify over. One that was taken out here stays out.
-fn SpotifyAccount.sync_podcasts(mut a: SpotifyAccount)
+/// Brings one page of the shows that somebody follows at Spotify over, and says whether there are more.
+/// One that was taken out here stays out.
+fn SpotifyAccount.podcast_page(mut a: SpotifyAccount, n: u64) -> bool
     needs { Library, link.tls.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SpotifyTrouble } {
     let records: Vec<music.library.Record> = []
-    for n in 0..20u64 {
-        let page = std.json.decode<ShowPage>(a.ask("GET", "/me/shows?limit=50&offset=${n * 50}", "")?) catch { std.json.Bad { .. } => fail .NoAnswer, e => fail e }
-        for x in page.items {
-            let .Some(entry) = x else { continue }
-            let .Some(s) = entry.show else { continue }
-            let uri = (s.uri ?? "").clone()
-            if !is_spotify_uri(uri, "show") || Library.find(uri).is_some() { continue }
-            records.push(music.library.Record.of(music.library.Item { uri, title: words(s.name, 300), artists: words(s.publisher, 300), art: best_picture(s.images), kept: true }))
-        }
-        if page.next.is_none() { break }
+    let page = std.json.decode<ShowPage>(a.ask("GET", "/me/shows?limit=50&offset=${n * 50}", "")?) catch { std.json.Bad { .. } => fail .NoAnswer, e => fail e }
+    for x in page.items {
+        let .Some(entry) = x else { continue }
+        let .Some(s) = entry.show else { continue }
+        let uri = (s.uri ?? "").clone()
+        if !is_spotify_uri(uri, "show") || Library.find(uri).is_some() { continue }
+        records.push(music.library.Record.of(music.library.Item { uri, title: words(s.name, 300), artists: words(s.publisher, 300), art: best_picture(s.images), kept: true }))
     }
     if !records.is_empty() { let _ = Library.change(records) }
+    page.next.is_some()
 }
 
 pub fn Talk.item(t: Talk, show: str) -> music.library.Item {

@@ -1,0 +1,21 @@
+/// Looks for songs as the apps do when somebody plays what they searched for: Spotify resolves
+/// `spotify:search:WORDS` into a list. It has nothing to do with the Web API and its limits.
+namespace link.spotify
+
+/// More would only be asked about in vain.
+const MOST_FOUND: u64 = 20
+
+/// Looks for songs. The answer comes as `Found` with the same `id`. False when that cannot be asked
+/// now: nobody is signed in, another search is under way, or Spotify wants to be left alone.
+pub fn Engine.search(mut e: Engine, id: u64, words: str) -> bool {
+    let .Some(p) = e.pass.clone() else { return false }
+    if words.trim().is_empty() || words.len() > 300 || !e.may("search") { return false }
+    let place = ""
+    std.url.encode_form(mut place, words)
+    let _ = e.underway.insert("search")
+    let _ = e.ask(p.ask_list("spotify:search:$place"), .Search(id), false)
+    true
+}
+
+/// How many seconds Spotify still wants no searches, or 0.
+pub fn Engine.search_wait(e: Engine) -> u64 { if e.later.get_view("search") is .Some(l) && l.until > e.now { (l.until - e.now) / SECOND + 1 } else { 0 } }
