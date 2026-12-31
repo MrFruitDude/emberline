@@ -252,7 +252,8 @@ priv fn play_station(n: u64, job: Job, s: Sources) -> Piece
                 continue
             }
         }
-        let hopeless = end is .Err(.BadAddress) || end is .Err(.Unsupported) || (end is .Err(.Refused) && !ever)
+        // A station that did play is given time to come back, whatever it says meanwhile.
+        let hopeless = !ever && (end is .Err(.BadAddress) || end is .Err(.Unsupported) || end is .Err(.Refused))
         if hopeless || failures >= (if ever { LATER_TRIES } else { FIRST_TRIES }) {
             return .Failed(match end {
                 .Err(e) => station_trouble(e)
@@ -356,6 +357,8 @@ priv fn play_stream(n: u64, at: std.url.Url, s: Sources, mut heard: bool, mut do
     if refused { fail .Refused }
     heard = heard || (any && how == .End)
     done = heard && is_file && end.is_ok()
+    // Without any sound to judge, only the connection can have failed.
+    if !any && end is .Err(e) { fail e }
     // The decoder gave up on what it was given.
     if how is .Failed(_) { fail .Unsupported }
     // Being cut off in the middle is an error only when nothing came of it.

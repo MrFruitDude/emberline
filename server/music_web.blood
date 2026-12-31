@@ -242,6 +242,8 @@ priv fn browse(place: str, path: str, setup: MusicSetup) -> http.Response needs 
     for e in entries {
         if e.name.starts_with(".") || out.items.len() + out.folders.len() >= 5_000 { continue }
         if e.kind == .Dir { out.folders.push("$inside${e.name}"); continue }
+        // Links are left out: they may lead out of the folder, and then could not be played.
+        if e.kind != .File { continue }
         let .Some(title) = sound_title(e.name) else { continue }
         let uri = "$start$inside${e.name}"
         out.items.push(shown(Library.find(uri) ?? file_item(uri, title)))
