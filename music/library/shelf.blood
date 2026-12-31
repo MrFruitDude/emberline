@@ -1,0 +1,275 @@
+namespace music.library
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Track, Station, Ambient, Recording }
+
+pub fn Kind.word(k: Kind) -> str {
+    match k {
+        .Track => "track"
+        .Station => "station"
+        .Ambient => "ambient"
+        .Recording => "recording"
+    }
+}
+
+pub fn Kind.from_word(w: str) -> Kind {
+    match w {
+        "station" => .Station
+        "ambient" => .Ambient
+        "recording" => .Recording
+        _ => .Track
+    }
+}
+
+/// One thing that can be played.
+@derive(Eq, Show)
+pub struct Item {
+    /// Where it comes from and its name there, such as `spotify:track:4iV5` or `file:evening.mp3`.
+    pub uri: str
+    pub kind: Kind = .Track
+    pub title: str = ""
+    pub artists: str = ""
+    pub album: str = ""
+    /// 0 when it has no end or nobody knows.
+    pub seconds: u32 = 0
+    /// A station's stream.
+    pub address: str = ""
+    /// The address of a picture.
+    pub art: str = ""
+    /// What to multiply its samples by, so that everything is equally loud. 0 until it was heard.
+    pub gain: f32 = 0.0
+    pub favourite: bool = false
+    /// In the library, and not merely seen in a list or played once.
+    pub kept: bool = false
+    pub plays: u32 = 0
+    /// When it was last played, in seconds since 1970.
+    pub last: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Playlist {
+    pub id: u64
+    pub name: str
+    /// Set when the list lives elsewhere, such as at Spotify. Its items are then only a copy.
+    pub uri: str = ""
+    pub favourite: bool = false
+    /// Places in `Shelf.items`.
+    pub items: Vec<u32>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Play { pub item: u32, pub at: i64 }
+
+pub struct Shelf {
+    priv items: Vec<Item>
+    /// Where each item is, by a hash of its name. The names come from outside, so the hash has a
+    /// secret key, and keeping hashes instead of names halves the memory.
+    priv places: Map<u64, u32>
+    priv key: std.crypto.SipKey
+    pub playlists: Vec<Playlist>
+    /// Oldest first.
+    pub history: Vec<Play>
+    pub queue: Queue
+    priv next_list: u64
+}
+
+pub const MOST_ITEMS: u64 = 200_000
+pub const MOST_IN_LIST: u64 = 20_000
+priv const MOST_LISTS: u64 = 5_000
+priv const MOST_HISTORY: u64 = 1_000
+
+/// `key` must be a fresh secret, or strangers could choose names that are slow to look up.
+pub fn Shelf.new(key: std.crypto.SipKey) -> Shelf {
+    Shelf { items: [], places: Map.new(), key, playlists: [], history: [], queue: Queue.new(), next_list: 1 }
+}
+
+pub fn Shelf.len(s: Shelf) -> u64 { s.items.len() }
+pub fn Shelf.item(s: Shelf, place: u32) -> view Item from { s } { s.items[place.to_u64()] }
+
+pub fn Shelf.place(s: Shelf, uri: str) -> Option<u32> {
+    let .Some(p) = s.places.lookup(s.key.hash13(uri)) else { return .None }
+    if s.items[p.to_u64()].uri == uri { .Some(p) } else { .None }
+}
+
+pub fn Shelf.find(s: Shelf, uri: str) -> Option<Item> {
+    let .Some(p) = s.place(uri) else { return .None }
+    .Some(s.items[p.to_u64()].clone())
+}
+
+pub fn Shelf.playlist(s: Shelf, id: u64) -> Option<u64> {
+    for i in 0..s.playlists.len() { if s.playlists[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The number the next new playlist gets.
+pub fn Shelf.new_list_id(s: Shelf) -> u64 { s.next_list }
+
+/// Puts an item in, or brings it up to date. What only we know about it stays.
+priv fn Shelf.put(mut s: Shelf, move new: Item) {
+    if new.uri.is_empty() { return }
+    if s.place(new.uri) is .Some(p) {
+        let i = p.to_u64()
+        let fresh = move new
+        let old = s.items[i].clone()
+        fresh.favourite = fresh.favourite || old.favourite
+        fresh.kept = fresh.kept || old.kept
+        if fresh.gain == 0.0 { fresh.gain = old.gain }
+        fresh.plays = std.num.max(fresh.plays, old.plays)
+        fresh.last = std.num.max(fresh.last, old.last)
+        s.items[i] = move fresh
+        return
+    }
+    let hash = s.key.hash13(new.uri)
+    if s.items.len() >= MOST_ITEMS || s.places.contains(hash) { return }
+    s.places.insert(hash, s.items.len().to_u32())
+    s.items.push(move new)
+}
+
+/// Makes one change. Replaying all records from the start leads to the same shelf.
+pub fn Shelf.apply(mut s: Shelf, r: Record) {
+    let (on, at, id) = (r.on ?? false, r.at ?? 0, r.id ?? 0)
+    match r.op {
+        "item" => s.put(r.item())
+        "keep" => if s.place(r.uri) is .Some(p) { s.items[p.to_u64()].kept = on }
+        "love" => if s.place(r.uri) is .Some(p) {
+            s.items[p.to_u64()].favourite = on
+            // What someone loves belongs in the library.
+            if on { s.items[p.to_u64()].kept = true }
+        }
+        "gain" => if s.place(r.uri) is .Some(p) { s.items[p.to_u64()].gain = r.safe_gain() }
+        "played" => if s.place(r.uri) is .Some(p) {
+            let i = p.to_u64()
+            s.items[i].plays = std.num.min(s.items[i].plays, 4_000_000_000) + 1
+            s.items[i].last = std.num.max(s.items[i].last, at)
+            s.remember(Play { item: p, at: at })
+        }
+        // Moved over from elsewhere: in the history, and already in the item's own count.
+        "past" => if s.place(r.uri) is .Some(p) { s.remember(Play { item: p, at: at }) }
+        "list" => {
+            let items = s.all_places(r.uris)
+            if s.playlist(id) is .Some(i) {
+                s.playlists[i].name = r.title.clone()
+                s.playlists[i].uri = r.uri.clone()
+                s.playlists[i].items = move items
+            } else if s.playlists.len() < MOST_LISTS && id > 0 && id < std.u64.MAX {
+                s.playlists.push(Playlist { id: id, name: r.title.clone(), uri: r.uri.clone(), favourite: on, items })
+                s.next_list = std.num.max(s.next_list, id + 1)
+            }
+        }
+        "love_list" => if s.playlist(id) is .Some(i) { s.playlists[i].favourite = on }
+        "drop_list" => s.playlists.retain { p => p.id != id }
+        "queue" => {
+            let rows = s.all_places(r.uris)
+            s.queue = Queue.saved(rows, r.places, at, on, Repeat.from_word(r.title))
+        }
+        "at" => s.queue.set_now(at)
+        _ => {}
+    }
+}
+
+priv fn Shelf.remember(mut s: Shelf, p: Play) {
+    s.history.push(p)
+    // Dropping many at once keeps this cheap.
+    if s.history.len() > MOST_HISTORY + 200 {
+        let from = s.history.len() - MOST_HISTORY
+        s.history = s.history.slice(from, s.history.len())
+    }
+}
+
+/// Unknown names are left out: they had no item to play anyway.
+priv fn Shelf.all_places(s: Shelf, uris: Vec<str>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for u in uris { if out.len() < MOST_IN_LIST && s.place(u) is .Some(p) { out.push(p) } }
+    out
+}
+
+/// The records that make this shelf from nothing, without items that nothing refers to any more.
+pub fn Shelf.records(s: Shelf, each: (Record) -> ()) {
+    let used: Vec<bool> = Vec.filled(s.items.len(), false)
+    for i in 0..s.items.len() { used[i] = s.items[i].kept || s.items[i].favourite }
+    for l in s.playlists { for p in l.items { used[p.to_u64()] = true } }
+    for h in s.history { used[h.item.to_u64()] = true }
+    for r in s.queue.rows() { used[r.item.to_u64()] = true }
+    for i in 0..s.items.len() { if used[i] { each(Record.of(s.items[i])) } }
+    for l in s.playlists { each(s.list_record(l)) }
+    for h in s.history { each(Record { op: "past", uri: s.items[h.item.to_u64()].uri.clone(), at: .Some(h.at) }) }
+    each(s.queue_record())
+}
+
+pub fn Shelf.list_record(s: Shelf, l: Playlist) -> Record {
+    Record { op: "list", id: .Some(l.id), title: l.name.clone(), uri: l.uri.clone(), on: yes(l.favourite), uris: l.items.map { p => s.items[p.to_u64()].uri.clone() } }
+}
+
+/// The queue as it is now, for storing after a change.
+pub fn Shelf.queue_record(s: Shelf) -> Record {
+    let rows = s.queue.rows().to_vec()
+    Record {
+        op: "queue", uris: rows.map { r => s.items[r.item.to_u64()].uri.clone() }, places: rows.map { r => r.place },
+        at: .Some(s.queue.now_index()), on: yes(s.queue.shuffled()), title: s.queue.repeat().word(),
+    }
+}
+
+/// Places of the items that match every word of `text`, best first. Accents and case do not count.
+/// An empty text matches everything in the library, newest first.
+pub fn Shelf.search(s: Shelf, text: str, kind: Option<Kind>, only_favourites: bool, most: u64) -> Vec<u32> {
+    let folded = std.bytes.to_str(fold(text)) ?? ""
+    let words: Vec<Vec<u8>> = []
+    for w in folded.split(" ") { if !w.is_empty() && words.len() < 8 { words.push(std.bytes.of_str(w)) } }
+    let titles: Vec<u32> = []
+    let others: Vec<u32> = []
+    let line = std.bytes.Bytes.new()
+    for n in 0..s.items.len() {
+        let i = s.items.len() - 1 - n
+        let x = s.items[i]
+        if !x.kept || (only_favourites && !x.favourite) { continue }
+        if kind is .Some(k) && x.kind != k { continue }
+        if words.is_empty() {
+            titles.push(i.to_u32())
+            if titles.len() == most { break }
+            continue
+        }
+        line.clear()
+        fold_into(x.title, mut line)
+        let in_title = has_all(line.view_of(), words)
+        if !in_title {
+            line.push_byte(' ')
+            fold_into(x.artists, mut line)
+            line.push_byte(' ')
+            fold_into(x.album, mut line)
+            if !has_all(line.view_of(), words) { continue }
+        }
+        if in_title { titles.push(i.to_u32()) } else { others.push(i.to_u32()) }
+        if titles.len() == most { break }
+    }
+    for p in others { if titles.len() < most { titles.push(p) } }
+    titles
+}
+
+priv fn has_all(line: [u8], words: Vec<Vec<u8>>) -> bool {
+    for w in words { if std.bytes.find(line, 0, line.len(), w) == line.len() { return false } }
+    true
+}
+
+/// Lower case without accents, for comparing. The letters of Western Europe are enough here: others
+/// still match when they are written the same.
+pub fn fold(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    fold_into(text, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv const PLAIN: [u8; 64] = b"aaaaaaaceeeeiiiidnooooo ouuuuytsaaaaaaaceeeeiiiidnooooo ouuuuyty"
+
+priv fn fold_into(text: str, mut out: std.bytes.Bytes) {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else if c == 0xc3 && i + 1 < b.len() {
+            // U+00C0 to U+00FF.
+            out.push_byte(PLAIN[(b[i + 1] & 63).to_u64()])
+            i += 1
+        } else { out.push_byte(c) }
+        i += 1
+    }
+}

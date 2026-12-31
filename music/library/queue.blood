@@ -1,0 +1,219 @@
+/// What plays next. The rows are always in the order in which they will be heard, also when
+/// shuffled, so the page can show it.
+namespace music.library
+
+@derive(Copy, Eq, Show)
+pub enum Repeat { Off, All, One }
+
+pub fn Repeat.word(r: Repeat) -> str {
+    match r {
+        .Off => "off"
+        .All => "all"
+        .One => "one"
+    }
+}
+
+pub fn Repeat.from_word(w: str) -> Repeat {
+    match w {
+        "all" => .All
+        "one" => .One
+        _ => .Off
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Row {
+    /// Stays the same while the row moves around.
+    pub id: u64
+    /// Its place on the shelf.
+    pub item: u32
+    /// Where it belongs when the queue is not shuffled.
+    pub place: u32
+}
+
+pub struct Queue {
+    priv rows: Vec<Row>
+    /// The row that plays or comes first. Equal to the length when the queue is finished.
+    priv now: u64
+    priv is_shuffled: bool
+    priv again: Repeat
+    priv next_id: u64
+}
+
+pub fn Queue.new() -> Queue { Queue { rows: [], now: 0, is_shuffled: false, again: .Off, next_id: 1 } }
+
+fn Queue.saved(items: Vec<u32>, places: Vec<u32>, now: i64, shuffled: bool, repeat: Repeat) -> Queue {
+    let q = Queue.new()
+    // Each row must have a place of its own. If not, the order they are in is the best guess.
+    let taken: Vec<bool> = Vec.filled(items.len(), false)
+    let sound = places.len() == items.len()
+    for p in places {
+        if p.to_u64() >= taken.len() || taken[p.to_u64()] { sound = false; break }
+        taken[p.to_u64()] = true
+    }
+    for i in 0..items.len() {
+        q.rows.push(Row { id: q.next_id, item: items[i], place: if sound { places[i] } else { i.to_u32() } })
+        q.next_id += 1
+    }
+    q.is_shuffled = shuffled
+    q.again = repeat
+    q.set_now(now)
+    q
+}
+
+pub fn Queue.rows(q: Queue) -> [Row] from { q } { q.rows.view_of() }
+pub fn Queue.shuffled(q: Queue) -> bool { q.is_shuffled }
+pub fn Queue.repeat(q: Queue) -> Repeat { q.again }
+pub fn Queue.set_repeat(mut q: Queue, r: Repeat) { q.again = r }
+pub fn Queue.now_index(q: Queue) -> i64 { q.now.to_i64() }
+fn Queue.set_now(mut q: Queue, at: i64) { q.now = std.num.min(std.num.max(at, 0).to_u64(), q.rows.len()) }
+
+/// The row that plays, or would play first.
+pub fn Queue.current(q: Queue) -> Option<Row> { if q.now < q.rows.len() { .Some(q.rows[q.now]) } else { .None } }
+
+/// The row after `id` when nobody skips, without going there. Needed to prepare it in time.
+pub fn Queue.after(q: Queue, id: u64) -> Option<Row> {
+    let .Some(i) = q.index(id) else { return q.current() }
+    if q.again == .One { return .Some(q.rows[i]) }
+    if i + 1 < q.rows.len() { return .Some(q.rows[i + 1]) }
+    if q.again == .All { .Some(q.rows[0]) } else { .None }
+}
+
+priv fn Queue.index(q: Queue, id: u64) -> Option<u64> {
+    for i in 0..q.rows.len() { if q.rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Goes to a row. Returns whether it is there.
+pub fn Queue.go_to(mut q: Queue, id: u64) -> bool {
+    let .Some(i) = q.index(id) else { return false }
+    q.now = i
+    true
+}
+
+/// Goes to the next row because someone asked to skip. `One` repeats a song that ends by itself,
+/// but does not hold on to one that is skipped.
+pub fn Queue.skip(mut q: Queue) -> Option<Row> {
+    q.now = std.num.min(q.now + 1, q.rows.len())
+    if q.now == q.rows.len() && q.again != .Off { q.now = 0 }
+    q.current()
+}
+
+pub fn Queue.back(mut q: Queue) -> Option<Row> {
+    if q.now > 0 { q.now -= 1 } else if q.again == .All && !q.rows.is_empty() { q.now = q.rows.len() - 1 }
+    q.current()
+}
+
+pub fn Queue.finish(mut q: Queue) { q.now = q.rows.len() }
+
+/// Starts over with these items, beginning with the one at `first`.
+pub fn Queue.replace(mut q: Queue, items: Vec<u32>, first: u64, seed: u64) {
+    q.rows.clear()
+    q.now = 0
+    q.insert(items, 0)
+    q.now = std.num.min(first, q.rows.len())
+    if q.is_shuffled && !q.rows.is_empty() {
+        // The chosen song comes first and all others follow in any order.
+        if q.now < q.rows.len() {
+            let r = q.rows[q.now]
+            q.rows[q.now] = q.rows[0]
+            q.rows[0] = r
+        }
+        q.now = 0
+        q.mix(1, seed)
+    }
+}
+
+/// Adds items at the end.
+pub fn Queue.add(mut q: Queue, items: Vec<u32>) { q.insert(items, q.rows.len()) }
+
+/// Adds items right after the current row.
+pub fn Queue.add_next(mut q: Queue, items: Vec<u32>) { q.insert(items, std.num.min(q.now + 1, q.rows.len())) }
+
+priv fn Queue.insert(mut q: Queue, items: Vec<u32>, at: u64) {
+    let new: Vec<Row> = []
+    // In the unshuffled order they follow the row they are put behind.
+    let place = if at > 0 { q.rows[at - 1].place + 1 } else { 0 }
+    for i in items {
+        if q.rows.len() + new.len() >= MOST_IN_LIST { break }
+        new.push(Row { id: q.next_id, item: i, place: place + new.len().to_u32() })
+        q.next_id += 1
+    }
+    for i in 0..q.rows.len() { if q.rows[i].place >= place { q.rows[i].place += new.len().to_u32() } }
+    let rows: Vec<Row> = Vec.with_capacity(q.rows.len() + new.len())
+    for i in 0..at { rows.push(q.rows[i]) }
+    for r in new { rows.push(r) }
+    for i in at..q.rows.len() { rows.push(q.rows[i]) }
+    q.rows = move rows
+}
+
+/// Takes a row out. When it is the current one, the row after it takes its turn.
+pub fn Queue.remove(mut q: Queue, id: u64) -> bool {
+    let .Some(i) = q.index(id) else { return false }
+    let gone = q.rows[i].place
+    q.rows.retain { r => r.id != id }
+    for n in 0..q.rows.len() { if q.rows[n].place > gone { q.rows[n].place -= 1 } }
+    if i < q.now { q.now -= 1 }
+    true
+}
+
+/// Moves a row to another position. The current row stays current.
+pub fn Queue.move_to(mut q: Queue, id: u64, to: u64) -> bool {
+    let .Some(i) = q.index(id) else { return false }
+    let end = std.num.min(to, q.rows.len() - 1)
+    let playing = if q.now < q.rows.len() { q.rows[q.now].id } else { 0 }
+    let r = q.rows[i]
+    let at = i
+    while at < end { q.rows[at] = q.rows[at + 1]; at += 1 }
+    while at > end { q.rows[at] = q.rows[at - 1]; at -= 1 }
+    q.rows[end] = r
+    if q.index(playing) is .Some(n) { q.now = n }
+    // Someone who arranges the order by hand means it.
+    if !q.is_shuffled { for n in 0..q.rows.len() { q.rows[n].place = n.to_u32() } }
+    true
+}
+
+/// Empties the queue. `keep_current` leaves the row that is playing.
+pub fn Queue.clear(mut q: Queue, keep_current: bool) {
+    let row = q.current()
+    q.rows.clear()
+    q.now = 0
+    if keep_current && row is .Some(r) { q.rows.push(Row { id: r.id, item: r.item, place: 0 }) }
+}
+
+/// Shuffles what is still to come, or puts everything back in its own order.
+pub fn Queue.shuffle(mut q: Queue, on: bool, seed: u64) {
+    if on == q.is_shuffled { return }
+    q.is_shuffled = on
+    if on {
+        q.mix(std.num.min(q.now + 1, q.rows.len()), seed)
+    } else {
+        let playing = if q.now < q.rows.len() { q.rows[q.now].id } else { 0 }
+        q.rows.sort_by { (a: Row, b: Row) -> Ordering => a.place.cmp(b.place) }
+        if q.index(playing) is .Some(n) { q.now = n } else { q.now = q.rows.len() }
+    }
+}
+
+/// A new order for the next round of a shuffled queue that repeats.
+pub fn Queue.new_round(mut q: Queue, seed: u64) { if q.is_shuffled { q.mix(0, seed) } }
+
+/// Fisher and Yates, from row `from` on.
+priv fn Queue.mix(mut q: Queue, from: u64, seed: u64) {
+    let state = seed | 1
+    let n = q.rows.len()
+    while n > from + 1 {
+        state = scramble(state)
+        let k = from + state % (n - from)
+        n -= 1
+        let r = q.rows[n]
+        q.rows[n] = q.rows[k]
+        q.rows[k] = r
+    }
+}
+
+@overflow(wrap)
+priv fn scramble(s: u64) -> u64 {
+    let x = s ^ s << 13
+    x = x ^ x >> 7
+    x ^ x << 17
+}

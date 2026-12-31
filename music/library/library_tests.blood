@@ -1,0 +1,182 @@
+namespace music.library
+
+priv fn key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7; 16]) }
+
+priv fn song(n: u64) -> Item {
+    Item { uri: "spotify:track:$n", title: "Song $n", artists: "Zoë Example", album: "First", seconds: 200, kept: true }
+}
+
+priv fn some_shelf() -> Shelf {
+    let s = Shelf.new(key())
+    for n in 0..5u64 { s.apply(Record.of(song(n))) }
+    s
+}
+
+priv fn written(s: Shelf) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    s.records({ r => r.write(mut out) })
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn shown(q: Queue) -> Vec<u32> { q.rows().to_vec().map { r => r.item } }
+
+test "what is written down comes back the same" {
+    let s = some_shelf()
+    s.apply(Record { op: "love", uri: "spotify:track:3", on: .Some(true) })
+    s.apply(Record { op: "played", uri: "spotify:track:3", at: .Some(1_700_000_000) })
+    s.apply(Record { op: "gain", uri: "spotify:track:1", gain: .Some(0.5) })
+    s.apply(Record { op: "list", id: .Some(4), title: "Mine", uris: ["spotify:track:2", "spotify:track:0", "spotify:track:2", "unknown"] })
+    s.queue.replace([0, 1, 2, 3, 4], 1, 9)
+    s.queue.shuffle(true, 9)
+    s.queue.set_repeat(.All)
+    let data = written(s)
+    let back = read_log(data, key())
+    assert back.good == data.len() && back.damaged == 0
+    assert back.shelf.find("spotify:track:3") == s.find("spotify:track:3")
+    assert (back.shelf.find("spotify:track:3") ?? song(0)).plays == 1
+    assert back.shelf.playlists == s.playlists && back.shelf.playlists[0].items.len() == 3
+    assert back.shelf.history == s.history && back.shelf.new_list_id() == 5
+    assert shown(back.shelf.queue) == shown(s.queue) && back.shelf.queue.now_index() == 1
+    assert written(back.shelf) == data
+    back.shelf.queue.shuffle(false, 0)
+    assert shown(back.shelf.queue) == [0, 1, 2, 3, 4]
+}
+
+test "a power cut in the middle of a line loses that line only" {
+    let data = written(some_shelf())
+    let last = data.view_of()
+    for cut in 0..data.len() {
+        let r = read_log(last[0..cut], key())
+        assert r.damaged == 0 && r.good <= cut
+        // Everything before the cut line is there.
+        let lines: u64 = 0
+        for b in last[0..cut] { if b == '\n' { lines += 1 } }
+        assert r.shelf.len() == std.num.min(lines, 5)
+    }
+    // A broken line in the middle is told apart from a torn end.
+    let hurt = data.clone()
+    hurt[12] = 'x'
+    let r = read_log(hurt, key())
+    assert r.damaged == 1 && r.shelf.len() == 4
+}
+
+test "items nobody refers to are dropped, others stay" {
+    let s = Shelf.new(key())
+    for n in 0..4u64 {
+        let i = song(n)
+        i.kept = false
+        s.apply(Record.of(i))
+    }
+    s.apply(Record { op: "list", id: .Some(1), title: "L", uris: ["spotify:track:1"] })
+    s.queue.add([2])
+    assert read_log(written(s), key()).shelf.len() == 2
+}
+
+test "news about an item does not undo what we know" {
+    let s = some_shelf()
+    s.apply(Record { op: "love", uri: "spotify:track:0", on: .Some(true) })
+    s.apply(Record.of(Item { uri: "spotify:track:0", title: "Renamed" }))
+    let i = s.find("spotify:track:0") ?? song(9)
+    assert i.title == "Renamed" && i.favourite && i.kept
+}
+
+test "searching ignores case and accents, and titles come first" {
+    let s = some_shelf()
+    s.apply(Record.of(Item { uri: "x:1", title: "Zoe", kept: true }))
+    s.apply(Record.of(Item { uri: "x:2", title: "Élan Vital", kept: true, kind: .Station }))
+    assert s.search("ZOÉ", .None, false, 3).len() == 3 && s.item(s.search("zoe", .None, false, 9)[0]).uri == "x:1"
+    assert s.search("first example 3", .None, false, 9).len() == 1
+    assert s.search("elan", .Some(.Station), false, 9).len() == 1 && s.search("elan", .Some(.Track), false, 9).is_empty()
+    assert s.search("", .None, true, 9).is_empty() && s.search("", .None, false, 4).len() == 4
+}
+
+test "the queue goes on, repeats and goes back" {
+    let q = Queue.new()
+    assert q.skip().is_none() && q.back().is_none()
+    q.replace([10, 11, 12], 1, 0)
+    let first = q.current() ?? Row { id: 0, item: 0, place: 0 }
+    assert first.item == 11
+    assert (q.after(first.id) ?? first).item == 12
+    q.set_repeat(.One)
+    assert q.after(first.id) == .Some(first)
+    assert (q.skip() ?? first).item == 12 && (q.skip() ?? first).item == 10
+    q.set_repeat(.Off)
+    assert (q.back() ?? first).item == 10
+    q.add_next([20, 21])
+    q.add([30])
+    assert shown(q) == [10, 20, 21, 11, 12, 30]
+    assert q.move_to(q.rows()[0].id, 3) && shown(q) == [20, 21, 11, 10, 12, 30]
+    assert q.now_index() == 3 && q.remove(q.rows()[0].id) && q.now_index() == 2
+    assert !q.remove(999) && !q.move_to(999, 0)
+    q.clear(true)
+    assert shown(q) == [10]
+    q.clear(false)
+    assert shown(q).is_empty() && q.current().is_none()
+}
+
+test "shuffling keeps the current song and can be undone" (seed: u64) {
+    let q = Queue.new()
+    let all: Vec<u32> = []
+    for i in 0..50u32 { all.push(i) }
+    q.replace(all, 7, seed)
+    q.shuffle(true, seed * 7_919 + 3)
+    assert (q.current() ?? Row { id: 0, item: 0, place: 0 }).item == 7
+    assert shown(q) != all
+    q.add_next([99])
+    q.shuffle(false, 0)
+    all.push(99)
+    let back = shown(q)
+    assert back.len() == 51 && back[7] == 7 && back[8] == 99
+}
+
+test "fuzz: no change to the queue loses its place or a row" (seed: u64, mut t: std.Tape) {
+    let q = Queue.new()
+    let next: u32 = 0
+    let count: u64 = 0
+    for _ in 0..t.pick(60) {
+        let id = if q.rows().is_empty() { 1 } else { q.rows()[t.pick(q.rows().len())].id }
+        let playing = if q.current() is .Some(r) { r.id } else { 0 }
+        match t.pick(9) {
+            0 => { q.add([next, next + 1]); next += 2; count += 2 }
+            1 => { q.add_next([next]); next += 1; count += 1 }
+            2 => { if q.remove(id) { count -= 1 } }
+            3 => {
+                let _ = q.move_to(id, t.pick(20))
+                if playing != 0 { assert (q.current() ?? Row { id: 0, item: 0, place: 0 }).id == playing }
+            }
+            4 => { q.shuffle(t.pick(2) == 0, t.pick(1000)) }
+            5 => { let _ = q.skip() }
+            6 => { let _ = q.back() }
+            7 => { q.set_repeat([Repeat.Off, Repeat.All, Repeat.One][t.pick(3)]) }
+            _ => { q.new_round(t.pick(1000)) }
+        }
+        assert q.rows().len() == count && q.now_index() >= 0 && q.now_index().to_u64() <= count
+        // Every row has a place of its own.
+        let places = q.rows().to_vec().map { r => r.place.to_u64() }
+        places.sort()
+        for i in 0..places.len() { assert places[i] == i }
+    }
+}
+
+test "fuzz: no file can stop the program" (seed: u64, mut t: std.Tape) {
+    let data = written(some_shelf())
+    for _ in 0..t.pick(30) {
+        let i = t.pick(data.len())
+        data[i] = t.pick(256).to_u8()
+    }
+    // Damage that has the right checksum.
+    let out = std.bytes.Bytes.from_vec(move data)
+    for _ in 0..t.pick(12) {
+        let ops = ["item", "keep", "love", "gain", "played", "past", "list", "love_list", "drop_list", "queue", "at", "?"]
+        let numbers = [0i64, 1, -1, std.i64.MAX, std.i64.MIN, 3]
+        Record {
+            op: ops[t.pick(ops.len())].clone(), uri: "spotify:track:${t.pick(8)}", at: .Some(numbers[t.pick(6)]), on: .Some(t.pick(2) == 0),
+            id: .Some([0u64, 1, 2, std.u64.MAX][t.pick(4)]), gain: .Some([-1.0f64, 0.5, 1e300][t.pick(3)]),
+            uris: ["spotify:track:1", "spotify:track:${t.pick(9)}"], places: [std.u32.MAX, t.pick(9).to_u32()],
+        }.write(mut out)
+    }
+    let r = read_log(out, key())
+    if r.shelf.len() > 0 { r.shelf.queue.add_next([0]) }
+    let _ = r.shelf.queue.skip()
+    let _ = written(r.shelf)
+}

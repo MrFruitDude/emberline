@@ -1,0 +1,6 @@
+/// `music.library`: what can be played, what is a favourite, playlists, history and the queue.
+/// Every change is a `Record`, so what is on disk and what is in memory cannot drift apart. No I/O.
+Package {
+    name: "music.library"
+    caps: []
+}

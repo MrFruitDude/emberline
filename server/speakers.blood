@@ -13,6 +13,10 @@ priv const PLAY: link.speaker.Format = link.speaker.Format { codec: .Pcm, rate: 
 @derive(Eq, Show)
 pub struct Chunk { pub number: u64, pub at: i64, pub sound: Vec<u8> }
 
+/// What the programme's sound comes from. Only one source at a time has it.
+@derive(Copy, Eq, Show)
+pub enum Source { Nobody, Spotify, Queue }
+
 pub shareable service Programme {
     fn add(move sound: Vec<u8>)
     /// Chunk `number`, or the oldest one still useful if that is gone.
@@ -28,55 +32,102 @@ pub shareable service Programme {
     fn end_at() -> i64
     /// The current programme's number, or 0 when nothing plays.
     fn current() -> u64
+
+    // The same for sources that take turns. The first source to begin has the programme until
+    // another one begins. From then on nothing the first one does can reach the speakers, which
+    // is how it learns that its turn is over.
+
+    /// Who has the programme, playing or paused.
+    fn holder() -> Source
+    /// Passes the programme on without a break: `to` adds its sound right after what is there.
+    fn hand_to(to: Source)
+    fn begin_for(who: Source, at: i64) -> u64
+    /// Whether `who` still had the programme, as with the ones below.
+    fn add_for(who: Source, move sound: Vec<u8>) -> bool
+    fn pause_for(who: Source, now: i64) -> bool
+    fn resume_for(who: Source, at: i64) -> bool
+    fn end_for(who: Source) -> bool
 }
 
 /// Ten seconds, which is more than speakers usually hold.
 priv const KEPT: u64 = 500
 
-struct Reel { run: u64, on: bool, start: i64, chunks: Vec<Vec<u8>>, made: u64, first: u64 }
+struct Reel { holder: Source, run: u64, on: bool, start: i64, chunks: Vec<Vec<u8>>, made: u64, first: u64 }
+
+priv fn Reel.begin(mut r: Reel, at: i64) -> u64 {
+    r.run += 1
+    r.on = true
+    r.start = at
+    r.chunks = []
+    r.made = 0
+    r.first = 0
+    r.run
+}
+
+priv fn Reel.pause(mut r: Reel, now: i64) {
+    if !r.on { return }
+    let heard = if now > r.start { ((now - r.start) / CHUNK_US).to_u64() } else { 0 }
+    r.first = std.num.min(std.num.max(heard, r.first), r.made)
+    r.on = false
+}
+
+priv fn Reel.resume(mut r: Reel, at: i64) -> u64 {
+    r.run += 1
+    r.on = true
+    r.start = at - r.first.to_i64() * CHUNK_US
+    r.run
+}
+
+priv fn Reel.add(mut r: Reel, move sound: Vec<u8>) {
+    let slot = r.made % KEPT
+    if slot < r.chunks.len() { r.chunks[slot] = move sound } else { r.chunks.push(move sound) }
+    r.made += 1
+}
 
 pub layer Programme.Memory: Programme {
-    let reel: Shared<Mutex<Reel>> = Shared.new_mutex(Reel { run: 0, on: false, start: 0, chunks: [], made: 0, first: 0 })
+    let reel: Shared<Mutex<Reel>> = Shared.new_mutex(Reel { holder: .Nobody, run: 0, on: false, start: 0, chunks: [], made: 0, first: 0 })
 
-    fn begin(at: i64) -> u64 {
-        Shared.with_mutex(reel, { mut r =>
-            r.run += 1
-            r.on = true
-            r.start = at
-            r.chunks = []
-            r.made = 0
-            r.first = 0
-            r.run
-        })
-    }
-    fn pause(now: i64) {
-        Shared.with_mutex(reel, { mut r =>
-            if r.on {
-                let heard = if now > r.start { ((now - r.start) / CHUNK_US).to_u64() } else { 0 }
-                r.first = std.num.min(std.num.max(heard, r.first), r.made)
-                r.on = false
-            }
-        })
-    }
-    fn resume(at: i64) -> u64 {
-        Shared.with_mutex(reel, { mut r =>
-            r.run += 1
-            r.on = true
-            r.start = at - r.first.to_i64() * CHUNK_US
-            r.run
-        })
-    }
+    fn begin(at: i64) -> u64 { Shared.with_mutex(reel, { mut r => r.begin(at) }) }
+    fn pause(now: i64) { Shared.with_mutex(reel, { mut r => r.pause(now) }) }
+    fn resume(at: i64) -> u64 { Shared.with_mutex(reel, { mut r => r.resume(at) }) }
     fn end_at() -> i64 { Shared.with_mutex(reel, { r => r.start + r.made.to_i64() * CHUNK_US }) }
     fn end() { Shared.with_mutex(reel, { mut r => r.on = false }) }
     fn current() -> u64 { Shared.with_mutex(reel, { r => if r.on { r.run } else { 0 } }) }
     fn add(move sound: Vec<u8>) {
         let fresh = move sound
+        Shared.with_mutex(reel, { mut r => r.add(std.mem.take(mut fresh)) })
+    }
+    fn holder() -> Source { Shared.with_mutex(reel, { r => r.holder }) }
+    fn hand_to(to: Source) { Shared.with_mutex(reel, { mut r => r.holder = to }) }
+    fn begin_for(who: Source, at: i64) -> u64 {
         Shared.with_mutex(reel, { mut r =>
-            let slot = r.made % KEPT
-            let mine: Vec<u8> = []
-            std.mem.swap(mut mine, mut fresh)
-            if slot < r.chunks.len() { r.chunks[slot] = move mine } else { r.chunks.push(move mine) }
-            r.made += 1
+            r.holder = who
+            r.begin(at)
+        })
+    }
+    fn add_for(who: Source, move sound: Vec<u8>) -> bool {
+        let fresh = move sound
+        Shared.with_mutex(reel, { mut r =>
+            if r.holder == who { r.add(std.mem.take(mut fresh)) }
+            r.holder == who
+        })
+    }
+    fn pause_for(who: Source, now: i64) -> bool {
+        Shared.with_mutex(reel, { mut r =>
+            if r.holder == who { r.pause(now) }
+            r.holder == who
+        })
+    }
+    fn resume_for(who: Source, at: i64) -> bool {
+        Shared.with_mutex(reel, { mut r =>
+            if r.holder == who { let _ = r.resume(at) }
+            r.holder == who
+        })
+    }
+    fn end_for(who: Source) -> bool {
+        Shared.with_mutex(reel, { mut r =>
+            if r.holder == who { r.on = false }
+            r.holder == who
         })
     }
     fn chunk(number: u64) -> Option<Chunk> {
