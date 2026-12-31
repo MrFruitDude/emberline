@@ -1,2 +1,31 @@
+/// `bring COPY-OF-LIBRARY.DB FOLDER` puts `library.import` into the folder, which Emberline adds to
+/// its own library when it next starts. `bring COPY` alone only counts. Give it a copy, never the
+/// file that Music Assistant is using.
 namespace music.bring
-pub fn main() -> u8 { 0 }
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 && args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: bring COPY-OF-LIBRARY.DB [EMBERLINE-FOLDER]")
+            return 2
+        }
+        let secret = std.sys.Random.bytes(16)?
+        let key: [u8; 16] = [0; 16]
+        for i in 0..16u64 { key[i] = secret[i] }
+        let b = bring(args[0], std.crypto.SipKey.from_bytes(key)) catch {
+            e => {
+                std.sys.Stdio.eprintln("That file cannot be read: ${bsqlite.error_text(e)}")
+                return 1
+            }
+        }
+        let c = b.counts
+        std.sys.Stdio.eprintln("${c.tracks} songs, ${c.apple} of them only at Apple Music. ${c.stations} stations, ${c.playlists} playlists, ${c.favourites} favourites, ${c.plays} plays. Left out: ${c.left_out}")
+        if args.len() == 2 {
+            let out = std.bytes.Bytes.new()
+            b.shelf.records({ r => r.write(mut out) })
+            std.sys.Fs.write(std.path.join(args[1], "library.import"), std.bytes.Bytes.into_vec(move out))?
+        }
+        0
+    }
+}

@@ -196,6 +196,32 @@ pub fn Shelf.records(s: Shelf, each: (Record) -> ()) {
     each(s.queue_record())
 }
 
+/// Adds everything from another library, such as one that was moved here. Doing it twice changes
+/// nothing more. The queue stays as it is.
+pub fn Shelf.merge(mut s: Shelf, other: Shelf) {
+    other.records({ r =>
+        match r.op {
+            "queue" | "at" => {}
+            "past" => {
+                let known = false
+                if s.place(r.uri) is .Some(p) { for h in s.history { if h.item == p && h.at == (r.at ?? 0) { known = true } } }
+                if !known { s.apply(r) }
+            }
+            "list" => {
+                let mine = r.clone()
+                mine.id = .Some(s.next_list)
+                for l in s.playlists {
+                    // Lists that live elsewhere are known by that place, others by their name.
+                    if (if r.uri.is_empty() { l.uri.is_empty() && l.name == r.title } else { l.uri == r.uri }) { mine.id = .Some(l.id) }
+                }
+                s.apply(mine)
+            }
+            _ => s.apply(r)
+        }
+    })
+    s.history.sort_by { (a: Play, b: Play) -> Ordering => a.at.cmp(b.at) }
+}
+
 pub fn Shelf.list_record(s: Shelf, l: Playlist) -> Record {
     Record { op: "list", id: .Some(l.id), title: l.name.clone(), uri: l.uri.clone(), on: yes(l.favourite), uris: l.items.map { p => s.items[p.to_u64()].uri.clone() } }
 }

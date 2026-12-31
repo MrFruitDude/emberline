@@ -170,12 +170,12 @@ fn Deck.obey(mut d: Deck, o: MusicOrder)
         }
         .Start => d.start_current(0)
         .Next => {
-            if connect && d.doing != .Lending { tell_problem("Songs from the Spotify app are skipped there"); return }
+            if connect && d.doing != .Lending { let _ = Errands.give(.SkipSpotify(false)); return }
             if Library.edit(.Skip) { d.start_current(0) } else { d.stop() }
             tell_changed("queue")
         }
         .Back => {
-            if connect && d.doing != .Lending { tell_problem("Songs from the Spotify app are skipped there"); return }
+            if connect && d.doing != .Lending { let _ = Errands.give(.SkipSpotify(true)); return }
             // Early in a song, back means the one before. Later it means from the start.
             if d.position_ms() < 4_000 { let _ = Library.edit(.Back) }
             d.start_current(0)
@@ -206,7 +206,8 @@ fn Deck.obey(mut d: Deck, o: MusicOrder)
 }
 
 priv fn Deck.go_on(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library, Tap, Errands, std.sys.Clock } {
-    if d.doing == .Playing || d.doing == .Lending { return }
+    // Spotify may have left on its own, and then it has to be asked again.
+    if d.doing == .Playing || (d.doing == .Lending && Programme.holder() == .Spotify) { return }
     if d.doing == .Paused {
         if Programme.resume_for(.Queue, steady_us() + START_US) {
             d.doing = .Playing

@@ -180,3 +180,21 @@ test "fuzz: no file can stop the program" (seed: u64, mut t: std.Tape) {
     let _ = r.shelf.queue.skip()
     let _ = written(r.shelf)
 }
+
+test "another library is merged once, however often it is tried" {
+    let s = some_shelf()
+    s.apply(Record { op: "list", id: .Some(1), title: "Mine", uris: ["spotify:track:1"] })
+    s.queue.add([0])
+    let o = Shelf.new(key())
+    o.apply(Record.of(song(4)))
+    o.apply(Record.of(song(9)))
+    o.apply(Record { op: "love", uri: "spotify:track:4", on: .Some(true) })
+    o.apply(Record { op: "past", uri: "spotify:track:9", at: .Some(5) })
+    o.apply(Record { op: "list", id: .Some(1), title: "Theirs", uri: "spotify:playlist:x", uris: ["spotify:track:9"] })
+    s.merge(o)
+    let once = written(s)
+    s.merge(o)
+    assert written(s) == once
+    assert s.len() == 6 && s.playlists.len() == 2 && s.playlists[0].name == "Mine" && s.playlists[1].id == 2
+    assert s.history.len() == 1 && s.queue.rows().len() == 1 && (s.find("spotify:track:4") ?? song(0)).favourite
+}

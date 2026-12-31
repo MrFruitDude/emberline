@@ -1,0 +1,58 @@
+namespace music.bring
+
+/// A made-up library with the same tables, as far as they are read.
+priv const MADE_UP: str = r#"
+CREATE TABLE provider_mappings(media_type TEXT, item_id INTEGER, provider_domain TEXT, provider_instance TEXT, provider_item_id TEXT, in_library BOOLEAN);
+CREATE TABLE favorites(user_id TEXT, media_type TEXT, item_id INTEGER, favorite BOOLEAN);
+CREATE TABLE artists(item_id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE track_artists(track_id INTEGER, artist_id INTEGER);
+CREATE TABLE albums(item_id INTEGER PRIMARY KEY, name TEXT, metadata json);
+CREATE TABLE album_tracks(id INTEGER PRIMARY KEY, track_id INTEGER, album_id INTEGER);
+CREATE TABLE tracks(item_id INTEGER PRIMARY KEY, name TEXT, version TEXT, duration INTEGER, play_count INTEGER, last_played INTEGER, metadata json, timestamp_added INTEGER);
+CREATE TABLE radios(item_id INTEGER PRIMARY KEY, name TEXT, play_count INTEGER, last_played INTEGER, metadata json, timestamp_added INTEGER);
+CREATE TABLE playlists(item_id INTEGER PRIMARY KEY, name TEXT, timestamp_added INTEGER);
+CREATE TABLE play_history(id INTEGER PRIMARY KEY, item_id TEXT, provider TEXT, media_type TEXT, timestamp INTEGER, name TEXT, artists json);
+INSERT INTO tracks VALUES(1,'Both','Live',100,3,50,'{"images":[{"type":"thumb","path":"https://i.example/1"}]}',10),(2,'Apple only','',200,0,0,'{}',20),(3,'Nowhere','',1,0,0,'{}',30),(4,'Seen once','',5,0,0,'{}',5);
+INSERT INTO provider_mappings VALUES('track',1,'apple_music','apple_music--a','111',1),('track',1,'spotify','spotify--b','AAA',0),('track',2,'apple_music','apple_music--a','222',1),('track',4,'spotify','spotify--b','DDD',0);
+INSERT INTO provider_mappings VALUES('playlist',1,'spotify','spotify--b','PPP',1),('playlist',2,'builtin','builtin','random',1),('radio',1,'radiobrowser','radiobrowser--c','u-u-i-d',1);
+INSERT INTO artists VALUES(1,'One'),(2,'Two');
+INSERT INTO track_artists VALUES(1,1),(1,2),(2,2);
+INSERT INTO albums VALUES(1,'Record','{"images":[{"path":"/local/file"},{"path":"https://i.example/a"}]}');
+INSERT INTO album_tracks VALUES(1,1,1),(2,2,1);
+INSERT INTO favorites VALUES('u1','track',1,1),('u2','track',1,1),('u1','playlist',1,1),('u1','track',2,0);
+INSERT INTO radios VALUES(1,'Station',2,9,'{}',1);
+INSERT INTO playlists VALUES(1,'Trip',1),(2,'Random',2);
+INSERT INTO play_history VALUES(1,'1','library','track',70,'Both','[]'),(2,'111','apple_music--a','track',60,'Both','[]'),(3,'ZZZ','spotify--b','track',80,'Guest','["Three","Four"]'),(4,'x','podcast--d','podcast_episode',90,'Talk',NULL);
+"#
+
+test "a made-up library comes over whole" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bring")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("copy.db")?
+        let db = bsqlite.Database.open_rw(path)?
+        let made = try db.exec(MADE_UP)
+        bsqlite.Database.close(move db)
+        assert made.is_ok()
+        let before = std.sys.Fs.read(path)?
+
+        let b = bring(path, std.crypto.SipKey.from_bytes([1; 16]))?
+        assert b.counts == Counts { tracks: 3, apple: 1, stations: 1, playlists: 1, favourites: 2, plays: 3, left_out: 3 }
+        let both = b.shelf.find("spotify:track:AAA") ?? fail std.NotFound {}
+        assert both == music.library.Item {
+            uri: "spotify:track:AAA", title: "Both (Live)", artists: "One, Two", album: "Record", seconds: 100, art: "https://i.example/1",
+            favourite: true, kept: true, plays: 3, last: 50,
+        }
+        assert (b.shelf.find("apple:track:222") ?? both).art == "https://i.example/a"
+        assert !(b.shelf.find("spotify:track:DDD") ?? both).kept
+        assert b.shelf.playlists.len() == 1 && b.shelf.playlists[0].uri == "spotify:playlist:PPP" && b.shelf.playlists[0].favourite
+        // Both plays of the same song count for one item, oldest first.
+        assert b.shelf.history.map { h => h.at } == [60, 70, 80] && b.shelf.history[0].item == b.shelf.history[1].item
+        assert (b.shelf.find("spotify:track:ZZZ") ?? both).artists == "Three, Four"
+        assert (b.shelf.find("radio:u-u-i-d") ?? both).kind == .Station
+        // The copy was only read.
+        assert std.sys.Fs.read(path)? == before
+        std.sys.Fs.write(path, std.bytes.of_str("not a database"))?
+        assert (try bring(path, std.crypto.SipKey.from_bytes([1; 16]))).is_err()
+    }
+}

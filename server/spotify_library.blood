@@ -437,6 +437,9 @@ fn SpotifyAccount.run(mut a: SpotifyAccount, e: Errand, reach: link.stream.Reach
         .PlaySpotify(uris) => {
             if (try a.play(uris)) is .Err(t) { let _ = MusicOrders.give(.SpotifyFailed(spotify_words(t))) }
         }
+        .SkipSpotify(back) => {
+            if (try a.ask("POST", "/me/player/${if back { "previous" } else { "next" }}", "")) is .Err(t) { tell_problem(spotify_words(t)) }
+        }
         .SyncSpotify => {
             if a.refresh.is_empty() { return }
             match (try a.sync()) {

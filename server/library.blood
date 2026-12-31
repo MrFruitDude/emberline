@@ -65,8 +65,20 @@ priv const MOST_BYTES: u64 = 134_217_728
 /// Writing the file anew is worth it when it doubled and grew by this much.
 priv const GROWTH: u64 = 1_048_576
 
-/// Reads the library, or starts an empty one.
+/// Reads the library, or starts an empty one. A library that `music.bring` left here is added to it.
 pub fn open_library(dir: str) -> Drawer needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { BadConfig, std.sys.IoError } {
+    let d = open_own_library(dir)?
+    let path = std.path.join(dir, "library.import")
+    if !std.sys.Fs.exists(path)? { return d }
+    let r = music.library.read_log(std.sys.Fs.read_regular_bounded(path, MOST_BYTES)?, fresh_key()?)
+    d.shelf.merge(r.shelf)
+    // Only when everything is stored is the other file not needed any more.
+    if d.rewrite() { std.sys.Fs.remove(path)? } else { std.sys.Stdio.eprintln("The moved music library could not be stored, and is tried again at the next start") }
+    std.sys.Stdio.eprintln("The music library now has ${d.shelf.len()} items")
+    d
+}
+
+priv fn open_own_library(dir: str) -> Drawer needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { BadConfig, std.sys.IoError } {
     let key = fresh_key()?
     let path = std.path.join(dir, "library.log")
     if !std.sys.Fs.exists(path)? { return Drawer { shelf: music.library.Shelf.new(key), path, size: 0, clean: 0 } }
@@ -112,12 +124,18 @@ pub fn no_library() -> Drawer {
 /// Writes the file anew when much of it is out of date.
 priv fn Drawer.tidy(mut d: Drawer) needs { std.sys.Fs } {
     if d.path.is_empty() || d.size < d.clean * 2 + GROWTH { return }
+    let _ = d.rewrite()
+}
+
+priv fn Drawer.rewrite(mut d: Drawer) -> bool needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     d.shelf.records({ r => r.write(mut out) })
     let size = out.len()
     // If this fails, the old file is still whole and goes on growing.
-    if (try std.sys.Fs.write(d.path, std.bytes.Bytes.into_vec(move out))).is_ok() { d.size = size }
+    let done = (try std.sys.Fs.write(d.path, std.bytes.Bytes.into_vec(move out))).is_ok()
+    if done { d.size = size }
     d.clean = size
+    done
 }
 
 priv fn Drawer.store(mut d: Drawer, records: Vec<music.library.Record>) -> bool needs { std.sys.Fs } {

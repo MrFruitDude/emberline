@@ -9,6 +9,8 @@ pub enum Errand {
     FindSpotify { id: u64, text: str }
     /// Let Spotify play these songs on Emberline, one after another.
     PlaySpotify { uris: Vec<str> }
+    /// Skip a song that was started in the Spotify app, or go back to the one before.
+    SkipSpotify { back: bool }
     /// Bring our copy of the person's Spotify library up to date.
     SyncSpotify
     /// Fetch what is in a Spotify playlist.
