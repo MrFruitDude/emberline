@@ -1,0 +1,7 @@
+namespace server
+
+test "the app is led to the address where somebody opened the page" {
+    assert (app_page("home.example.ts.net") ?? "").contains("emberline://connect?home=https%3A%2F%2Fhome.example.ts.net\"")
+    assert (app_page("localhost:8140") ?? "").contains("http%3A%2F%2Flocalhost%3A8140")
+    assert app_page("x\"><script>").is_none()
+}

@@ -1,0 +1,6127 @@
+[
+ {
+  "name": "playing",
+  "now_ms": 1798751241255,
+  "shifts": [
+   {
+    "from_ms": 0,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1772938800000,
+    "minutes": -240
+   },
+   {
+    "from_ms": 1793498400000,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1793512800000,
+    "minutes": -360
+   },
+   {
+    "from_ms": 1793516400000,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1804993200000,
+    "minutes": -240
+   },
+   {
+    "from_ms": 1825552800000,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1825567200000,
+    "minutes": -360
+   },
+   {
+    "from_ms": 1825570800000,
+    "minutes": -300
+   }
+  ],
+  "answers": {
+   "home": {
+    "seq": 1,
+    "items": [
+     {
+      "id": "hue.lamp0.on",
+      "name": "Reading lamp",
+      "on": true,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp0.brightness",
+      "name": "Reading lamp",
+      "number": 72,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp0.mirek",
+      "name": "Reading lamp",
+      "number": 420,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp0.color_x",
+      "name": "Reading lamp",
+      "number": 0.45,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp0.color_y",
+      "name": "Reading lamp",
+      "number": 0.41,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp1.on",
+      "name": "Hallway",
+      "on": true,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp1.brightness",
+      "name": "Hallway",
+      "number": 35,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp1.mirek",
+      "name": "Hallway",
+      "number": 300,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp1.color_x",
+      "name": "Hallway",
+      "number": 0.45,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp1.color_y",
+      "name": "Hallway",
+      "number": 0.41,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp2.on",
+      "name": "Kitchen counter",
+      "on": true,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp2.brightness",
+      "name": "Kitchen counter",
+      "number": 100,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp2.mirek",
+      "name": "Kitchen counter",
+      "number": 250,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp3.on",
+      "name": "Window ledge",
+      "on": true,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp3.brightness",
+      "name": "Window ledge",
+      "number": 60,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp3.mirek",
+      "name": "Window ledge",
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp3.color_x",
+      "name": "Window ledge",
+      "number": 0.45,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp3.color_y",
+      "name": "Window ledge",
+      "number": 0.24,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp4.on",
+      "name": "Bookshelf",
+      "on": true,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp4.brightness",
+      "name": "Bookshelf",
+      "number": 48,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp4.mirek",
+      "name": "Bookshelf",
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp4.color_x",
+      "name": "Bookshelf",
+      "number": 0.18,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp4.color_y",
+      "name": "Bookshelf",
+      "number": 0.34,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp5.on",
+      "name": "Bedside left",
+      "on": false,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp5.brightness",
+      "name": "Bedside left",
+      "number": 20,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp5.mirek",
+      "name": "Bedside left",
+      "number": 454,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp6.on",
+      "name": "Bedside right",
+      "on": false,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp6.brightness",
+      "name": "Bedside right",
+      "number": 20,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp6.mirek",
+      "name": "Bedside right",
+      "number": 454,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp6.color_x",
+      "name": "Bedside right",
+      "number": 0.45,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp6.color_y",
+      "name": "Bedside right",
+      "number": 0.41,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp7.on",
+      "name": "Dining table",
+      "on": false,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp7.brightness",
+      "name": "Dining table",
+      "number": 80,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp7.mirek",
+      "name": "Dining table",
+      "number": 366,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp7.color_x",
+      "name": "Dining table",
+      "number": 0.45,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp7.color_y",
+      "name": "Dining table",
+      "number": 0.41,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp8.on",
+      "name": "Studio desk",
+      "on": false,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp8.brightness",
+      "name": "Studio desk",
+      "number": 90,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp8.mirek",
+      "name": "Studio desk",
+      "number": 230,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp9.on",
+      "name": "Porch",
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp9.brightness",
+      "name": "Porch",
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp9.mirek",
+      "name": "Porch",
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp9.color_x",
+      "name": "Porch",
+      "number": 0.45,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp9.color_y",
+      "name": "Porch",
+      "number": 0.41,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp10.on",
+      "name": "Bathroom mirror",
+      "on": false,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp10.brightness",
+      "name": "Bathroom mirror",
+      "number": 100,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp10.mirek",
+      "name": "Bathroom mirror",
+      "number": 240,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp10.color_x",
+      "name": "Bathroom mirror",
+      "number": 0.45,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.lamp10.color_y",
+      "name": "Bathroom mirror",
+      "number": 0.41,
+      "changed_ms": 1798751240469
+     },
+     {
+      "id": "hue.group0.group_on",
+      "name": "Living room",
+      "on": true,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.group0.group_brightness",
+      "name": "Living room",
+      "number": 64,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.group1.group_on",
+      "name": "Kitchen",
+      "on": true,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.group1.group_brightness",
+      "name": "Kitchen",
+      "number": 100,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.group2.group_on",
+      "name": "Bedroom",
+      "on": false,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.group2.group_brightness",
+      "name": "Bedroom",
+      "number": 0,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.group3.group_on",
+      "name": "Studio",
+      "on": false,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.group3.group_brightness",
+      "name": "Studio",
+      "number": 0,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.scene0.scene",
+      "name": "Evening",
+      "on": true,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.scene0.scene_room",
+      "name": "Evening",
+      "text": "Living room",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.scene1.scene",
+      "name": "Bright",
+      "on": false,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.scene1.scene_room",
+      "name": "Bright",
+      "text": "Living room",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.scene2.scene",
+      "name": "Reading",
+      "on": false,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.scene2.scene_room",
+      "name": "Reading",
+      "text": "Studio",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.scene3.scene",
+      "name": "Film night",
+      "on": false,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.scene3.scene_room",
+      "name": "Film night",
+      "text": "Living room",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.scene4.scene",
+      "name": "Night light",
+      "on": false,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.scene4.scene_room",
+      "name": "Night light",
+      "text": "Bedroom",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.scene5.scene",
+      "name": "Bright",
+      "on": false,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.scene5.scene_room",
+      "name": "Bright",
+      "text": "Kitchen",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.auto0.enabled",
+      "name": "Wake up",
+      "on": true,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.auto1.enabled",
+      "name": "Lights off at midnight",
+      "on": false,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.button1.button",
+      "name": "Hallway dimmer",
+      "text": "initial_press 2026-01-01T08:00:00Z",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hue.power1.battery",
+      "name": "Hallway dimmer",
+      "number": 64,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.2.temperature",
+      "name": "living room",
+      "number": 21.2,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.2.target",
+      "name": "living room",
+      "number": 21,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.2.power",
+      "name": "living room",
+      "number": 850,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.3.temperature",
+      "name": "bedroom",
+      "number": 18.4,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.3.target",
+      "name": "bedroom",
+      "number": 18,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.3.power",
+      "name": "bedroom",
+      "number": 0,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.4.temperature",
+      "name": "studio",
+      "number": 19.6,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.4.target",
+      "name": "studio",
+      "number": 20,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.4.power",
+      "name": "studio",
+      "number": 420,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.1.power",
+      "name": "Meter",
+      "number": 1080,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "weather.temperature",
+      "name": "Outside",
+      "number": -4.2,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "weather.symbol",
+      "name": "Weather",
+      "text": "lightsnow",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "weather.wind",
+      "name": "Wind",
+      "number": 18,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "weather.humidity",
+      "name": "Outside humidity",
+      "number": 71,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "weather.cloud",
+      "name": "Cloud cover",
+      "number": 90,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "sun.up",
+      "name": "Sun is up",
+      "on": false,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "sun.rise",
+      "name": "Next sunrise",
+      "text": "2027-01-01T12:33:00.000Z",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "sun.set",
+      "name": "Next sunset",
+      "text": "2026-12-31T21:18:00.000Z",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "sun.dusk",
+      "name": "Next dusk",
+      "text": "2026-12-31T21:51:00.000Z",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "sun.dawn",
+      "name": "Next dawn",
+      "text": "2027-01-01T12:00:00.000Z",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.kitchen.chosen",
+      "name": "Kitchen",
+      "on": true,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.kitchen.connected",
+      "name": "Kitchen",
+      "on": true,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.kitchen.volume",
+      "name": "Kitchen",
+      "number": 46,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.den-tv.chosen",
+      "name": "Den TV",
+      "on": true,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.den-tv.connected",
+      "name": "Den TV",
+      "on": true,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.den-tv.volume",
+      "name": "Den TV",
+      "number": 38,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.den-tv.delay",
+      "name": "Den TV",
+      "number": 35,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.office.chosen",
+      "name": "Office",
+      "on": false,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.office.connected",
+      "name": "Office",
+      "on": true,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.office.volume",
+      "name": "Office",
+      "number": 30,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.bedroom-display.chosen",
+      "name": "Bedroom display",
+      "on": true,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.bedroom-display.connected",
+      "name": "Bedroom display",
+      "on": true,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.bedroom-display.volume",
+      "name": "Bedroom display",
+      "number": 22,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.soundbar.chosen",
+      "name": "Soundbar",
+      "on": false,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.soundbar.connected",
+      "name": "Soundbar",
+      "on": false,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "room.soundbar.volume",
+      "name": "Soundbar",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "music.account",
+      "name": "Spotify",
+      "text": "ready",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "music.sign_in",
+      "name": "Sign-in page",
+      "text": "",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "group.all-speakers.rooms",
+      "name": "All speakers",
+      "text": "Kitchen, Den TV, Office, Bedroom display, Soundbar",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "group.downstairs.rooms",
+      "name": "Downstairs",
+      "text": "Kitchen, Den TV, Office",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "group.downstairs.spotify",
+      "name": "Downstairs",
+      "on": false,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "backup.last",
+      "name": "Last backup",
+      "text": "2026-12-31T16:07:20.470Z",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "backup.running",
+      "name": "Backup running",
+      "on": false,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "backup.problem",
+      "name": "Backup problem",
+      "text": "",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.challenge.phase",
+      "name": "Hilo challenge",
+      "text": "planned",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.challenge.joined",
+      "name": "Taking part",
+      "on": true,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.challenge.start",
+      "name": "Challenge starts",
+      "text": "2026-12-31T22:00:00.000Z",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.challenge.end",
+      "name": "Challenge ends",
+      "text": "2027-01-01T02:00:00.000Z",
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.season.savings",
+      "name": "Earned this season",
+      "number": 42.5,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "hilo.gateway.connected",
+      "name": "Hilo gateway",
+      "on": true,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "backup.good",
+      "name": "Backup",
+      "on": true,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "list.shopping",
+      "name": "Shopping list",
+      "number": 1,
+      "changed_ms": 1798751240470
+     },
+     {
+      "id": "list.rules",
+      "name": "Rules",
+      "number": 1,
+      "changed_ms": 1798751240471
+     },
+     {
+      "id": "hue.sensor.motion",
+      "name": "Hallway sensor",
+      "on": false,
+      "changed_ms": 1798751240471
+     },
+     {
+      "id": "hue.warmth.temperature",
+      "name": "Hallway sensor",
+      "number": 19.4,
+      "changed_ms": 1798751240471
+     },
+     {
+      "id": "hue.cell.battery",
+      "name": "Hallway sensor",
+      "number": 81,
+      "changed_ms": 1798751240471
+     },
+     {
+      "id": "rule.evening.on",
+      "name": "Evening",
+      "on": true,
+      "changed_ms": 1798751240471
+     },
+     {
+      "id": "rule.evening.ran",
+      "name": "Evening",
+      "text": "",
+      "changed_ms": 1798751240471
+     },
+     {
+      "id": "rule.night.on",
+      "name": "Night",
+      "on": false,
+      "changed_ms": 1798751240471
+     },
+     {
+      "id": "rule.night.ran",
+      "name": "Night",
+      "text": "",
+      "changed_ms": 1798751240471
+     },
+     {
+      "id": "rule.hall.on",
+      "name": "Hallway at night",
+      "on": true,
+      "changed_ms": 1798751240471
+     },
+     {
+      "id": "rule.hall.ran",
+      "name": "Hallway at night",
+      "text": "",
+      "changed_ms": 1798751240471
+     },
+     {
+      "id": "music.library_account",
+      "name": "Spotify library",
+      "text": "ready",
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.can_start_spotify",
+      "name": "Starts Spotify songs",
+      "on": true,
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.library_sign_in",
+      "name": "Sign-in page",
+      "text": "",
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.queue",
+      "name": "Queue",
+      "number": 1,
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.library",
+      "name": "Library",
+      "number": 1,
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.found",
+      "name": "Search",
+      "number": 0,
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.shuffle",
+      "name": "Shuffle",
+      "on": false,
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.repeat",
+      "name": "Repeat",
+      "text": "off",
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.crossfade",
+      "name": "Crossfade",
+      "number": 0,
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.problem",
+      "name": "Problem",
+      "text": "",
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.playing",
+      "name": "music.playing",
+      "on": true,
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.source",
+      "name": "music.source",
+      "text": "track",
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.title",
+      "name": "music.title",
+      "text": "Slow Lantern",
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.station",
+      "name": "music.station",
+      "text": "",
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.artists",
+      "name": "music.artists",
+      "text": "The Paper Harbour",
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.art",
+      "name": "music.art",
+      "text": "/art/0.svg",
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.length",
+      "name": "music.length",
+      "number": 150,
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.started_ms",
+      "name": "music.started_ms",
+      "number": 1798751192475,
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.position",
+      "name": "music.position",
+      "number": 48,
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.to_match",
+      "name": "Songs to look for",
+      "number": 56,
+      "changed_ms": 1798751240475
+     },
+     {
+      "id": "music.radio",
+      "name": "Radio",
+      "text": "",
+      "changed_ms": 1798751240476
+     },
+     {
+      "id": "music.on_air",
+      "name": "On air",
+      "text": "",
+      "changed_ms": 1798751240476
+     },
+     {
+      "id": "music.clip_every",
+      "name": "Songs between clips",
+      "number": 5,
+      "changed_ms": 1798751240476
+     },
+     {
+      "id": "music.blend",
+      "name": "Blend",
+      "on": true,
+      "changed_ms": 1798751240476
+     },
+     {
+      "id": "music.level_clips",
+      "name": "Level clips",
+      "on": false,
+      "changed_ms": 1798751240476
+     },
+     {
+      "id": "music.level_songs",
+      "name": "Level songs",
+      "on": true,
+      "changed_ms": 1798751240476
+     },
+     {
+      "id": "tune.stage",
+      "name": "Timing",
+      "text": "idle",
+      "changed_ms": 1798751240476
+     }
+    ]
+   },
+   "hours": [
+    {
+     "time": "2026-12-31T21:00:00.000Z",
+     "temperature": -4,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2026-12-31T22:00:00.000Z",
+     "temperature": -4.623373666926138,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2026-12-31T23:00:00.000Z",
+     "temperature": -5.237019796272614,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T00:00:00.000Z",
+     "temperature": -5.831362645430238,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T01:00:00.000Z",
+     "temperature": -6.397127693021015,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T02:00:00.000Z",
+     "temperature": -6.925486364702311,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T03:00:00.000Z",
+     "temperature": -7.4081938001166705,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T04:00:00.000Z",
+     "temperature": -7.837717511180135,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T05:00:00.000Z",
+     "temperature": -8.207354924039482,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T06:00:00.000Z",
+     "temperature": -8.511337970495475,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T07:00:00.000Z",
+     "temperature": -8.744923096777931,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T08:00:00.000Z",
+     "temperature": -8.904465285115778,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T09:00:00.000Z",
+     "temperature": -8.987474933020273,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T10:00:00.000Z",
+     "temperature": -8.992656702699158,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T11:00:00.000Z",
+     "temperature": -8.919929734369685,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T12:00:00.000Z",
+     "temperature": -8.77042890804847,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T13:00:00.000Z",
+     "temperature": -8.546487134128409,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T14:00:00.000Z",
+     "temperature": -8.25159894909226,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T15:00:00.000Z",
+     "temperature": -7.890365984439606,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T16:00:00.000Z",
+     "temperature": -7.468425159766359,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T17:00:00.000Z",
+     "temperature": -6.992360720519782,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T18:00:00.000Z",
+     "temperature": -6.469601493050446,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T19:00:00.000Z",
+     "temperature": -5.908304960261658,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T20:00:00.000Z",
+     "temperature": -5.317229966817104,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T21:00:00.000Z",
+     "temperature": -4.705600040299336,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T22:00:00.000Z",
+     "temperature": -4.082959461146739,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T23:00:00.000Z",
+     "temperature": -3.459024327349458,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T00:00:00.000Z",
+     "temperature": -2.843530937989891,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T01:00:00.000Z",
+     "temperature": -2.2460838615519005,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T02:00:00.000Z",
+     "temperature": -1.676006059841955,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T03:00:00.000Z",
+     "temperature": -1.1421934062882815,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T04:00:00.000Z",
+     "temperature": -0.6529758688113199,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T05:00:00.000Z",
+     "temperature": -0.21598752346035877,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T06:00:00.000Z",
+     "temperature": 0.1619525727899367,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T07:00:00.000Z",
+     "temperature": 0.4749467911429175,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T08:00:00.000Z",
+     "temperature": 0.718110961504812,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T09:00:00.000Z",
+     "temperature": 0.887650588325485,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T10:00:00.000Z",
+     "temperature": 0.9809200624323964,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T11:00:00.000Z",
+     "temperature": 0.9964639448768899,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T12:00:00.000Z",
+     "temperature": 0.9340396785722058,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T13:00:00.000Z",
+     "temperature": 0.7946213733156924,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T14:00:00.000Z",
+     "temperature": 0.5803846051312185,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T15:00:00.000Z",
+     "temperature": 0.29467246713296014,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T16:00:00.000Z",
+     "temperature": -0.058056598324517594,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T17:00:00.000Z",
+     "temperature": -0.47229837214804027,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T18:00:00.000Z",
+     "temperature": -0.9415887500038407,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T19:00:00.000Z",
+     "temperature": -1.458604612503708,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T20:00:00.000Z",
+     "temperature": -2.0152781000337647,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T21:00:00.000Z",
+     "temperature": -2.6029225090053707,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T22:00:00.000Z",
+     "temperature": -3.212367844959285,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T23:00:00.000Z",
+     "temperature": -3.8341039172622158,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T00:00:00.000Z",
+     "temperature": -4.458428742450889,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T01:00:00.000Z",
+     "temperature": -5.075599940439078,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T02:00:00.000Z",
+     "temperature": -5.675986761100427,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T03:00:00.000Z",
+     "temperature": -6.250220368903088,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T04:00:00.000Z",
+     "temperature": -6.789340040454701,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T05:00:00.000Z",
+     "temperature": -7.284932993593945,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T06:00:00.000Z",
+     "temperature": -7.729265666042437,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T07:00:00.000Z",
+     "temperature": -8.115404395057528,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T08:00:00.000Z",
+     "temperature": -8.437323614920377,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T09:00:00.000Z",
+     "temperature": -8.689999883873694,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T10:00:00.000Z",
+     "temperature": -8.869490273250232,
+     "symbol": "clearsky_night",
+     "rain": 0
+    }
+   ],
+   "list": {
+    "version": 1,
+    "items": [
+     {
+      "id": 1,
+      "name": "Oat milk",
+      "done": false
+     },
+     {
+      "id": 2,
+      "name": "Coffee beans",
+      "done": false
+     },
+     {
+      "id": 3,
+      "name": "Lemons",
+      "done": true
+     }
+    ]
+   },
+   "radio": {
+    "stations": [
+     {
+      "id": "harbour",
+      "name": "Harbour FM",
+      "clips": 40
+     },
+     {
+      "id": "neon",
+      "name": "Neon City",
+      "clips": 53
+     },
+     {
+      "id": "vinyl",
+      "name": "Vinyl House",
+      "clips": 66
+     },
+     {
+      "id": "northern",
+      "name": "Northern Lights",
+      "clips": 79
+     },
+     {
+      "id": "cafe",
+      "name": "Corner Café",
+      "clips": 92
+     },
+     {
+      "id": "static",
+      "name": "Static",
+      "clips": 105
+     },
+     {
+      "id": "sunday",
+      "name": "Sunday Drive",
+      "clips": 118
+     },
+     {
+      "id": "orbit",
+      "name": "Orbit One",
+      "clips": 131
+     },
+     {
+      "id": "paper",
+      "name": "Paper Radio",
+      "clips": 144
+     }
+    ],
+    "station": "",
+    "every": 5,
+    "blend": true,
+    "level_songs": true,
+    "level_clips": false
+   }
+  },
+  "texts": [
+   "Music in three rooms and five lights on",
+   "−4° and light snow outside. Sunrise at 07:33.",
+   "Turn off all 5 lights",
+   "Music",
+   "3 of 5 rooms",
+   "All speakers",
+   "Downstairs",
+   "Slow Lantern",
+   "The Paper Harbour",
+   "My Radio",
+   "Songs you like, with clips between them",
+   "Bedroom display",
+   "Playing",
+   "22%",
+   "Den TV",
+   "Playing",
+   "38%",
+   "Kitchen",
+   "Playing",
+   "46%",
+   "Office",
+   "Off",
+   "30%",
+   "Soundbar",
+   "Off",
+   "Match the speakers",
+   "Put the rooms in time with your phone",
+   "Add a speaker",
+   "Look for speakers and TVs at home",
+   "Lights",
+   "5 of 11 on",
+   "Bright, Living room",
+   "Bright, Kitchen",
+   "Evening",
+   "Film night",
+   "Night light",
+   "Reading",
+   "Bathroom mirror",
+   "Off",
+   "Bedside left",
+   "Off",
+   "Bedside right",
+   "Off",
+   "Bookshelf",
+   "48%",
+   "Dining table",
+   "Off",
+   "Hallway",
+   "35%",
+   "Kitchen counter",
+   "100%",
+   "Reading lamp",
+   "72%",
+   "Studio desk",
+   "Off",
+   "Window ledge",
+   "60%",
+   "Porch",
+   "Out of reach",
+   "Bedroom",
+   "Off",
+   "0%",
+   "Kitchen",
+   "On",
+   "100%",
+   "Living room",
+   "On",
+   "64%",
+   "Studio",
+   "Off",
+   "0%",
+   "Heating",
+   "2 of 3 heating, $42.50 earned this season",
+   "Bedroom",
+   "Set to 18°",
+   "18.4°",
+   "Living room",
+   "Heating to 21°",
+   "21.2°",
+   "Studio",
+   "Heating to 20°",
+   "19.6°",
+   "Hilo challenge. Planned today, 17:00 to 21:00",
+   "Power",
+   "The meter reads 1.1 kW. The heaters report 1.3 kW.",
+   "Sensors",
+   "Hallway dimmer",
+   "Pressed Thursday, January 1 at 03:00, battery 64%",
+   "Hallway sensor",
+   "No movement, 19.4°, battery 81%",
+   "Outside",
+   "Sunrise at 07:33",
+   "−4°",
+   "Light snow",
+   "Light snow",
+   "16:00 to 00:00, 1.6 mm",
+   "−8° to −4°",
+   "Cloudy",
+   "00:00 to 12:00",
+   "−9° to −7°",
+   "Partly cloudy",
+   "12:00 to 16:00",
+   "−7° to −5°",
+   "Weather from MET Norway",
+   "Home",
+   "Shopping list",
+   "2 to buy",
+   "What happened",
+   "Everything that changed, newest first",
+   "Rules",
+   "2 of 3 on",
+   "Backups",
+   "Today at 11:07"
+  ],
+  "cards": [
+   {
+    "card": "lamp",
+    "id": "lamp0",
+    "texts": [
+     "Reading lamp",
+     "On"
+    ]
+   },
+   {
+    "card": "lamp",
+    "id": "lamp3",
+    "texts": [
+     "Window ledge",
+     "On"
+    ]
+   },
+   {
+    "card": "room",
+    "id": "group0",
+    "texts": [
+     "Living room",
+     "Changes here reach every lamp in the room."
+    ]
+   },
+   {
+    "card": "speaker",
+    "id": "den-tv",
+    "texts": [
+     "Den TV",
+     "Playing Slow Lantern"
+    ]
+   },
+   {
+    "card": "speaker",
+    "id": "office",
+    "texts": [
+     "Office",
+     "Stays quiet while the other rooms play."
+    ]
+   },
+   {
+    "card": "thermostat",
+    "id": "2",
+    "texts": [
+     "Living room",
+     "21.2°",
+     "Heating with 850 W"
+    ]
+   },
+   {
+    "card": "thermostat",
+    "id": "3",
+    "texts": [
+     "Bedroom",
+     "18.4°",
+     "Not heating. Set to 18°"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "quiet",
+  "now_ms": 1798751261293,
+  "shifts": [
+   {
+    "from_ms": 0,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1772938800000,
+    "minutes": -240
+   },
+   {
+    "from_ms": 1793498400000,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1793512800000,
+    "minutes": -360
+   },
+   {
+    "from_ms": 1793516400000,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1804993200000,
+    "minutes": -240
+   },
+   {
+    "from_ms": 1825552800000,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1825567200000,
+    "minutes": -360
+   },
+   {
+    "from_ms": 1825570800000,
+    "minutes": -300
+   }
+  ],
+  "answers": {
+   "home": {
+    "seq": 1,
+    "items": [
+     {
+      "id": "hue.lamp0.on",
+      "name": "Reading lamp",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp0.brightness",
+      "name": "Reading lamp",
+      "number": 72,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp0.mirek",
+      "name": "Reading lamp",
+      "number": 420,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp0.color_x",
+      "name": "Reading lamp",
+      "number": 0.45,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp0.color_y",
+      "name": "Reading lamp",
+      "number": 0.41,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp1.on",
+      "name": "Hallway",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp1.brightness",
+      "name": "Hallway",
+      "number": 35,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp1.mirek",
+      "name": "Hallway",
+      "number": 300,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp1.color_x",
+      "name": "Hallway",
+      "number": 0.45,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp1.color_y",
+      "name": "Hallway",
+      "number": 0.41,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp2.on",
+      "name": "Kitchen counter",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp2.brightness",
+      "name": "Kitchen counter",
+      "number": 100,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp2.mirek",
+      "name": "Kitchen counter",
+      "number": 250,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp3.on",
+      "name": "Window ledge",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp3.brightness",
+      "name": "Window ledge",
+      "number": 60,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp3.mirek",
+      "name": "Window ledge",
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp3.color_x",
+      "name": "Window ledge",
+      "number": 0.45,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp3.color_y",
+      "name": "Window ledge",
+      "number": 0.24,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp4.on",
+      "name": "Bookshelf",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp4.brightness",
+      "name": "Bookshelf",
+      "number": 48,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp4.mirek",
+      "name": "Bookshelf",
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp4.color_x",
+      "name": "Bookshelf",
+      "number": 0.18,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp4.color_y",
+      "name": "Bookshelf",
+      "number": 0.34,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp5.on",
+      "name": "Bedside left",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp5.brightness",
+      "name": "Bedside left",
+      "number": 20,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp5.mirek",
+      "name": "Bedside left",
+      "number": 454,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp6.on",
+      "name": "Bedside right",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp6.brightness",
+      "name": "Bedside right",
+      "number": 20,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp6.mirek",
+      "name": "Bedside right",
+      "number": 454,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp6.color_x",
+      "name": "Bedside right",
+      "number": 0.45,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp6.color_y",
+      "name": "Bedside right",
+      "number": 0.41,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp7.on",
+      "name": "Dining table",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp7.brightness",
+      "name": "Dining table",
+      "number": 80,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp7.mirek",
+      "name": "Dining table",
+      "number": 366,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp7.color_x",
+      "name": "Dining table",
+      "number": 0.45,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp7.color_y",
+      "name": "Dining table",
+      "number": 0.41,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp8.on",
+      "name": "Studio desk",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp8.brightness",
+      "name": "Studio desk",
+      "number": 90,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp8.mirek",
+      "name": "Studio desk",
+      "number": 230,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp9.on",
+      "name": "Porch",
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp9.brightness",
+      "name": "Porch",
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp9.mirek",
+      "name": "Porch",
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp9.color_x",
+      "name": "Porch",
+      "number": 0.45,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp9.color_y",
+      "name": "Porch",
+      "number": 0.41,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp10.on",
+      "name": "Bathroom mirror",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp10.brightness",
+      "name": "Bathroom mirror",
+      "number": 100,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp10.mirek",
+      "name": "Bathroom mirror",
+      "number": 240,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp10.color_x",
+      "name": "Bathroom mirror",
+      "number": 0.45,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.lamp10.color_y",
+      "name": "Bathroom mirror",
+      "number": 0.41,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.group0.group_on",
+      "name": "Living room",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.group0.group_brightness",
+      "name": "Living room",
+      "number": 64,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.group1.group_on",
+      "name": "Kitchen",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.group1.group_brightness",
+      "name": "Kitchen",
+      "number": 100,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.group2.group_on",
+      "name": "Bedroom",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.group2.group_brightness",
+      "name": "Bedroom",
+      "number": 0,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.group3.group_on",
+      "name": "Studio",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.group3.group_brightness",
+      "name": "Studio",
+      "number": 0,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.scene0.scene",
+      "name": "Evening",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.scene0.scene_room",
+      "name": "Evening",
+      "text": "Living room",
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.scene1.scene",
+      "name": "Bright",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.scene1.scene_room",
+      "name": "Bright",
+      "text": "Living room",
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.scene2.scene",
+      "name": "Reading",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.scene2.scene_room",
+      "name": "Reading",
+      "text": "Studio",
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.scene3.scene",
+      "name": "Film night",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.scene3.scene_room",
+      "name": "Film night",
+      "text": "Living room",
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.scene4.scene",
+      "name": "Night light",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.scene4.scene_room",
+      "name": "Night light",
+      "text": "Bedroom",
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.scene5.scene",
+      "name": "Bright",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.scene5.scene_room",
+      "name": "Bright",
+      "text": "Kitchen",
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.auto0.enabled",
+      "name": "Wake up",
+      "on": true,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.auto1.enabled",
+      "name": "Lights off at midnight",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.button1.button",
+      "name": "Hallway dimmer",
+      "text": "initial_press 2026-01-01T08:00:00Z",
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hue.power1.battery",
+      "name": "Hallway dimmer",
+      "number": 64,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hilo.2.temperature",
+      "name": "living room",
+      "number": 21.2,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hilo.2.target",
+      "name": "living room",
+      "number": 21,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hilo.2.power",
+      "name": "living room",
+      "number": 850,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hilo.3.temperature",
+      "name": "bedroom",
+      "number": 18.4,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hilo.3.target",
+      "name": "bedroom",
+      "number": 18,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hilo.3.power",
+      "name": "bedroom",
+      "number": 0,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hilo.4.temperature",
+      "name": "studio",
+      "number": 19.6,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hilo.4.target",
+      "name": "studio",
+      "number": 20,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hilo.4.power",
+      "name": "studio",
+      "number": 420,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "hilo.1.power",
+      "name": "Meter",
+      "number": 1080,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "weather.temperature",
+      "name": "Outside",
+      "number": -4.2,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "weather.symbol",
+      "name": "Weather",
+      "text": "lightsnow",
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "weather.wind",
+      "name": "Wind",
+      "number": 18,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "weather.humidity",
+      "name": "Outside humidity",
+      "number": 71,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "weather.cloud",
+      "name": "Cloud cover",
+      "number": 90,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "sun.up",
+      "name": "Sun is up",
+      "on": false,
+      "changed_ms": 1798751260479
+     },
+     {
+      "id": "sun.rise",
+      "name": "Next sunrise",
+      "text": "2027-01-01T12:33:00.000Z",
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "sun.set",
+      "name": "Next sunset",
+      "text": "2026-12-31T21:18:00.000Z",
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "sun.dusk",
+      "name": "Next dusk",
+      "text": "2026-12-31T21:51:00.000Z",
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "sun.dawn",
+      "name": "Next dawn",
+      "text": "2027-01-01T12:00:00.000Z",
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.kitchen.chosen",
+      "name": "Kitchen",
+      "on": true,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.kitchen.connected",
+      "name": "Kitchen",
+      "on": true,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.kitchen.volume",
+      "name": "Kitchen",
+      "number": 46,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.den-tv.chosen",
+      "name": "Den TV",
+      "on": true,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.den-tv.connected",
+      "name": "Den TV",
+      "on": true,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.den-tv.volume",
+      "name": "Den TV",
+      "number": 38,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.den-tv.delay",
+      "name": "Den TV",
+      "number": 35,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.office.chosen",
+      "name": "Office",
+      "on": false,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.office.connected",
+      "name": "Office",
+      "on": true,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.office.volume",
+      "name": "Office",
+      "number": 30,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.bedroom-display.chosen",
+      "name": "Bedroom display",
+      "on": true,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.bedroom-display.connected",
+      "name": "Bedroom display",
+      "on": true,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.bedroom-display.volume",
+      "name": "Bedroom display",
+      "number": 22,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.soundbar.chosen",
+      "name": "Soundbar",
+      "on": false,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.soundbar.connected",
+      "name": "Soundbar",
+      "on": false,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "room.soundbar.volume",
+      "name": "Soundbar",
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "music.account",
+      "name": "Spotify",
+      "text": "ready",
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "music.sign_in",
+      "name": "Sign-in page",
+      "text": "",
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "group.all-speakers.rooms",
+      "name": "All speakers",
+      "text": "Kitchen, Den TV, Office, Bedroom display, Soundbar",
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "group.downstairs.rooms",
+      "name": "Downstairs",
+      "text": "Kitchen, Den TV, Office",
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "group.downstairs.spotify",
+      "name": "Downstairs",
+      "on": false,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "backup.last",
+      "name": "Last backup",
+      "text": "2026-12-31T16:07:40.480Z",
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "backup.running",
+      "name": "Backup running",
+      "on": false,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "backup.problem",
+      "name": "Backup problem",
+      "text": "The disk is full",
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "hilo.season.savings",
+      "name": "Earned this season",
+      "number": 42.5,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "hilo.gateway.connected",
+      "name": "Hilo gateway",
+      "on": true,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "backup.good",
+      "name": "Backup",
+      "on": false,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "list.shopping",
+      "name": "Shopping list",
+      "number": 1,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "list.rules",
+      "name": "Rules",
+      "number": 1,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "hue.sensor.motion",
+      "name": "Hallway sensor",
+      "on": false,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "hue.warmth.temperature",
+      "name": "Hallway sensor",
+      "number": 19.4,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "hue.cell.battery",
+      "name": "Hallway sensor",
+      "number": 81,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "rule.evening.on",
+      "name": "Evening",
+      "on": true,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "rule.evening.ran",
+      "name": "Evening",
+      "text": "",
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "rule.night.on",
+      "name": "Night",
+      "on": false,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "rule.night.ran",
+      "name": "Night",
+      "text": "",
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "rule.hall.on",
+      "name": "Hallway at night",
+      "on": true,
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "rule.hall.ran",
+      "name": "Hallway at night",
+      "text": "",
+      "changed_ms": 1798751260480
+     },
+     {
+      "id": "music.library_account",
+      "name": "Spotify library",
+      "text": "ready",
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.can_start_spotify",
+      "name": "Starts Spotify songs",
+      "on": false,
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.library_sign_in",
+      "name": "Sign-in page",
+      "text": "",
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.queue",
+      "name": "Queue",
+      "number": 1,
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.library",
+      "name": "Library",
+      "number": 1,
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.found",
+      "name": "Search",
+      "number": 0,
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.shuffle",
+      "name": "Shuffle",
+      "on": false,
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.repeat",
+      "name": "Repeat",
+      "text": "off",
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.crossfade",
+      "name": "Crossfade",
+      "number": 0,
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.problem",
+      "name": "Problem",
+      "text": "",
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.playing",
+      "name": "music.playing",
+      "on": false,
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.source",
+      "name": "music.source",
+      "text": "station",
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.title",
+      "name": "music.title",
+      "text": "",
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.station",
+      "name": "music.station",
+      "text": "Harbour Radio",
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.artists",
+      "name": "music.artists",
+      "text": "",
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.art",
+      "name": "music.art",
+      "text": "",
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.length",
+      "name": "music.length",
+      "number": 0,
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.started_ms",
+      "name": "music.started_ms",
+      "number": 1798751212485,
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.position",
+      "name": "music.position",
+      "number": 48,
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.to_match",
+      "name": "Songs to look for",
+      "number": 56,
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.radio",
+      "name": "Radio",
+      "text": "",
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.on_air",
+      "name": "On air",
+      "text": "",
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.clip_every",
+      "name": "Songs between clips",
+      "number": 5,
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.blend",
+      "name": "Blend",
+      "on": true,
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.level_clips",
+      "name": "Level clips",
+      "on": false,
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "music.level_songs",
+      "name": "Level songs",
+      "on": true,
+      "changed_ms": 1798751260485
+     },
+     {
+      "id": "tune.stage",
+      "name": "Timing",
+      "text": "idle",
+      "changed_ms": 1798751260486
+     }
+    ]
+   },
+   "hours": [
+    {
+     "time": "2026-12-31T21:00:00.000Z",
+     "temperature": -4,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2026-12-31T22:00:00.000Z",
+     "temperature": -4.623373666926138,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2026-12-31T23:00:00.000Z",
+     "temperature": -5.237019796272614,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T00:00:00.000Z",
+     "temperature": -5.831362645430238,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T01:00:00.000Z",
+     "temperature": -6.397127693021015,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T02:00:00.000Z",
+     "temperature": -6.925486364702311,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T03:00:00.000Z",
+     "temperature": -7.4081938001166705,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T04:00:00.000Z",
+     "temperature": -7.837717511180135,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T05:00:00.000Z",
+     "temperature": -8.207354924039482,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T06:00:00.000Z",
+     "temperature": -8.511337970495475,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T07:00:00.000Z",
+     "temperature": -8.744923096777931,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T08:00:00.000Z",
+     "temperature": -8.904465285115778,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T09:00:00.000Z",
+     "temperature": -8.987474933020273,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T10:00:00.000Z",
+     "temperature": -8.992656702699158,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T11:00:00.000Z",
+     "temperature": -8.919929734369685,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T12:00:00.000Z",
+     "temperature": -8.77042890804847,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T13:00:00.000Z",
+     "temperature": -8.546487134128409,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T14:00:00.000Z",
+     "temperature": -8.25159894909226,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T15:00:00.000Z",
+     "temperature": -7.890365984439606,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T16:00:00.000Z",
+     "temperature": -7.468425159766359,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T17:00:00.000Z",
+     "temperature": -6.992360720519782,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T18:00:00.000Z",
+     "temperature": -6.469601493050446,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T19:00:00.000Z",
+     "temperature": -5.908304960261658,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T20:00:00.000Z",
+     "temperature": -5.317229966817104,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T21:00:00.000Z",
+     "temperature": -4.705600040299336,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T22:00:00.000Z",
+     "temperature": -4.082959461146739,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T23:00:00.000Z",
+     "temperature": -3.459024327349458,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T00:00:00.000Z",
+     "temperature": -2.843530937989891,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T01:00:00.000Z",
+     "temperature": -2.2460838615519005,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T02:00:00.000Z",
+     "temperature": -1.676006059841955,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T03:00:00.000Z",
+     "temperature": -1.1421934062882815,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T04:00:00.000Z",
+     "temperature": -0.6529758688113199,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T05:00:00.000Z",
+     "temperature": -0.21598752346035877,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T06:00:00.000Z",
+     "temperature": 0.1619525727899367,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T07:00:00.000Z",
+     "temperature": 0.4749467911429175,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T08:00:00.000Z",
+     "temperature": 0.718110961504812,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T09:00:00.000Z",
+     "temperature": 0.887650588325485,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T10:00:00.000Z",
+     "temperature": 0.9809200624323964,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T11:00:00.000Z",
+     "temperature": 0.9964639448768899,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T12:00:00.000Z",
+     "temperature": 0.9340396785722058,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T13:00:00.000Z",
+     "temperature": 0.7946213733156924,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T14:00:00.000Z",
+     "temperature": 0.5803846051312185,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T15:00:00.000Z",
+     "temperature": 0.29467246713296014,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T16:00:00.000Z",
+     "temperature": -0.058056598324517594,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T17:00:00.000Z",
+     "temperature": -0.47229837214804027,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T18:00:00.000Z",
+     "temperature": -0.9415887500038407,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T19:00:00.000Z",
+     "temperature": -1.458604612503708,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T20:00:00.000Z",
+     "temperature": -2.0152781000337647,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T21:00:00.000Z",
+     "temperature": -2.6029225090053707,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T22:00:00.000Z",
+     "temperature": -3.212367844959285,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T23:00:00.000Z",
+     "temperature": -3.8341039172622158,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T00:00:00.000Z",
+     "temperature": -4.458428742450889,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T01:00:00.000Z",
+     "temperature": -5.075599940439078,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T02:00:00.000Z",
+     "temperature": -5.675986761100427,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T03:00:00.000Z",
+     "temperature": -6.250220368903088,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T04:00:00.000Z",
+     "temperature": -6.789340040454701,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T05:00:00.000Z",
+     "temperature": -7.284932993593945,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T06:00:00.000Z",
+     "temperature": -7.729265666042437,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T07:00:00.000Z",
+     "temperature": -8.115404395057528,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T08:00:00.000Z",
+     "temperature": -8.437323614920377,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T09:00:00.000Z",
+     "temperature": -8.689999883873694,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T10:00:00.000Z",
+     "temperature": -8.869490273250232,
+     "symbol": "clearsky_night",
+     "rain": 0
+    }
+   ],
+   "list": {
+    "version": 1,
+    "items": [
+     {
+      "id": 1,
+      "name": "Oat milk",
+      "done": false
+     },
+     {
+      "id": 2,
+      "name": "Coffee beans",
+      "done": false
+     },
+     {
+      "id": 3,
+      "name": "Lemons",
+      "done": true
+     }
+    ]
+   },
+   "radio": {
+    "stations": [],
+    "station": "",
+    "every": 5,
+    "blend": true,
+    "level_songs": true,
+    "level_clips": false
+   }
+  },
+  "texts": [
+   "All quiet at home",
+   "−4° and light snow outside. Sunrise at 07:33.",
+   "Music",
+   "3 of 5 rooms",
+   "All speakers",
+   "Downstairs",
+   "Harbour Radio",
+   "Paused",
+   "Bedroom display",
+   "Ready",
+   "22%",
+   "Den TV",
+   "Ready",
+   "38%",
+   "Kitchen",
+   "Ready",
+   "46%",
+   "Office",
+   "Off",
+   "30%",
+   "Soundbar",
+   "Off",
+   "Match the speakers",
+   "Put the rooms in time with your phone",
+   "Add a speaker",
+   "Look for speakers and TVs at home",
+   "Lights",
+   "0 of 11 on",
+   "Bright, Living room",
+   "Bright, Kitchen",
+   "Evening",
+   "Film night",
+   "Night light",
+   "Reading",
+   "Bathroom mirror",
+   "Off",
+   "Bedside left",
+   "Off",
+   "Bedside right",
+   "Off",
+   "Bookshelf",
+   "Off",
+   "Dining table",
+   "Off",
+   "Hallway",
+   "Off",
+   "Kitchen counter",
+   "Off",
+   "Reading lamp",
+   "Off",
+   "Studio desk",
+   "Off",
+   "Window ledge",
+   "Off",
+   "Porch",
+   "Out of reach",
+   "Bedroom",
+   "Off",
+   "0%",
+   "Kitchen",
+   "Off",
+   "100%",
+   "Living room",
+   "Off",
+   "64%",
+   "Studio",
+   "Off",
+   "0%",
+   "Heating",
+   "2 of 3 heating, $42.50 earned this season",
+   "Bedroom",
+   "Set to 18°",
+   "18.4°",
+   "Living room",
+   "Heating to 21°",
+   "21.2°",
+   "Studio",
+   "Heating to 20°",
+   "19.6°",
+   "Power",
+   "The meter reads 1.1 kW. The heaters report 1.3 kW.",
+   "Sensors",
+   "Hallway dimmer",
+   "Pressed Thursday, January 1 at 03:00, battery 64%",
+   "Hallway sensor",
+   "No movement, 19.4°, battery 81%",
+   "Outside",
+   "Sunrise at 07:33",
+   "−4°",
+   "Light snow",
+   "Light snow",
+   "16:00 to 00:00, 1.6 mm",
+   "−8° to −4°",
+   "Cloudy",
+   "00:00 to 12:00",
+   "−9° to −7°",
+   "Partly cloudy",
+   "12:00 to 16:00",
+   "−7° to −5°",
+   "Weather from MET Norway",
+   "Home",
+   "Shopping list",
+   "2 to buy",
+   "What happened",
+   "Everything that changed, newest first",
+   "Rules",
+   "2 of 3 on",
+   "Backups",
+   "The last one failed"
+  ],
+  "cards": []
+ },
+ {
+  "name": "signin",
+  "now_ms": 1798751268883,
+  "shifts": [
+   {
+    "from_ms": 0,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1772938800000,
+    "minutes": -240
+   },
+   {
+    "from_ms": 1793498400000,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1793512800000,
+    "minutes": -360
+   },
+   {
+    "from_ms": 1793516400000,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1804993200000,
+    "minutes": -240
+   },
+   {
+    "from_ms": 1825552800000,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1825567200000,
+    "minutes": -360
+   },
+   {
+    "from_ms": 1825570800000,
+    "minutes": -300
+   }
+  ],
+  "answers": {
+   "home": {
+    "seq": 1,
+    "items": [
+     {
+      "id": "hue.lamp0.on",
+      "name": "Reading lamp",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp0.brightness",
+      "name": "Reading lamp",
+      "number": 72,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp0.mirek",
+      "name": "Reading lamp",
+      "number": 420,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp0.color_x",
+      "name": "Reading lamp",
+      "number": 0.45,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp0.color_y",
+      "name": "Reading lamp",
+      "number": 0.41,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp1.on",
+      "name": "Hallway",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp1.brightness",
+      "name": "Hallway",
+      "number": 35,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp1.mirek",
+      "name": "Hallway",
+      "number": 300,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp1.color_x",
+      "name": "Hallway",
+      "number": 0.45,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp1.color_y",
+      "name": "Hallway",
+      "number": 0.41,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp2.on",
+      "name": "Kitchen counter",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp2.brightness",
+      "name": "Kitchen counter",
+      "number": 100,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp2.mirek",
+      "name": "Kitchen counter",
+      "number": 250,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp3.on",
+      "name": "Window ledge",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp3.brightness",
+      "name": "Window ledge",
+      "number": 60,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp3.mirek",
+      "name": "Window ledge",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp3.color_x",
+      "name": "Window ledge",
+      "number": 0.45,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp3.color_y",
+      "name": "Window ledge",
+      "number": 0.24,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp4.on",
+      "name": "Bookshelf",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp4.brightness",
+      "name": "Bookshelf",
+      "number": 48,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp4.mirek",
+      "name": "Bookshelf",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp4.color_x",
+      "name": "Bookshelf",
+      "number": 0.18,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp4.color_y",
+      "name": "Bookshelf",
+      "number": 0.34,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp5.on",
+      "name": "Bedside left",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp5.brightness",
+      "name": "Bedside left",
+      "number": 20,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp5.mirek",
+      "name": "Bedside left",
+      "number": 454,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp6.on",
+      "name": "Bedside right",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp6.brightness",
+      "name": "Bedside right",
+      "number": 20,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp6.mirek",
+      "name": "Bedside right",
+      "number": 454,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp6.color_x",
+      "name": "Bedside right",
+      "number": 0.45,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp6.color_y",
+      "name": "Bedside right",
+      "number": 0.41,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp7.on",
+      "name": "Dining table",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp7.brightness",
+      "name": "Dining table",
+      "number": 80,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp7.mirek",
+      "name": "Dining table",
+      "number": 366,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp7.color_x",
+      "name": "Dining table",
+      "number": 0.45,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp7.color_y",
+      "name": "Dining table",
+      "number": 0.41,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp8.on",
+      "name": "Studio desk",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp8.brightness",
+      "name": "Studio desk",
+      "number": 90,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp8.mirek",
+      "name": "Studio desk",
+      "number": 230,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp9.on",
+      "name": "Porch",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp9.brightness",
+      "name": "Porch",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp9.mirek",
+      "name": "Porch",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp9.color_x",
+      "name": "Porch",
+      "number": 0.45,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp9.color_y",
+      "name": "Porch",
+      "number": 0.41,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp10.on",
+      "name": "Bathroom mirror",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp10.brightness",
+      "name": "Bathroom mirror",
+      "number": 100,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp10.mirek",
+      "name": "Bathroom mirror",
+      "number": 240,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp10.color_x",
+      "name": "Bathroom mirror",
+      "number": 0.45,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.lamp10.color_y",
+      "name": "Bathroom mirror",
+      "number": 0.41,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.group0.group_on",
+      "name": "Living room",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.group0.group_brightness",
+      "name": "Living room",
+      "number": 64,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.group1.group_on",
+      "name": "Kitchen",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.group1.group_brightness",
+      "name": "Kitchen",
+      "number": 100,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.group2.group_on",
+      "name": "Bedroom",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.group2.group_brightness",
+      "name": "Bedroom",
+      "number": 0,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.group3.group_on",
+      "name": "Studio",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.group3.group_brightness",
+      "name": "Studio",
+      "number": 0,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.scene0.scene",
+      "name": "Evening",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.scene0.scene_room",
+      "name": "Evening",
+      "text": "Living room",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.scene1.scene",
+      "name": "Bright",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.scene1.scene_room",
+      "name": "Bright",
+      "text": "Living room",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.scene2.scene",
+      "name": "Reading",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.scene2.scene_room",
+      "name": "Reading",
+      "text": "Studio",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.scene3.scene",
+      "name": "Film night",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.scene3.scene_room",
+      "name": "Film night",
+      "text": "Living room",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.scene4.scene",
+      "name": "Night light",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.scene4.scene_room",
+      "name": "Night light",
+      "text": "Bedroom",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.scene5.scene",
+      "name": "Bright",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.scene5.scene_room",
+      "name": "Bright",
+      "text": "Kitchen",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.auto0.enabled",
+      "name": "Wake up",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.auto1.enabled",
+      "name": "Lights off at midnight",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.button1.button",
+      "name": "Hallway dimmer",
+      "text": "initial_press 2026-01-01T08:00:00Z",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hue.power1.battery",
+      "name": "Hallway dimmer",
+      "number": 64,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hilo.2.temperature",
+      "name": "living room",
+      "number": 21.2,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hilo.2.target",
+      "name": "living room",
+      "number": 21,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hilo.2.power",
+      "name": "living room",
+      "number": 850,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hilo.3.temperature",
+      "name": "bedroom",
+      "number": 18.4,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hilo.3.target",
+      "name": "bedroom",
+      "number": 18,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hilo.3.power",
+      "name": "bedroom",
+      "number": 0,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hilo.4.temperature",
+      "name": "studio",
+      "number": 19.6,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hilo.4.target",
+      "name": "studio",
+      "number": 20,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hilo.4.power",
+      "name": "studio",
+      "number": 420,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hilo.1.power",
+      "name": "Meter",
+      "number": 1080,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "weather.temperature",
+      "name": "Outside",
+      "number": -4.2,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "weather.symbol",
+      "name": "Weather",
+      "text": "lightsnow",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "weather.wind",
+      "name": "Wind",
+      "number": 18,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "weather.humidity",
+      "name": "Outside humidity",
+      "number": 71,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "weather.cloud",
+      "name": "Cloud cover",
+      "number": 90,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "sun.up",
+      "name": "Sun is up",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "sun.rise",
+      "name": "Next sunrise",
+      "text": "2027-01-01T12:33:00.000Z",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "sun.set",
+      "name": "Next sunset",
+      "text": "2026-12-31T21:18:00.000Z",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "sun.dusk",
+      "name": "Next dusk",
+      "text": "2026-12-31T21:51:00.000Z",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "sun.dawn",
+      "name": "Next dawn",
+      "text": "2027-01-01T12:00:00.000Z",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.kitchen.chosen",
+      "name": "Kitchen",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.kitchen.connected",
+      "name": "Kitchen",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.kitchen.volume",
+      "name": "Kitchen",
+      "number": 46,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.den-tv.chosen",
+      "name": "Den TV",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.den-tv.connected",
+      "name": "Den TV",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.den-tv.volume",
+      "name": "Den TV",
+      "number": 38,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.den-tv.delay",
+      "name": "Den TV",
+      "number": 35,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.office.chosen",
+      "name": "Office",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.office.connected",
+      "name": "Office",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.office.volume",
+      "name": "Office",
+      "number": 30,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.bedroom-display.chosen",
+      "name": "Bedroom display",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.bedroom-display.connected",
+      "name": "Bedroom display",
+      "on": true,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.bedroom-display.volume",
+      "name": "Bedroom display",
+      "number": 22,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.soundbar.chosen",
+      "name": "Soundbar",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.soundbar.connected",
+      "name": "Soundbar",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "room.soundbar.volume",
+      "name": "Soundbar",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "music.account",
+      "name": "Spotify",
+      "text": "none",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "music.sign_in",
+      "name": "Sign-in page",
+      "text": "",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "group.all-speakers.rooms",
+      "name": "All speakers",
+      "text": "Kitchen, Den TV, Office, Bedroom display, Soundbar",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "group.downstairs.rooms",
+      "name": "Downstairs",
+      "text": "Kitchen, Den TV, Office",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "group.downstairs.spotify",
+      "name": "Downstairs",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "backup.last",
+      "name": "Last backup",
+      "text": "2026-12-31T16:07:48.039Z",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "backup.running",
+      "name": "Backup running",
+      "on": false,
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "backup.problem",
+      "name": "Backup problem",
+      "text": "",
+      "changed_ms": 1798751268039
+     },
+     {
+      "id": "hilo.season.savings",
+      "name": "Earned this season",
+      "number": 42.5,
+      "changed_ms": 1798751268040
+     },
+     {
+      "id": "hilo.gateway.connected",
+      "name": "Hilo gateway",
+      "on": true,
+      "changed_ms": 1798751268040
+     },
+     {
+      "id": "backup.good",
+      "name": "Backup",
+      "on": true,
+      "changed_ms": 1798751268040
+     },
+     {
+      "id": "list.shopping",
+      "name": "Shopping list",
+      "number": 1,
+      "changed_ms": 1798751268040
+     },
+     {
+      "id": "list.rules",
+      "name": "Rules",
+      "number": 1,
+      "changed_ms": 1798751268040
+     },
+     {
+      "id": "hue.sensor.motion",
+      "name": "Hallway sensor",
+      "on": false,
+      "changed_ms": 1798751268040
+     },
+     {
+      "id": "hue.warmth.temperature",
+      "name": "Hallway sensor",
+      "number": 19.4,
+      "changed_ms": 1798751268040
+     },
+     {
+      "id": "hue.cell.battery",
+      "name": "Hallway sensor",
+      "number": 81,
+      "changed_ms": 1798751268040
+     },
+     {
+      "id": "music.library_account",
+      "name": "Spotify library",
+      "text": "ready",
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.can_start_spotify",
+      "name": "Starts Spotify songs",
+      "on": false,
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.library_sign_in",
+      "name": "Sign-in page",
+      "text": "",
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.queue",
+      "name": "Queue",
+      "number": 1,
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.library",
+      "name": "Library",
+      "number": 1,
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.found",
+      "name": "Search",
+      "number": 0,
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.shuffle",
+      "name": "Shuffle",
+      "on": false,
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.repeat",
+      "name": "Repeat",
+      "text": "off",
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.crossfade",
+      "name": "Crossfade",
+      "number": 0,
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.problem",
+      "name": "Problem",
+      "text": "",
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.to_match",
+      "name": "Songs to look for",
+      "number": 56,
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.radio",
+      "name": "Radio",
+      "text": "",
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.on_air",
+      "name": "On air",
+      "text": "",
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.clip_every",
+      "name": "Songs between clips",
+      "number": 5,
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.blend",
+      "name": "Blend",
+      "on": true,
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.level_clips",
+      "name": "Level clips",
+      "on": false,
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "music.level_songs",
+      "name": "Level songs",
+      "on": true,
+      "changed_ms": 1798751268043
+     },
+     {
+      "id": "tune.stage",
+      "name": "Timing",
+      "text": "idle",
+      "changed_ms": 1798751268043
+     }
+    ]
+   },
+   "hours": [
+    {
+     "time": "2026-12-31T21:00:00.000Z",
+     "temperature": -4,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2026-12-31T22:00:00.000Z",
+     "temperature": -4.623373666926138,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2026-12-31T23:00:00.000Z",
+     "temperature": -5.237019796272614,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T00:00:00.000Z",
+     "temperature": -5.831362645430238,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T01:00:00.000Z",
+     "temperature": -6.397127693021015,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T02:00:00.000Z",
+     "temperature": -6.925486364702311,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T03:00:00.000Z",
+     "temperature": -7.4081938001166705,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T04:00:00.000Z",
+     "temperature": -7.837717511180135,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T05:00:00.000Z",
+     "temperature": -8.207354924039482,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T06:00:00.000Z",
+     "temperature": -8.511337970495475,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T07:00:00.000Z",
+     "temperature": -8.744923096777931,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T08:00:00.000Z",
+     "temperature": -8.904465285115778,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T09:00:00.000Z",
+     "temperature": -8.987474933020273,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T10:00:00.000Z",
+     "temperature": -8.992656702699158,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T11:00:00.000Z",
+     "temperature": -8.919929734369685,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T12:00:00.000Z",
+     "temperature": -8.77042890804847,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T13:00:00.000Z",
+     "temperature": -8.546487134128409,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T14:00:00.000Z",
+     "temperature": -8.25159894909226,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T15:00:00.000Z",
+     "temperature": -7.890365984439606,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T16:00:00.000Z",
+     "temperature": -7.468425159766359,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T17:00:00.000Z",
+     "temperature": -6.992360720519782,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T18:00:00.000Z",
+     "temperature": -6.469601493050446,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T19:00:00.000Z",
+     "temperature": -5.908304960261658,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T20:00:00.000Z",
+     "temperature": -5.317229966817104,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T21:00:00.000Z",
+     "temperature": -4.705600040299336,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T22:00:00.000Z",
+     "temperature": -4.082959461146739,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T23:00:00.000Z",
+     "temperature": -3.459024327349458,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T00:00:00.000Z",
+     "temperature": -2.843530937989891,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T01:00:00.000Z",
+     "temperature": -2.2460838615519005,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T02:00:00.000Z",
+     "temperature": -1.676006059841955,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T03:00:00.000Z",
+     "temperature": -1.1421934062882815,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T04:00:00.000Z",
+     "temperature": -0.6529758688113199,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T05:00:00.000Z",
+     "temperature": -0.21598752346035877,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T06:00:00.000Z",
+     "temperature": 0.1619525727899367,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T07:00:00.000Z",
+     "temperature": 0.4749467911429175,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T08:00:00.000Z",
+     "temperature": 0.718110961504812,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T09:00:00.000Z",
+     "temperature": 0.887650588325485,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T10:00:00.000Z",
+     "temperature": 0.9809200624323964,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T11:00:00.000Z",
+     "temperature": 0.9964639448768899,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T12:00:00.000Z",
+     "temperature": 0.9340396785722058,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T13:00:00.000Z",
+     "temperature": 0.7946213733156924,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T14:00:00.000Z",
+     "temperature": 0.5803846051312185,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T15:00:00.000Z",
+     "temperature": 0.29467246713296014,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T16:00:00.000Z",
+     "temperature": -0.058056598324517594,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T17:00:00.000Z",
+     "temperature": -0.47229837214804027,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T18:00:00.000Z",
+     "temperature": -0.9415887500038407,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T19:00:00.000Z",
+     "temperature": -1.458604612503708,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T20:00:00.000Z",
+     "temperature": -2.0152781000337647,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T21:00:00.000Z",
+     "temperature": -2.6029225090053707,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T22:00:00.000Z",
+     "temperature": -3.212367844959285,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T23:00:00.000Z",
+     "temperature": -3.8341039172622158,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T00:00:00.000Z",
+     "temperature": -4.458428742450889,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T01:00:00.000Z",
+     "temperature": -5.075599940439078,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T02:00:00.000Z",
+     "temperature": -5.675986761100427,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T03:00:00.000Z",
+     "temperature": -6.250220368903088,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T04:00:00.000Z",
+     "temperature": -6.789340040454701,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T05:00:00.000Z",
+     "temperature": -7.284932993593945,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T06:00:00.000Z",
+     "temperature": -7.729265666042437,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T07:00:00.000Z",
+     "temperature": -8.115404395057528,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T08:00:00.000Z",
+     "temperature": -8.437323614920377,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T09:00:00.000Z",
+     "temperature": -8.689999883873694,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T10:00:00.000Z",
+     "temperature": -8.869490273250232,
+     "symbol": "clearsky_night",
+     "rain": 0
+    }
+   ],
+   "list": {
+    "version": 1,
+    "items": [
+     {
+      "id": 1,
+      "name": "Oat milk",
+      "done": false
+     },
+     {
+      "id": 2,
+      "name": "Coffee beans",
+      "done": false
+     },
+     {
+      "id": 3,
+      "name": "Lemons",
+      "done": true
+     }
+    ]
+   },
+   "radio": {
+    "stations": [],
+    "station": "",
+    "every": 5,
+    "blend": true,
+    "level_songs": true,
+    "level_clips": false
+   }
+  },
+  "texts": [
+   "Five lights on",
+   "−4° and light snow outside. Sunrise at 07:33.",
+   "Sign in to Spotify",
+   "Music",
+   "3 of 5 rooms",
+   "All speakers",
+   "Downstairs",
+   "Nothing is playing",
+   "Open the library",
+   "Bedroom display",
+   "Ready",
+   "22%",
+   "Den TV",
+   "Ready",
+   "38%",
+   "Kitchen",
+   "Ready",
+   "46%",
+   "Office",
+   "Off",
+   "30%",
+   "Soundbar",
+   "Off",
+   "Match the speakers",
+   "Put the rooms in time with your phone",
+   "Add a speaker",
+   "Look for speakers and TVs at home",
+   "Lights",
+   "5 of 11 on",
+   "Bright, Living room",
+   "Bright, Kitchen",
+   "Evening",
+   "Film night",
+   "Night light",
+   "Reading",
+   "Bathroom mirror",
+   "Off",
+   "Bedside left",
+   "Off",
+   "Bedside right",
+   "Off",
+   "Bookshelf",
+   "48%",
+   "Dining table",
+   "Off",
+   "Hallway",
+   "35%",
+   "Kitchen counter",
+   "100%",
+   "Reading lamp",
+   "72%",
+   "Studio desk",
+   "Off",
+   "Window ledge",
+   "60%",
+   "Porch",
+   "Out of reach",
+   "Bedroom",
+   "Off",
+   "0%",
+   "Kitchen",
+   "On",
+   "100%",
+   "Living room",
+   "On",
+   "64%",
+   "Studio",
+   "Off",
+   "0%",
+   "Heating",
+   "2 of 3 heating, $42.50 earned this season",
+   "Bedroom",
+   "Set to 18°",
+   "18.4°",
+   "Living room",
+   "Heating to 21°",
+   "21.2°",
+   "Studio",
+   "Heating to 20°",
+   "19.6°",
+   "Power",
+   "The meter reads 1.1 kW. The heaters report 1.3 kW.",
+   "Sensors",
+   "Hallway dimmer",
+   "Pressed Thursday, January 1 at 03:00, battery 64%",
+   "Hallway sensor",
+   "No movement, 19.4°, battery 81%",
+   "Outside",
+   "Sunrise at 07:33",
+   "−4°",
+   "Light snow",
+   "Light snow",
+   "16:00 to 00:00, 1.6 mm",
+   "−8° to −4°",
+   "Cloudy",
+   "00:00 to 12:00",
+   "−9° to −7°",
+   "Partly cloudy",
+   "12:00 to 16:00",
+   "−7° to −5°",
+   "Weather from MET Norway",
+   "Home",
+   "Shopping list",
+   "2 to buy",
+   "What happened",
+   "Everything that changed, newest first",
+   "Rules",
+   "None yet",
+   "Backups",
+   "Today at 11:07"
+  ],
+  "cards": []
+ },
+ {
+  "name": "join",
+  "now_ms": 1798751276340,
+  "shifts": [
+   {
+    "from_ms": 0,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1772938800000,
+    "minutes": -240
+   },
+   {
+    "from_ms": 1793498400000,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1793512800000,
+    "minutes": -360
+   },
+   {
+    "from_ms": 1793516400000,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1804993200000,
+    "minutes": -240
+   },
+   {
+    "from_ms": 1825552800000,
+    "minutes": -300
+   },
+   {
+    "from_ms": 1825567200000,
+    "minutes": -360
+   },
+   {
+    "from_ms": 1825570800000,
+    "minutes": -300
+   }
+  ],
+  "answers": {
+   "home": {
+    "seq": 1,
+    "items": [
+     {
+      "id": "hue.lamp0.on",
+      "name": "Reading lamp",
+      "on": true,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp0.brightness",
+      "name": "Reading lamp",
+      "number": 72,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp0.mirek",
+      "name": "Reading lamp",
+      "number": 420,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp0.color_x",
+      "name": "Reading lamp",
+      "number": 0.45,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp0.color_y",
+      "name": "Reading lamp",
+      "number": 0.41,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp1.on",
+      "name": "Hallway",
+      "on": true,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp1.brightness",
+      "name": "Hallway",
+      "number": 35,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp1.mirek",
+      "name": "Hallway",
+      "number": 300,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp1.color_x",
+      "name": "Hallway",
+      "number": 0.45,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp1.color_y",
+      "name": "Hallway",
+      "number": 0.41,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp2.on",
+      "name": "Kitchen counter",
+      "on": true,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp2.brightness",
+      "name": "Kitchen counter",
+      "number": 100,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp2.mirek",
+      "name": "Kitchen counter",
+      "number": 250,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp3.on",
+      "name": "Window ledge",
+      "on": true,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp3.brightness",
+      "name": "Window ledge",
+      "number": 60,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp3.mirek",
+      "name": "Window ledge",
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp3.color_x",
+      "name": "Window ledge",
+      "number": 0.45,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp3.color_y",
+      "name": "Window ledge",
+      "number": 0.24,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp4.on",
+      "name": "Bookshelf",
+      "on": true,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp4.brightness",
+      "name": "Bookshelf",
+      "number": 48,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp4.mirek",
+      "name": "Bookshelf",
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp4.color_x",
+      "name": "Bookshelf",
+      "number": 0.18,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp4.color_y",
+      "name": "Bookshelf",
+      "number": 0.34,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp5.on",
+      "name": "Bedside left",
+      "on": false,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp5.brightness",
+      "name": "Bedside left",
+      "number": 20,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp5.mirek",
+      "name": "Bedside left",
+      "number": 454,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp6.on",
+      "name": "Bedside right",
+      "on": false,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp6.brightness",
+      "name": "Bedside right",
+      "number": 20,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp6.mirek",
+      "name": "Bedside right",
+      "number": 454,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp6.color_x",
+      "name": "Bedside right",
+      "number": 0.45,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp6.color_y",
+      "name": "Bedside right",
+      "number": 0.41,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp7.on",
+      "name": "Dining table",
+      "on": false,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp7.brightness",
+      "name": "Dining table",
+      "number": 80,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp7.mirek",
+      "name": "Dining table",
+      "number": 366,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp7.color_x",
+      "name": "Dining table",
+      "number": 0.45,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp7.color_y",
+      "name": "Dining table",
+      "number": 0.41,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp8.on",
+      "name": "Studio desk",
+      "on": false,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp8.brightness",
+      "name": "Studio desk",
+      "number": 90,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp8.mirek",
+      "name": "Studio desk",
+      "number": 230,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp9.on",
+      "name": "Porch",
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp9.brightness",
+      "name": "Porch",
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp9.mirek",
+      "name": "Porch",
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp9.color_x",
+      "name": "Porch",
+      "number": 0.45,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp9.color_y",
+      "name": "Porch",
+      "number": 0.41,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp10.on",
+      "name": "Bathroom mirror",
+      "on": false,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp10.brightness",
+      "name": "Bathroom mirror",
+      "number": 100,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp10.mirek",
+      "name": "Bathroom mirror",
+      "number": 240,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp10.color_x",
+      "name": "Bathroom mirror",
+      "number": 0.45,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.lamp10.color_y",
+      "name": "Bathroom mirror",
+      "number": 0.41,
+      "changed_ms": 1798751275505
+     },
+     {
+      "id": "hue.group0.group_on",
+      "name": "Living room",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.group0.group_brightness",
+      "name": "Living room",
+      "number": 64,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.group1.group_on",
+      "name": "Kitchen",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.group1.group_brightness",
+      "name": "Kitchen",
+      "number": 100,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.group2.group_on",
+      "name": "Bedroom",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.group2.group_brightness",
+      "name": "Bedroom",
+      "number": 0,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.group3.group_on",
+      "name": "Studio",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.group3.group_brightness",
+      "name": "Studio",
+      "number": 0,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.scene0.scene",
+      "name": "Evening",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.scene0.scene_room",
+      "name": "Evening",
+      "text": "Living room",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.scene1.scene",
+      "name": "Bright",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.scene1.scene_room",
+      "name": "Bright",
+      "text": "Living room",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.scene2.scene",
+      "name": "Reading",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.scene2.scene_room",
+      "name": "Reading",
+      "text": "Studio",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.scene3.scene",
+      "name": "Film night",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.scene3.scene_room",
+      "name": "Film night",
+      "text": "Living room",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.scene4.scene",
+      "name": "Night light",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.scene4.scene_room",
+      "name": "Night light",
+      "text": "Bedroom",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.scene5.scene",
+      "name": "Bright",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.scene5.scene_room",
+      "name": "Bright",
+      "text": "Kitchen",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.auto0.enabled",
+      "name": "Wake up",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.auto1.enabled",
+      "name": "Lights off at midnight",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.button1.button",
+      "name": "Hallway dimmer",
+      "text": "initial_press 2026-01-01T08:00:00Z",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.power1.battery",
+      "name": "Hallway dimmer",
+      "number": 64,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hilo.2.temperature",
+      "name": "living room",
+      "number": 21.2,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hilo.2.target",
+      "name": "living room",
+      "number": 21,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hilo.2.power",
+      "name": "living room",
+      "number": 850,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hilo.3.temperature",
+      "name": "bedroom",
+      "number": 18.4,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hilo.3.target",
+      "name": "bedroom",
+      "number": 18,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hilo.3.power",
+      "name": "bedroom",
+      "number": 0,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hilo.4.temperature",
+      "name": "studio",
+      "number": 19.6,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hilo.4.target",
+      "name": "studio",
+      "number": 20,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hilo.4.power",
+      "name": "studio",
+      "number": 420,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hilo.1.power",
+      "name": "Meter",
+      "number": 1080,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "weather.temperature",
+      "name": "Outside",
+      "number": -4.2,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "weather.symbol",
+      "name": "Weather",
+      "text": "lightsnow",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "weather.wind",
+      "name": "Wind",
+      "number": 18,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "weather.humidity",
+      "name": "Outside humidity",
+      "number": 71,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "weather.cloud",
+      "name": "Cloud cover",
+      "number": 90,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "sun.up",
+      "name": "Sun is up",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "sun.rise",
+      "name": "Next sunrise",
+      "text": "2027-01-01T12:33:00.000Z",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "sun.set",
+      "name": "Next sunset",
+      "text": "2026-12-31T21:18:00.000Z",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "sun.dusk",
+      "name": "Next dusk",
+      "text": "2026-12-31T21:51:00.000Z",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "sun.dawn",
+      "name": "Next dawn",
+      "text": "2027-01-01T12:00:00.000Z",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.kitchen.chosen",
+      "name": "Kitchen",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.kitchen.connected",
+      "name": "Kitchen",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.kitchen.volume",
+      "name": "Kitchen",
+      "number": 46,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.den-tv.chosen",
+      "name": "Den TV",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.den-tv.connected",
+      "name": "Den TV",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.den-tv.volume",
+      "name": "Den TV",
+      "number": 38,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.den-tv.delay",
+      "name": "Den TV",
+      "number": 35,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.office.chosen",
+      "name": "Office",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.office.connected",
+      "name": "Office",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.office.volume",
+      "name": "Office",
+      "number": 30,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.bedroom-display.chosen",
+      "name": "Bedroom display",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.bedroom-display.connected",
+      "name": "Bedroom display",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.bedroom-display.volume",
+      "name": "Bedroom display",
+      "number": 22,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.soundbar.chosen",
+      "name": "Soundbar",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.soundbar.connected",
+      "name": "Soundbar",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "room.soundbar.volume",
+      "name": "Soundbar",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "music.account",
+      "name": "Spotify",
+      "text": "ready",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "music.sign_in",
+      "name": "Sign-in page",
+      "text": "",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "join.nursery.waiting",
+      "name": "Nursery speaker",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "join.nursery.code",
+      "name": "Nursery speaker",
+      "text": "418 203",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "group.all-speakers.rooms",
+      "name": "All speakers",
+      "text": "Kitchen, Den TV, Office, Bedroom display, Soundbar",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "group.downstairs.rooms",
+      "name": "Downstairs",
+      "text": "Kitchen, Den TV, Office",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "group.downstairs.spotify",
+      "name": "Downstairs",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "backup.last",
+      "name": "Last backup",
+      "text": "2026-12-31T16:07:55.506Z",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "backup.running",
+      "name": "Backup running",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "backup.problem",
+      "name": "Backup problem",
+      "text": "",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hilo.season.savings",
+      "name": "Earned this season",
+      "number": 42.5,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hilo.gateway.connected",
+      "name": "Hilo gateway",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "backup.good",
+      "name": "Backup",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "list.shopping",
+      "name": "Shopping list",
+      "number": 1,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "list.rules",
+      "name": "Rules",
+      "number": 1,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.sensor.motion",
+      "name": "Hallway sensor",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.warmth.temperature",
+      "name": "Hallway sensor",
+      "number": 19.4,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "hue.cell.battery",
+      "name": "Hallway sensor",
+      "number": 81,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "rule.evening.on",
+      "name": "Evening",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "rule.evening.ran",
+      "name": "Evening",
+      "text": "",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "rule.night.on",
+      "name": "Night",
+      "on": false,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "rule.night.ran",
+      "name": "Night",
+      "text": "",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "rule.hall.on",
+      "name": "Hallway at night",
+      "on": true,
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "rule.hall.ran",
+      "name": "Hallway at night",
+      "text": "",
+      "changed_ms": 1798751275506
+     },
+     {
+      "id": "music.library_account",
+      "name": "Spotify library",
+      "text": "ready",
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.can_start_spotify",
+      "name": "Starts Spotify songs",
+      "on": true,
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.library_sign_in",
+      "name": "Sign-in page",
+      "text": "",
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.queue",
+      "name": "Queue",
+      "number": 1,
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.library",
+      "name": "Library",
+      "number": 1,
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.found",
+      "name": "Search",
+      "number": 0,
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.shuffle",
+      "name": "Shuffle",
+      "on": false,
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.repeat",
+      "name": "Repeat",
+      "text": "off",
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.crossfade",
+      "name": "Crossfade",
+      "number": 0,
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.problem",
+      "name": "Problem",
+      "text": "",
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.playing",
+      "name": "music.playing",
+      "on": true,
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.source",
+      "name": "music.source",
+      "text": "track",
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.title",
+      "name": "music.title",
+      "text": "Slow Lantern",
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.station",
+      "name": "music.station",
+      "text": "",
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.artists",
+      "name": "music.artists",
+      "text": "The Paper Harbour",
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.art",
+      "name": "music.art",
+      "text": "/art/0.svg",
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.length",
+      "name": "music.length",
+      "number": 150,
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.started_ms",
+      "name": "music.started_ms",
+      "number": 1798751227513,
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.position",
+      "name": "music.position",
+      "number": 48,
+      "changed_ms": 1798751275513
+     },
+     {
+      "id": "music.to_match",
+      "name": "Songs to look for",
+      "number": 56,
+      "changed_ms": 1798751275514
+     },
+     {
+      "id": "music.radio",
+      "name": "Radio",
+      "text": "",
+      "changed_ms": 1798751275514
+     },
+     {
+      "id": "music.on_air",
+      "name": "On air",
+      "text": "",
+      "changed_ms": 1798751275514
+     },
+     {
+      "id": "music.clip_every",
+      "name": "Songs between clips",
+      "number": 5,
+      "changed_ms": 1798751275514
+     },
+     {
+      "id": "music.blend",
+      "name": "Blend",
+      "on": true,
+      "changed_ms": 1798751275514
+     },
+     {
+      "id": "music.level_clips",
+      "name": "Level clips",
+      "on": false,
+      "changed_ms": 1798751275514
+     },
+     {
+      "id": "music.level_songs",
+      "name": "Level songs",
+      "on": true,
+      "changed_ms": 1798751275514
+     },
+     {
+      "id": "tune.stage",
+      "name": "Timing",
+      "text": "idle",
+      "changed_ms": 1798751275515
+     }
+    ]
+   },
+   "hours": [
+    {
+     "time": "2026-12-31T21:00:00.000Z",
+     "temperature": -4,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2026-12-31T22:00:00.000Z",
+     "temperature": -4.623373666926138,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2026-12-31T23:00:00.000Z",
+     "temperature": -5.237019796272614,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T00:00:00.000Z",
+     "temperature": -5.831362645430238,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T01:00:00.000Z",
+     "temperature": -6.397127693021015,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T02:00:00.000Z",
+     "temperature": -6.925486364702311,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T03:00:00.000Z",
+     "temperature": -7.4081938001166705,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T04:00:00.000Z",
+     "temperature": -7.837717511180135,
+     "symbol": "lightsnow",
+     "rain": 0.2
+    },
+    {
+     "time": "2027-01-01T05:00:00.000Z",
+     "temperature": -8.207354924039482,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T06:00:00.000Z",
+     "temperature": -8.511337970495475,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T07:00:00.000Z",
+     "temperature": -8.744923096777931,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T08:00:00.000Z",
+     "temperature": -8.904465285115778,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T09:00:00.000Z",
+     "temperature": -8.987474933020273,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T10:00:00.000Z",
+     "temperature": -8.992656702699158,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T11:00:00.000Z",
+     "temperature": -8.919929734369685,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T12:00:00.000Z",
+     "temperature": -8.77042890804847,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T13:00:00.000Z",
+     "temperature": -8.546487134128409,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T14:00:00.000Z",
+     "temperature": -8.25159894909226,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T15:00:00.000Z",
+     "temperature": -7.890365984439606,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T16:00:00.000Z",
+     "temperature": -7.468425159766359,
+     "symbol": "cloudy",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T17:00:00.000Z",
+     "temperature": -6.992360720519782,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T18:00:00.000Z",
+     "temperature": -6.469601493050446,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T19:00:00.000Z",
+     "temperature": -5.908304960261658,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T20:00:00.000Z",
+     "temperature": -5.317229966817104,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T21:00:00.000Z",
+     "temperature": -4.705600040299336,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T22:00:00.000Z",
+     "temperature": -4.082959461146739,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-01T23:00:00.000Z",
+     "temperature": -3.459024327349458,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T00:00:00.000Z",
+     "temperature": -2.843530937989891,
+     "symbol": "partlycloudy_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T01:00:00.000Z",
+     "temperature": -2.2460838615519005,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T02:00:00.000Z",
+     "temperature": -1.676006059841955,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T03:00:00.000Z",
+     "temperature": -1.1421934062882815,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T04:00:00.000Z",
+     "temperature": -0.6529758688113199,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T05:00:00.000Z",
+     "temperature": -0.21598752346035877,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T06:00:00.000Z",
+     "temperature": 0.1619525727899367,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T07:00:00.000Z",
+     "temperature": 0.4749467911429175,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T08:00:00.000Z",
+     "temperature": 0.718110961504812,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T09:00:00.000Z",
+     "temperature": 0.887650588325485,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T10:00:00.000Z",
+     "temperature": 0.9809200624323964,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T11:00:00.000Z",
+     "temperature": 0.9964639448768899,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T12:00:00.000Z",
+     "temperature": 0.9340396785722058,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T13:00:00.000Z",
+     "temperature": 0.7946213733156924,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T14:00:00.000Z",
+     "temperature": 0.5803846051312185,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T15:00:00.000Z",
+     "temperature": 0.29467246713296014,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T16:00:00.000Z",
+     "temperature": -0.058056598324517594,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T17:00:00.000Z",
+     "temperature": -0.47229837214804027,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T18:00:00.000Z",
+     "temperature": -0.9415887500038407,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T19:00:00.000Z",
+     "temperature": -1.458604612503708,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T20:00:00.000Z",
+     "temperature": -2.0152781000337647,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T21:00:00.000Z",
+     "temperature": -2.6029225090053707,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T22:00:00.000Z",
+     "temperature": -3.212367844959285,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-02T23:00:00.000Z",
+     "temperature": -3.8341039172622158,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T00:00:00.000Z",
+     "temperature": -4.458428742450889,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T01:00:00.000Z",
+     "temperature": -5.075599940439078,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T02:00:00.000Z",
+     "temperature": -5.675986761100427,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T03:00:00.000Z",
+     "temperature": -6.250220368903088,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T04:00:00.000Z",
+     "temperature": -6.789340040454701,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T05:00:00.000Z",
+     "temperature": -7.284932993593945,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T06:00:00.000Z",
+     "temperature": -7.729265666042437,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T07:00:00.000Z",
+     "temperature": -8.115404395057528,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T08:00:00.000Z",
+     "temperature": -8.437323614920377,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T09:00:00.000Z",
+     "temperature": -8.689999883873694,
+     "symbol": "clearsky_night",
+     "rain": 0
+    },
+    {
+     "time": "2027-01-03T10:00:00.000Z",
+     "temperature": -8.869490273250232,
+     "symbol": "clearsky_night",
+     "rain": 0
+    }
+   ],
+   "list": {
+    "version": 1,
+    "items": [
+     {
+      "id": 1,
+      "name": "Oat milk",
+      "done": false
+     },
+     {
+      "id": 2,
+      "name": "Coffee beans",
+      "done": false
+     },
+     {
+      "id": 3,
+      "name": "Lemons",
+      "done": true
+     }
+    ]
+   },
+   "radio": {
+    "stations": [
+     {
+      "id": "harbour",
+      "name": "Harbour FM",
+      "clips": 40
+     },
+     {
+      "id": "neon",
+      "name": "Neon City",
+      "clips": 53
+     },
+     {
+      "id": "vinyl",
+      "name": "Vinyl House",
+      "clips": 66
+     },
+     {
+      "id": "northern",
+      "name": "Northern Lights",
+      "clips": 79
+     },
+     {
+      "id": "cafe",
+      "name": "Corner Café",
+      "clips": 92
+     },
+     {
+      "id": "static",
+      "name": "Static",
+      "clips": 105
+     },
+     {
+      "id": "sunday",
+      "name": "Sunday Drive",
+      "clips": 118
+     },
+     {
+      "id": "orbit",
+      "name": "Orbit One",
+      "clips": 131
+     },
+     {
+      "id": "paper",
+      "name": "Paper Radio",
+      "clips": 144
+     }
+    ],
+    "station": "",
+    "every": 5,
+    "blend": true,
+    "level_songs": true,
+    "level_clips": false
+   }
+  },
+  "texts": [
+   "Music in three rooms and five lights on",
+   "−4° and light snow outside. Sunrise at 07:33.",
+   "Connect Nursery speaker",
+   "Music",
+   "3 of 5 rooms",
+   "All speakers",
+   "Downstairs",
+   "Slow Lantern",
+   "The Paper Harbour",
+   "My Radio",
+   "Songs you like, with clips between them",
+   "Bedroom display",
+   "Playing",
+   "22%",
+   "Den TV",
+   "Playing",
+   "38%",
+   "Kitchen",
+   "Playing",
+   "46%",
+   "Office",
+   "Off",
+   "30%",
+   "Soundbar",
+   "Off",
+   "Match the speakers",
+   "Put the rooms in time with your phone",
+   "Add a speaker",
+   "Look for speakers and TVs at home",
+   "Lights",
+   "5 of 11 on",
+   "Bright, Living room",
+   "Bright, Kitchen",
+   "Evening",
+   "Film night",
+   "Night light",
+   "Reading",
+   "Bathroom mirror",
+   "Off",
+   "Bedside left",
+   "Off",
+   "Bedside right",
+   "Off",
+   "Bookshelf",
+   "48%",
+   "Dining table",
+   "Off",
+   "Hallway",
+   "35%",
+   "Kitchen counter",
+   "100%",
+   "Reading lamp",
+   "72%",
+   "Studio desk",
+   "Off",
+   "Window ledge",
+   "60%",
+   "Porch",
+   "Out of reach",
+   "Bedroom",
+   "Off",
+   "0%",
+   "Kitchen",
+   "On",
+   "100%",
+   "Living room",
+   "On",
+   "64%",
+   "Studio",
+   "Off",
+   "0%",
+   "Heating",
+   "2 of 3 heating, $42.50 earned this season",
+   "Bedroom",
+   "Set to 18°",
+   "18.4°",
+   "Living room",
+   "Heating to 21°",
+   "21.2°",
+   "Studio",
+   "Heating to 20°",
+   "19.6°",
+   "Power",
+   "The meter reads 1.1 kW. The heaters report 1.3 kW.",
+   "Sensors",
+   "Hallway dimmer",
+   "Pressed Thursday, January 1 at 03:00, battery 64%",
+   "Hallway sensor",
+   "No movement, 19.4°, battery 81%",
+   "Outside",
+   "Sunrise at 07:33",
+   "−4°",
+   "Light snow",
+   "Light snow",
+   "16:00 to 00:00, 1.6 mm",
+   "−8° to −4°",
+   "Cloudy",
+   "00:00 to 12:00",
+   "−9° to −7°",
+   "Partly cloudy",
+   "12:00 to 16:00",
+   "−7° to −5°",
+   "Weather from MET Norway",
+   "Home",
+   "Shopping list",
+   "2 to buy",
+   "What happened",
+   "Everything that changed, newest first",
+   "Rules",
+   "2 of 3 on",
+   "Backups",
+   "Today at 11:07"
+  ],
+  "cards": []
+ }
+]

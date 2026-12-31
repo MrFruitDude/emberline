@@ -1,0 +1,110 @@
+/// Numbers, times and lists as people read them. The page says the same in `web/src/home/model.ts`,
+/// and `face/told.json` holds both to it.
+namespace face
+
+pub const MINUS: str = "\u{2212}"
+
+pub fn upper(s: str) -> str {
+    if s.is_empty() || s.byte(0) < 'a' || s.byte(0) > 'z' { return s.clone() }
+    let first = std.text.ascii_upper_str(s[0..1].clone())
+    "$first${s[1..s.len()]}"
+}
+
+pub fn listed(names: Vec<str>) -> str {
+    if names.len() < 2 { return std.text.join(names, "") }
+    let last = names.len() - 1
+    "${std.text.join(names.slice(0, last), ", ")} and ${names[last]}"
+}
+
+const NUMBERS: [str; 10] = ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+
+pub fn counted(n: u64, one: str) -> str {
+    let many = if n < 10 { NUMBERS[n].clone() } else { "$n" }
+    let s = if n == 1 { "" } else { "s" }
+    "$many $one$s"
+}
+
+/// The nearest whole number, and the higher one of two that are as near. JavaScript does the same.
+pub fn whole(x: f64) -> i64 { std.f64.floor(x + 0.5).to_i64() }
+
+/// `x` with this many decimals. The decision is exact, so 1.45 becomes 1.4: it is a little less than
+/// it looks.
+pub fn fixed(x: f64, places: u64) -> str {
+    let scale: i64 = 1
+    for _ in 0..places { scale *= 10 }
+    let size = std.f64.abs(x)
+    let n = std.f64.floor(size * scale.to_f64())
+    if std.f64.fma(size, scale.to_f64(), 0.0 - (n + 0.5)) >= 0.0 { n += 1.0 }
+    let all = n.to_i64()
+    let sign = if x < 0.0 && all > 0 { "-" } else { "" }
+    if places == 0 { return "$sign$all" }
+    let tail = "${all % scale}"
+    while tail.len() < places { tail = "0$tail" }
+    "$sign${all / scale}.$tail"
+}
+
+/// A temperature with one decimal at most.
+pub fn degrees(x: f64) -> str {
+    let tenths = whole(std.f64.abs(x) * 10.0)
+    let sign = if x < 0.0 && tenths > 0 { MINUS } else { "" }
+    let tail = if tenths % 10 == 0 { "" } else { ".${tenths % 10}" }
+    "$sign${tenths / 10}$tail\u{B0}"
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// 65 seconds as `1:05`.
+pub fn duration(seconds: f64) -> str {
+    let s = std.num.max(0i64, std.f64.floor(seconds).to_i64())
+    let h = s / 3600
+    if h > 0 { return "$h:${two(s % 3600 / 60)}:${two(s % 60)}" }
+    "${s / 60}:${two(s % 60)}"
+}
+
+// ---- times
+
+/// From this moment on, local time is this far ahead of UTC.
+@derive(std.Json, Copy, Eq)
+pub struct Shift { pub from_ms: i64, pub minutes: i64 }
+
+/// The moment, and how local time follows from it.
+pub struct Now { pub ms: i64, pub shifts: Vec<Shift> }
+
+pub fn Now.local(now: Now, ms: i64) -> std.time.DateTime {
+    let minutes: i64 = 0
+    for s in now.shifts { if s.from_ms <= ms { minutes = s.minutes } }
+    std.time.at_offset(std.time.Timestamp { ns: ms * 1_000_000 }, minutes * 60)
+}
+
+/// The moment that a text such as `2026-01-01T08:00:00Z` names.
+pub fn moment(at: str) -> Option<i64> {
+    let t = std.time.parse_rfc3339(at) catch { _ => return .None }
+    .Some(t.ns / 1_000_000)
+}
+
+pub fn Now.clock(now: Now, ms: i64) -> str {
+    let t = now.local(ms).time
+    let h: u8 = t.hour
+    let m: u8 = t.minute
+    "${if h < 10 { "0" } else { "" }}$h:${if m < 10 { "0" } else { "" }}$m"
+}
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// "Today", "Yesterday", "Tomorrow" or "Monday, January 4".
+pub fn Now.day(now: Now, ms: i64) -> str {
+    let d = now.local(ms).date
+    let ago = std.time.days_from_civil(now.local(now.ms).date) - std.time.days_from_civil(d)
+    if ago == 0 { return "Today" }
+    if ago == 1 { return "Yesterday" }
+    if ago == -1 { return "Tomorrow" }
+    let month: u8 = d.month
+    let day: u8 = d.day
+    "${std.time.weekday_long(std.time.weekday(d))}, ${MONTHS[month.to_u64() - 1]} $day"
+}
+
+/// The same inside a sentence.
+pub fn Now.day_inside(now: Now, ms: i64) -> str {
+    let d = now.day(ms)
+    if d == "Today" || d == "Yesterday" || d == "Tomorrow" { std.text.ascii_lower_str(d) } else { d }
+}

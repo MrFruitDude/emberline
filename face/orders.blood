@@ -1,0 +1,147 @@
+/// Everything a person can ask of the home, each with what it should change. That is shown at once, and
+/// taken back when the home refuses or says nothing. `web/src/home/actions.ts` does the same for the page.
+namespace face
+
+@derive(std.Json)
+pub struct Order {
+    /// `lamp`, `dim`, `warmth`, `colour`, `tint`, `lights-off`, `scene`, `speaker`, `volume`,
+    /// `all-volumes`, `delay`, `group`, `music`, `seek`, `shuffle`, `repeat`, `radio`, `love`, `queue-go`,
+    /// `queue-app` for one of the Spotify app, `queue-remove`, `queue-move`, `queue-clear` or `heat`.
+    pub order: str
+    pub id: str = ""
+    /// The id is a room of lamps, and not one lamp.
+    pub group: bool = false
+    pub on: Option<bool> = .None
+    pub number: Option<f64> = .None
+    pub word: str = ""
+}
+
+/// A message for the server. The answer goes to `Home.answered` with the same number.
+@derive(std.Json)
+pub struct Post { pub order: u64, pub path: str, pub body: str }
+
+const GONE: str = "The server did not answer. Check that this device is on your Tailscale network."
+
+fn yes(on: bool) -> core.Value { .Switch(on) }
+
+fn Home.post(mut h: Home, path: str, body: str, hopes: Vec<(str, core.Value)>, now_ms: i64) -> Post {
+    h.orders += 1
+    for hope in hopes { h.hope(h.orders, hope.0, hope.1, now_ms) }
+    Post { order: h.orders, path: path.clone(), body: body.clone() }
+}
+
+/// `{"on":true` and what is given, for a lamp or a room of lamps.
+fn Home.light(mut h: Home, o: Order, body: str, hopes: Vec<(str, core.Value)>, now_ms: i64) -> Vec<Post> {
+    let part = if o.group { "group_" } else { "" }
+    let kind = if o.group { "group" } else { "light" }
+    let at = "hue.${o.id}.${part}on"
+    if h.flag(at).is_none() {
+        let name = if h.items.get_view(at) is .Some(i) { i.name.clone() } else { "That lamp" }
+        h.say("$name is out of reach. Check that it has power.", now_ms)
+        return []
+    }
+    [h.post("/api/hue/$kind/${o.id}", body, hopes, now_ms)]
+}
+
+/// The colours that have a button of their own. `at` is the angle on the colour wheel.
+pub const TINTS: [(str, f64, f64, str); 6] = [
+    ("Candle", 454.0, 0.0, "#ffb45e"), ("Warm white", 366.0, 0.0, "#ffd6a0"), ("Daylight", 200.0, 0.0, "#fff1e4"),
+    ("Rose", 0.45, 0.24, "#ff6fa5"), ("Teal", 0.18, 0.34, "#3fd9c4"), ("Blue", 0.17, 0.1, "#4a6bff"),
+]
+
+fn Home.tint(mut h: Home, o: Order, mirek: f64, x: f64, y: f64, now_ms: i64) -> Vec<Post> {
+    let part = if o.group { "group_" } else { "" }
+    let hopes: Vec<(str, core.Value)> = [("hue.${o.id}.${part}on", yes(true))]
+    let body = if mirek > 0.0 { "{\"on\":true,\"mirek\":$mirek}" } else { "{\"on\":true,\"x\":$x,\"y\":$y}" }
+    if !o.group {
+        if mirek > 0.0 { hopes.push(("hue.${o.id}.mirek", .Number(mirek))) } else {
+            hopes.push(("hue.${o.id}.mirek", .Unknown))
+            hopes.push(("hue.${o.id}.color_x", .Number(x)))
+            hopes.push(("hue.${o.id}.color_y", .Number(y)))
+        }
+    }
+    h.light(o, body, hopes, now_ms)
+}
+
+pub fn Home.ask(mut h: Home, o: Order, now_ms: i64) -> Vec<Post> {
+    let number = o.number ?? 0.0
+    let on = o.on ?? true
+    let part = if o.group { "group_" } else { "" }
+    match o.order {
+        "lamp" => h.light(o, "{\"on\":$on}", [("hue.${o.id}.${part}on", yes(on))], now_ms)
+        "dim" => {
+            let p = std.f64.clamp(number, 1.0, 100.0)
+            h.light(o, "{\"on\":true,\"percent\":$p}", [("hue.${o.id}.${part}on", yes(true)), ("hue.${o.id}.${part}brightness", .Number(p))], now_ms)
+        }
+        // Lamps count in mirek, and people read kelvin on the box.
+        "warmth" => h.tint(o, std.f64.max(153.0, whole(1_000_000.0 / std.f64.max(number, 1000.0)).to_f64()), 0.0, 0.0, now_ms)
+        "colour" => {
+            let c = colour_at(number)
+            h.tint(o, 0.0, c.0, c.1, now_ms)
+        }
+        "tint" => {
+            for t in TINTS { if t.0 == o.word { return if t.2 == 0.0 { h.tint(o, t.1, 0.0, 0.0, now_ms) } else { h.tint(o, 0.0, t.1, t.2, now_ms) } } }
+            []
+        }
+        "lights-off" => {
+            let out: Vec<Post> = []
+            for l in h.lamps() { if l.on == .Some(true) { out.append_move(h.ask(Order { order: "lamp", id: l.id.clone(), on: .Some(false) }, now_ms)) } }
+            out
+        }
+        "scene" => [h.post("/api/hue/scene/${o.id}", "{}", [], now_ms)]
+        "speaker" => [h.post("/api/room/${o.id}", "{\"on\":$on}", [("room.${o.id}.chosen", yes(on))], now_ms)]
+        "volume" => [h.post("/api/room/${o.id}", "{\"volume\":$number}", [("room.${o.id}.volume", .Number(number))], now_ms)]
+        "all-volumes" => [h.post("/api/volume", "{\"percent\":$number}", [], now_ms)]
+        "group" => {
+            let all = h.speakers()
+            let hopes: Vec<(str, core.Value)> = []
+            for g in h.groups(all) { if g.id == o.id { for s in all { hopes.push(("room.${s.id}.chosen", yes(g.rooms.contains(s.id)))) } } }
+            [h.post("/api/group/${o.id}", "{\"choose\":true}", hopes, now_ms)]
+        }
+        "music" => {
+            let hopes: Vec<(str, core.Value)> = []
+            if o.word == "play" || o.word == "pause" { hopes.push(("music.playing", yes(o.word == "play"))) }
+            [h.post("/api/music/control", "{\"op\":${std.json.encode(o.word)}}", hopes, now_ms)]
+        }
+        "seek" => [h.post("/api/music/control", "{\"op\":\"seek\",\"seconds\":$number}", [], now_ms)]
+        "shuffle" => [h.post("/api/music/queue", "{\"op\":\"shuffle\",\"on\":$on}", [("music.shuffle", yes(on))], now_ms)]
+        "repeat" => [h.post("/api/music/queue", "{\"op\":\"repeat\",\"how\":${std.json.encode(o.word)}}", [("music.repeat", .Text(o.word.clone()))], now_ms)]
+        "delay" => [h.post("/api/room/${o.id}", "{\"delay\":$number}", [("room.${o.id}.delay", .Number(number))], now_ms)]
+        // `any` is My Radio, which changes its stations by itself. Nothing turns the radio off.
+        "radio" => [h.post("/api/music/radio", "{\"station\":${std.json.encode(o.word)}}", [("music.radio", .Text(o.word.clone()))], now_ms)]
+        "love" => [h.post("/api/music/favourite", "{\"uri\":${std.json.encode(o.word)},\"on\":$on}", if o.word == h.words("music.uri") { [("music.favourite", yes(on))] } else { [] }, now_ms)]
+        "queue-go" => [h.post("/api/music/queue", "{\"op\":\"go\",\"id\":${o.id}}", [], now_ms)]
+        "queue-app" => [h.post("/api/music/queue", "{\"op\":\"go\",\"key\":${std.json.encode(o.id)}}", [], now_ms)]
+        "queue-remove" => [h.post("/api/music/queue", "{\"op\":\"remove\",\"id\":${o.id}}", [], now_ms)]
+        "queue-move" => [h.post("/api/music/queue", "{\"op\":\"move\",\"id\":${o.id},\"to\":$number}", [], now_ms)]
+        "queue-clear" => [h.post("/api/music/queue", "{\"op\":\"clear\"}", [], now_ms)]
+        "heat" => {
+            let p = h.post("/api/hilo/target/${o.id}", "{\"celsius\":$number}", [("hilo.${o.id}.target", .Number(number))], now_ms)
+            for t in h.thermostats() { if t.id == o.id { h.then.push((p.order, "${t.name} is set to ${degrees(number)}")) } }
+            [p]
+        }
+        _ => []
+    }
+}
+
+/// What came back for an order. `status` is 0 when nothing did.
+pub fn Home.answered(mut h: Home, order: u64, status: u64, said: str, now_ms: i64) {
+    let then = ""
+    for t in h.then { if t.0 == order { then = t.1.clone() } }
+    h.then.retain { t => t.0 != order }
+    if status >= 200 && status < 300 {
+        if !then.is_empty() { h.say(then, now_ms) }
+        return
+    }
+    h.hopes.retain { hope => hope.order != order }
+    let why = said.trim()
+    h.say(if status == 0 { GONE.clone() } else if why.is_empty() { "That did not work: $status" } else { "That did not work: $why" }, now_ms)
+}
+
+/// The connection ended. `status` is what the server answered, or 0 when it did not.
+pub fn Home.lost(mut h: Home, status: u64) {
+    h.link = .Down
+    h.notice = if status == 403 { "This account may not control this home." } else if status != 0 { "The server had a problem." } else { "No connection to your home. Trying again." }
+    h.notice_until_ms = 0
+    h.told_lost = true
+}

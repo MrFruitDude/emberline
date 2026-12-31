@@ -1,0 +1,71 @@
+/// One home behind a number. Everything goes in and out as JSON.
+namespace face.door
+
+priv struct Held { home: face.Home, shifts: Vec<face.Shift>, out: str }
+
+@derive(std.Json)
+priv struct Answer { order: u64, status: u64, said: str }
+
+@derive(std.Json)
+priv struct Got { name: str, status: u64, body: str }
+
+/// Opens a home that knows nothing yet. 0 when there is no memory for it.
+@export("face_open") pub fn open() -> u64 {
+    match std.hot.try_box_new(Held { home: face.Home.new(), shifts: [], out: "" }) { .Ok(at) => at, .Err(_) => 0 }
+}
+
+@export("face_close") pub fn close(at: u64) { let _ = std.hot.try_box_drop<Held>(at) }
+
+priv fn act(mut h: Held, what: u32, said: str, now_ms: i64) -> str fails { std.json.Bad } {
+    match what {
+        // When local time shifts, for the next months.
+        1 => { h.shifts = std.json.decode<Vec<face.Shift>>(said)?; "" }
+        // Everything there is, and later what changed.
+        2 | 3 => { h.home.take(std.json.decode<face.News>(said)?, what == 2); "" }
+        4 => std.json.encode(h.home.ask(std.json.decode<face.Order>(said)?, now_ms))
+        5 => {
+            let a = std.json.decode<Answer>(said)?
+            h.home.answered(a.order, a.status, a.said, now_ms)
+            ""
+        }
+        // The first screen.
+        6 => std.json.encode(h.home.screen(face.Now { ms: now_ms, shifts: h.shifts.clone() }))
+        // The time is up for something. Answers when to call again, or 0.
+        7 => "${h.home.wait(now_ms)}"
+        // The connection is lost.
+        8 => { h.home.lost(std.num.parse_u64(said) ?? 0); "" }
+        // The card that is open, or none.
+        9 => { h.home.open = std.json.decode<face.Open>(said)?; "" }
+        10 => std.json.encode(h.home.card())
+        // What has to be read now, and what came back.
+        11 => std.json.encode(h.home.reads())
+        12 => {
+            let g = std.json.decode<Got>(said)?
+            h.home.got(g.name, g.status, g.body)
+            ""
+        }
+        13 => { h.home.again(); "" }
+        // The home as it was last time.
+        14 => { h.home.remember(std.json.decode<face.News>(said)?); "" }
+        _ => ""
+    }
+}
+
+/// Does `what` and answers how many bytes there are to read, or -1 when `said` makes no sense.
+@export("face_do") pub fn do_it(at: u64, what: u32, said: [u8], now_ms: i64) -> i64 {
+    std.hot.try_with_box_mut<Held, i64>(at) { mut h =>
+        let text = std.text.from_utf8_slice(said) catch { _ => return -1 }
+        h.out = act(mut h, what, text, now_ms) catch { _ => return -1 }
+        h.out.len().to_i64()
+    } ?? -1
+}
+
+/// Copies the last answer.
+@export("face_read") pub fn read(at: u64, mut into: [u8]) -> i64 {
+    std.hot.try_with_box<Held, i64>(at) { h =>
+        let from = std.bytes.of_str(h.out)
+        let n = std.num.min(from.len(), into.len)
+        for i in 0..n { into[i] = from[i] }
+        n.to_i64()
+    } ?? -1
+}

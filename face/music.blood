@@ -1,0 +1,134 @@
+/// What is playing, and the rooms it plays in.
+namespace face
+
+@derive(std.Json)
+pub struct Speaker {
+    pub id: str
+    pub name: str
+    /// `speaker`, `display`, `tv` or `soundbar`.
+    pub kind: str
+    pub chosen: bool
+    pub connected: bool
+    pub volume: Option<f64>
+    /// Music is coming out of it now.
+    pub playing: bool
+    pub state: str
+}
+
+/// Whether one of these stands alone in the name.
+fn has_word(name: str, words: [str]) -> bool {
+    let word = ""
+    let all = "${std.text.ascii_lower_str(name)} "
+    for i in 0..all.len() {
+        let b = all.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' { word.push(all[i..i + 1]); continue }
+        for w in words { if w == word { return true } }
+        word = ""
+    }
+    false
+}
+
+fn speaker_kind(name: str, said: str) -> str {
+    if said == "speaker" || said == "display" || said == "tv" || said == "soundbar" { return said.clone() }
+    if has_word(name, ["tv", "television"]) { return "tv" }
+    let low = std.text.ascii_lower_str(name)
+    if low.contains("soundbar") || low.contains("sound bar") { return "soundbar" }
+    if has_word(name, ["display", "screen", "hub", "portal"]) { return "display" }
+    "speaker"
+}
+
+pub fn Home.speakers(h: Home) -> Vec<Speaker> {
+    let out: Vec<Speaker> = []
+    let music = h.flag("music.playing") == .Some(true)
+    for n in h.each("room.", ".chosen") {
+        // One that was taken out leaves an empty value behind until the next start.
+        let .Some(chosen) = h.flag("room.${n.id}.chosen") else { continue }
+        let connected = h.flag("room.${n.id}.connected") != .Some(false)
+        let playing = chosen && connected && music
+        let state = if !chosen { "Off" } else if music && !connected { "Waiting for the speaker" } else if playing { "Playing" } else { "Ready" }
+        out.push(Speaker { id: n.id.clone(), name: n.name.clone(), kind: speaker_kind(n.name, h.words("room.${n.id}.kind")), chosen, connected, volume: h.number("room.${n.id}.volume"), playing, state })
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct Group { pub id: str, pub name: str, pub rooms: Vec<str>, pub chosen: bool }
+
+pub fn Home.groups(h: Home, all: Vec<Speaker>) -> Vec<Group> {
+    let first: Vec<Group> = []
+    let rest: Vec<Group> = []
+    for n in h.each("group.", ".rooms") {
+        let told = h.words("group.${n.id}.rooms")
+        if told.is_empty() { continue }
+        // A speaker's name may itself contain a comma, so look for names instead of cutting at commas.
+        let names = ", $told, "
+        let rooms = [s.id.clone() for s in all if names.contains(", ${s.name}, ")]
+        let chosen = !rooms.is_empty()
+        for s in all { if s.chosen != rooms.contains(s.id) { chosen = false } }
+        let g = Group { id: n.id.clone(), name: n.name.clone(), rooms, chosen }
+        if n.id == "all-speakers" { first.push(move g) } else { rest.push(move g) }
+    }
+    first.append_move(move rest)
+    first
+}
+
+@derive(std.Json)
+pub struct Song {
+    /// Empty while nothing is playing or paused.
+    pub title: str
+    pub about: str
+    /// The line under the title on the first screen, which also says when it is paused.
+    pub line: str
+    pub artists: str
+    pub art: str
+    pub source: str
+    pub playing: bool
+    pub length: f64
+    /// When it began, so the place in it needs no messages.
+    pub started_ms: f64
+    pub position: f64
+    pub can_seek: bool
+    /// Its order can be mixed and repeated from here.
+    pub can_order: bool
+    pub can_skip: bool
+    pub shuffle: bool
+    /// `off`, `all` or `one`.
+    pub repeats: str
+    pub problem: str
+}
+
+/// Spotify never tells an app what is in the playlists it makes itself. That is about the open
+/// playlist, and no problem of the music.
+const HIDDEN: str = "Spotify does not show the songs of this playlist"
+
+pub fn Home.song(h: Home) -> Song {
+    let playing = h.flag("music.playing")
+    let station = h.words("music.station")
+    let song = h.words("music.title")
+    let artists = h.words("music.artists")
+    let source = h.words("music.source")
+    let title = if playing.is_none() { "" } else if song.is_empty() { station.clone() } else { song.clone() }
+    let parts: Vec<str> = []
+    if !artists.is_empty() { parts.push(artists.clone()) }
+    if !song.is_empty() && !station.is_empty() { parts.push(station.clone()) }
+    let about = if source == "clip" { "Between songs" } else { std.text.join(parts, ", ") }
+    let line = "Open the library"
+    if !title.is_empty() {
+        line = if about.is_empty() && source == "spotify" { "From Spotify" } else { about.clone() }
+        if playing != .Some(true) { line.push(if about.is_empty() { "Paused" } else { ", paused" }) }
+    }
+    let problem = h.words("music.problem")
+    let repeat = h.words("music.repeat")
+    Song {
+        title, about, line, art: h.words("music.art"), playing: playing == .Some(true),
+        artists: if source == "clip" { "" } else { artists },
+        length: h.number("music.length") ?? 0.0, started_ms: h.number("music.started_ms") ?? 0.0, position: h.number("music.position") ?? 0.0,
+        // An older server does not say it.
+        can_seek: h.flag("music.can_seek") ?? (source == "recording" || source == "episode"),
+        can_order: source != "spotify" || h.words("music.led_by") == "spotify",
+        // Spotify leads what was started in its app. Without the library's sign-in, nobody here can skip.
+        can_skip: source != "spotify" || h.words("music.library_account") == "ready",
+        shuffle: h.flag("music.shuffle") == .Some(true), repeats: if repeat.is_empty() { "off" } else { repeat },
+        problem: if problem.starts_with(HIDDEN) { "" } else { problem }, source,
+    }
+}

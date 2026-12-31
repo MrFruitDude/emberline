@@ -14,3 +14,9 @@ __pycache__/
 
 # Built with Bun or npm in web/. The result is committed in page/
 node_modules/
+app/build/
+app/*.xcodeproj/
+
+# The app. face.sh makes these
+!app/**/Contents.json
+!face/told.json

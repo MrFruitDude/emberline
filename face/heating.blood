@@ -1,0 +1,102 @@
+/// Thermostats, the power meter, and the hours in which Hilo asks homes to heat less.
+namespace face
+
+@derive(std.Json)
+pub struct Thermostat {
+    pub id: str
+    pub name: str
+    pub now: Option<f64>
+    pub goal: Option<f64>
+    pub heating: bool
+    pub state: str
+}
+
+pub fn Home.thermostats(h: Home) -> Vec<Thermostat> {
+    let out: Vec<Thermostat> = []
+    for n in h.each("hilo.", ".target") {
+        let now = h.number("hilo.${n.id}.temperature")
+        let goal = h.number("hilo.${n.id}.target")
+        let heating = (h.number("hilo.${n.id}.power") ?? 0.0) != 0.0
+        let state = "Out of reach"
+        if now.is_some() && goal is .Some(g) { state = if heating { "Heating to ${degrees(g)}" } else { "Set to ${degrees(g)}" } }
+        out.push(Thermostat { id: n.id.clone(), name: upper(n.name), now, goal, heating, state })
+    }
+    out
+}
+
+/// The meter is the one with power and no temperature to set.
+fn Home.meter(h: Home) -> str {
+    for n in h.each("hilo.", ".power") { if !h.has("hilo.${n.id}.target") { return n.id.clone() } }
+    ""
+}
+
+/// The meter and the heaters are separate readings, and the meter can be the lower one. So each is told
+/// by itself, never as a part of the other.
+fn Home.power(h: Home, meter: str) -> str {
+    let parts: Vec<str> = []
+    if !meter.is_empty() { if h.number("hilo.$meter.power") is .Some(w) { parts.push("The meter reads ${fixed(w / 1000.0, 1)}\u{A0}kW.") } }
+    let sum = 0.0
+    for n in h.each("hilo.", ".target") { sum += h.number("hilo.${n.id}.power") ?? 0.0 }
+    if sum != 0.0 { parts.push("The heaters report ${fixed(sum / 1000.0, 1)}\u{A0}kW.") }
+    std.text.join(parts, " ")
+}
+
+@derive(std.Json)
+pub struct Challenge { pub about: str, pub joined: bool, pub running: bool }
+
+fn Home.challenge(h: Home, now: Now) -> Option<Challenge> {
+    let phase = h.words("hilo.challenge.phase")
+    if phase.is_empty() || phase == "none" { return .None }
+    let at = [h.words("hilo.challenge.start"), h.words("hilo.challenge.end"), h.words("hilo.challenge.recovery")]
+    let told = ["", "", ""]
+    for i in 0..3u64 { if moment(at[i]) is .Some(ms) { told[i] = now.clock(ms) } }
+    let until = ["", "", ""]
+    for i in 0..3u64 { if !told[i].is_empty() { until[i] = " until ${told[i]}" } }
+    let about = match phase {
+        "preheat" => "Heating up beforehand${until[0]}"
+        "reduction" => "Heating less${until[1]}"
+        "recovery" => "Warming up again${until[2]}"
+        _ => {
+            let when = if moment(at[0]) is .Some(ms) { now.day_inside(ms) } else { "soon" }
+            let between = if told[0].is_empty() || told[1].is_empty() { "" } else { ", ${told[0]} to ${told[1]}" }
+            "Planned $when$between"
+        }
+    }
+    .Some(Challenge { about, joined: h.flag("hilo.challenge.joined") != .Some(false), running: phase != "planned" })
+}
+
+/// 1234.5 as `$1,234.50`.
+fn dollars(x: f64) -> str {
+    let plain = fixed(std.f64.abs(x), 2)
+    let end = plain.len() - 3
+    let out = if x < 0.0 { "-$$" } else { "$$" }
+    for i in 0..end {
+        if i > 0 && (end - i) % 3 == 0 { out.push(",") }
+        out.push(plain[i..i + 1])
+    }
+    out.push(plain[end..plain.len()])
+    out
+}
+
+@derive(std.Json)
+pub struct Heating {
+    pub aside: str
+    pub thermostats: Vec<Thermostat>
+    pub challenge: Option<Challenge>
+    pub gateway_lost: bool
+    /// The id of the meter, or empty.
+    pub meter: str
+    pub power: str
+}
+
+pub fn Home.heating(h: Home, now: Now) -> Option<Heating> {
+    let all = h.thermostats()
+    let meter = h.meter()
+    let power = h.power(meter)
+    if all.is_empty() && power.is_empty() { return .None }
+    let warm = [t.id.clone() for t in all if t.heating].len()
+    let aside: Vec<str> = []
+    if !all.is_empty() { aside.push(if warm > 0 { "$warm of ${all.len()} heating" } else { "None heating" }) }
+    if h.number("hilo.season.savings") is .Some(n) { aside.push("${dollars(n)} earned this season") }
+    .Some(Heating { aside: std.text.join(aside, ", "), thermostats: all, challenge: h.challenge(now), gateway_lost: h.flag("hilo.gateway.connected") == .Some(false), meter, power })
+}

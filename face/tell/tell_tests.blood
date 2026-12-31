@@ -1,0 +1,37 @@
+namespace face.tell
+
+@derive(std.Json)
+priv struct Answers { home: face.News, hours: Vec<face.Hour>, list: face.ShoppingAnswer, radio: face.RadioAnswer }
+@derive(std.Json)
+priv struct CardTold { card: str, id: str, texts: Vec<str> }
+@derive(std.Json)
+priv struct Told { name: str, now_ms: i64, shifts: Vec<face.Shift>, answers: Answers, texts: Vec<str>, cards: Vec<CardTold> }
+
+/// The first text that differs, or an empty one.
+fn first_difference(face_says: Vec<str>, page_said: Vec<str>) -> str {
+    for i in 0..std.num.max(face_says.len(), page_said.len()) {
+        let a = if i < face_says.len() { face_says[i].clone() } else { "(nothing)" }
+        let b = if i < page_said.len() { page_said[i].clone() } else { "(nothing)" }
+        if a != b { return "text $i: the app says \"$a\", and the page \"$b\". See app/same.mjs" }
+    }
+    ""
+}
+
+test "the app says what the page says" {
+    provide { std.sys.Host } {
+        let homes = std.json.decode<Vec<Told>>(std.sys.Fs.read_text("face/told.json")?)?
+        assert homes.len() == 4
+        for t in homes {
+            let h = face.Home.new()
+            h.take(t.answers.home, true)
+            h.got("hours", 200, std.json.encode(t.answers.hours))
+            h.got("list", 200, std.json.encode(t.answers.list))
+            h.got("radio", 200, std.json.encode(t.answers.radio))
+            assert first_difference(texts(h.screen(face.Now { ms: t.now_ms, shifts: t.shifts.clone() })), t.texts) == ""
+            for c in t.cards {
+                h.open = face.Open { card: c.card.clone(), id: c.id.clone() }
+                assert first_difference(card_texts(h.card()), c.texts) == ""
+            }
+        }
+    }
+}

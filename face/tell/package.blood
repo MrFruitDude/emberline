@@ -1,0 +1,7 @@
+/// `face.tell`: lays out what `face` says in the order in which people read it, to compare it with what
+/// the page showed. `face/told.json` keeps that, see `app/same.mjs`.
+Package {
+    name: "face.tell"
+    caps: [.Fs]
+    deps: [Dep { name: "face", caps: [] }]
+}

@@ -1,0 +1,87 @@
+/// The weather outside, in words.
+namespace face
+
+pub fn sky(symbol: str) -> str {
+    let s = symbol.split("_")[0].clone()
+    match s {
+        "clearsky" => return "clear"
+        "fair" => return "mostly clear"
+        "partlycloudy" => return "partly cloudy"
+        "cloudy" => return "cloudy"
+        "fog" => return "foggy"
+        _ => {}
+    }
+    let kind = if s.contains("sleet") { "sleet" } else if s.contains("snow") { "snow" } else if s.contains("rain") { "rain" } else { "" }
+    let force = if s.starts_with("light") { "light " } else if s.starts_with("heavy") { "heavy " } else { "" }
+    let thunder = if s.contains("thunder") { " and thunder" } else { "" }
+    "$force$kind$thunder".trim()
+}
+
+@derive(std.Json)
+pub struct Outside { pub temperature: Option<f64>, pub sky: str, pub sun: str, pub line: str }
+
+pub fn Home.outside(h: Home, now: Now) -> Outside {
+    let up = h.flag("sun.up") == .Some(true)
+    let sun = ""
+    if moment(h.words(if up { "sun.set" } else { "sun.rise" })) is .Some(ms) { sun = if up { "Sunset at ${now.clock(ms)}" } else { "Sunrise at ${now.clock(ms)}" } }
+    let temperature = h.number("weather.temperature")
+    let word = sky(h.words("weather.symbol"))
+    let line = ""
+    if temperature is .Some(t) {
+        line = "${degrees(whole(t).to_f64())} and $word outside."
+        if !sun.is_empty() { line.push(" $sun.") }
+    }
+    Outside { temperature, sky: word, sun, line }
+}
+
+/// One hour of the forecast as a bar: as high as it is warm, dark where it is wet.
+@derive(std.Json)
+pub struct Bar { pub id: u64, pub height: f64, pub wet: bool, pub about: str }
+
+/// Hours in a row with the same weather, so a change stands out.
+@derive(std.Json)
+pub struct Spell { pub id: u64, pub sky: str, pub when: str, pub range: str }
+
+@derive(std.Json)
+pub struct Weather { pub now: str, pub sky: str, pub aside: str, pub bars: Vec<Bar>, pub spells: Vec<Spell> }
+
+fn rounded(x: f64) -> str { degrees(whole(x).to_f64()) }
+
+pub fn Home.weather(h: Home, now: Now) -> Option<Weather> {
+    let o = h.outside(now)
+    let .Some(t) = o.temperature else { return .None }
+    let hours: Vec<Hour> = []
+    for x in h.library.hours { if hours.len() < 24 && (moment(x.time) ?? 0) > now.ms - 3_600_000 { hours.push(x.clone()) } }
+    let bars: Vec<Bar> = []
+    let spells: Vec<Spell> = []
+    if !hours.is_empty() {
+        let low = hours[0].temperature
+        let high = low
+        for x in hours { low = std.f64.min(low, x.temperature); high = std.f64.max(high, x.temperature) }
+        for i in 0..hours.len() {
+            let x: view Hour = hours[i]
+            let rain = x.rain ?? 0.0
+            let share = if high == low { 0.5 } else { (x.temperature - low) / (high - low) }
+            let about = "${now.clock(moment(x.time) ?? 0)}, ${rounded(x.temperature)}, ${sky(x.symbol.clone())}"
+            if rain >= 0.1 { about.push(", ${fixed(rain, 1)} mm") }
+            bars.push(Bar { id: i, height: 0.28 + 0.72 * share, wet: rain >= 0.1, about })
+        }
+        let first: u64 = 0
+        for i in 0..hours.len() {
+            if i + 1 < hours.len() && sky(hours[i + 1].symbol) == sky(hours[first].symbol) { continue }
+            spells.push(spell(hours.slice(first, i + 1), first, now))
+            first = i + 1
+        }
+    }
+    .Some(Weather { now: rounded(t), sky: upper(o.sky), aside: o.sun, bars, spells })
+}
+
+fn spell(hours: Vec<Hour>, id: u64, now: Now) -> Spell {
+    let low = hours[0].temperature
+    let high = low
+    let wet = 0.0
+    for x in hours { low = std.f64.min(low, x.temperature); high = std.f64.max(high, x.temperature); wet += x.rain ?? 0.0 }
+    let when = "${now.clock(moment(hours[0].time) ?? 0)} to ${now.clock((moment(hours[hours.len() - 1].time) ?? 0) + 3_600_000)}"
+    if wet >= 0.1 { when.push(", ${fixed(wet, 1)} mm") }
+    Spell { id, sky: upper(sky(hours[0].symbol)), when, range: if whole(low) == whole(high) { rounded(low) } else { "${rounded(low)} to ${rounded(high)}" } }
+}

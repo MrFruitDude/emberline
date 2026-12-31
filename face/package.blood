@@ -1,0 +1,7 @@
+/// `face`: what a person sees of the home, in words and numbers, and what they can ask of it. The app
+/// runs it. No I/O: whoever runs it carries the messages and says what time it is.
+Package {
+    name: "face"
+    caps: []
+    deps: [Dep { name: "core", caps: [] }]
+}

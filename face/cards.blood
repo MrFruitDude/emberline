@@ -1,0 +1,208 @@
+/// The cards that slide up: one lamp or room of lamps, one speaker, one thermostat, and what is playing.
+namespace face
+
+@derive(std.Json)
+pub struct Tint { pub name: str, pub colour: str }
+
+@derive(std.Json)
+pub struct LampCard {
+    pub lamp: Lamp
+    pub about: str
+    /// Where the white it shows is between 2000 and 6500 kelvin, while it shows one.
+    pub kelvin: Option<f64>
+    /// The name people give that white, with its number.
+    pub white: str
+    /// Its colour from 0 to 360, while it shows one.
+    pub hue: Option<f64>
+    pub tints: Vec<Tint>
+    pub scenes: Vec<Scene>
+}
+
+@derive(std.Json)
+pub struct SpeakerCard { pub speaker: Speaker, pub about: str, pub delay: f64, pub timing: str }
+
+@derive(std.Json)
+pub struct ThermostatCard { pub thermostat: Thermostat, pub about: str, pub face: str }
+
+@derive(std.Json)
+pub struct QueueRow {
+    pub id: str
+    pub title: str
+    pub about: str
+    pub art: str
+    pub kind: str
+    pub clip: bool
+}
+
+@derive(std.Json)
+pub struct QueueCard {
+    pub title: str
+    pub rows: Vec<QueueRow>
+    /// The place of the first row in the whole queue, for moving one.
+    pub first: u64
+    /// Instead of rows, or under them.
+    pub note: str
+    /// Rows can be thrown out and moved. What the Spotify app plays next is not ours to change.
+    pub ours: bool
+    pub waiting: bool
+    pub failed: bool
+}
+
+@derive(std.Json)
+pub struct Lyrics {
+    pub lines: Vec<Line>
+    /// The lines have times, so they follow the song.
+    pub timed: bool
+    pub note: str
+    pub source: str
+    pub waiting: bool
+    pub failed: bool
+}
+
+@derive(std.Json)
+pub struct NowCard {
+    pub song: Song
+    pub under: str
+    pub rooms: str
+    pub radio: str
+    pub can_sing: bool
+    /// Missing when it cannot be one.
+    pub favourite: Option<bool>
+    pub uri: str
+    pub repeats: str
+    pub hint: str
+    pub queue: QueueCard
+    pub lyrics: Lyrics
+}
+
+/// Only the one that is open is there. None is when its thing has just been removed.
+@derive(std.Json)
+pub struct Card {
+    pub now: Option<NowCard> = .None
+    pub lamp: Option<LampCard> = .None
+    pub speaker: Option<SpeakerCard> = .None
+    pub thermostat: Option<ThermostatCard> = .None
+}
+
+const LOST: str = "Out of reach. Check that it has power."
+
+pub fn Home.card(h: Home) -> Card {
+    let id = h.open.id.clone()
+    match h.open.card {
+        "now" => Card { now: .Some(h.now_card()) }
+        "lamp" => { for l in h.lamps() { if l.id == id { return Card { lamp: .Some(h.lamp_card(l)) } } }; Card {} }
+        "room" => { for l in h.light_rooms() { if l.id == id { return Card { lamp: .Some(h.lamp_card(l)) } } }; Card {} }
+        "speaker" => { for s in h.speakers() { if s.id == id { return Card { speaker: .Some(h.speaker_card(s)) } } }; Card {} }
+        "thermostat" => { for t in h.thermostats() { if t.id == id { return Card { thermostat: .Some(h.thermostat_card(t)) } } }; Card {} }
+        _ => Card {}
+    }
+}
+
+fn Home.lamp_card(h: Home, l: Lamp) -> LampCard {
+    let about = if l.on.is_none() { LOST.clone() } else if l.group { "Changes here reach every lamp in the room." } else if l.on == .Some(true) { "On" } else { "Off" }
+    let kelvin: Option<f64> = .None
+    let hue: Option<f64> = .None
+    let white = ""
+    if !l.group {
+        if h.number("hue.${l.id}.mirek") is .Some(m) && m > 0.0 {
+            let k = std.num.clamp(whole(1_000_000.0 / m / 50.0) * 50, 2000, 6500)
+            kelvin = .Some(k.to_f64())
+            white = "${if k < 2500 { "Candle" } else if k < 3300 { "Warm white" } else if k < 4500 { "Neutral white" } else { "Daylight" }}, $k K"
+        } else { hue = hue_of(h.number("hue.${l.id}.color_x"), h.number("hue.${l.id}.color_y")) }
+    }
+    let scenes: Vec<Scene> = []
+    if l.group { for n in h.each("hue.", ".scene") { if h.words("hue.${n.id}.scene_room") == l.name { scenes.push(Scene { id: n.id.clone(), name: n.name.clone(), on: h.flag("hue.${n.id}.scene") == .Some(true) }) } } }
+    let tints: Vec<Tint> = []
+    if l.has_colour { for t in TINTS { tints.push(Tint { name: t.0.clone(), colour: t.3.clone() }) } }
+    LampCard { lamp: l.clone(), about, kelvin, white, hue, tints, scenes }
+}
+
+fn Home.speaker_card(h: Home, s: Speaker) -> SpeakerCard {
+    let song = h.song()
+    let about = if !s.chosen { "Stays quiet while the other rooms play." }
+        else if s.playing && !song.title.is_empty() { "Playing ${song.title}" }
+        else if song.playing { "Waiting for the speaker to connect." }
+        else { "Plays along when music starts." }
+    let delay = h.number("room.${s.id}.delay") ?? 0.0
+    let ms = whole(std.f64.abs(delay))
+    let timing = if ms == 0 { "With the others" } else if delay > 0.0 { "$ms ms later" } else { "$ms ms earlier" }
+    SpeakerCard { speaker: s.clone(), about, delay, timing }
+}
+
+fn Home.thermostat_card(h: Home, t: Thermostat) -> ThermostatCard {
+    let about = LOST.clone()
+    if t.now.is_some() && t.goal is .Some(g) { about = if t.heating { "Heating with ${whole(h.number("hilo.${t.id}.power") ?? 0.0)} W" } else { "Not heating. Set to ${degrees(g)}" } }
+    ThermostatCard { thermostat: t.clone(), about, face: if t.now is .Some(n) { degrees(n) } else { "\u{2013}" } }
+}
+
+fn Home.now_card(h: Home) -> NowCard {
+    let song = h.song()
+    let heard = [s.name.clone() for s in h.speakers() if s.chosen]
+    let radio = h.words("music.radio")
+    let uri = h.words("music.uri")
+    let under = if !song.artists.is_empty() { song.artists.clone() } else if song.about.is_empty() && song.source == "spotify" { "From Spotify" } else { song.about.clone() }
+    NowCard {
+        under, uri: uri.clone(),
+        rooms: if heard.is_empty() { "Choose rooms" } else if heard.len() > 2 { "In ${heard.len()} rooms" } else { "In ${std.text.join(heard, " and ")}" },
+        radio: if radio.is_empty() { "" } else if radio == "any" { "My Radio" } else { "Radio" },
+        can_sing: song.source == "track" || song.source == "spotify" || song.source == "station",
+        favourite: if uri.is_empty() { .None } else { .Some(h.flag("music.favourite") == .Some(true)) },
+        repeats: match song.repeats { "all" => "Repeats the queue", "one" => "Repeats this song", _ => "Repeat is off" },
+        hint: if song.can_skip || song.title.is_empty() { "" } else { "Skip songs in the Spotify app." },
+        queue: h.queue_card(song), lyrics: h.lyrics(), song,
+    }
+}
+
+fn Home.queue_card(h: Home, song: Song) -> QueueCard {
+    let out = QueueCard { title: "Next", rows: [], first: 0, note: "", ours: true, waiting: false, failed: h.has_failed("queue") }
+    if song.source == "spotify" {
+        out.ours = false
+        if h.library.queue is .Some(q) && q.spotify is .Some(app) && !app.rows.is_empty() {
+            for r in app.rows {
+                // One that nobody looked up yet has no name.
+                if r.item.title.is_empty() { continue }
+                out.rows.push(QueueRow { id: r.key.clone(), title: r.item.title.clone(), about: r.item.artists.clone(), art: r.item.art.clone(), kind: r.item.kind.clone(), clip: false })
+            }
+            out.title = if app.list.is_empty() { "Next in Spotify" } else { "Next from ${app.list}" }
+            out.failed = false
+            return out
+        }
+        out.note = "Spotify leads this music. What comes next shows in the Spotify app."
+        return out
+    }
+    let .Some(q) = h.library.queue else { out.waiting = !out.failed; return out }
+    out.failed = false
+    out.first = q.now + 1
+    let songs: u64 = 0
+    for i in q.now + 1..q.rows.len() {
+        let r: view QueueLine = q.rows[i]
+        let clip = r.item.kind == "clip"
+        if !clip { songs += 1 }
+        let about: Vec<str> = []
+        if !r.item.artists.is_empty() { about.push(r.item.artists.clone()) }
+        if r.radio { about.push("from the radio") }
+        out.rows.push(QueueRow { id: "${r.id}", title: if clip { "Clip of ${r.item.title}" } else { r.item.title.clone() }, about: std.text.join(about, ", "), art: r.item.art.clone(), kind: r.item.kind.clone(), clip })
+    }
+    if songs > 0 { out.title = "Next, $songs ${if songs == 1 { "item" } else { "items" }}" }
+    let radio = !h.words("music.radio").is_empty()
+    if out.rows.is_empty() { out.note = "Nothing comes after this. Add something from the library." }
+    else if radio { out.note = "More songs join by themselves. What you add plays before them." }
+    else if !q.endless.is_empty() { out.note = "More songs join by themselves." }
+    out
+}
+
+fn Home.lyrics(h: Home) -> Lyrics {
+    let out = Lyrics { lines: [], timed: false, note: "", source: "", waiting: false, failed: h.has_failed("lyrics") }
+    let .Some(l) = h.library.lyrics else { out.waiting = h.open.lyrics && !out.failed; return out }
+    out.failed = false
+    if l.state == "looking" { out.waiting = true; return out }
+    if l.state == "failed" { out.note = "The lyrics could not be fetched. They are looked for again when you come back." }
+    else if l.instrumental { out.note = "This one has no words." }
+    else if l.state != "ready" || l.lines.is_empty() { out.note = "Nobody has written down the words of this one." }
+    else {
+        out.lines = l.lines.clone()
+        out.timed = l.timed
+        out.source = "Lyrics from ${l.source}"
+    }
+    out
+}
