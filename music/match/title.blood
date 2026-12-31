@@ -1,0 +1,159 @@
+/// What a title says: the name of the song, and which version of it this is.
+namespace music.match
+
+@derive(Eq, Show)
+struct Title {
+    /// Words of the name, with nothing but letters and digits.
+    name: str
+    /// Words that make it another recording, such as `live` or `remix` and whose it is. Sorted.
+    version: Vec<str>
+}
+
+/// A part of a title in brackets, or after a dash, says something about the version if it has one of
+/// these words.
+priv const TELLING: [str; 35] = [
+    "live", "remix", "mix", "edit", "acoustic", "instrumental", "karaoke", "demo", "cover", "tribute", "version", "session", "sessions", "unplugged"
+    "reprise", "extended", "dub", "rework", "bootleg", "sped", "slowed", "nightcore", "acapella", "cappella", "piano", "orchestral", "radio", "remixed", "mono"
+    "stripped", "rehearsal", "outtake", "alternate", "vivo", "8d"
+]
+/// Words that do not make it another recording.
+priv const EMPTY: [str; 30] = [
+    "version", "the", "a", "an", "original", "album", "single", "mix", "at", "in", "from", "on", "of", "and", "by", "for", "remaster", "remastered", "stereo"
+    "bonus", "track", "deluxe", "edition", "explicit", "clean", "dirty", "digital", "digitally", "lp", "main"
+]
+/// How else a word is written.
+priv const SAME: [(str, str); 6] = [("vivo", "live"), ("remixed", "remix"), ("sessions", "session"), ("cappella", "acapella"), ("unplugged", "acoustic"), ("stripped", "acoustic")]
+
+/// Lower case without accents, and only letters and digits, with one space between words.
+pub fn plain(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    let b = music.library.fold(text)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let is_word = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 128
+        // Curly quotes, long dashes and dots are three bytes that begin alike.
+        if c == 0xe2 && i + 2 < b.len() && b[i + 1] == 0x80 {
+            if b[i + 2] != 0x99 && b[i + 2] != 0x98 { gap = true }
+            i += 3
+            continue
+        }
+        if c == '&' {
+            if out.len() > 0 { out.push_byte(' ') }
+            out.push_str("and")
+            gap = true
+        } else if is_word {
+            if gap && out.len() > 0 { out.push_byte(' ') }
+            gap = false
+            out.push_byte(c)
+        } else if c != '\'' { gap = true }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn words(plain: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in plain.split(" ") { if !w.is_empty() { out.push(w.clone()) } }
+    out
+}
+
+/// Whether this part of a title only names guests.
+priv fn is_guests(w: Vec<str>) -> bool { !w.is_empty() && (w[0] == "feat" || w[0] == "ft" || w[0] == "featuring" || w[0] == "with") }
+
+priv fn is_in(list: [str], w: str) -> bool {
+    for x in list { if x == w { return true } }
+    false
+}
+
+priv fn is_year(w: str) -> bool { w.len() == 4 && (w.starts_with("19") || w.starts_with("20")) && (std.num.parse_u64(w) ?? 0) > 0 }
+
+/// What a part in brackets or after a dash says about the version, or `None` when it belongs to the name.
+priv fn version_in(part: str) -> Option<Vec<str>> {
+    let all = words(plain(part))
+    if all.is_empty() || is_guests(all) { return .Some([]) }
+    let telling = false
+    let neutral = true
+    for w in all {
+        if is_in(TELLING, w) { telling = true }
+        if !is_in(EMPTY, w) && !is_year(w) { neutral = false }
+    }
+    // "2011 Remaster", "Deluxe Edition" and the like are the same recording.
+    if neutral { return .Some([]) }
+    if !telling { return .None }
+    let out: Vec<str> = []
+    for w in all {
+        if is_in(EMPTY, w) { continue }
+        let word = w.clone()
+        for s in SAME { if s.0 == w { word = s.1.clone() } }
+        if !out.contains(word) { out.push(word) }
+    }
+    .Some(out)
+}
+
+fn read_title(text: str) -> Title {
+    let name = ""
+    let version: Vec<str> = []
+    let rest = text.clone()
+    // Brackets first, as a dash may be inside them.
+    let depth: u64 = 0
+    let inside = std.bytes.Bytes.new()
+    let outside = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(rest) {
+        if c == '(' || c == '[' {
+            depth += 1
+            if depth == 1 { inside.clear(); continue }
+        }
+        if (c == ')' || c == ']') && depth > 0 {
+            depth -= 1
+            if depth == 0 {
+                let part = inside.to_str() ?? ""
+                match version_in(part) {
+                    .Some(v) => { for w in v { if !version.contains(w) { version.push(w.clone()) } } }
+                    .None => { outside.push_byte(' '); outside.push_str(part); outside.push_byte(' ') }
+                }
+                continue
+            }
+        }
+        if depth > 0 { inside.push_byte(c) } else { outside.push_byte(c) }
+    }
+    // A bracket that never closes was cut off somewhere.
+    if depth > 0 { outside.push_byte(' '); outside.push_bytes(inside.view_of()) }
+    let parts = (outside.to_str() ?? "").replace(" – ", " - ").split(" - ")
+    for i in 0..parts.len() {
+        if i > 0 && version_in(parts[i]) is .Some(v) {
+            for w in v { if !version.contains(w) { version.push(w.clone()) } }
+            continue
+        }
+        name = "$name ${plain(parts[i])}"
+    }
+    // Guests without brackets.
+    let cut = "${name.trim()} "
+    for mark in [" feat ", " ft ", " featuring "] { if (try cut.find(mark)) is .Ok(at) && at > 0 { cut = "${cut[0..at]} " } }
+    version.sort()
+    Title { name: "${cut.trim()}", version }
+}
+
+/// The people in a list of artists, each as `plain` has it and without "the" in front.
+fn people(artists: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = artists.replace(" & ", ", ").replace(" feat. ", ", ").replace(" ft. ", ", ").replace(" x ", ", ").replace(" with ", ", ").replace(" and ", ", ").replace(";", ",")
+    for a in all.split(",") {
+        let p = plain(a)
+        if p.starts_with("the ") { p = "${p[4..p.len()]}" }
+        if !p.is_empty() && !out.contains(p) { out.push(p) }
+    }
+    out
+}
+
+/// What an album says about all its songs, though they may not say so themselves, or an empty text.
+fn album_version(album: str) -> str {
+    let p = " ${plain(album)} "
+    for m in [" live at ", " live in ", " live from ", " en vivo ", " in concert ", " live album ", " bbc session", " live on "] { if p.contains(m) { return "live" } }
+    if p.ends_with(" live ") { return "live" }
+    for m in [("acoustic", "acoustic"), ("unplugged", "acoustic"), ("stripped", "acoustic"), ("instrumental", "instrumental"), ("instrumentals", "instrumental"), ("remixes", "remix"), ("remixed", "remix"), ("demos", "demo")] {
+        if p.contains(" ${m.0} ") { return m.1.clone() }
+    }
+    ""
+}

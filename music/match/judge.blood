@@ -1,0 +1,154 @@
+/// Finds the same recording among songs that a service offers.
+namespace music.match
+
+/// A song as one service knows it.
+@derive(Eq, Show)
+pub struct Known {
+    pub uri: str = ""
+    pub title: str
+    /// Names with a comma between them, the main one first.
+    pub artists: str
+    pub album: str = ""
+    pub seconds: u32 = 0
+    /// Marked as explicit. `None` when nobody said.
+    pub explicit: Option<bool> = .None
+}
+
+@derive(Eq, Show)
+pub enum Verdict {
+    /// This one, by its place in the list.
+    Same { at: u64 }
+    /// Nothing there has this name and artist.
+    NotThere
+    /// It is there, but only as another recording.
+    OtherVersion
+    /// Clean and explicit are both there, and nobody knows which one is wanted.
+    CleanOrExplicit
+}
+
+/// How far two lengths may be apart, in seconds: with the same code, and with only the same names.
+priv const FAR: u32 = 10
+priv const NEAR: u32 = 3
+/// So close that a missing word in a title does not matter when the code is the same.
+priv const EXACT: u32 = 2
+
+/// Words of someone who sings the songs of others.
+priv const IMITATORS: [str; 7] = ["karaoke", "tribute", "made famous", "in the style of", "cover band", "covers", "originally performed"]
+
+priv fn imitates(s: Known) -> bool {
+    let all = "${plain(s.artists)} ${plain(s.title)} ${plain(s.album)}"
+    for w in IMITATORS { if all.contains(w) { return true } }
+    false
+}
+
+priv fn apart(a: u32, b: u32) -> u32 { if a > b { a - b } else { b - a } }
+
+/// The main artist of one has to be among the artists of the other.
+priv fn share_artist(a: str, b: str) -> bool {
+    let (x, y) = (people(a), people(b))
+    if x.is_empty() || y.is_empty() { return false }
+    y.contains(x[0]) || x.contains(y[0])
+}
+
+/// The version words, with what the album says.
+priv fn version_of(t: Title, album: str) -> Vec<str> {
+    let v = t.version.clone()
+    let all = album_version(album)
+    // A remix on an album of remixes says whose it is. That is enough.
+    if !all.is_empty() && !v.contains(all) { v.push(all); v.sort() }
+    v
+}
+
+priv fn same_name(a: Title, b: Title) -> bool { !a.name.is_empty() && a.name.replace(" ", "") == b.name.replace(" ", "") }
+
+/// Chooses among songs that a service found by the recording's code (ISRC). The code is right nearly
+/// always, but not always, so the rest has to fit as well.
+pub fn by_code(want: Known, found: [Known]) -> Verdict {
+    let title = read_title(want.title)
+    let good: Vec<u64> = []
+    for i in 0..found.len() {
+        let f = found[i]
+        let t = read_title(f.title)
+        if !share_artist(want.artists, f.artists) && !same_name(title, t) { continue }
+        if want.seconds > 0 && f.seconds > 0 {
+            let d = apart(want.seconds, f.seconds)
+            if d > FAR || (d > EXACT && version_of(title, want.album) != version_of(t, f.album)) { continue }
+        } else if version_of(title, want.album) != version_of(t, f.album) { continue }
+        if want.explicit == .Some(true) && f.explicit == .Some(false) || want.explicit == .Some(false) && f.explicit == .Some(true) { continue }
+        good.push(i)
+    }
+    if good.is_empty() { .NotThere } else { .Same(closest(want, found, good)) }
+}
+
+/// Chooses among songs that a service found by their names. Everything has to fit.
+pub fn by_name(want: Known, found: [Known]) -> Verdict {
+    let title = read_title(want.title)
+    let version = version_of(title, want.album)
+    let good: Vec<u64> = []
+    let near_miss = false
+    for i in 0..found.len() {
+        let f = found[i]
+        let t = read_title(f.title)
+        if !same_name(title, t) || !share_artist(want.artists, f.artists) { continue }
+        near_miss = true
+        if version_of(t, f.album) != version || imitates(f) != imitates(want) { continue }
+        // Without a length, nothing tells an unmarked live version from the original.
+        if want.seconds == 0 || f.seconds == 0 || apart(want.seconds, f.seconds) > NEAR { continue }
+        good.push(i)
+    }
+    if good.is_empty() { return if near_miss { .OtherVersion } else { .NotThere } }
+    // What nobody marked as explicit is taken for the clean one only if somebody looked.
+    let (clean, rough) = (good.clone(), good.clone())
+    clean.retain { i => found[i].explicit != .Some(true) }
+    rough.retain { i => found[i].explicit == .Some(true) }
+    match want.explicit {
+        .Some(true) => { if rough.is_empty() { .OtherVersion } else { .Same(closest(want, found, rough)) } }
+        .Some(false) => { if clean.is_empty() { .OtherVersion } else { .Same(closest(want, found, clean)) } }
+        .None => { if !clean.is_empty() && !rough.is_empty() { .CleanOrExplicit } else { .Same(closest(want, found, good)) } }
+    }
+}
+
+/// Of several that are all right, the one from the same album, then the closest in length, then the
+/// one that the service named first.
+priv fn closest(want: Known, found: [Known], good: Vec<u64>) -> u64 {
+    let album = read_title(want.album).name
+    let version = version_of(read_title(want.title), want.album)
+    let best = good[0]
+    let score: u64 = std.u64.MAX
+    for i in good {
+        let f = found[i]
+        let points = apart(want.seconds, f.seconds).to_u64()
+        if !album.is_empty() && read_title(f.album).name != album { points += 100 }
+        // Rather one that says the same about itself.
+        if version_of(read_title(f.title), f.album) != version { points += 50 }
+        if points < score { best = i; score = points }
+    }
+    best
+}
+
+/// Whether the song is explicit, as the service says or else as its title does.
+pub fn Known.rated(k: Known) -> Known {
+    if k.explicit.is_some() { return k.clone() }
+    let p = " ${plain(k.title)} "
+    let said = if p.contains(" clean version ") || p.contains(" clean edit ") || p.ends_with(" clean ") { Option.Some(false) } else if p.contains(" explicit ") || p.contains(" dirty version ") { Option.Some(true) } else { Option<bool>.None }
+    Known { explicit: said, ..k.clone() }
+}
+
+/// Whether both have the same words at the same time, as far as names and lengths tell. A length that
+/// is not known counts as right.
+pub fn same_words(want: Known, found: Known) -> bool {
+    let (a, b) = (read_title(want.title), read_title(found.title))
+    if !same_name(a, b) || a.version != b.version || !share_artist(want.artists, found.artists) { return false }
+    want.seconds == 0 || found.seconds == 0 || apart(want.seconds, found.seconds) <= NEAR
+}
+
+/// The name of a song without its version and guests, in small letters without accents.
+pub fn name_only(title: str) -> str { read_title(title).name }
+
+/// Whether two names mean the same artist.
+pub fn same_artist(a: str, b: str) -> bool {
+    let (x, y) = (plain(a), plain(b))
+    !x.is_empty() && without_the(x) == without_the(y)
+}
+
+priv fn without_the(t: str) -> str { if t.starts_with("the ") { t[4..t.len()].clone() } else { t.clone() } }
