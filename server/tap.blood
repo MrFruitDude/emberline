@@ -29,6 +29,8 @@ pub shareable service Tap {
     /// Starts an item and forgets the one before it. Returns the job's number.
     fn start(job: Job) -> u64
     fn stop()
+    /// The same, but only if this job is still the one that runs.
+    fn drop(number: u64)
     /// The next piece of job `number`, or `None` after `wait_ns`.
     fn take(number: u64, wait_ns: u64) -> Option<Piece>
     // For the worker.
@@ -70,6 +72,12 @@ pub layer Tap.Worker: Tap {
         })
         while pieces.try_recv() is .Ok(_) {}
     }
+    fn drop(number: u64) {
+        let ours = Shared.with_mutex(desk, { mut d =>
+            if d.number == number { d.number += 1; d.job = .None; true } else { false }
+        })
+        if ours { while pieces.try_recv() is .Ok(_) {} }
+    }
     fn take(number: u64, wait_ns: u64) -> Option<Piece> {
         while pieces.recv_timeout(wait_ns) is .Ok(p) {
             let (n, piece) = move p
@@ -102,6 +110,8 @@ pub struct Sources {
     pub folder: str
     /// The folder with sounds to repeat for ever, or empty.
     pub loops: str
+    /// The folder with clips of radio stations, or empty.
+    pub clips: str = ""
     pub reach: link.stream.Reach
 }
 
@@ -115,6 +125,7 @@ pub fn run_tap(s: Sources)
             .Ambient => if job.item.uri.starts_with("loop:") { play_loop(n, job, s) } else { play_ambient(n, job) }
             .Station => play_station(n, job, s)
             .Recording => play_recording(n, job.item.uri, s.folder, job.from_ms, s)
+            .Clip => play_recording(n, job.item.uri, s.clips, job.from_ms, s)
             .Track => Piece.Failed("this can only be played by the app it belongs to")
         }
         let _ = Tap.give(n, end)
@@ -141,7 +152,7 @@ pub fn after_colon(uri: str) -> str {
 
 /// The file a recording's name stands for, or `None` if it would lead out of the folder.
 pub fn recording_path(folder: str, uri: str) -> Option<str> {
-    if folder.is_empty() || !(uri.starts_with("file:") || uri.starts_with("loop:")) { return .None }
+    if folder.is_empty() || !(uri.starts_with("file:") || uri.starts_with("loop:") || uri.starts_with("clip:")) { return .None }
     let name = after_colon(uri)
     if name.is_empty() || name.starts_with("/") || name.contains("\x00") { return .None }
     for part in name.split("/") { if part.is_empty() || part.starts_with(".") { return .None } }

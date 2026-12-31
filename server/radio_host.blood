@@ -1,0 +1,555 @@
+/// Joins the radio host of `music.radio` to the home: it looks at the queue after every change, puts
+/// station clips between the songs and keeps a radio going.
+///
+/// The host only ever suggests a new order. It is taken over in one step, and only if the queue is
+/// still as the host saw it. So it can be slow or wrong without anybody's song getting lost.
+///
+/// Songs that somebody plays from the Spotify app have no queue here. For those it keeps a small one
+/// of its own, just to know when which clip is due, and tells the player.
+namespace server
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct RadioSettings {
+    /// Songs between two clips. 0 plays no clips.
+    pub every: u64 = 5
+    /// Blend songs from Spotify. Its rules for developers do not allow that, so the owner decides.
+    pub blend: bool = false
+    /// Play songs from Spotify equally loud, and clips as loud as the song before them.
+    pub level_songs: bool = true
+    pub level_clips: bool = true
+}
+/// Longer than that is as good as never.
+pub const MOST_SONGS_BETWEEN: u64 = 50
+
+@derive(Eq, Show)
+pub struct AppSong { pub uri: str, pub song: Option<link.spotify.Song> }
+
+pub enum RadioNews {
+    /// The queue is another one, or goes on.
+    Queue
+    /// Someone turns a radio on: `any` changes stations by itself. Empty turns it off. `at` is the moment on
+    /// the steady clock, in nanoseconds.
+    Turn { station: str, at: u64 }
+    Set { every: Option<u64>, blend: Option<bool>, level_songs: Option<bool>, level_clips: Option<bool> }
+    /// What songs are, or which are like `seed`.
+    Facts { seed: str, songs: Vec<(str, link.spotify.Song)> }
+    Genres { artist: str, genres: Vec<str> }
+    /// The style of a song by ear.
+    Heard { uri: str, shares: Vec<f32> }
+    /// A row of the queue is over, after so many seconds.
+    Went { item: music.library.Item, by_radio: bool, seconds: f64 }
+    /// The queue came to its end by itself.
+    Ended
+    /// The Spotify app plays this song, and then those.
+    App { now: AppSong, coming: Vec<AppSong> }
+    /// The clip we chose is heard in between.
+    AppClip { uri: str }
+    /// The person's library came anew.
+    Kept
+    Stop
+}
+
+@derive(Eq, Show)
+pub struct RadioStation { pub id: str, pub name: str, pub clips: u64 }
+
+pub shareable service Radio {
+    fn tell(move n: RadioNews) -> bool
+    fn take(wait_ns: u64) -> Option<RadioNews>
+    fn settings() -> RadioSettings
+    fn set_settings(s: RadioSettings)
+    fn stations() -> Vec<RadioStation>
+    fn set_stations(all: Vec<RadioStation>)
+    /// Whether the music of Spotify's player was chosen in the app, and not in our queue.
+    fn is_from_app() -> bool
+    fn set_from_app(on: bool)
+}
+
+struct RadioDesk { settings: RadioSettings, stations: Vec<RadioStation>, from_app: bool }
+
+priv fn new_radio_news() -> std.sync.Channel<RadioNews> { std.sync.Channel.new(256) }
+priv fn drop_radio_news(move q: std.sync.Channel<RadioNews>) { std.sync.Channel.release(move q) }
+
+priv fn new_radio_desk(first: RadioSettings) -> Shared<Mutex<RadioDesk>> { Shared.new_mutex(RadioDesk { settings: first, stations: [], from_app: false }) }
+
+pub layer Radio.Desk(first: RadioSettings): Radio {
+    let waiting: std.sync.Channel<RadioNews> = new_radio_news()
+    defer drop_radio_news(move waiting)
+    let desk: Shared<Mutex<RadioDesk>> = new_radio_desk(first)
+
+    fn tell(move n: RadioNews) -> bool { waiting.try_send(move n).is_ok() }
+    fn take(wait_ns: u64) -> Option<RadioNews> { waiting.recv_timeout(wait_ns).ok() }
+    fn settings() -> RadioSettings { Shared.with_mutex(desk, { d => d.settings }) }
+    fn set_settings(s: RadioSettings) { Shared.with_mutex(desk, { mut d => d.settings = s }) }
+    fn stations() -> Vec<RadioStation> { Shared.with_mutex(desk, { d => d.stations.clone() }) }
+    fn set_stations(all: Vec<RadioStation>) { Shared.with_mutex(desk, { mut d => d.stations = all.clone() }) }
+    fn is_from_app() -> bool { Shared.with_mutex(desk, { d => d.from_app }) }
+    fn set_from_app(on: bool) { Shared.with_mutex(desk, { mut d => d.from_app = on }) }
+}
+
+pub fn load_radio_settings() -> RadioSettings needs { std.sys.Fs, std.sys.Env } fails { BadConfig, std.sys.IoError } {
+    let .Some(text) = load_private("radio-settings.json")? else { return RadioSettings {} }
+    let s = std.json.decode<RadioSettings>(text) catch { _ => fail BadConfig { why: "radio-settings.json is damaged" } }
+    s.every = std.num.min(s.every, MOST_SONGS_BETWEEN)
+    s
+}
+
+/// Says that the queue changed: to the page, the player and the radio host.
+pub fn queue_changed() needs { State, http.SseHub, Radio, SpotifyInbox, std.sys.Clock } {
+    tell_changed("queue")
+    let _ = Radio.tell(.Queue)
+    if SpotifyInbox.takes_songs() { let _ = SpotifyInbox.give(SpotifyEvent { kind: "queue" }) }
+}
+
+/// Rows before the current one that the host looks at, and rows after it.
+priv const BEFORE: u64 = 40
+priv const AFTER: u64 = 60
+/// A radio never ends, so the queue forgets what played long ago.
+priv const MOST_PAST: u64 = 150
+/// What was learned is written down this often while music plays, and at the end.
+priv const SAVE_NS: u64 = 1_800_000_000_000
+/// While a radio waits for an answer, it looks again after this time.
+priv const PATIENCE_NS: u64 = 15_000_000_000
+/// The folder of clips is looked at this often at most.
+priv const CLIPS_NS: u64 = 60_000_000_000
+/// The queue of the Spotify app, as far as we know it.
+priv const APP: str = "app"
+priv const APP_PAST: u64 = 30
+
+struct Booth {
+    host: music.radio.Host
+    /// The folder with a folder of clips for each station, and with the curator's lists.
+    folder: str
+    /// The folder where things are remembered. Empty to forget them.
+    store: str
+    /// When the lists and the folder were last changed.
+    stamp: str
+    looked_at: u64
+    /// Something worth writing down was learned.
+    fresh: bool
+    saved_at: u64
+    /// Songs the player may not know yet.
+    facts: Map<str, link.spotify.Song>
+    /// Artists whose genres are wanted, once it is known who they are at Spotify.
+    curious: Set<str>
+    /// What the app played, its songs and our clips, the newest last.
+    app: Vec<music.radio.Item>
+    app_since: u64
+    told_station: str
+    /// A radio was asked for, and has no song to begin with yet.
+    starting: bool
+    /// When that was.
+    asked: u64
+}
+
+pub fn Booth.new(folder: str, store: str, move memory: music.radio.Memory) -> Booth {
+    Booth {
+        host: music.radio.Host.new([], [], move memory), folder: folder.clone(), store: store.clone(), stamp: "", looked_at: 0, fresh: false, saved_at: 0
+        facts: Map.new(), curious: Set.new(), app: [], app_since: 0, told_station: "", starting: false, asked: 0
+    }
+}
+
+priv const MEMORY: str = "radio.json"
+
+/// What `music.bring` left here from another player, to be added once.
+priv const MOVED: str = "radio.import"
+
+/// Opens what was learned so far.
+pub fn open_booth(folder: str, dir: str) -> Booth needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text(std.path.join(dir, MEMORY)) catch { _ => "" }
+    let memory = music.radio.Memory.load(text)
+    if memory.is_none() && !text.is_empty() { std.sys.Stdio.eprintln("What the radio learned could not be read, so it starts anew") }
+    let b = Booth.new(folder, dir, memory ?? music.radio.Memory.new())
+    let path = std.path.join(dir, MOVED)
+    let moved = std.sys.Fs.read_text(path) catch { _ => return b }
+    let .Some(other) = music.radio.Memory.load(moved) else { std.sys.Stdio.eprintln("$MOVED could not be read"); return b }
+    b.host.memory.merge(other)
+    // Only when it is stored is the other file not needed any more.
+    if (try save_private_in(dir, MEMORY, b.host.memory.save(0.0))).is_ok() { let _ = try std.sys.Fs.remove(path) }
+    std.sys.Stdio.eprintln("The radio now knows ${b.host.memory.kept_songs()} songs that somebody here keeps")
+    b
+}
+
+/// Runs until the program stops.
+pub fn keep_radio(folder: str, dir: str)
+    needs { std.sys.Stdio, State, http.SseHub, Programme, Library, Radio, SpotifyInbox, MusicOrders, Errands, Forecast, std.sys.Fs, std.sys.Clock } {
+    let b = open_booth(folder, dir)
+    b.look_for_clips()
+    tell_radio_settings()
+    let waits = b.plan()
+    while !std.tasks.scope_cancelled() {
+        let first = Radio.take(if waits { PATIENCE_NS } else { SAVE_NS })
+        let more = first
+        while more is .Some(n) {
+            if n is .Stop { b.save(); return }
+            b.hear(n)
+            more = Radio.take(0)
+        }
+        b.look_for_clips()
+        waits = b.plan()
+        if b.fresh && std.sys.Clock.now() > b.saved_at + SAVE_NS { b.save() }
+    }
+    b.save()
+}
+
+fn Booth.save(mut b: Booth) needs { std.sys.Fs, std.sys.Clock } {
+    if !b.fresh || b.store.is_empty() { return }
+    if (try save_private_in(b.store, MEMORY, b.host.memory.save(seconds_now()))).is_ok() { b.fresh = false }
+    b.saved_at = std.sys.Clock.now()
+}
+
+priv fn seconds_now() -> f64 needs { std.sys.Clock } { unix_ms().to_f64() / 1000.0 }
+
+fn tell_radio_settings() needs { State, http.SseHub, Radio, std.sys.Clock } {
+    let s = Radio.settings()
+    publish([
+        core.Report { id: "music.clip_every", name: .Some("Songs between clips"), value: .Number(s.every.to_f64()) }
+        core.Report { id: "music.blend", name: .Some("Songs blend"), value: .Switch(s.blend) }
+        core.Report { id: "music.level_songs", name: .Some("Songs equally loud"), value: .Switch(s.level_songs) }
+        core.Report { id: "music.level_clips", name: .Some("Clips as loud as songs"), value: .Switch(s.level_clips) }
+    ], unix_ms())
+}
+
+/// When something was last changed, or nothing if it is not there.
+priv fn stamp_of(path: str) -> str needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) catch { _ => return "-" }
+    "${s.modified.ns}"
+}
+
+/// Reads the clips and the lists again when they have changed.
+fn Booth.look_for_clips(mut b: Booth) needs { Radio, std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if b.folder.is_empty() || (b.looked_at != 0 && now < b.looked_at + CLIPS_NS) { return }
+    b.looked_at = std.num.max(now, 1)
+    let (stations, clips) = (std.path.join(b.folder, "stations.tsv"), std.path.join(b.folder, "clips.tsv"))
+    let stamp = "${stamp_of(b.folder)} ${stamp_of(stations)} ${stamp_of(clips)}"
+    let folders = [d.clone() for d in std.sys.Fs.list(b.folder) catch { _ => return } if d.kind == .Dir && !d.name.starts_with(".")]
+    for d in folders { stamp = "$stamp ${stamp_of(std.path.join(b.folder, d.name))}" }
+    if stamp == b.stamp { return }
+    b.stamp = stamp
+    let files: Vec<(str, str, str)> = []
+    for d in folders {
+        for f in std.sys.Fs.list(std.path.join(b.folder, d.name)) catch { _ => continue } {
+            if f.kind != .File || f.name.starts_with(".") || sound_title(f.name).is_none() { continue }
+            files.push(("${d.name}/${f.name}", "${d.name}/${f.name}", d.name.clone()))
+        }
+    }
+    // The order in a folder is not always the same, and the choice must not depend on it.
+    files.sort_by { (x: (str, str, str), y: (str, str, str)) -> Ordering => x.0.cmp(y.0) }
+    b.host.offer(music.radio.read_stations(std.sys.Fs.read_text(stations) ?? ""), music.radio.read_clips(std.sys.Fs.read_text(clips) ?? ""), files)
+    Radio.set_stations(b.host.on_air().map { s => RadioStation { id: s.0.clone(), name: s.1.clone(), clips: b.host.clips_of(s.0) } })
+}
+
+/// A song of Spotify's, as the host knows songs.
+priv fn radio_song(uri: str, s: link.spotify.Song) -> music.radio.Song {
+    music.radio.Song {
+        id: uri.clone(), title: s.title.clone(), artist: s.artist.clone(), artist_id: s.artist_id.clone(), year: s.year, genres: []
+        seconds: s.length_ms.to_f64() / 1000.0, popularity: s.popularity, preview: ""
+    }
+}
+
+/// The same for an item of our library, which knows less.
+fn Booth.song_of(b: Booth, i: music.library.Item) -> music.radio.Song {
+    if b.facts.get_view(i.uri) is .Some(s) { return radio_song(i.uri, s) }
+    if b.host.memory.find(i.uri) is .Some(s) { return s }
+    music.radio.Song {
+        id: i.uri.clone(), title: i.title.clone(), artist: b.host.memory.first_artist(i.artists), artist_id: "", year: 0, genres: []
+        seconds: i.seconds.to_f64(), popularity: 0, preview: ""
+    }
+}
+
+priv const CLIP: str = "clip:"
+
+fn Booth.item_of(b: Booth, id: str, i: music.library.Item, by_radio: bool) -> music.radio.Item {
+    let song = i.kind == .Track && is_spotify_uri(i.uri, "track")
+    music.radio.Item {
+        id: id.clone(), kind: if song { "song" } else if i.kind == .Clip { "break" } else { "other" }, radio: by_radio
+        clip: if i.kind == .Clip { after_colon(i.uri) } else { "" }, song: if song { .Some(b.song_of(i)) } else { .None }
+    }
+}
+
+/// The item in our library that stands for a clip.
+fn Booth.clip_item(b: Booth, clip: str) -> music.library.Item {
+    let folder = clip.split("/")[0].clone()
+    music.library.Item { uri: "$CLIP$clip", kind: .Clip, title: folder }
+}
+
+/// Takes in one piece of news.
+fn Booth.hear(mut b: Booth, n: RadioNews) needs { State, http.SseHub, Programme, Library, Radio, SpotifyInbox, MusicOrders, Errands, std.sys.Fs, std.sys.Clock, Forecast } {
+    match n {
+        .Queue | .Stop => {}
+        // A radio has no end, so it was only late with its next song.
+        .Ended => if !Library.queue().station.is_empty() { b.starting = true; b.asked = std.sys.Clock.now() }
+        .Turn { station, at } => { b.asked = at; b.turn(station) }
+        .Set { every, blend, level_songs, level_clips } => {
+            let s = Radio.settings()
+            if every is .Some(x) { s.every = std.num.min(x, MOST_SONGS_BETWEEN) }
+            if blend is .Some(x) { s.blend = x }
+            if level_songs is .Some(x) { s.level_songs = x }
+            if level_clips is .Some(x) { s.level_clips = x }
+            Radio.set_settings(s)
+            tell_radio_settings()
+            if !b.store.is_empty() { let _ = try save_private_in(b.store, "radio-settings.json", std.json.encode(s)) }
+        }
+        .Facts { seed, songs } => {
+            let alike: Vec<music.radio.Song> = []
+            if b.facts.len() > 2_000 { b.facts.clear() }
+            for s in songs {
+                b.facts.insert(s.0.clone(), s.1.clone())
+                let song = radio_song(s.0, s.1)
+                if b.curious.contains(song.artist.lower()) || (!seed.is_empty() && !b.host.memory.knows_artist(song.artist)) { b.ask_genres(song) }
+                alike.push(song)
+            }
+            if !seed.is_empty() && b.song_known(seed) is .Some(like) {
+                b.host.similar(like, alike)
+                b.fresh = true
+            }
+        }
+        .Genres { artist, genres } => {
+            b.host.artist(artist, genres)
+            b.fresh = true
+        }
+        .Heard { uri, shares } => {
+            if shares.len() == music.radio.STYLES { b.host.heard(uri, shares); b.fresh = true }
+        }
+        .Went { item, by_radio, seconds } => b.went("queue", b.item_of("", item, by_radio), seconds, item.seconds.to_f64())
+        .App { now, coming } => b.app_goes_on(now, coming)
+        .AppClip(uri) => {
+            b.end_app_item()
+            b.app.push(b.item_of("clip ${b.app.len()} ${unix_ms()}", b.clip_item(after_colon(uri)), false))
+        }
+        .Kept => b.learn_library()
+    }
+}
+
+priv fn Booth.went(mut b: Booth, queue: str, i: music.radio.Item, seconds: f64, length: f64) needs { std.sys.Clock } {
+    b.host.played(queue, i, seconds, if length > 0.0 { length } else if i.song is .Some(s) { s.seconds } else { 0.0 }, seconds_now())
+    b.fresh = true
+}
+
+priv fn Booth.song_known(b: Booth, uri: str) -> Option<music.radio.Song> needs { Library } {
+    if Library.find(uri) is .Some(i) { return .Some(b.song_of(i)) }
+    if b.facts.get_view(uri) is .Some(s) { .Some(radio_song(uri, s)) } else { b.host.memory.find(uri) }
+}
+
+/// How many artists wait for their genres at most. The others are asked for next time.
+priv const MOST_CURIOUS: u64 = 40
+
+priv fn Booth.ask_genres(mut b: Booth, song: music.radio.Song) needs { Errands } {
+    if song.artist_id.is_empty() { return }
+    let _ = b.curious.remove(song.artist.lower())
+    let _ = Errands.give(.Genres { artist: song.artist.clone(), id: song.artist_id.clone() })
+}
+
+/// Songs of the library that the host does not know yet.
+priv fn Booth.learn_library(mut b: Booth) needs { Library } {
+    let all = Library.search("", .Some(.Track), false, music.library.MOST_ITEMS)
+    for l in Library.lists() { if Library.list(l.id) is .Some(found) { all.append_cloned(found.1) } }
+    for i in all {
+        if !is_spotify_uri(i.uri, "track") || i.title.is_empty() { continue }
+        let song = b.song_of(i)
+        if b.host.memory.keeps(song) { continue }
+        b.host.kept(song)
+        b.fresh = true
+    }
+}
+
+/// Turns a radio on or off. What plays from our queue stays, and the radio goes on from there.
+priv fn Booth.turn(mut b: Booth, station: str) needs { State, http.SseHub, Programme, Library, Radio, SpotifyInbox, MusicOrders, std.sys.Clock } {
+    b.starting = false
+    if station.is_empty() {
+        let _ = Library.edit(.Station(""))
+        b.drop_radio_songs()
+        return
+    }
+    let ours = State.has_switch("music.playing", true) && !(Programme.holder() == .Spotify && Radio.is_from_app())
+    let q = Library.queue()
+    if ours && q.now < q.rows.len() {
+        let was = q.station.clone()
+        let _ = Library.edit(.Station(station.clone()))
+        // Songs that were chosen for another station do not belong on this one.
+        if was != station { b.drop_radio_songs() }
+        return
+    }
+    // What somebody put into the last radio, and did not hear yet, is still wanted.
+    let kept: Vec<str> = []
+    if !q.station.is_empty() { for i in q.now + 1..q.rows.len() { if !q.rows[i].radio && q.rows[i].item.kind != .Clip { kept.push(q.rows[i].item.uri.clone()) } } }
+    let _ = Library.edit(.Clear(false))
+    if !kept.is_empty() { let _ = Library.edit(.Add(kept)) }
+    let _ = Library.edit(.Station(station.clone()))
+    b.starting = true
+}
+
+/// Takes out what the radio had planned.
+priv fn Booth.drop_radio_songs(b: Booth) needs { State, http.SseHub, Library, Radio, SpotifyInbox, std.sys.Clock } {
+    let q = Library.queue()
+    if q.now >= q.rows.len() { return }
+    let was: Vec<u64> = []
+    let order: Vec<Put> = []
+    for i in q.now..q.rows.len() {
+        let r = q.rows[i]
+        was.push(r.id)
+        if i == q.now || !(r.radio || r.item.kind == .Clip) { order.push(Put { id: r.id }) }
+    }
+    if order.len() != was.len() && Library.edit(.Arrange { from: q.now, was, order }) { queue_changed() }
+}
+
+/// The weather in the words of the clips, or empty.
+priv fn weather_word() -> str needs { Forecast, std.sys.Clock } {
+    let now = unix_ms()
+    for h in Forecast.get() {
+        let t = std.time.parse_rfc3339(h.time) catch { _ => continue }
+        let from = t.ns / 1_000_000
+        if now < from || now >= from + 3_600_000 { continue }
+        if h.symbol.contains("thunder") { return "storm" }
+        if h.symbol.contains("rain") || (h.rain ?? 0.0) >= 0.3 { return "rain" }
+        if h.temperature >= 27.0 { return "heat" }
+        if (h.wind ?? 0.0) >= 45.0 { return "wind" }
+        return if h.symbol.starts_with("clearsky_day") || h.symbol.starts_with("fair_day") { "sun" } else { "" }
+    }
+    ""
+}
+
+/// The clock on the wall, from 0 to 24.
+priv fn hour_now() -> f64 needs { std.sys.Clock } {
+    let now = unix_ms()
+    ((now / 1000 + local_offset(now)) % 86_400).to_f64() / 3_600.0
+}
+
+priv fn view_of(queue: str, items: Vec<music.radio.Item>, held: u64, complete: bool, station: str) -> music.radio.View needs { Radio, Forecast, std.sys.Clock } {
+    let every = Radio.settings().every
+    music.radio.View {
+        queue: queue.clone(), items: items.clone(), held, complete, now: seconds_now(), hour: hour_now()
+        every: if every == 0 { 1_000_000 } else { every }, radio: station.clone(), weather: weather_word()
+    }
+}
+
+/// Looks at our queue, and puts it in a better order if there is one. Returns whether it is worth
+/// looking again soon, though nothing changed.
+fn Booth.plan(mut b: Booth) -> bool needs { State, http.SseHub, Library, Radio, SpotifyInbox, MusicOrders, Errands, Forecast, std.sys.Clock } {
+    if !SpotifyInbox.takes_songs() { let _ = MusicOrders.give(.Changed); return b.starting }
+    let q = Library.queue()
+    if q.station != b.told_station || b.told_station.is_empty() {
+        b.told_station = q.station.clone()
+        publish([now_text("radio", "Radio", q.station)], unix_ms())
+    }
+    let on = !q.station.is_empty()
+    // A station whose clips are gone must not end the music.
+    let station = if on && !(b.host.on_air().any { s => s.0 == q.station }) { "any" } else { q.station.clone() }
+    if !on && q.now >= q.rows.len() { let _ = MusicOrders.give(.Changed); return false }
+    let from = q.now - std.num.min(q.now, BEFORE)
+    let to = std.num.min(q.rows.len(), q.now + AFTER)
+    let items: Vec<music.radio.Item> = []
+    for i in from..to { items.push(b.item_of("${q.rows[i].id}", q.rows[i].item, q.rows[i].radio)) }
+    let plan = b.host.plan(view_of("queue", items, q.now - from, to == q.rows.len(), station))
+    b.answer_wishes(plan)
+    let changed = plan.changed && b.take_over(q, from, to, plan)
+    if changed { queue_changed() } else { let _ = MusicOrders.give(.Changed) }
+    if b.starting {
+        let now = Library.queue()
+        if now.now < now.rows.len() && now.rows.any({ r => r.item.kind == .Track }) {
+            b.starting = false
+            let _ = MusicOrders.give(.Begin(b.asked))
+        } else if b.host.memory.kept_songs() == 0 { tell_problem("The radio needs to know some of your songs first. Save a few in Spotify, or open one of your playlists here") }
+    }
+    // An answer to a question may never come.
+    on && to == q.rows.len() && to - q.now < 4
+}
+
+/// Makes the plan the queue's new order. False when somebody was quicker.
+priv fn Booth.take_over(b: Booth, q: QueueView, from: u64, to: u64, plan: music.radio.Plan) -> bool needs { Library } {
+    let records: Vec<music.library.Record> = []
+    let order: Vec<Put> = []
+    let was: Vec<u64> = []
+    let begin = from
+    if !q.station.is_empty() && from > MOST_PAST {
+        begin = 0
+        for i in 0..from {
+            was.push(q.rows[i].id)
+            if i + MOST_PAST / 2 >= from { order.push(Put { id: q.rows[i].id }) }
+        }
+    }
+    for i in from..q.rows.len() { was.push(q.rows[i].id) }
+    for p in plan.items {
+        if p.keep is .Some(k) { order.push(Put { id: q.rows[from + k].id }) } else if p.clip is .Some(c) {
+            let i = b.clip_item(c)
+            if Library.find(i.uri).is_none() { records.push(music.library.Record.of(i)) }
+            order.push(Put { uri: i.uri.clone() })
+        } else if p.song is .Some(uri) {
+            if Library.find(uri).is_none() {
+                let .Some(i) = b.library_item(uri) else { return false }
+                records.push(music.library.Record.of(i))
+            }
+            order.push(Put { uri: uri.clone(), radio: true })
+        }
+    }
+    for i in to..q.rows.len() { order.push(Put { id: q.rows[i].id }) }
+    if !records.is_empty() { let _ = Library.change(records) }
+    Library.edit(.Arrange { from: begin, was, order })
+}
+
+/// A song that our library does not have yet.
+priv fn Booth.library_item(b: Booth, uri: str) -> Option<music.library.Item> {
+    if b.facts.get_view(uri) is .Some(s) {
+        return .Some(music.library.Item { uri: uri.clone(), title: s.title.clone(), artists: s.artists.clone(), seconds: std.num.min(s.length_ms / 1000, 86_400).to_u32(), art: s.art() })
+    }
+    let .Some(s) = b.host.memory.find(uri) else { return .None }
+    .Some(music.library.Item { uri: uri.clone(), title: s.title.clone(), artists: s.artist.clone(), seconds: std.f64.max(s.seconds, 0.0).to_u32() })
+}
+
+/// Asks for what the host would like to know.
+priv fn Booth.answer_wishes(mut b: Booth, plan: music.radio.Plan) needs { SpotifyInbox, Errands } {
+    let unknown: Vec<str> = []
+    for song in plan.artists {
+        if !song.artist_id.is_empty() { b.ask_genres(song); continue }
+        if b.curious.len() >= MOST_CURIOUS { b.curious.clear() }
+        let _ = b.curious.insert(song.artist.lower())
+        unknown.push(song.id.clone())
+    }
+    if !unknown.is_empty() { let _ = SpotifyInbox.give(SpotifyEvent { kind: "facts", uris: unknown }) }
+    for song in plan.similar { let _ = SpotifyInbox.give(SpotifyEvent { kind: "similar", uris: [song.id.clone()] }) }
+}
+
+// Music from the Spotify app.
+
+priv fn Booth.app_item(b: Booth, id: str, s: AppSong) -> music.radio.Item {
+    let song = if s.song is .Some(x) { radio_song(s.uri, x) } else { b.song_of(music.library.Item { uri: s.uri.clone() }) }
+    music.radio.Item { id: id.clone(), kind: if is_spotify_uri(s.uri, "track") { "song" } else { "other" }, radio: false, clip: "", song: .Some(song) }
+}
+
+/// What the app played last is over now.
+priv fn Booth.end_app_item(mut b: Booth) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if b.app.len() > 0 {
+        let last = b.app[b.app.len() - 1].clone()
+        let length = if last.song is .Some(s) { s.seconds } else { 0.0 }
+        let seconds = (now - std.num.min(b.app_since, now)).to_f64() / 1_000_000_000.0
+        // A pause counts as listening, for want of anything better.
+        b.went(APP, last, if length > 0.0 { std.f64.min(seconds, length) } else { seconds }, length)
+    }
+    b.app_since = now
+}
+
+/// The next song in the app is heard. Decides which songs from here on have a clip after them.
+priv fn Booth.app_goes_on(mut b: Booth, now: AppSong, coming: Vec<AppSong>) needs { Radio, SpotifyInbox, Errands, Forecast, std.sys.Clock } {
+    let again = b.app.len() > 0 && b.app[b.app.len() - 1].song is .Some(s) && s.id == now.uri
+    if !again {
+        b.end_app_item()
+        b.app.push(b.app_item("app ${unix_ms()}", now))
+        while b.app.len() > APP_PAST { let _ = b.app.remove(0) catch { _ => return } }
+    }
+    let items = b.app.clone()
+    let held = items.len() - 1
+    for i in 0..coming.len() { items.push(b.app_item("next $i ${coming[i].uri}", coming[i])) }
+    let plan = b.host.plan(view_of(APP, items, held, false, ""))
+    b.answer_wishes(plan)
+    // More than the next one, because a short song is over before anybody could ask.
+    let e = SpotifyEvent { kind: "clips" }
+    let last = ""
+    for p in plan.items {
+        if p.keep is .Some(k) { last = if k >= held && items[k].song is .Some(s) { s.id.clone() } else { "" } } else if p.clip is .Some(c) && !last.is_empty() {
+            e.uris.push(last.clone())
+            e.clips.push("$CLIP$c")
+        }
+    }
+    let _ = SpotifyInbox.give(move e)
+}

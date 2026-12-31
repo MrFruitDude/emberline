@@ -43,6 +43,9 @@ test: Emberline ran only lights, heating and weather, and Home Assistant did tho
 - **Music:** a queue of radio stations, recordings and ambient sounds, with favourites, playlists,
   history, even loudness and crossfade. Tested without speakers so far. [Its addresses
   are described here](server/music_web.md).
+- **A radio of your own:** songs you like without an end, with clips of radio stations between them that fit
+  the music. You bring the clips. Songs can blend on the beat without two voices at once. [How to set it
+  up](server/radio.md).
 - **Speaker timing by microphone:** rooms take turns with a soft sound, and a recording says how late
   each one is heard. Tested in made-up rooms only, not yet with real speakers.
 - **AI agents:** an assistant such as Claude can see and control all of this, [with short

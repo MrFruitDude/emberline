@@ -11,6 +11,8 @@
 /// `spotify_check FOLDER --cost NAMES spotify:track:...` rests for a minute and plays this song for a
 /// minute, and says what each cost. NAMES is how many speakers it shows in the app.
 ///
+/// `spotify_check FOLDER --like spotify:track:...` plays nothing, and says which songs Spotify calls similar.
+///
 /// It never prints a token, a key, an address of a file or who logs in.
 namespace server.spotify_check
 
@@ -71,7 +73,7 @@ pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig } {
     provide { std.sys.Host } { args = std.os.args() }
     let costs = args.len() == 4 && args[1] == "--cost"
     if costs { for i in 1..std.num.clamp(std.num.parse_u64(args[2]) ?? 1, 1, 8) { more.push(server.Group { name: "$NAME ${i + 1}", rooms: [], spotify: true }) } }
-    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, server.State.Memory, http.SseHub.None, server.Programme.Memory, server.Rooms.Memory([]), server.Groups.Memory(more), server.Library.File(server.no_library()), server.MusicOrders.Queue, server.SpotifyInbox.Queue } {
+    provide { std.sys.Host, std.tasks.PoolTasks, link.tls.Native, server.State.Memory, http.SseHub.None, server.Programme.Memory, server.Rooms.Memory([]), server.Groups.Memory(more), server.Library.File(server.no_library()), server.MusicOrders.Queue, server.Tap.Worker, server.SpotifyInbox.Queue, server.Radio.Desk(server.RadioSettings {}) } {
         if args.is_empty() {
             std.sys.Stdio.eprintln("usage: spotify_check FOLDER [SECONDS] | FOLDER --start spotify:track:ID ... | FOLDER --cost NAMES spotify:track:ID")
             return 2
@@ -93,6 +95,17 @@ pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig } {
                 std.sys.Clock.sleep(std.time.seconds(10))
                 std.sys.Stdio.eprintln("playing: ${text_of("music.playing")}, problem: ${text_of("music.problem")}")
                 minute("playing")
+            } else if args.len() == 3 && args[1] == "--like" {
+                while text_of("music.can_start_spotify") != "yes" && server.steady_us() < began + 20_000_000 { std.sys.Clock.sleep(std.time.millis(10)) }
+                let _ = server.SpotifyInbox.give(server.SpotifyEvent { kind: "facts", uris: [args[2].clone()] })
+                let _ = server.SpotifyInbox.give(server.SpotifyEvent { kind: "similar", uris: [args[2].clone()] })
+                for _ in 0..2u64 {
+                    let .Some(n) = server.Radio.take(10_000_000_000) else { std.sys.Stdio.eprintln("no answer"); break }
+                    if n is .Facts { seed, songs: found } {
+                        std.sys.Stdio.eprintln(if seed.is_empty() { "The song:" } else { "${found.len()} similar songs:" })
+                        for s in found { std.sys.Stdio.eprintln("  ${s.1.artist}: ${s.1.title} (${s.1.year}), popularity ${s.1.popularity}, artist known by number: ${!s.1.artist_id.is_empty()}") }
+                    }
+                }
             } else if songs.is_empty() { watch(began, began + (seconds * 1_000_000).to_i64(), mut last) } else {
                 while text_of("music.can_start_spotify") != "yes" && server.steady_us() < began + 20_000_000 { std.sys.Clock.sleep(std.time.millis(10)) }
                 std.sys.Stdio.eprintln("signed in after ${(server.steady_us() - began) / 1000} ms")

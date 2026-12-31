@@ -189,8 +189,10 @@ pub fn Host.offer(mut h: Host, stations: Vec<Station>, clips: Vec<Clip>, files: 
             h.clips.push(Clip { file: key.clone(), ..clips[i].clone() })
             used.insert(clips[i].station.clone())
         } else if clips.is_empty() || !(stations.any { s => s.name == folder }) {
-            h.clips.push(Clip { file: key.clone(), station: folder.clone(), is_ident: false, quality: 3, energy: 3, when: .Any, weather: "", styles: .None, series: "" })
-            used.insert(folder.clone())
+            // A folder that has the name of a station belongs to it.
+            let id = if stations.find_index({ s => s.name == folder }) is .Some(i) { stations[i].id.clone() } else { folder.clone() }
+            h.clips.push(Clip { file: key.clone(), station: id.clone(), is_ident: false, quality: 3, energy: 3, when: .Any, weather: "", styles: .None, series: "" })
+            used.insert(id)
         }
         // Else the curator has left it out.
     }
@@ -203,3 +205,10 @@ pub fn Host.offer(mut h: Host, stations: Vec<Station>, clips: Vec<Clip>, files: 
 
 /// The id and the name of every station that has clips.
 pub fn Host.on_air(h: Host) -> Vec<(str, str)> { [(s.id.clone(), s.name.clone()) for s in h.stations] }
+
+/// How many clips each station has, by its id.
+pub fn Host.clips_of(h: Host, station: str) -> u64 {
+    let n: u64 = 0
+    for c in h.clips { if c.station == station { n += 1 } }
+    n
+}

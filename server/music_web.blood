@@ -8,6 +8,9 @@ pub struct MusicSetup {
     /// Folders on this machine, or empty.
     pub recordings: str = ""
     pub loops: str = ""
+    /// Clips of radio stations: a folder for each station, and what a curator says about them. See
+    /// `server/radio.md`.
+    pub stations: str = ""
     pub crossfade_ms: u64 = 0
 }
 
@@ -19,7 +22,7 @@ pub fn load_music() -> MusicSetup needs { std.sys.Fs, std.sys.Env } fails { BadC
 }
 
 pub fn MusicSetup.sources(m: MusicSetup, me: str) -> Sources {
-    Sources { me: me.clone(), folder: m.recordings.clone(), loops: m.loops.clone(), reach: .Internet }
+    Sources { me: me.clone(), folder: m.recordings.clone(), loops: m.loops.clone(), clips: m.stations.clone(), reach: .Internet }
 }
 
 /// More would hold back a lot of sound, and nobody wants a longer one.
@@ -50,7 +53,7 @@ priv struct ItemsAnswer { items: Vec<Shown>, folders: Vec<str>, problem: str }
 @derive(std.Json)
 priv struct SearchAnswer { items: Vec<Shown>, look: Option<u64> }
 @derive(std.Json)
-priv struct QueueRow { id: u64, item: Shown }
+priv struct QueueRow { id: u64, item: Shown, radio: bool }
 @derive(std.Json)
 priv struct QueueAnswer { rows: Vec<QueueRow>, now: u64, shuffled: bool, repeat: str }
 @derive(std.Json)
@@ -89,11 +92,18 @@ priv struct KeepWant { uri: str, on: bool }
 @derive(std.Json)
 priv struct ListWant { id: Option<u64>, name: Option<str>, uris: Option<Vec<str>>, add: Option<Vec<str>>, remove: Option<bool> }
 
+@derive(std.Json)
+priv struct StationRow { id: str, name: str, clips: u64 }
+@derive(std.Json)
+priv struct RadioAnswer { stations: Vec<StationRow>, station: str, every: u64, blend: bool, level_songs: bool, level_clips: bool }
+@derive(std.Json)
+priv struct RadioWant { station: Option<str>, every: Option<u64>, blend: Option<bool>, level_songs: Option<bool>, level_clips: Option<bool> }
+
 /// The routes, numbered well apart from those of `Web`.
 priv const FIRST: u32 = 200
 
 /// `access` is the same as for `Web`.
-pub layer MusicPages(access: view Access, setup: view MusicSetup): http.Exchange needs { http.Exchange, State, http.SseHub, Library, Errands, MusicOrders, SpotifyInbox, Rooms, std.sys.Fs, std.sys.Clock } {
+pub layer MusicPages(access: view Access, setup: view MusicSetup): http.Exchange needs { http.Exchange, State, http.SseHub, Library, Radio, Errands, MusicOrders, SpotifyInbox, Rooms, std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.Exchange.routes(mut b)?
         b.add(.Get, "/api/music/library", 200)?
@@ -103,7 +113,9 @@ pub layer MusicPages(access: view Access, setup: view MusicSetup): http.Exchange
         b.add(.Get, "/api/music/queue", 204)?
         b.add(.Get, "/api/music/history", 205)?
         b.add(.Get, "/api/music/found/{id}", 206)?
+        b.add(.Get, "/api/music/radio", 209)?
         b.add(.Post, "/api/music/look", 210)?
+        b.add(.Post, "/api/music/radio", 231)?
         b.add(.Post, "/api/music/play", 211)?
         b.add(.Post, "/api/music/queue", 212)?
         b.add(.Post, "/api/music/control", 213)?
@@ -144,7 +156,7 @@ priv fn query(req: http.Request, name: str) -> str {
 priv fn number(req: http.Request) -> u64 { std.num.parse_u64(req.param(0) ?? "") ?? 0 }
 
 priv fn music_answer(route: u32, mut req: http.Request, setup: MusicSetup) -> http.Response
-    needs { State, http.SseHub, Library, Errands, MusicOrders, SpotifyInbox, std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+    needs { State, http.SseHub, Library, Radio, Errands, MusicOrders, SpotifyInbox, std.sys.Fs, std.sys.Clock } fails { http.Answered } {
     match route {
         200 => {
             let kind = query(req, "kind")
@@ -169,7 +181,7 @@ priv fn music_answer(route: u32, mut req: http.Request, setup: MusicSetup) -> ht
             let q = Library.queue()
             let from = std.num.min(q.now, q.rows.len())
             seen(q.rows.view_of()[from..std.num.min(from + 100, q.rows.len())].to_vec().map { r => r.item.clone() })
-            http.Response.json(200, QueueAnswer { rows: q.rows.map { r => QueueRow { id: r.id, item: shown(r.item) } }, now: q.now, shuffled: q.shuffled, repeat: q.repeat.clone() })
+            http.Response.json(200, QueueAnswer { rows: q.rows.map { r => QueueRow { id: r.id, item: shown(r.item), radio: r.radio } }, now: q.now, shuffled: q.shuffled, repeat: q.repeat.clone() })
         }
         205 => {
             let plays = Library.history(200)
@@ -180,7 +192,8 @@ priv fn music_answer(route: u32, mut req: http.Request, setup: MusicSetup) -> ht
             let .Some(a) = Errands.answered(number(req)) else { return refuse(404, "no such search, or not finished yet") }
             http.Response.json(200, ItemsAnswer { items: a.items.map { i => shown(i) }, folders: [], problem: a.problem.clone() })
         }
-        210 | 211 | 212 | 213 | 214 | 215 | 216 => {
+        209 => http.Response.json(200, radio_answer())
+        210 | 211 | 212 | 213 | 214 | 215 | 216 | 231 => {
             let all = music_actions()
             let .Some(i) = all.find_index({ a => a.route == route }) else { return refuse(404, "no such page") }
             change_music(route, all[i].web_args(mut req)?, setup)
@@ -196,7 +209,7 @@ priv fn music_answer(route: u32, mut req: http.Request, setup: MusicSetup) -> ht
 
 /// Does what one of the addresses from 210 to 216 is for. `args` have passed `check_args`.
 pub fn change_music(route: u32, args: std.json.Value, setup: MusicSetup) -> http.Response
-    needs { State, http.SseHub, Library, Errands, MusicOrders, std.sys.Fs, std.sys.Clock } {
+    needs { State, http.SseHub, Library, Radio, Errands, MusicOrders, SpotifyInbox, std.sys.Fs, std.sys.Clock } {
     let text = args.encode()
     let done = try {
         match route {
@@ -212,6 +225,7 @@ pub fn change_music(route: u32, args: std.json.Value, setup: MusicSetup) -> http
                 stored(records)
             }
             216 => change_list(std.json.decode<ListWant>(text)?, setup)
+            231 => change_radio(std.json.decode<RadioWant>(text)?)
             _ => refuse(404, "no such page")
         }
     }
@@ -301,6 +315,8 @@ priv fn file_item(uri: str, title: str) -> music.library.Item {
 /// it. The page only names items, so what they are never depends on what it says.
 priv fn known(uri: str, setup: MusicSetup) -> Option<Vec<music.library.Record>> needs { Library, Errands, std.sys.Fs } {
     if Library.find(uri).is_some() { return .Some([]) }
+    // Clips are the radio's business.
+    if uri.starts_with("clip:") { return .None }
     if Errands.found(uri) is .Some(i) { return .Some([music.library.Record.of(i)]) }
     if uri.starts_with("ambient:") {
         for s in music.ambience.all() { if uri == "ambient:${s.1}" { return .Some([music.library.Record.of(ambient_item(s.1, s.2))]) } }
@@ -325,7 +341,7 @@ priv fn all_known(uris: Vec<str>, setup: MusicSetup) -> Option<Vec<music.library
     .Some(out)
 }
 
-priv fn play_want(want: PlayWant, setup: MusicSetup) -> http.Response needs { State, http.SseHub, Library, Errands, MusicOrders, std.sys.Fs, std.sys.Clock } {
+priv fn play_want(want: PlayWant, setup: MusicSetup) -> http.Response needs { State, http.SseHub, Library, Radio, Errands, MusicOrders, SpotifyInbox, std.sys.Fs, std.sys.Clock } {
     let uris: Vec<str> = []
     let records: Vec<music.library.Record> = []
     if want.uris is .Some(list) {
@@ -351,17 +367,17 @@ priv fn play_want(want: PlayWant, setup: MusicSetup) -> http.Response needs { St
     match want.when ?? "now" {
         "now" => {
             if !Library.edit(.Replace { uris, first: want.first ?? 0 }) { return refuse(404, "there is nothing to play") }
-            tell_changed("queue")
+            queue_changed()
             if !MusicOrders.give(.Start) { return busy() }
         }
-        "next" => { let _ = Library.edit(.Next(uris)); tell_changed("queue") }
-        "last" => { let _ = Library.edit(.Add(uris)); tell_changed("queue") }
+        "next" => { let _ = Library.edit(.Next(uris)); queue_changed() }
+        "last" => { let _ = Library.edit(.Add(uris)); queue_changed() }
         _ => return refuse(400, "when must be now, next or last")
     }
     http.Response.empty(202)
 }
 
-priv fn change_queue(want: QueueWant) -> http.Response needs { State, http.SseHub, Library, MusicOrders, std.sys.Clock } {
+priv fn change_queue(want: QueueWant) -> http.Response needs { State, http.SseHub, Library, Radio, SpotifyInbox, MusicOrders, std.sys.Clock } {
     let id = want.id ?? 0
     let was = Library.current()
     let playing = State.has_switch("music.playing", true)
@@ -384,10 +400,34 @@ priv fn change_queue(want: QueueWant) -> http.Response needs { State, http.SseHu
         core.Report { id: "music.shuffle", name: .Some("Shuffle"), value: .Switch(q.shuffled) }
         now_text("repeat", "Repeat", q.repeat)
     ], unix_ms())
-    tell_changed("queue")
+    queue_changed()
     // A row that plays and is taken out must stop.
     let gone = want.op == "remove" && playing && was is .Some(w) && w.id == id
     if (want.op == "go" || gone) && !MusicOrders.give(.Start) { return busy() }
+    http.Response.empty(202)
+}
+
+priv fn radio_answer() -> RadioAnswer needs { Library, Radio } {
+    let s = Radio.settings()
+    RadioAnswer {
+        stations: Radio.stations().map { x => StationRow { id: x.id.clone(), name: x.name.clone(), clips: x.clips } }, station: Library.queue().station.clone()
+        every: s.every, blend: s.blend, level_songs: s.level_songs, level_clips: s.level_clips
+    }
+}
+
+/// Turns a radio on or off, or changes how clips and songs are played.
+priv fn change_radio(want: RadioWant) -> http.Response needs { Radio, SpotifyInbox, std.sys.Clock } {
+    if want.every is .Some(n) && n > MOST_SONGS_BETWEEN { return refuse(400, "at most $MOST_SONGS_BETWEEN songs between two clips, or 0 for no clips") }
+    let sets = want.every.is_some() || want.blend.is_some() || want.level_songs.is_some() || want.level_clips.is_some()
+    if want.station.is_none() && !sets { return refuse(400, "say which station, or what to change") }
+    if want.station is .Some(id) {
+        let all = Radio.stations()
+        if !id.is_empty() && all.is_empty() { return refuse(409, "there are no radio stations here yet") }
+        if !id.is_empty() && !SpotifyInbox.takes_songs() { return refuse(409, "the radio needs Spotify, which is not signed in here") }
+        if !id.is_empty() && id != "any" && !(all.any { s => s.id == id }) { return refuse(404, "no such station") }
+        if !Radio.tell(.Turn { station: id.clone(), at: std.sys.Clock.now() }) { return busy() }
+    }
+    if sets && !Radio.tell(.Set { every: want.every, blend: want.blend, level_songs: want.level_songs, level_clips: want.level_clips }) { return busy() }
     http.Response.empty(202)
 }
 

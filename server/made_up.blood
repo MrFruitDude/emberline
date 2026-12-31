@@ -165,7 +165,7 @@ fn keep_heat() needs { server.State, server.HeatOrders, http.SseHub, std.sys.Clo
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, server.BadConfig } {
-    provide { std.sys.Host, std.tasks.PoolTasks, server.State.Memory, server.Forecast.Memory, server.Commands.Queue, server.HeatOrders.Queue, server.TvInbox.Queue, server.MusicOrders.Queue, server.Errands.Queue, server.Tuner.Memory, server.Backups.Memory, http.SseHub.Memory(http.SseHubConfig {}), server.SpotifyInbox.Queue, http.Ticker.None, http.PipeLane.None, server.Rooms.Memory(["Office", "Living Room"]), server.Groups.Memory([server.Group { name: "Evening", rooms: ["Kitchen", "Bedroom"] }]) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, server.State.Memory, server.Forecast.Memory, server.Commands.Queue, server.HeatOrders.Queue, server.TvInbox.Queue, server.MusicOrders.Queue, server.Errands.Queue, server.Tuner.Memory, server.Backups.Memory, http.SseHub.Memory(http.SseHubConfig {}), server.SpotifyInbox.Queue, server.Radio.Desk(server.RadioSettings {}), http.Ticker.None, http.PipeLane.None, server.Rooms.Memory(["Office", "Living Room"]), server.Groups.Memory([server.Group { name: "Evening", rooms: ["Kitchen", "Bedroom"] }]) } {
         if std.sys.Env.arg(0) == .Some("mcp") { return server.pass_on_messages(MADE_UP_PORT)? }
         if std.sys.Env.var("EMBERLINE_CONFIG").is_none() { fail server.BadConfig { why: "set EMBERLINE_CONFIG to an empty folder first" } }
         let dir = server.config_dir()?

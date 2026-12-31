@@ -15,6 +15,8 @@ pub enum Errand {
     SyncSpotify
     /// Fetch what is in a Spotify playlist.
     OpenSpotifyList { id: u64 }
+    /// What kind of music an artist makes, by Spotify's name for them.
+    Genres { artist: str, id: str }
     /// Begin to sign in to the Spotify library.
     SpotifySignIn
     /// The end of a sign-in, as the address where it ended.
@@ -40,7 +42,7 @@ struct Answers { next: u64, kept: Vec<Answer> }
 /// Each open page may look at another one.
 priv const KEPT_ANSWERS: u64 = 4
 
-priv fn new_errands() -> std.sync.Channel<Errand> { std.sync.Channel.new(16) }
+priv fn new_errands() -> std.sync.Channel<Errand> { std.sync.Channel.new(64) }
 priv fn drop_errands(move q: std.sync.Channel<Errand>) { std.sync.Channel.release(move q) }
 
 pub layer Errands.Queue: Errands {

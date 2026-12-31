@@ -50,6 +50,10 @@ test "a made-up library comes over whole" {
         assert b.shelf.history.map { h => h.at } == [60, 70, 80] && b.shelf.history[0].item == b.shelf.history[1].item
         assert (b.shelf.find("spotify:track:ZZZ") ?? both).artists == "Three, Four"
         assert (b.shelf.find("radio:u-u-i-d") ?? both).kind == .Station
+        // What the radio learned: songs get our names, and those that cannot be played are left out.
+        assert b.song_there("library://track/1") == .Some("spotify:track:AAA") && b.song_there("library://track/2") == .None && b.song_there("library://track/9") == .None
+        assert b.song_there("spotify--b://track/DDD") == .Some("spotify:track:DDD") && b.song_there("apple_music--a://track/1") == .None && b.song_there("?") == .None
+        assert b.radio("{}").is_none()
         // The copy was only read.
         assert std.sys.Fs.read(path)? == before
         std.sys.Fs.write(path, std.bytes.of_str("not a database"))?

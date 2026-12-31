@@ -284,6 +284,56 @@ test "our own queue decides, and the app's buttons reach it" {
     assert e.rows.coming()[0].uri == pretend.uri(22)
 }
 
+test "a song that has come but was not heard makes room for one that was just put in front of it" {
+    let (e, n) = home(1, 3)?
+    n.app(0, n.there.command(play_list(4)))
+    let pcm: Vec<f32> = []
+    let begun: Vec<Begun> = []
+    // All of the first song has come and the second one has begun, but only the first is heard.
+    while begun.len() < 2 {
+        match e.pull(mut pcm) {
+            .Sound => {}
+            .Begins(b) => { begun.push(b.clone()); if begun.len() == 1 { e.heard(b) } }
+            .Wait => { let _ = n.step(mut e, n.now + SECOND / 10)? }
+        }
+    }
+    assert begun[1].uri == pretend.uri(5) && e.is_next_right()
+    n.app(0, n.there.command("{\"endpoint\":\"add_to_queue\",\"track\":{\"uri\":\"${pretend.uri(30)}\",\"provider\":\"queue\"}}"))
+    let _ = n.until(mut e, SECOND, { x, _n => !x.is_next_right() })?
+    assert !e.is_next_right()
+    e.forget_next()
+    e.go_on_again()
+    begun.clear()
+    listen(mut e, mut n, pcm.len() / 2 + 7 * RATE, mut pcm, mut begun)?
+    // The added one, and then the one that had to wait. Nothing is lost.
+    assert begun.map { b => b.uri.clone() } == [pretend.uri(30), pretend.uri(5), pretend.uri(6)]
+    assert e.is_next_right()
+}
+
+test "it can tell what songs are, and which are like another" {
+    let (e, n) = home(1, 3)?
+    let _ = news_of(mut e)
+    e.look_up([pretend.uri(40), "spotify:episode:x", pretend.uri(41)])
+    let _ = n.until(mut e, SECOND, { x, _n => !x.news.is_empty() })?
+    let .Facts { seed, songs: all } = news_of(mut e)[0] else { fail Problem.Garbled }
+    assert seed.is_empty() && all.map { s => s.0.clone() } == songs(40, 2)
+    let s = all[0].1
+    assert s.artist == "Nobody" && s.artist_id.len() == 22 && s.year >= 1_960 && s.year < 2_020 && s.popularity == 55
+    e.find_similar(pretend.uri(40))
+    let _ = n.until(mut e, SECOND, { x, _n => !x.news.is_empty() })?
+    let .Facts { seed: like, songs: more } = news_of(mut e)[0] else { fail Problem.Garbled }
+    assert like == pretend.uri(40) && more.map { s => s.0.clone() } == songs(900, 2)
+    // After a refusal it leaves Spotify alone for a while.
+    n.there.fault = .Some(("autoplay", 429, 1))
+    e.find_similar(pretend.uri(41))
+    let _ = n.until(mut e, SECOND, { _e, _n => false })?
+    let asked = n.there.log.len()
+    e.find_similar(pretend.uri(41))
+    e.look_up([pretend.uri(42)])
+    let _ = n.until(mut e, SECOND / 2, { _e, _n => false })?
+    assert n.there.log.len() == asked && news_of(mut e).is_empty()
+}
+
 test "a refused key ends it at once, and nothing else is tried" {
     let (e, n) = home(1, 3)?
     n.there.refuse = [pretend.uri(2)]

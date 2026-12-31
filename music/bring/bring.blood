@@ -18,7 +18,29 @@ pub struct Counts {
     pub left_out: u64 = 0
 }
 
-pub struct Brought { pub shelf: music.library.Shelf, pub counts: Counts }
+pub struct Brought {
+    pub shelf: music.library.Shelf
+    pub counts: Counts
+    /// Our name for each song, by its number there.
+    pub songs: Map<str, str>
+}
+
+/// Moves what the radio of Music Assistant learned about somebody's taste. `None` when the text is
+/// something else.
+pub fn Brought.radio(b: Brought, text: str) -> Option<music.radio.Memory> {
+    let .Some(m) = music.radio.Memory.load(text) else { return .None }
+    m.move_to({ id => b.song_there(id) })
+    .Some(move m)
+}
+
+/// Such as `library://track/12`, or `spotify--abc://track/4iV5` for a song that was only seen.
+fn Brought.song_there(b: Brought, id: str) -> Option<str> {
+    let at = id.find("://track/") catch { _ => return .None }
+    let (from, name) = ("${id[0..at]}", "${id[at + 9..id.len()]}")
+    let uri = if from == "library" { b.songs.lookup("track $name") ?? "" } else { our_name("${from.split("--")[0]}", "track", name) }
+    // Songs of other services cannot be played yet.
+    if uri.starts_with("spotify:") { .Some(uri) } else { .None }
+}
 
 priv struct Table { rows: bsqlite.RowSet }
 
@@ -183,7 +205,7 @@ pub fn bring(path: str, key: std.crypto.SipKey) -> Brought needs { std.sys.Fs } 
         shelf.apply(music.library.Record { op: "past", uri, at: .Some(std.num.max(t.int(i, 3), 0)) })
         c.plays += 1
     }
-    Brought { shelf, counts: c }
+    Brought { shelf, counts: c, songs: uris }
 }
 
 @derive(std.Json)

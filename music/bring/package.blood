@@ -5,6 +5,7 @@ Package {
     entry: "music.bring.main"
     deps: [
         Dep { name: "music.library", caps: [] }
+        Dep { name: "music.radio", caps: [] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

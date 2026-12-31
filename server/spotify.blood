@@ -47,6 +47,13 @@ pub struct SpotifyEvent {
     pub art: str = ""
     /// Songs to play or to get ready, in this order.
     pub uris: Vec<str> = []
+    /// A clip of a radio station to play before the song.
+    pub clip: str = ""
+    /// Clips to play after each of `uris`, for songs that the app chose.
+    pub clips: Vec<str> = []
+    /// The numbers of the clip and of the song in our queue, or 0.
+    pub clip_row: u64 = 0
+    pub row: u64 = 0
 }
 
 pub shareable service SpotifyInbox {
@@ -511,7 +518,7 @@ priv fn run_spotify(cmd: std.sys.RawCommand)
 
 /// Keeps the group in the list of speakers in the Spotify app.
 pub fn keep_spotify(setup: Option<SpotifySetup>, home: str)
-    needs { State, http.SseHub, Programme, Rooms, Groups, Library, SpotifyInbox, MusicOrders, link.tls.Native, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    needs { State, http.SseHub, Programme, Rooms, Groups, Library, Radio, Tap, SpotifyInbox, MusicOrders, link.tls.Native, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let .Some(s) = setup else { return }
     if s.is_own { keep_player(s); return }
     // librespot takes no songs from here.

@@ -1,9 +1,9 @@
 namespace server
 
 /// Emberline's own Spotify speaker with a make-believe Spotify at the other end, in pretended time.
-priv struct Theatre { stage: Turntable, engine: link.spotify.Engine, net: link.spotify.pretend.Net, deck: Deck, heard: Vec<u8>, next: u64, run: u64, wake: i64, deaf: bool = false }
+struct Theatre { stage: Turntable, engine: link.spotify.Engine, net: link.spotify.pretend.Net, deck: Deck, heard: Vec<u8>, next: u64, run: u64, wake: i64, deaf: bool = false }
 
-priv fn theatre(seconds: u64) -> Theatre fails { link.spotify.Problem } {
+fn theatre(seconds: u64) -> Theatre fails { link.spotify.Problem } {
     let sample = std.enc.base64_decode_vec(std.bytes.of_str(link.spotify.pretend.SAMPLE), .Standard) ?? []
     let there = link.spotify.pretend.Pretend.new(link.spotify.pretend.stretch(sample, seconds)?, 1)
     let songs: Vec<str> = []
@@ -15,8 +15,8 @@ priv fn theatre(seconds: u64) -> Theatre fails { link.spotify.Problem } {
 }
 
 /// Lets `ms` pass, as `run_player` and `keep_music` would, and keeps what the speakers get.
-priv fn Theatre.play(mut t: Theatre, ms: u64)
-    needs { State, http.SseHub, Programme, Rooms, Library, Tap, MusicOrders, SpotifyInbox, Errands, std.sys.Clock, std.sys.Clock.TestControl } fails { link.spotify.Problem } {
+fn Theatre.play(mut t: Theatre, ms: u64)
+    needs { State, http.SseHub, Programme, Rooms, Library, Tap, MusicOrders, SpotifyInbox, Errands, std.sys.Clock, std.sys.Clock.TestControl, Radio } fails { link.spotify.Problem } {
     let end = t.net.now + ms * 1_000_000
     while t.net.now < end {
         let late = t.net.now - std.num.min(std.sys.Clock.now(), t.net.now)
@@ -52,14 +52,14 @@ priv fn Theatre.gather(mut t: Theatre) needs { Programme } {
     }
 }
 
-priv fn from_app(place: u64) -> str {
+fn from_app(place: u64) -> str {
     "{\"endpoint\":\"play\",\"context\":{\"uri\":\"spotify:playlist:one\"},\"options\":{\"skip_to\":{\"track_uri\":\"${link.spotify.pretend.uri(place)}\"}}}"
 }
 
-priv fn name_of(place: u64) -> str { "Song ${link.spotify.pretend.uri(place)[31..36]}" }
+fn name_of(place: u64) -> str { "Song ${link.spotify.pretend.uri(place)[31..36]}" }
 
 test "a list from the app plays in every room, and two songs join without a break or a wrong sample" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Errands.Queue } {
         let t = theatre(8)?
         let _ = Rooms.heard_volume("Bedroom", 40)
         t.play(1_000)?
@@ -91,7 +91,7 @@ test "a list from the app plays in every room, and two songs join without a brea
 }
 
 test "a pause is exact, and playing goes on with the very next sound" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Errands.Queue } {
         let t = theatre(60)?
         t.play(1_000)?
         t.net.app(0, t.net.there.command(from_app(1)))
@@ -123,7 +123,7 @@ test "a pause is exact, and playing goes on with the very next sound" {
 }
 
 test "a stop before the first sound holds, and the app can still play on" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Errands.Queue } {
         let t = theatre(60)?
         SpotifyInbox.set_takes_songs(true)
         let a = link.spotify.pretend.uri(20)
@@ -147,7 +147,7 @@ test "a stop before the first sound holds, and the app can still play on" {
 }
 
 test "a recording that is started before a song's first sound is not cut off by it" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Errands.Queue } {
         let t = theatre(60)?
         SpotifyInbox.set_takes_songs(true)
         let a = link.spotify.pretend.uri(20)
@@ -170,7 +170,7 @@ test "a recording that is started before a song's first sound is not cut off by 
 }
 
 test "a whole list is played by its address in the chosen rooms" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Errands.Queue } {
         let t = theatre(6)?
         SpotifyInbox.set_takes_songs(true)
         t.play(1_000)?
@@ -195,7 +195,7 @@ test "a stop or a recording before the first sound of a whole list holds" {
     // A new player each time, which knows neither the list nor its songs.
     for after in [0u64, 1, 20, 40, 60, 80, 100, 150, 200, 300, 1_300] {
         for stop in [true, false] {
-            provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+            provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Errands.Queue } {
                 let t = theatre(6)?
                 SpotifyInbox.set_takes_songs(true)
                 shelve("file:c.mp3", .Recording)
@@ -219,7 +219,7 @@ test "a stop or a recording before the first sound of a whole list holds" {
 }
 
 test "a song started on the page after a stop or a pause shows as playing" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Errands.Queue } {
         let t = theatre(6)?
         SpotifyInbox.set_takes_songs(true)
         let (a, b) = (link.spotify.pretend.uri(20), link.spotify.pretend.uri(21))
@@ -243,7 +243,7 @@ test "a song started on the page after a stop or a pause shows as playing" {
 }
 
 test "songs of our own queue start in the chosen rooms, follow each other, and hand over to a recording" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Errands.Queue } {
         let t = theatre(6)?
         SpotifyInbox.set_takes_songs(true)
         let (a, b) = (link.spotify.pretend.uri(20), link.spotify.pretend.uri(21))
@@ -272,7 +272,7 @@ test "songs of our own queue start in the chosen rooms, follow each other, and h
 }
 
 test "a speaker of its own plays in its rooms only, and another device ends it" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Errands.Queue } {
         let t = theatre(60)?
         for r in ["Kitchen", "Bedroom"] { let _ = Rooms.heard_volume(r, 40) }
         t.play(1_000)?
@@ -291,7 +291,7 @@ test "a speaker of its own plays in its rooms only, and another device ends it" 
 }
 
 test "a refused key is told on the page, and it stays quiet" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Errands.Queue } {
         let t = theatre(6)?
         SpotifyInbox.set_takes_songs(true)
         t.net.there.refuse = [link.spotify.pretend.uri(5)]
@@ -309,7 +309,7 @@ test "a refused key is told on the page, and it stays quiet" {
 }
 
 test "what is picked while paused opens no speaker, and choosing a song then does" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory(["Kitchen"]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Errands.Queue } {
         let t = theatre(60)?
         t.play(1_000)?
         t.net.app(0, t.net.there.command(from_app(1).replace("\"options\":{", "\"options\":{\"initially_paused\":true,")))
@@ -329,7 +329,7 @@ test "what is picked while paused opens no speaker, and choosing a song then doe
 }
 
 test "when the first speaker is ready late, the page and the app hear since when it really plays" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Errands.Queue } {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Errands.Queue } {
         let t = theatre(60)?
         t.play(1_000)?
         t.deaf = true
