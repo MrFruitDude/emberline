@@ -151,6 +151,7 @@ priv const USUAL_START_US: f64 = 258_000.0
 /// before any of it is heard, and after a few tries it waits until the sound is right.
 priv const MISS_US: f64 = 30_000.0
 priv const MOST_MISSES: u64 = 3
+priv const OTHER_KIND_US: f64 = 150_000.0
 /// New music that would be heard later than this is heard sooner in a fresh stream.
 priv const PATIENT_US: f64 = 2_000_000.0
 /// A stream that is lost sooner than this after it was loaded is given time.
@@ -188,7 +189,9 @@ fn Relay.heard(mut r: Relay, asked: f64, answered: f64, at_us: f64) {
     let l = r.hearing.line ?? return
     if !l.sure { return }
     let off = std.num.clamp(l.zero - r.loaded.to_f64(), 0.0, 2_000_000.0) - r.habit
-    r.habit += off / 2.0
+    // One odd start says little about the next, and following each of them made for more misses. Only
+    // another kind of speaker is this far off.
+    r.habit += if std.f64.abs(off) > OTHER_KIND_US { off } else { off / 20.0 }
     r.missed = std.f64.abs(off) > MISS_US && r.misses < MOST_MISSES
     r.misses = if r.missed { r.misses + 1 } else { 0 }
 }
@@ -332,7 +335,7 @@ pub layer Relays.Memory: Relays needs { std.os.Libc } {
 priv const LEAD_US: f64 = 8_300_000.0
 /// The stream begins with this much silence. Meanwhile the speaker says when it is really heard, and
 /// if the guess was bad, there is time to mute it.
-priv const HUSH_US: f64 = 1_300_000.0
+priv const HUSH_US: f64 = 1_400_000.0
 /// With this little left, the stream goes on without waiting for the programme.
 priv const LAST_LEAD_US: f64 = 600_000.0
 /// The stream that only wakes the speaker has this much at once. See above why so much. If it has not
