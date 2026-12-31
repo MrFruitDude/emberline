@@ -13,6 +13,8 @@ pub shareable service CdRate {
     /// a chunk depends on the start of the next, so each is ready one chunk later than in
     /// `Programme`.
     fn chunk(run: u64, number: u64) -> Option<Chunk>
+    /// The same in a room's own version. Rooms that have none share the work above.
+    fn chunk_for(room: str, v: music.shape.Version, run: u64, number: u64) -> Option<Chunk>
 }
 
 struct Turner {
@@ -27,11 +29,11 @@ struct Turner {
     start: i64
 }
 
-priv fn new_turner() -> Shared<Mutex<Turner>> {
-    Shared.new_mutex(Turner {
+priv fn Turner.new() -> Turner {
+    Turner {
         run: 0, left: audio.MonoResampler.new(48_000, 44_100), right: audio.MonoResampler.new(48_000, 44_100)
         ready: std.bytes.Bytes.new(), kept: [], reading: 0, making: 0, start: 0
-    })
+    }
 }
 
 priv fn Turner.restart(mut t: Turner, first: Chunk) {
@@ -70,27 +72,58 @@ priv fn Turner.take(mut t: Turner, sound: [u8]) {
     }
 }
 
-pub layer CdRate.Memory: CdRate needs { Programme } {
-    let turner: Shared<Mutex<Turner>> = new_turner()
+/// Chunk `number`, made from what `get` gives of the programme.
+priv fn Turner.chunk(mut t: Turner, run: u64, number: u64, get: (u64) -> Option<Chunk>) -> Option<Chunk> {
+    // Someone already follows a newer programme.
+    if run < t.run { return .None }
+    if run > t.run {
+        let .Some(first) = get(number) else { return .None }
+        t.run = run
+        t.restart(first)
+    }
+    // After a pause the first chunk has a later number than the one asked for.
+    while t.kept.is_empty() || t.making <= number {
+        let .Some(c) = get(t.reading) else { return .None }
+        // We fell behind, and what we should read next is gone.
+        if c.number != t.reading { t.restart(c) }
+        t.take(c.sound)
+    }
+    let oldest = t.kept[0].number
+    .Some(t.kept[std.num.max(number, oldest) - oldest].clone())
+}
 
-    fn chunk(run: u64, number: u64) -> Option<Chunk> {
-        Shared.with_mutex(turner, { mut t =>
-            // Someone already follows a newer programme.
-            if run < t.run { return .None }
-            if run > t.run {
-                let .Some(first) = Programme.chunk(number) else { return .None }
-                t.run = run
-                t.restart(first)
-            }
-            // After a pause the first chunk has a later number than the one asked for.
-            while t.kept.is_empty() || t.making <= number {
-                let .Some(c) = Programme.chunk(t.reading) else { return .None }
-                // We fell behind, and what we should read next is gone.
-                if c.number != t.reading { t.restart(c) }
-                t.take(c.sound)
-            }
-            let oldest = t.kept[0].number
-            .Some(t.kept[std.num.max(number, oldest) - oldest].clone())
+priv struct OwnTurner { room: str, turner: Turner }
+
+/// The place of this room's turner, which begins now if there is none. It begins a chunk early, so that
+/// it takes over from the shared one without a seam.
+priv fn own_turner(mut all: Vec<OwnTurner>, room: str, run: u64, number: u64, get: (u64) -> Option<Chunk>) -> Option<u64> {
+    // Those of earlier programmes are done.
+    all.retain { o => o.turner.run >= run }
+    for i in 0..all.len() { if all[i].room == room { return .Some(i) } }
+    let .Some(first) = get(if number > 0 { number - 1 } else { 0 }) else { return .None }
+    let t = Turner.new()
+    t.run = run
+    t.restart(first)
+    all.push(OwnTurner { room: room.clone(), turner: move t })
+    .Some(all.len() - 1)
+}
+
+pub layer CdRate.Memory: CdRate needs { Programme } {
+    let turner: Shared<Mutex<Turner>> = Shared.new_mutex(Turner.new())
+    let own: Shared<Mutex<Vec<OwnTurner>>> = Shared.new_mutex([])
+
+    fn chunk(run: u64, number: u64) -> Option<Chunk> { Shared.with_mutex(turner, { mut t => t.chunk(run, number, { n => Programme.chunk(n) }) }) }
+
+    fn chunk_for(room: str, v: music.shape.Version, run: u64, number: u64) -> Option<Chunk> {
+        if !Programme.is_shaped(room, v, number) {
+            // The room is noted all the same, so that a later version fades in.
+            let _ = Programme.chunk_for(room, v, number, true)
+            Shared.with_mutex(own, { mut all => all.retain { o => o.room != room } })
+            return Shared.with_mutex(turner, { mut t => t.chunk(run, number, { n => Programme.chunk(n) }) })
+        }
+        Shared.with_mutex(own, { mut all =>
+            let i = own_turner(mut all, room, run, number, { n => Programme.chunk_for(room, v, n, false) }) ?? return Option<Chunk>.None
+            all[i].turner.chunk(run, number, { n => Programme.chunk_for(room, v, n, false) })
         })
     }
 }

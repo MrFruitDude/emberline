@@ -21,6 +21,15 @@ pub shareable service Programme {
     fn add(move sound: Vec<u8>)
     /// Chunk `number`, or the oldest one still useful if that is gone.
     fn chunk(number: u64) -> Option<Chunk>
+    /// The same in a room's own version: see `music.shape`. The plain one is the chunk as it is.
+    ///
+    /// A version is best made when the chunk after it is there. So the newest one is held back, which
+    /// is `None`, unless there is a `hurry`.
+    fn chunk_for(room: str, v: music.shape.Version, number: u64, hurry: bool) -> Option<Chunk>
+    /// Whether `chunk_for` gives anything but the plain chunk.
+    fn is_shaped(room: str, v: music.shape.Version, number: u64) -> bool
+    /// How many chunks were made into versions so far, for measuring.
+    fn shaped() -> u64
     /// Starts a new programme whose first chunk is heard at `at`. Returns its number.
     fn begin(at: i64) -> u64
     fn end()
@@ -119,6 +128,18 @@ priv fn Reel.rewind(mut r: Reel, run: u64, now: i64, at: i64) -> u64 {
     r.resume(at)
 }
 
+/// Chunk `number`, or the oldest one still useful.
+priv fn Reel.take(mut r: Reel, number: u64) -> Option<Chunk> {
+    let oldest = if r.made > KEPT { r.made - KEPT } else { 0 }
+    let n = std.num.max(std.num.max(number, oldest), r.first)
+    if n >= r.made { return .None }
+    r.taken = true
+    .Some(Chunk { number: n, at: r.start + n.to_i64() * CHUNK_US, sound: r.chunks[n % KEPT].clone() })
+}
+
+/// Exactly this chunk, if it is here.
+priv fn Reel.sound(r: Reel, n: u64) -> Option<Vec<u8>> { if n >= r.first && n < r.made && n + KEPT >= r.made { .Some(r.chunks[n % KEPT].clone()) } else { .None } }
+
 priv fn Reel.add(mut r: Reel, move sound: Vec<u8>) {
     let slot = r.made % KEPT
     if slot < r.chunks.len() { r.chunks[slot] = move sound } else { r.chunks.push(move sound) }
@@ -129,6 +150,8 @@ pub layer Programme.Memory: Programme {
     let reel: Shared<Mutex<Reel>> = Shared.new_mutex(Reel { holder: .Nobody, run: 0, on: false, start: 0, chunks: [], made: 0, first: 0, taken: false })
     let ears: Shared<Mutex<Ears>> = new_ears()
     defer close_ears(move ears)
+    // Always taken before `reel`, never after it.
+    let desk: Shared<Mutex<music.shape.Desk>> = Shared.new_mutex(music.shape.Desk.new())
 
     fn begin(at: i64) -> u64 {
         let run = Shared.with_mutex(reel, { mut r => r.begin(at) })
@@ -147,6 +170,7 @@ pub layer Programme.Memory: Programme {
     fn end_at() -> i64 { Shared.with_mutex(reel, { r => r.start + r.made.to_i64() * CHUNK_US }) }
     fn end() {
         Shared.with_mutex(reel, { mut r => r.on = false })
+        Shared.with_mutex(desk, { mut d => d.clear() })
         ring(ears, false)
     }
     fn current() -> u64 { Shared.with_mutex(reel, { r => if r.on { r.run } else { 0 } }) }
@@ -199,21 +223,27 @@ pub layer Programme.Memory: Programme {
             }
             had
         })
-        if had { ring(ears, false) }
+        if had {
+            Shared.with_mutex(desk, { mut d => d.clear() })
+            ring(ears, false)
+        }
         had
     }
-    fn chunk(number: u64) -> Option<Chunk> {
-        Shared.with_mutex(reel, { mut r =>
-            let oldest = if r.made > KEPT { r.made - KEPT } else { 0 }
-            let n = std.num.max(std.num.max(number, oldest), r.first)
-            if n >= r.made {
-                Option<Chunk>.None
-            } else {
-                r.taken = true
-                .Some(Chunk { number: n, at: r.start + n.to_i64() * CHUNK_US, sound: r.chunks[n % KEPT].clone() })
-            }
+    fn chunk(number: u64) -> Option<Chunk> { Shared.with_mutex(reel, { mut r => r.take(number) }) }
+    fn chunk_for(room: str, v: music.shape.Version, number: u64, hurry: bool) -> Option<Chunk> {
+        Shared.with_mutex(desk, { mut d =>
+            let (run, made, first) = Shared.with_mutex(reel, { r => (r.run, r.made, std.num.max(std.num.max(number, if r.made > KEPT { r.made - KEPT } else { 0 }), r.first)) })
+            if !hurry && first + 1 == made && d.is_shaped(room, v, run, first) { return .None }
+            let .Some(c) = Shared.with_mutex(reel, { mut r => r.take(number) }) else { return .None }
+            let own = d.chunk(room, v, run, c.number, { n => if n == c.number { .Some(c.sound.clone()) } else { Shared.with_mutex(reel, { r => if r.run == run { r.sound(n) } else { Option<Vec<u8>>.None } }) } })
+            .Some(if own is .Some(sound) { Chunk { number: c.number, at: c.at, sound } } else { c })
         })
     }
+    fn is_shaped(room: str, v: music.shape.Version, number: u64) -> bool {
+        let run = Shared.with_mutex(reel, { r => r.run })
+        Shared.with_mutex(desk, { d => d.is_shaped(room, v, run, number) })
+    }
+    fn shaped() -> u64 { Shared.with_mutex(desk, { d => d.made() }) }
     fn listen(move c: Caller) -> u64 { hear_from(ears, move c) }
     fn leave(id: u64) { Shared.with_mutex(ears, { mut e => e.remove(id) }) }
     fn want_sound(id: u64, on: bool) { Shared.with_mutex(ears, { mut e => e.want_sound(id, on) }) }
@@ -291,6 +321,10 @@ priv const HAND_US: i64 = 4_000_000
 /// eight times in a row, and one quick answer is all it needs.
 priv const HOLD_US: i64 = 300_000
 priv const ENOUGH_US: i64 = 1_000_000
+/// Making a room's own version takes time, and there are up to 200 pieces of it after a start. So the
+/// speaker is listened to in between, or its questions for the time and the answers to our pings would
+/// wait, and the way to it would look slow.
+priv const AT_A_STRETCH_US: i64 = 4_000
 /// How long a stream stays open without sound. A skip or a short pause then goes on at once, for
 /// the speaker's output is still running.
 priv const OPEN_US: i64 = 5_000_000
@@ -374,6 +408,9 @@ pub fn run_guest(fd: std.os.Fd, name: str, web_port: u16, on_news: (link.speaker
     let early: i64 = 0
     let writing = false
     let wake_at: i64 = opened
+    // Whether its room was told that sound goes out.
+    let sounds = false
+    defer { if sounds { Rooms.set_sounds(s.speaker.name, false) } }
     let home = Tunnel.new(web_port)
     // What a display was last told about its permission.
     let allowed: Option<bool> = .None
@@ -512,6 +549,10 @@ pub fn run_guest(fd: std.os.Fd, name: str, web_port: u16, on_news: (link.speaker
                 sent_to = 0
                 open_until = now + OPEN_US
             }
+            if (run != 0) != sounds {
+                sounds = !sounds
+                Rooms.set_sounds(s.speaker.name, sounds)
+            }
             if run == 0 && s.speaker.playing.is_some() {
                 if now >= open_until { queue(mut tx, s.stop()?) } else { wake_at = std.num.min(wake_at, open_until) }
             }
@@ -536,11 +577,18 @@ pub fn run_guest(fd: std.os.Fd, name: str, web_port: u16, on_news: (link.speaker
                 let hungry = sent_to < now + FULL_US
                 Programme.want_sound(music_ear, hungry)
                 flush(fd, mut tx)?
+                let version = Rooms.version(s.speaker.name)
                 // Wait for the socket to take what is queued, so stamps are not stale when sent.
                 let held = now < hold_until && sent_to > now + ENOUGH_US
                 if held { wake_at = std.num.min(wake_at, hold_until) }
                 while tx.len() == 0 && !held && s.has_room(CHUNK_BYTES, steady_us()) {
-                    let .Some(c) = Programme.chunk(next) else { break }
+                    // The newest piece waits for the one after it, as long as this speaker can wait.
+                    let spare = Programme.end_at() - CHUNK_US + shift - steady_us() - need
+                    let .Some(c) = Programme.chunk_for(s.speaker.name, version, next, spare <= 0) else {
+                        let waits = spare > 0 && Programme.end_at() - CHUNK_US + shift >= sent_to && Programme.is_shaped(s.speaker.name, version, next)
+                        if waits { wake_at = std.num.min(wake_at, steady_us() + spare) }
+                        break
+                    }
                     // Another programme began just now. The next time round starts with it.
                     if Programme.current() != run { break }
                     let at = c.at + shift
@@ -560,6 +608,10 @@ pub fn run_guest(fd: std.os.Fd, name: str, web_port: u16, on_news: (link.speaker
                     }
                     sent_to = at + CHUNK_US
                     flush(fd, mut tx)?
+                    if !version.is_plain() && steady_us() - now > AT_A_STRETCH_US {
+                        wake_at = steady_us()
+                        break
+                    }
                 }
                 if !hungry || sent_to >= now + FULL_US { wake_at = std.num.min(wake_at, now + TOP_UP_US) }
                 // Full: look again when some of it has been played.

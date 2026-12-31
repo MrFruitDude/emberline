@@ -37,7 +37,7 @@ priv fn serve_speaker(fd: std.os.Fd, web_port: u16)
         // Google speakers report their volume through Cast.
         if s.can_set_volume && s.volume is .Some(v) && Rooms.order(s.name, true).number == 0 {
             let _ = Rooms.heard_volume(s.name, v)
-            now.push(room_volume(s.name, v))
+            now.push(room_volume(s.name, Rooms.volume(s.name) ?? v))
         }
         who = .Some(s.name.clone())
         publish(now, unix_ms())

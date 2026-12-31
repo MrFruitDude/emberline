@@ -96,7 +96,7 @@ pub fn AirFeed.take(mut f: AirFeed, wanted: u64, shift: i64, until: i64) -> link
     }
     if f.run == 0 { return .None }
     loop {
-        let .Some(c) = CdRate.chunk(f.run, f.next) else { return .None }
+        let .Some(c) = CdRate.chunk_for(f.room, Rooms.version(f.room), f.run, f.next) else { return .None }
         let at = c.at + f.shift
         if at > until { return .None }
         f.next = c.number + 1
@@ -155,6 +155,9 @@ priv fn airplay_once(room: str, addr: std.sys.SocketAddr, plan: link.airplay.Pla
         Programme.leave(music_ear.get())
     }
     let run: u64 = 0
+    // Whether its room was told that sound goes out.
+    let sounds = false
+    defer { if sounds { Rooms.set_sounds(room, false) } }
     let lost: u64 = 0
     let sent: u64 = 0
     defer { if lost > 0 { std.sys.Stdio.eprintln("$room missed $lost packets and got $sent of them again") } }
@@ -168,7 +171,7 @@ priv fn airplay_once(room: str, addr: std.sys.SocketAddr, plan: link.airplay.Pla
                 std.sys.Stdio.eprintln("Playing on $room over AirPlay")
                 publish([room_switch(room, "connected", true)], unix_ms())
             }
-            .Volume(percent) => { if Rooms.heard_volume(room, percent) { publish([room_volume(room, percent)], unix_ms()) } }
+            .Volume(percent) => { if Rooms.heard_volume(room, percent) { publish([room_volume(room, Rooms.volume(room) ?? percent)], unix_ms()) } }
             .Lost { asked, sent: again } => {
                 lost = asked
                 sent = again
@@ -189,6 +192,8 @@ priv fn airplay_once(room: str, addr: std.sys.SocketAddr, plan: link.airplay.Pla
         if !wanted || left <= 0 {
             link.airplay.Order.Stop
         } else if o.number != seen {
+            // Counts as given out, so that the speaker's next word is its own.
+            let _ = Rooms.new_volume(room, false)
             seen = o.number
             link.airplay.Order.Volume(o.percent)
         } else {
@@ -207,6 +212,10 @@ priv fn airplay_once(room: str, addr: std.sys.SocketAddr, plan: link.airplay.Pla
             }
             // Until the first piece is there, each new one may be it.
             Programme.want_sound(music_ear.get(), run != 0)
+        }
+        if (run != 0) != sounds {
+            sounds = !sounds
+            Rooms.set_sounds(room, sounds)
         }
         let next = feed.take(run, shift, until)
         if next is .Piece { .. } { Programme.want_sound(music_ear.get(), false) }
@@ -326,6 +335,8 @@ priv fn keep_airplay_speaker(s: AirplaySpeaker, pairings: Vec<AirplayPairing>)
         let v = AirVisit { ready_at: 0, order: 0, told: false }
         for way in ways {
             let o = Rooms.order(s.name, false)
+            // It begins with this volume, so the order is given out.
+            let _ = Rooms.new_volume(s.name, false)
             // After a break in the middle of the music it keeps what it has. Somebody may have used its
             // own remote since our last order.
             let volume = if o.number > 0 && !(lost_it && o.number == order) { Option.Some(o.percent) } else { Option<u64>.None }

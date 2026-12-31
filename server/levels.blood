@@ -94,7 +94,7 @@ struct LiveRoom {
     next_at: i64
 }
 
-pub struct Levels { priv book: SoundBook, priv live: Vec<LiveRoom>, priv night: bool, priv changed: bool }
+pub struct Levels { priv book: SoundBook, priv live: Vec<LiveRoom>, priv night: bool, priv changed: bool, priv stepped: i64 }
 
 /// Between the numbers people see and decibels: half a decibel for each percent, and below 10 % ever
 /// more, down to silence.
@@ -112,7 +112,7 @@ priv const ON_ITS_WAY_US: i64 = 9_500_000
 pub const MOST_TRIM: f64 = 12.0
 priv const WIDEST_TRIM: f64 = 40.0
 
-pub fn Levels.new() -> Levels { Levels { book: SoundBook {}, live: [], night: false, changed: false } }
+pub fn Levels.new() -> Levels { Levels { book: SoundBook {}, live: [], night: false, changed: false, stepped: 0 } }
 
 priv fn LiveRoom.new(r: RoomSound) -> LiveRoom {
     LiveRoom { curve: acoustic.tone.Curve.fit([acoustic.tone.Point { percent: p.percent, db: p.db } for p in r.curve]), now: r.last, asked: [], before: .None, given: .None, reach: .None, goal: .None, muted: false, sounds: false, version: music.shape.Version.plain(), fine: 0.0, change: 0.0, next_change: .None, next_at: 0 }
@@ -233,16 +233,21 @@ fn Levels.refine(mut l: Levels) {
 }
 
 /// The next percent for a matched room, or `None` when it has what it should have. Far up goes in
-/// steps, and `goal` remembers the rest.
-fn Levels.next_order(mut l: Levels, i: u64) -> Option<u64> {
+/// steps, and `goal` remembers the rest. A rise that has begun goes on only when it `may_step`.
+fn Levels.next_order(mut l: Levels, i: u64, may_step: bool) -> Option<u64> {
     if !l.is_matched_at(i) { return .None }
     let to = l.percent_for(i)
     if l.live[i].reach is .Some(r) { if r.0 == to { to = r.1 } else { l.live[i].reach = .None } }
     let now = if l.live[i].given.is_some() { l.live[i].given } else { l.live[i].now }
+    let rises = l.live[i].goal.is_some()
     l.live[i].goal = .None
     let give = to
     if now is .Some(p) {
         if p == to { return .None }
+        if rises && p < to && !may_step {
+            l.live[i].goal = .Some(to)
+            return .None
+        }
         // As good as it gets, when one step of the speaker is more than what is missing.
         let far = l.live[i].curve.db(to.to_f64()) - l.live[i].curve.db(std.num.max(p, 1).to_f64())
         if far > STEP_DB {
@@ -300,6 +305,16 @@ fn Levels.heard(mut l: Levels, name: str, percent: u64, waits: bool) {
     l.live[i].muted = percent == 0
     if percent > 0 { l.book.rooms[i].trim = std.f64.clamp(l.live[i].curve.db(percent.to_f64()) + l.live[i].change - l.book.level, -WIDEST_TRIM, WIDEST_TRIM) }
     l.refresh()
+}
+
+/// How often a volume that rises slowly takes its next step.
+pub const GLIDE_US: i64 = 150_000
+
+/// Whether it is time for the next step.
+fn Levels.may_step(mut l: Levels, now: i64) -> bool {
+    if now - l.stepped < GLIDE_US && now >= l.stepped { return false }
+    l.stepped = now
+    true
 }
 
 /// Whether some room is still on its way to its volume.
@@ -419,6 +434,7 @@ fn Levels.use_book(mut l: Levels, b: SoundBook) {
 /// What the book says now.
 fn Levels.book(l: Levels) -> SoundBook { l.book.clone() }
 
+fn Levels.is_changed(l: Levels) -> bool { l.changed }
 fn Levels.take_changed(mut l: Levels) -> bool { std.mem.replace(mut l.changed, false) }
 
 /// Begins to match. The shared level becomes the average of what `playing` rooms have now, so the

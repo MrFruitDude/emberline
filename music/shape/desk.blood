@@ -56,6 +56,14 @@ pub fn Desk.clear(mut d: Desk) {
 /// How many chunks were made since the start, for measuring.
 pub fn Desk.made(d: Desk) -> u64 { d.made }
 
+/// Whether chunk `number` is anything but the plain programme for this room.
+pub fn Desk.is_shaped(d: Desk, who: str, want: Version, run: u64, number: u64) -> bool {
+    if !want.is_plain() { return true }
+    if run > d.run { return false }
+    for v in d.views { if v.who == who { return !v.now.is_plain() || (number < v.from + FADE && !v.before.is_plain()) } }
+    false
+}
+
 /// The version of chunk `number` for the room `who`, which wants `want`. Rooms that want the plain
 /// programme, and are not still fading to it, get `None` and use the chunk as it is.
 ///

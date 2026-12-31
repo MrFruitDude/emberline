@@ -33,8 +33,6 @@ pub enum Sign {
 @derive(Eq, Show)
 pub struct RoomSign { pub name: str, pub sign: Sign, pub at: i64 }
 
-/// How often a volume that rises slowly takes its next step.
-priv const GLIDE_US: i64 = 150_000
 /// As many are kept as a few rounds with a full house give.
 priv const SIGNS: u64 = 256
 
@@ -200,12 +198,12 @@ priv fn Plan.ask(mut p: Plan, i: u64, percent: u64) {
 }
 
 /// Gives every matched room the next order it needs.
-priv fn Plan.settle_levels(mut p: Plan) {
+priv fn Plan.settle_levels(mut p: Plan, may_step: bool) {
     if p.levels.is_on() {
         for i in 0..p.rooms.len() {
             if p.gone.contains(p.rooms[i].name) { continue }
             let at = p.levels.room(p.rooms[i].name)
-            if p.levels.next_order(at) is .Some(percent) { p.ask(i, percent) }
+            if p.levels.next_order(at, may_step) is .Some(percent) { p.ask(i, percent) }
         }
     }
     p.levels.refine()
@@ -363,22 +361,24 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
         })
     }
     fn heard_volume(name: str, percent: u64) -> bool {
-        Shared.with_mutex(plan, { mut p =>
+        let (is_new, by_hand) = Shared.with_mutex(plan, { mut p =>
             let i = p.room(name)
             let is_new = p.rooms[i].volume != .Some(percent)
             let waits = p.rooms[i].order.number != p.rooms[i].done
             p.rooms[i].volume = .Some(percent)
             p.levels.heard(name, percent, waits)
             p.levels.refine()
-            is_new
+            (is_new, is_new && p.levels.is_on() && p.levels.is_changed())
         })
+        if by_hand { ring(ears, false) }
+        is_new
     }
     fn set_volume(name: str, percent: u64) {
         Shared.with_mutex(plan, { mut p =>
             let i = p.room(name)
             if p.levels.is_matched(name) {
                 p.levels.set_volume(name, percent)
-                p.settle_levels()
+                p.settle_levels(false)
             } else {
                 p.ask(i, percent)
             }
@@ -394,7 +394,7 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
                     if p.rooms[i].left_out || p.gone.contains(p.rooms[i].name) || p.levels.is_matched(p.rooms[i].name) { continue }
                     if p.rooms[i].volume is .Some(v) { p.ask(i, p.levels.moved(p.rooms[i].name, v, by)) }
                 }
-                p.settle_levels()
+                p.settle_levels(false)
                 for i in 0..p.rooms.len() {
                     if p.rooms[i].left_out || p.gone.contains(p.rooms[i].name) { continue }
                     if p.seen(i) is .Some(v) { out.push((p.rooms[i].name.clone(), v)) }
@@ -493,7 +493,7 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
     fn use_sound(b: SoundBook) {
         Shared.with_mutex(plan, { mut p =>
             p.levels.use_book(b)
-            p.settle_levels()
+            p.settle_levels(false)
         })
         ring(ears, false)
     }
@@ -502,7 +502,7 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
         Shared.with_mutex(plan, { mut p =>
             if on {
                 p.levels.switch_on(p.rooms.filter({ r => !r.left_out && !p.gone.contains(r.name) }).map { r => r.name.clone() })
-                p.settle_levels()
+                p.settle_levels(false)
             } else {
                 for x in p.levels.switch_off() {
                     let i = p.room(x.0)
@@ -517,14 +517,14 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
     fn set_trim(name: str, db: f64) {
         Shared.with_mutex(plan, { mut p =>
             p.levels.set_trim(name, db)
-            p.settle_levels()
+            p.settle_levels(false)
         })
         ring(ears, false)
     }
     fn set_night(on: bool) {
         Shared.with_mutex(plan, { mut p =>
             p.levels.set_night(on)
-            p.settle_levels()
+            p.settle_levels(false)
             for i in 0..p.rooms.len() {
                 // Softer when the night begins. In the morning nothing gets louder by itself.
                 if !p.levels.is_matched(p.rooms[i].name) && p.rooms[i].volume is .Some(v) && p.levels.capped(p.rooms[i].name, v) < v { p.ask(i, v) }
@@ -532,19 +532,21 @@ pub layer Rooms.Memory(left_out: Vec<str>): Rooms {
         })
         ring(ears, false)
     }
-    fn version(name: str) -> music.shape.Version { Shared.with_mutex(plan, { p => p.levels.version(name) }) }
+    // Rooms are measured as they are.
+    fn version(name: str) -> music.shape.Version { Shared.with_mutex(plan, { p => if p.turns.run != 0 { music.shape.Version.plain() } else { p.levels.version(name) } }) }
     fn set_sounds(name: str, on: bool) {
         Shared.with_mutex(plan, { mut p =>
             p.levels.set_sounds(name, on)
-            p.settle_levels()
+            p.settle_levels(false)
         })
+        ring(ears, false)
     }
     fn glide(now: i64) -> i64 {
         let (next, moved) = Shared.with_mutex(plan, { mut p =>
             let later = p.levels.catch_up(now)
             let before: u64 = 0
             for r in p.rooms { before += r.order.number }
-            p.settle_levels()
+            p.settle_levels(p.levels.may_step(now))
             let after: u64 = 0
             for r in p.rooms { after += r.order.number }
             (if p.levels.is_gliding() { GLIDE_US } else if later > now { later - now } else { 0 }, after != before)

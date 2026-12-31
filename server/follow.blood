@@ -333,7 +333,7 @@ pub fn Feed.next(mut f: Feed, line: Option<Line>, late_us: f64, hurry: bool) -> 
     let use_frames = ((CHUNK_FRAMES - gap).to_i64() + slide).to_u64()
     // The curve looks two samples ahead.
     let ahead: u64 = if slide == 0 { 0 } else { 2 }
-    let got = f.read(use_frames + ahead)
+    let got = f.read(use_frames + ahead, hurry)
     if got.len() < use_frames + ahead {
         // The programme ends here, or its next part is still on its way.
         if !hurry { return .None }
@@ -393,10 +393,10 @@ priv fn Feed.go(mut f: Feed, by: i64) {
 /// all of that sound is there.
 priv fn Feed.hop(mut f: Feed, by: i64) -> Option<Vec<u8>> needs { Programme, Rooms } {
     if f.chunk == 0 && f.frame.to_i64() + by < 0 { return .None }
-    let old = f.read(CHUNK_FRAMES)
+    let old = f.read(CHUNK_FRAMES, false)
     let (chunk, chunk_at, frame) = (f.chunk, f.chunk_at, f.frame)
     f.go(by)
-    let new = f.read(CHUNK_FRAMES)
+    let new = f.read(CHUNK_FRAMES, false)
     if old.len() < CHUNK_FRAMES || new.len() < CHUNK_FRAMES {
         f.chunk = chunk
         f.chunk_at = chunk_at
@@ -419,13 +419,14 @@ priv fn Feed.hop(mut f: Feed, by: i64) -> Option<Vec<u8>> needs { Programme, Roo
 }
 
 /// Up to `want` samples of the programme from the present place on, fewer if it has no more.
-priv fn Feed.read(f: Feed, want: u64) -> Vec<Pair> needs { Programme, Rooms } {
+priv fn Feed.read(f: Feed, want: u64, hurry: bool) -> Vec<Pair> needs { Programme, Rooms } {
     let out: Vec<Pair> = Vec.with_capacity(want)
     let number = f.chunk
     let at = f.chunk_at
+    let version = Rooms.version(f.room)
     let frame = f.frame
     while out.len() < want {
-        let .Some(c) = Programme.chunk(number) else { return out }
+        let .Some(c) = Programme.chunk_for(f.room, version, number, hurry) else { return out }
         // Another programme has just begun, or this chunk is already gone.
         if c.number != number || c.at != at { return out }
         let hushed = Rooms.is_hushed(f.room, f.run, number)
