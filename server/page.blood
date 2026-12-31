@@ -84,7 +84,7 @@ pub fn page_file(p: Page, name: str, accept: Option<str>, has: Option<str>) -> h
         }
         out = out.with_header("ETag", tag).with_header("Cache-Control", "no-cache").with_header("Vary", "Accept-Encoding")
         if small { out = out.with_header("Content-Encoding", "br") }
-        return if name.ends_with(".html") { out.with_header("Content-Security-Policy", POLICY).with_header("Referrer-Policy", "no-referrer") } else { out }
+        return if name.ends_with(".html") { out.with_header("Content-Security-Policy", POLICY).with_header("Referrer-Policy", "no-referrer").with_header("Permissions-Policy", "microphone=(self), camera=(), geolocation=()") } else { out }
     }
     http.Response.empty(404)
 }

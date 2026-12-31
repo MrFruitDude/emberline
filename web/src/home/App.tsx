@@ -22,7 +22,7 @@ const Weather = lazy(() => import('./Weather'));
 
 export type Open =
   | { kind: 'light' | 'group' | 'speaker' | 'thermostat' | 'join' | 'power'; id: string }
-  | { kind: 'music' | 'sign-in' | 'library-sign-in' | 'shopping' | 'log' | 'rules' };
+  | { kind: 'music' | 'sign-in' | 'library-sign-in' | 'shopping' | 'log' | 'rules' | 'tune' };
 
 export function App() {
   const home = useHome();
@@ -260,6 +260,9 @@ function Music({ now, speakers, groups, song, onOpen }: { now: m.Now; speakers: 
                 onOpen={() => onOpen({ kind: 'speaker', id: s.id })}
               />
             ))}
+            {speakers.length > 1 && (
+              <Row id="tune" plain tone="none" name="Match the speakers" state="Put the rooms in time with your phone" onOpen={() => onOpen({ kind: 'tune' })} />
+            )}
           </ul>
         )}
       </div>

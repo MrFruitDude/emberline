@@ -7,7 +7,8 @@ import tailwindcss from '@tailwindcss/vite';
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: { alias: { '@': new URL('./src', import.meta.url).pathname } },
-  publicDir: false,
+  // Files that keep their form: the microphone's worklet has to be a script by itself.
+  publicDir: 'public',
   build: {
     target: 'es2022',
     outDir: '../page',

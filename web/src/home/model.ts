@@ -130,6 +130,8 @@ export interface Speaker {
   chosen: boolean;
   connected: boolean;
   volume: number | null;
+  /** How long it waits so that all rooms are heard together, in ms. */
+  delay: number | null;
   /** Music is coming out of it now. */
   playing: boolean;
 }
@@ -145,6 +147,7 @@ export const speakers = (h: View): Speaker[] =>
       chosen,
       connected,
       volume: num(h, `room.${id}.volume`),
+      delay: num(h, `room.${id}.delay`),
       playing: chosen && connected && flag(h, 'music.playing') === true,
     };
   });
@@ -492,3 +495,47 @@ export const heardFor = (n: Now, now = Date.now()) => {
   const at = n.playing && n.started ? (now - n.started) / 1000 : n.position;
   return Math.max(0, n.length ? Math.min(n.length, at) : at);
 };
+
+// ---- putting the rooms in time
+
+export interface TunedRoom {
+  room: string;
+  name: string;
+  heard: boolean;
+  late_ms?: number | null;
+}
+export interface Tuning {
+  stage: string;
+  why: string;
+  seconds: number;
+  reference: string;
+  clipped: boolean;
+  applied: boolean;
+  can_undo: boolean;
+  rooms: TunedRoom[];
+}
+
+export const tuneStage = (h: View) => text(h, 'tune.stage') ?? 'idle';
+export const tuneRuns = (stage: string) => ['waking', 'playing', 'waiting', 'working'].includes(stage);
+
+const WHY: Record<string, string> = {
+  rooms: 'Choose at least two rooms, and at most twelve.',
+  asleep: 'Fewer than two speakers answered. Check that they are switched on.',
+  music: 'Music started. Pause it and try again.',
+  stopped: 'Stopped.',
+  late: 'The recording did not arrive. Keep this page open and try again.',
+  short: 'The recording was too short.',
+  silent: 'The microphone recorded nothing. Check that this page may use it.',
+  unheard: 'Fewer than two rooms were heard. Turn them up a little, or stand where you can hear them.',
+  unsteady: 'The recording has gaps. Keep the phone still and the page open.',
+};
+export const tuneWhy = (why: string) => WHY[why] ?? 'That did not work.';
+
+/** Nobody hears less than 5 ms. */
+export function tuneResult(r: TunedRoom, reference = ''): { words: string; tone: 'up' | 'down' | 'none'; off: boolean } {
+  if (!r.heard || typeof r.late_ms !== 'number') return { words: 'Not heard', tone: 'down', off: false };
+  if (r.room === reference) return { words: 'Stays as it is', tone: 'none', off: false };
+  const ms = Math.round(Math.abs(r.late_ms));
+  if (ms < 5) return { words: 'In time', tone: 'up', off: false };
+  return { words: `${ms} ms ${r.late_ms > 0 ? 'late' : 'early'}`, tone: 'none', off: true };
+}

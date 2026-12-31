@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Item, Value } from '@/lib/home';
-import { blocked, challenge, dayName, duration, ember, evenly, groups, heardFor, lamps, nowPlaying, power, ruleWords, spotifyLink, screenColour, sentence, speakerKind, speakers, spells, val } from './model';
+import { blocked, challenge, dayName, duration, ember, evenly, groups, heardFor, lamps, nowPlaying, power, ruleWords, spotifyLink, screenColour, sentence, speakerKind, speakers, spells, tuneResult, tuneWhy, val } from './model';
 
 const home = (all: Record<string, [string, Value]>, asked: Record<string, Value> = {}) => ({
   items: new Map(Object.entries(all).map(([id, [name, value]]): [string, Item] => [id, { id, name, value }])),
@@ -137,4 +137,14 @@ test('a station shows its song, or else itself, and only counts forward while it
   expect(heardFor(h(false, ''), 31_000)).toBe(42);
   expect(h(true, '').canSkip).toBe(false);
   expect([duration(65), duration(3671)]).toEqual(['1:05', '1:01:11']);
+});
+
+test('a measured room is late, early, in time or not heard', () => {
+  const room = (late_ms: number | null, heard = true) => ({ room: 'a', name: 'A', heard, late_ms });
+  expect(tuneResult(room(146.2)).words).toBe('146 ms late');
+  expect(tuneResult(room(-40)).words).toBe('40 ms early');
+  expect(tuneResult(room(4.2))).toMatchObject({ words: 'In time', off: false });
+  expect(tuneResult(room(null, false))).toMatchObject({ words: 'Not heard', off: false });
+  expect(tuneResult(room(0), 'a').words).toBe('Stays as it is');
+  expect(tuneWhy('asleep')).toStartWith('Fewer than two speakers answered');
 });
