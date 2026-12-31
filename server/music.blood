@@ -14,6 +14,8 @@ pub enum MusicOrder {
     Back
     Seek { ms: u64 }
     Stop
+    /// Have Spotify play a whole album or playlist, or an episode, in its own order.
+    SpotifyAll { uri: str }
     Crossfade { ms: u64 }
     /// What Spotify's player reports while it plays for us.
     Spotify { kind: str, track: str }
@@ -170,18 +172,19 @@ fn Deck.obey(mut d: Deck, o: MusicOrder)
         }
         .Start => d.start_current(0)
         .Next => {
-            if connect && d.doing != .Lending { let _ = Errands.give(.SkipSpotify(false)); return }
+            if connect && d.doing != .Lending { skip_spotify(false); return }
             if Library.edit(.Skip) { d.start_current(0) } else { d.stop() }
             tell_changed("queue")
         }
         .Back => {
-            if connect && d.doing != .Lending { let _ = Errands.give(.SkipSpotify(true)); return }
+            if connect && d.doing != .Lending { skip_spotify(true); return }
             // Early in a song, back means the one before. Later it means from the start.
             if d.position_ms() < 4_000 { let _ = Library.edit(.Back) }
             d.start_current(0)
             tell_changed("queue")
         }
         .Seek(ms) => {
+            if connect && SpotifyInbox.takes_songs() { let _ = SpotifyInbox.give(SpotifyEvent { kind: "seek", length_ms: ms }); return }
             let .Some(h) = d.heard else { return }
             if h.item.kind != .Recording || (d.doing != .Playing && d.doing != .Paused) { return }
             let _ = Library.edit(.GoTo(h.id))
@@ -190,6 +193,14 @@ fn Deck.obey(mut d: Deck, o: MusicOrder)
         .Stop => {
             if connect && d.doing != .Lending { let _ = SpotifyInbox.give(SpotifyEvent { kind: "hold" }); return }
             d.stop()
+        }
+        .SpotifyAll(uri) => {
+            if !SpotifyInbox.takes_songs() { tell_problem("This needs Spotify's own player"); return }
+            d.stop()
+            tell_problem("")
+            Rooms.set_music(true)
+            Programme.hand_to(.Spotify)
+            let _ = SpotifyInbox.give(SpotifyEvent { kind: "play_all", uris: [uri.clone()] })
         }
         .Crossfade(ms) => {
             // From the next start on. Changing it in the middle would cut what is held back.
@@ -205,7 +216,12 @@ fn Deck.obey(mut d: Deck, o: MusicOrder)
     }
 }
 
-priv fn Deck.go_on(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library, Tap, Errands, std.sys.Clock } {
+/// Skips what someone started in the Spotify app.
+priv fn skip_spotify(back: bool) needs { SpotifyInbox, Errands } {
+    if SpotifyInbox.takes_songs() { let _ = SpotifyInbox.give(SpotifyEvent { kind: if back { "back" } else { "next" } }) } else { let _ = Errands.give(.SkipSpotify(back)) }
+}
+
+priv fn Deck.go_on(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library, Tap, SpotifyInbox, Errands, std.sys.Clock } {
     // Spotify may have left on its own, and then it has to be asked again.
     if d.doing == .Playing || (d.doing == .Lending && Programme.holder() == .Spotify) { return }
     if d.doing == .Paused {
@@ -287,7 +303,7 @@ priv fn Deck.stop(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Tap
 }
 
 /// Plays the current row at once, whatever plays now.
-priv fn Deck.start_current(mut d: Deck, from_ms: u64) needs { State, http.SseHub, Programme, Rooms, Library, Tap, Errands, std.sys.Clock } {
+priv fn Deck.start_current(mut d: Deck, from_ms: u64) needs { State, http.SseHub, Programme, Rooms, Library, Tap, SpotifyInbox, Errands, std.sys.Clock } {
     let .Some(row) = Library.current() else { d.stop(); return }
     d.silence()
     d.failures = 0
@@ -299,7 +315,7 @@ priv fn Deck.start_current(mut d: Deck, from_ms: u64) needs { State, http.SseHub
 }
 
 /// Begins to decode a row. Its sound follows what is already on its way.
-priv fn Deck.start_row(mut d: Deck, row: Queued, from_ms: u64) needs { State, http.SseHub, Programme, Rooms, Library, Tap, Errands, std.sys.Clock } {
+priv fn Deck.start_row(mut d: Deck, row: Queued, from_ms: u64) needs { State, http.SseHub, Programme, Rooms, Library, Tap, SpotifyInbox, Errands, std.sys.Clock } {
     if row.item.kind == .Track { d.lend(row); return }
     d.doing = .Playing
     d.over = false
@@ -368,7 +384,7 @@ fn Deck.step(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library,
 }
 
 /// The current row is decoded. Goes on with the next one, seconds before it is due.
-priv fn Deck.go_to_next(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library, Tap, Errands, std.sys.Clock } {
+priv fn Deck.go_to_next(mut d: Deck) needs { State, http.SseHub, Programme, Rooms, Library, Tap, SpotifyInbox, Errands, std.sys.Clock } {
     let .Some(row) = d.row else { d.stop(); return }
     d.keep_level(row)
     let next = if d.failures >= MOST_FAILURES { Option<Queued>.None } else { Library.follow(row.id) }
@@ -551,12 +567,16 @@ fn tell_settings(crossfade_ms: u64) needs { State, http.SseHub, Library, std.sys
 /// Hands this row, and the Spotify songs right after it, to Spotify's own player.
 ///
 /// Their sound is never blended with other sound: Spotify's rules forbid it.
-priv fn Deck.lend(mut d: Deck, row: Queued) needs { State, http.SseHub, Programme, Rooms, Library, Tap, Errands, std.sys.Clock } {
+priv fn Deck.lend(mut d: Deck, row: Queued) needs { State, http.SseHub, Programme, Rooms, Library, Tap, SpotifyInbox, Errands, std.sys.Clock } {
     let q = Library.queue()
     let list: Vec<Queued> = []
+    // Soloist tells when a song is complete, seconds before its end is heard. So it gets one at a
+    // time, and whatever is next in the queue by then follows without a gap.
+    let direct = SpotifyInbox.takes_songs()
+    let most: u64 = if direct { 1 } else { 50 }
     for r in q.rows {
         if list.is_empty() && r.id != row.id { continue }
-        if r.item.kind != .Track || !r.item.uri.starts_with("spotify:track:") || list.len() == 50 { break }
+        if r.item.kind != .Track || !r.item.uri.starts_with("spotify:track:") || list.len() == most { break }
         list.push(r.clone())
         if q.repeat == "one" { break }
     }
@@ -570,9 +590,10 @@ priv fn Deck.lend(mut d: Deck, row: Queued) needs { State, http.SseHub, Programm
         return
     }
     let uris = list.map { r => r.item.uri.clone() }
-    if !Errands.give(.PlaySpotify(uris)) { tell_problem("Too much is going on"); d.stop(); return }
     // What is still on its way is heard to its end, and Spotify's sound follows it.
     Programme.hand_to(.Spotify)
+    let given = if direct { SpotifyInbox.give(SpotifyEvent { kind: "play", uris }) } else { Errands.give(.PlaySpotify(uris)) }
+    if !given { tell_problem("Too much is going on"); d.doing = .Lending; d.stop(); return }
     d.begun = false
     d.job = 0
     d.row = .None
@@ -582,7 +603,7 @@ priv fn Deck.lend(mut d: Deck, row: Queued) needs { State, http.SseHub, Programm
 }
 
 /// Follows Spotify's player through the songs it was asked to play.
-priv fn Deck.on_spotify(mut d: Deck, kind: str, track: str) needs { State, http.SseHub, Programme, Rooms, Library, Tap, Errands, std.sys.Clock } {
+priv fn Deck.on_spotify(mut d: Deck, kind: str, track: str) needs { State, http.SseHub, Programme, Rooms, Library, Tap, SpotifyInbox, Errands, std.sys.Clock } {
     if d.doing != .Lending { return }
     let uri = "spotify:track:$track"
     match kind {
