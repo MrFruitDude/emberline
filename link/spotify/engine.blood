@@ -1493,17 +1493,19 @@ pub fn Engine.is_spent(e: Engine) -> bool { if e.slot is .Some(s) { s.over && e.
 /// The first sound of this song is heard now.
 pub fn Engine.heard(mut e: Engine, b: Begun) {
     while e.unheard.front() is .Some(f) && f.serial <= b.serial { let _ = e.unheard.pop_front() }
-    let .Some(s) = e.slot.clone() else { return }
-    if s.serial == b.serial && s.follows {
-        if e.shown.ours {
-            // The rows after it move up.
-            if !e.rows.advance_to(b.uri, "") { e.rows.now = .Some(Row { uri: b.uri.clone(), uid: "here" }) }
-        } else {
+    // Of our own queue, more than one song may have begun to come by now.
+    if e.shown.ours && !(e.rows.now is .Some(n) && n.uri == b.uri) {
+        // The rows after it move up.
+        if !e.rows.advance_to(b.uri, "") { e.rows.now = .Some(Row { uri: b.uri.clone(), uid: "here" }) }
+        e.shown.playback = e.random_name()
+    }
+    if e.slot.clone() is .Some(s) && s.serial == b.serial && s.follows {
+        if !e.shown.ours {
             let right = if e.rows.next() is .Some(n) { n.uri == b.uri } else { false }
             let there = if right { e.rows.advance(false) } else { e.rows.pass_to(b.uri) }
             if !there { e.rows.now = .Some(Row { uri: b.uri.clone(), uid: s.uid.clone() }) }
+            e.shown.playback = e.random_name()
         }
-        e.shown.playback = e.random_name()
         let y = s
         y.follows = false
         e.slot = .Some(y)

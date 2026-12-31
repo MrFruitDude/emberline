@@ -310,6 +310,30 @@ test "a song that has come but was not heard makes room for one that was just pu
     assert e.is_next_right()
 }
 
+test "going to a place works in the song that is heard, however many of our queue have come already" {
+    let (e, n) = home(1, 3)?
+    e.play_here(pretend.uri(20), 0, [pretend.uri(21)])
+    let begun: Vec<Begun> = []
+    let pcm: Vec<f32> = []
+    let next: u64 = 21
+    while begun.len() < 3 {
+        match e.pull(mut pcm) {
+            .Sound => {}
+            .Begins(b) => { begun.push(b.clone()); if begun.len() == 1 { e.heard(b) } }
+            .Wait => {
+                let _ = n.step(mut e, n.now + SECOND / 10)?
+                for x in news_of(mut e) { if x is .SongOver(_) { e.follow(pretend.uri(next), []); next += 1 } }
+            }
+        }
+    }
+    e.heard(begun[1])
+    assert e.shown.song is .Some(s) && s.id == begun[1].song.id
+    e.seek(1_000)
+    begun.clear()
+    listen(mut e, mut n, pcm.len() / 2 + RATE / 2, mut pcm, mut begun)?
+    assert begun[0].uri == pretend.uri(21) && begun[0].ms >= 990
+}
+
 test "it can tell what songs are, and which are like another" {
     let (e, n) = home(1, 3)?
     let _ = news_of(mut e)

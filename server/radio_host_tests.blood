@@ -248,6 +248,7 @@ priv fn Studio.act(mut s: Studio, what: u64, dice: u64, mut added: Vec<u64>)
         11 => { let _ = Radio.tell(.Set { every: .Some(dice % 4), blend: .Some(dice % 3 > 0), level_songs: .None, level_clips: .None }) }
         12 => s.t.net.app(0, s.t.net.there.command("{\"endpoint\":\"skip_next\"}"))
         13 => s.t.net.app(0, s.t.net.there.command("{\"endpoint\":\"${if dice % 2 == 0 { "pause" } else { "resume" }}\"}"))
+        14 => s.t.net.app(0, s.t.net.there.command(from_app(1 + dice % 7)))
         _ => {}
     }
 }
@@ -256,13 +257,14 @@ test "fuzz: whatever somebody does, the music goes on and every added song is he
     provide { std.sys.SystemFs, std.sys.Clock.Test, State.Memory, http.SseHub.None, Programme.Memory, Rooms.Memory([]), Library.File(no_library()), Tap.Worker, MusicOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings { every: 2, blend: true }), Errands.Queue, Forecast.Memory } {
         let s = studio(24, seed)?
         SpotifyInbox.set_takes_songs(true)
+        Radio.set_stations([RadioStation { id: "rock-fm", name: "Rock FM", clips: 30 }, RadioStation { id: "soul-fm", name: "Soul FM", clips: 30 }])
         s.play(1_000)?
         let _ = Radio.tell(.Turn { station: "any", at: std.sys.Clock.now() })
         s.play(2_000)?
         let added: Vec<u64> = []
         let history = ""
         for _ in 0..12 {
-            let (what, dice, wait) = (t.pick(14), t.pick(1_000), [50u64, 300, 2_000, 7_000, 15_000][t.pick(5)])
+            let (what, dice, wait) = (t.pick(15), t.pick(1_000), [50u64, 300, 2_000, 7_000, 15_000][t.pick(5)])
             let taken: Vec<str> = if what == 5 { Library.queue().rows.map { r => r.item.uri.clone() } } else { [] }
             history = "$history $what/$dice+$wait"
             s.act(what, dice, mut added)

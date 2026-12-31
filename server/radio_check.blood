@@ -41,7 +41,7 @@ priv fn worked() -> u64 needs { std.sys.Fs } {
 /// Listens in place of a speaker.
 struct Ear { run: u64, next: u64, quiet: u64, longest: u64, sum: f64, count: u64, peak: i64, breaks: u64 }
 
-fn Ear.hear(mut e: Ear) needs { server.Programme, std.sys.Clock } {
+fn Ear.hear(mut e: Ear) needs { server.Programme, std.sys.Clock, std.sys.Stdio } {
     let run = server.Programme.current()
     if run == 0 { return }
     if run != e.run { if e.run != 0 { e.breaks += 1 }; e.run = run; e.next = 0 }
@@ -54,7 +54,11 @@ fn Ear.hear(mut e: Ear) needs { server.Programme, std.sys.Clock } {
             e.sum += (v * v).to_f64()
             e.count += 1
             e.peak = std.num.max(e.peak, std.num.max(v, -v))
-            if v < 33 && v > -33 { e.quiet += 1; e.longest = std.num.max(e.longest, e.quiet) } else { e.quiet = 0 }
+            if v < 33 && v > -33 { e.quiet += 1; e.longest = std.num.max(e.longest, e.quiet) } else {
+                // Songs have pauses too. This says where to look.
+                if e.quiet > 28_800 { std.sys.Stdio.eprintln("         silent for ${e.quiet * 1_000 / 96_000} ms") }
+                e.quiet = 0
+            }
         }
     }
 }
@@ -115,6 +119,7 @@ pub fn main() -> u8 fails { std.sys.IoError, server.BadConfig } {
             }
             let start = server.steady_us()
             let first = worked()
+            std.sys.Stdio.eprintln("before the first song:${memory()}")
             let ear = Ear { run: 0, next: 0, quiet: 0, longest: 0, sum: 0.0, count: 0, peak: 0, breaks: 0 }
             let (last, jumped) = ("", true)
             while server.steady_us() < start + (minutes * 60_000_000).to_i64() && !std.tasks.scope_cancelled() {
