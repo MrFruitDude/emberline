@@ -1,0 +1,112 @@
+namespace server
+
+priv const DAWN: i64 = 1_798_700_000_000
+
+priv fn fill(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_private_in(dir, "hue.json", r#"{"app_key":"made up"}"#)?
+    save_private_in(dir, "half.json.new", "half")?
+    save_private_in(std.path.join(dir, "music"), "login.json", "also made up")?
+    let past = std.path.join(dir, "history")
+    save_private_in(past, day_name(day_of(DAWN) - 1), "yesterday")?
+    save_private_in(past, day_name(day_of(DAWN)), "today")?
+}
+
+test "a backup comes back whole on an empty machine" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("backup")?
+        let base = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(base, "conf")
+        let folder = std.path.join(base, "copies")
+        fill(dir)?
+        let made = make_backup(dir, folder, DAWN)?
+        assert made.files == 3 && made.left_out.is_empty()
+        assert std.sys.Fs.stat(made.path)?.mode % 0x200 == 0x180
+        assert std.sys.Fs.stat(folder)?.mode % 0x200 == 0x1c0
+
+        let fresh = std.path.join(base, "fresh")
+        let r = restore_backup(made.path, fresh, DAWN + 5000)?
+        assert r == Restored { files: 3, days: 1, aside: .None }
+        for name in ["hue.json", "music/login.json", "history/${day_name(day_of(DAWN) - 1)}", "history/${day_name(day_of(DAWN))}"] {
+            let back = std.path.join(fresh, name)
+            assert std.sys.Fs.read(back)? == std.sys.Fs.read(std.path.join(dir, name))?
+            assert std.sys.Fs.stat(back)?.mode % 0x200 == 0x180
+        }
+        assert !std.sys.Fs.exists(std.path.join(fresh, "half.json.new"))?
+    }
+}
+
+test "restoring moves what was there aside, and a damaged archive changes nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("backup")?
+        let base = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(base, "conf")
+        fill(dir)?
+        let made = make_backup(dir, std.path.join(base, "copies"), DAWN)?
+        save_private_in(dir, "hue.json", "changed since")?
+        save_private_in(dir, "newer.json", "made since")?
+
+        let bad = std.sys.Fs.read(made.path)?
+        bad[bad.len() / 2] = bad[bad.len() / 2] ^ 0x10
+        let bad_path = std.path.join(base, "bad.tar.gz")
+        std.sys.Fs.write(bad_path, bad)?
+        let refused: Option<Restored> = try restore_backup(bad_path, dir, DAWN)
+        assert refused.is_none()
+        assert std.sys.Fs.read_text(std.path.join(dir, "hue.json"))? == "changed since"
+
+        let r = restore_backup(made.path, dir, DAWN + 5000)?
+        let .Some(aside) = r.aside else { assert false; return }
+        assert std.sys.Fs.read_text(std.path.join(aside, "hue.json"))? == "changed since"
+        assert std.sys.Fs.read_text(std.path.join(dir, "hue.json"))?.contains("made up")
+        assert std.sys.Fs.read_text(std.path.join(dir, "newer.json"))? == "made since"
+    }
+}
+
+test "an archive cannot write outside its folder" {
+    for name in ["../evil", "/etc/evil", "a/../../evil", "a//b", ""] {
+        assert (try pack([Packed { name: name.clone(), bytes: [] }], 0)).is_err()
+    }
+    let good = pack([Packed { name: "aa/evil", bytes: [1, 2, 3] }], 0)?
+    assert unpack(good)? == [Packed { name: "aa/evil", bytes: [1, 2, 3] }]
+    // The same length, so only the check of the name can refuse it once the sum is right again.
+    good[0] = '.'
+    good[1] = '.'
+    let sum: u64 = 0
+    for i in 0..512u64 { sum += if i >= 148 && i < 156 { 32 } else { good[i].to_u64() } }
+    let digits = octal(sum, 6)
+    for i in 0..6u64 { good[148 + i] = digits.byte(i) }
+    assert (try unpack(good)).is_err()
+}
+
+test "old backups thin out to days, weeks and months" {
+    let all: Vec<i64> = []
+    for i in 0..400i64 {
+        all.push(DAWN + i * 86_400_000)
+        all = { let kept = worth_keeping(all); kept.sort(); kept }
+        assert all[all.len() - 1] == DAWN + i * 86_400_000
+    }
+    assert all.len() >= 13 && all.len() <= 17
+    // The last of the six months ended four to six months ago.
+    assert all[0] > DAWN + 210 * 86_400_000 && all[0] < DAWN + 290 * 86_400_000
+}
+
+test "a backup is made once a day, and one from the future does not stop them" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("backup")?
+        let base = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(base, "conf")
+        let folder = std.path.join(base, "copies")
+        fill(dir)?
+        let n = Nightly.new(dir, folder)
+        assert n.tick(DAWN).is_some() && n.tick(DAWN + 60_000).is_none()
+        // The program restarts.
+        let again = Nightly.new(dir, folder)
+        assert again.tick(DAWN + 120_000).is_none()
+        assert again.tick(DAWN + 86_400_000).is_some()
+        assert archives(folder).len() == 2
+        let wrong_clock = Nightly.new(dir, folder)
+        assert wrong_clock.tick(DAWN - 40 * 86_400_000).is_some()
+    }
+}

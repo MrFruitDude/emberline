@@ -49,6 +49,7 @@ priv fn meaning(id: str, name: str, was: core.Value, now: core.Value) -> Option<
         ("rule", "on", _, .Switch(on)) => .Some(("", if on { "Rule $name switched on" } else { "Rule $name switched off" }))
         _ => match (id, was, now) {
             ("sun.up", _, .Switch(up)) => .Some(("", if up { "The sun rose" } else { "The sun set" }))
+            ("backup.good", _, .Switch(good)) => .Some(("", if good { "The daily backup works again" } else { "The daily backup failed" }))
             ("music.playing", _, .Switch(on)) => .Some(("", if on { "Music started" } else { "Music stopped" }))
             ("hilo.challenge.phase", _, .Text(p)) => match p {
                 "preheat" => .Some(("", "Hilo challenge: heating up beforehand"))

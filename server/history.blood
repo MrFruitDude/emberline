@@ -61,7 +61,7 @@ pub fn is_kept(id: str) -> bool {
         return true
     }
     if id.starts_with("room.") { return id.ends_with(".chosen") || id.ends_with(".volume") }
-    id.starts_with("hilo.") || id.starts_with("weather.") || id.starts_with("rule.") || id == "sun.up" || id == "music.playing"
+    id.starts_with("hilo.") || id.starts_with("weather.") || id.starts_with("rule.") || id == "sun.up" || id == "music.playing" || id == "backup.good"
 }
 
 /// Rounds down, also before 1970.
@@ -258,10 +258,13 @@ pub layer History.Files(dir: str): History needs { State, std.sys.Fs, std.sys.St
     }
 }
 
-/// Collects changes once a minute until the program stops. `main` writes the rest.
-pub fn keep_history() needs { History, std.sys.Clock, std.tasks.Tasks } {
+/// Collects changes once a minute, and makes the daily backup, until the program stops. `main`
+/// writes the rest.
+pub fn keep_records(dir: str, backups: str) needs { State, History, http.SseHub, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let nightly = Nightly.new(dir, backups)
     while !std.tasks.scope_cancelled() {
         History.catch_up(unix_ms(), false)
+        if nightly.tick(unix_ms()) is .Some(r) { publish([r], unix_ms()) }
         std.tasks.sleep(std.time.seconds(60)) catch { std.tasks.Cancelled { .. } => return }
     }
 }
