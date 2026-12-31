@@ -1,0 +1,365 @@
+/// What goes on air: songs and station clips that arrive in pieces, joined into one stream.
+///
+/// A join can only be good when both sides of it are known. So the end of an item is wanted well
+/// before it is heard, and with it the start of what follows. Until then almost nothing is held
+/// back, and a first song starts without delay.
+///
+/// What has not begun to mix yet can still be taken back, for when somebody changes the queue.
+namespace music.mix
+
+/// From here on, before its end, all of an item is wanted: 40 seconds.
+priv const EARLY: u64 = SAMPLE_RATE * 40
+/// How much of the item after it has to be known: more than the longest blend.
+priv const KNOWN: u64 = SAMPLE_RATE * 30
+/// Sound in hand when nothing is near.
+priv const BIT: u64 = SAMPLE_RATE / 2
+/// The most of an item whose length nobody knows.
+priv const MOST: u64 = SAMPLE_RATE * 45
+/// A song's start is listened to for as long as `music.beat` remembers it.
+priv const START: u64 = SAMPLE_RATE * 46
+/// And its end from here on.
+priv const END: u64 = SAMPLE_RATE * 60
+/// The longest plain overlap.
+priv const OVERLAP_MS: u64 = 8_000
+/// A second look at a song that is still arriving is not worth it sooner.
+priv const LOOK_AGAIN: u64 = SAMPLE_RATE
+
+/// How songs and clips go over into each other.
+@derive(Copy, Eq, Show)
+pub struct Manner {
+    /// Blend them. If not, each follows the last sound of the one before it, sample by sample.
+    pub blend: bool = true
+    /// Play clips as loud as the song before them.
+    pub level: bool = true
+}
+
+/// Sound that waits. A long wait is kept in 16 bits, which takes half the memory.
+priv enum Sound16 { Exact { stereo: Vec<f32> }, Small { stereo: Vec<i16> } }
+
+priv struct Part {
+    number: u64
+    is_clip: bool
+    /// What makes a song as loud as others. That of a clip is found out.
+    gain: f32
+    /// How loud it then is, as a power. `None` to find out.
+    level: Option<f64>
+    /// Frames it will have, if that is known.
+    length: Option<u64>
+    waiting: std.VecDeque<Sound16>
+    /// Frames in `waiting`, and frames that came so far.
+    held: u64
+    came: u64
+    whole: bool
+    /// Listens to the start first, and later to the end from frame `ear_from` on.
+    ear: Option<music.beat.Listener>
+    ear_from: u64
+    start: Option<music.beat.Ends>
+    end: Option<music.beat.Ends>
+    meter: Loudness
+    /// How this one goes over into the next, once that is settled.
+    join: Option<Join>
+    /// Where in the output the last look at the next one was.
+    looked: u64
+}
+
+/// An item that begins to be heard, at this frame of what `take` just gave.
+@derive(Copy, Eq, Show)
+pub struct Begins {
+    pub number: u64
+    pub at: u64
+    /// Seconds of its own start that were left out.
+    pub skipped: f64
+    /// Seconds in which the one before it can still be heard.
+    pub shared: f64
+}
+
+/// What a song sounds like, judged by ear. See `music.beat.Listener.style`.
+pub struct Judged { pub number: u64, pub shares: Vec<f32> }
+
+pub struct Air {
+    priv manner: Manner
+    priv parts: Vec<Part>
+    priv blender: Blender
+    /// The first part has gone into the blender.
+    priv begun: bool
+    /// Nothing follows the last part.
+    priv last: bool
+    /// Frames given out.
+    priv given: u64
+    pub judged: std.VecDeque<Judged>
+    /// The loudness of the last song.
+    priv level: Option<f64>
+    /// The next item has to begin now, however little of it is known.
+    priv hurry: bool
+}
+
+pub fn Air.new(manner: Manner) -> Air {
+    Air { manner, parts: [], blender: Blender.new(OVERLAP_MS), begun: false, last: false, given: 0, judged: std.VecDeque.new(), level: .None, hurry: false }
+}
+
+/// Takes effect at the next join.
+pub fn Air.set_manner(mut a: Air, manner: Manner) { a.manner = manner }
+
+/// Forgets everything. The next item then follows nothing.
+pub fn Air.clear(mut a: Air) {
+    if a.parts.is_empty() && !a.begun && !a.last { return }
+    a.parts.clear()
+    a.blender = Blender.new(OVERLAP_MS)
+    a.begun = false
+    a.last = false
+    a.hurry = false
+}
+
+/// A song that follows the others. `length_ms` may be 0 when nobody knows it. Its samples are multiplied by
+/// `gain`, and `level` is how loud all of it then is, if somebody knows: the clip after it will be as loud.
+pub fn Air.add_song(mut a: Air, number: u64, length_ms: u64, gain: f32, level: Option<f64>) { a.add(number, false, length_ms, gain, level) }
+pub fn Air.add_clip(mut a: Air, number: u64) { a.add(number, true, 0, 1.0, .None) }
+
+fn Air.add(mut a: Air, number: u64, is_clip: bool, length_ms: u64, gain: f32, level: Option<f64>) {
+    a.last = false
+    a.parts.push(Part {
+        number, is_clip, gain, level, length: if length_ms == 0 { .None } else { .Some(length_ms * SAMPLE_RATE / 1000) }, waiting: std.VecDeque.new(), held: 0, came: 0, whole: false
+        ear: if a.manner.blend { .Some(music.beat.Listener.new()) } else { .None }, ear_from: 0, start: .None, end: .None, meter: Loudness.new(), join: .None, looked: 0
+    })
+}
+
+priv fn Air.find(a: Air, number: u64) -> Option<u64> { a.parts.find_index { p => p.number == number } }
+
+/// Whether this item is still here, heard or waiting.
+pub fn Air.has(a: Air, number: u64) -> bool { a.find(number).is_some() }
+/// Whether all of it has come.
+pub fn Air.is_whole(a: Air, number: u64) -> bool { if a.find(number) is .Some(i) { a.parts[i].whole } else { false } }
+pub fn Air.is_empty(a: Air) -> bool { a.parts.is_empty() }
+/// How many items follow the one that is mixed now.
+pub fn Air.following(a: Air) -> u64 { std.num.max(a.parts.len(), 1) - 1 }
+/// The item that is mixed now.
+pub fn Air.current(a: Air) -> Option<u64> { if a.parts.is_empty() { .None } else { .Some(a.parts[0].number) } }
+
+/// Whether more of this item is wanted now.
+pub fn Air.wants(a: Air, number: u64) -> bool {
+    let .Some(i) = a.find(number) else { return false }
+    let p = a.parts[i]
+    if p.whole { return false }
+    if p.held < BIT { return true }
+    if !a.manner.blend { return false }
+    if i > 0 { return p.held < KNOWN }
+    if p.length is .Some(all) { return p.came - p.held + EARLY > all && p.held < MOST * 2 }
+    p.held < MOST
+}
+
+/// More of an item.
+pub fn Air.push(mut a: Air, number: u64, stereo: [f32]) requires stereo.len() % 2 == 0 {
+    let .Some(i) = a.find(number) else { return }
+    if stereo.len() == 0 { return }
+    a.parts[i].store(stereo, a.manner)
+    if a.parts[i].came >= START && a.parts[i].start.is_none() { a.settle_start(i) }
+}
+
+priv fn Part.store(mut p: Part, stereo: [f32], manner: Manner) {
+    // How loud a song is shows in its start and its end. That of a clip has to be exact.
+    if manner.level && (p.is_clip || (p.level.is_none() && (p.start.is_none() || p.is_near_end()))) { p.meter.push(stereo) }
+    if manner.blend {
+        // Only the start and the end matter, and listening costs a little.
+        if p.start.is_some() && p.ear.is_none() && p.is_near_end() {
+            p.ear = .Some(music.beat.Listener.new())
+            p.ear_from = p.came
+        }
+        p.listen(stereo)
+    }
+    p.waiting.push_back(if p.held < BIT { Sound16.Exact(stereo.to_vec()) } else { Sound16.Small([to_short(s) for s in stereo]) })
+    p.held += stereo.len() / 2
+    p.came += stereo.len() / 2
+}
+
+priv fn to_short(s: f32) -> i16 {
+    if !std.f32.is_finite(s) { return 0 }
+    std.num.clamp(std.f32.round(s * 32_768.0).to_i64(), -32_768, 32_767).to_i16()
+}
+
+priv fn Part.is_near_end(p: Part) -> bool { if p.length is .Some(all) { p.came + END > all } else { true } }
+
+priv fn Part.listen(mut p: Part, stereo: [f32]) {
+    if p.ear is .None { return }
+    if std.mem.replace(mut p.ear, .None) is .Some(l) {
+        let ear = l
+        ear.push(stereo)
+        p.ear = .Some(ear)
+    }
+}
+
+/// The start of an item is known now. Its middle does not matter to anybody.
+priv fn Air.settle_start(mut a: Air, i: u64) {
+    let shares: Option<Vec<f32>> = .None
+    if a.parts[i].ear is .Some(ear) { if !a.parts[i].is_clip { shares = ear.style() } }
+    if shares is .Some(s) { a.judged.push_back(Judged { number: a.parts[i].number, shares: s.clone() }) }
+    a.parts[i].settle_start()
+}
+
+priv fn Part.settle_start(mut p: Part) {
+    p.start = if p.ear is .Some(ear) { .Some(ear.ends()) } else { .None }
+    if !p.is_near_end() { p.ear = .None }
+}
+
+/// All of this item is here.
+pub fn Air.complete(mut a: Air, number: u64) {
+    let .Some(i) = a.find(number) else { return }
+    if a.parts[i].whole { return }
+    if a.manner.blend && a.parts[i].start.is_none() { a.settle_start(i) }
+    a.parts[i].complete()
+    if i == 0 && a.begun { a.blender.goes_on_until(a.calm()) }
+}
+
+priv fn Part.complete(mut p: Part) {
+    p.whole = true
+    p.end = if std.mem.replace(mut p.ear, .None) is .Some(ear) { .Some(moved(ear.ends(), p.ear_from.to_f64() / SAMPLE_RATE.to_f64())) } else { p.start.clone() }
+    // It may have been longer or shorter than anybody said.
+    p.length = .Some(p.came)
+}
+
+/// Nothing follows the last item, so its end is to be heard as it is.
+pub fn Air.finish(mut a: Air) { a.last = true }
+
+/// Takes back everything that follows this item. False when that has begun to mix already.
+pub fn Air.take_back_after(mut a: Air, number: u64) -> bool {
+    let .Some(i) = a.find(number) else { return false }
+    a.parts.truncate(i + 1)
+    a.parts[i].join = .None
+    a.parts[i].looked = 0
+    if i == 0 { a.blender.expect_nothing() }
+    a.last = false
+    true
+}
+
+priv fn moved_grid(g: Option<music.beat.Grid>, by: f64) -> Option<music.beat.Grid> {
+    let .Some(x) = g else { return .None }
+    .Some(music.beat.Grid { period: x.period, bar: x.bar + by, from: x.from + by, to: x.to + by })
+}
+
+/// The same times in an item that began `by` seconds earlier.
+priv fn moved(e: music.beat.Ends, by: f64) -> music.beat.Ends {
+    music.beat.Ends {
+        start: e.start + by, end: e.end + by, last: e.last + by, heard: e.heard + by, intro: moved_grid(e.intro, by), outro: moved_grid(e.outro, by)
+        first_voices: [music.beat.Span { from: v.from + by, to: v.to + by } for v in e.first_voices], last_voices: [music.beat.Span { from: v.from + by, to: v.to + by } for v in e.last_voices]
+    }
+}
+
+/// How long the first item goes on for sure, in seconds, before its end is held back.
+priv fn Air.calm(a: Air) -> f64 {
+    let p = a.parts[0]
+    // Somewhat before the end is wanted, so that the blender never has to wait for it.
+    if p.length is .Some(all) && !p.whole { (all - std.num.min(all, EARLY - SAMPLE_RATE * 5)).to_f64() / SAMPLE_RATE.to_f64() } else if p.length is .Some(all) { (all - std.num.min(all, KNOWN)).to_f64() / SAMPLE_RATE.to_f64() } else { 0.0 }
+}
+
+/// Appends about so many frames to `out`, or fewer when more has to arrive first. Says which items
+/// begin in it.
+pub fn Air.take(mut a: Air, frames: u64, mut out: Vec<f32>) -> Vec<Begins> {
+    let began: Vec<Begins> = []
+    let before = out.len()
+    while out.len() - before < frames * 2 && !a.parts.is_empty() {
+        if !a.begun { began.push(a.open(out.len() - before)) }
+        if a.manner.blend { a.settle_join(out.len() - before) }
+        if a.pour(mut out) { continue }
+        if !a.parts[0].whole { break }
+        if a.parts.len() > 1 && !a.is_known(1) && !a.hurry { break }
+        if a.parts.len() > 1 { began.push(a.go_over(before, mut out)) } else if a.last {
+            a.blender.finish(mut out)
+            a.parts.clear()
+            a.begun = false
+        } else { break }
+    }
+    a.given += (out.len() - before) / 2
+    began
+}
+
+/// Time is running out, and nothing came of `take`. What is held back for a good join is given up:
+/// the next item begins at once with what is known of it, or this one is heard to its end.
+pub fn Air.let_go(mut a: Air, mut out: Vec<f32>) {
+    if a.parts.len() > 1 && a.parts[0].whole && a.parts[0].held == 0 && a.parts[1].came > 0 && !a.hurry { a.hurry = true; return }
+    let before = out.len()
+    a.blender.let_go(mut out)
+    a.given += (out.len() - before) / 2
+}
+
+/// Whether enough of an item is known for a good join.
+priv fn Air.is_known(a: Air, i: u64) -> bool { a.parts[i].whole || a.parts[i].came >= KNOWN || !(a.manner.blend || a.parts[i].is_clip) }
+
+/// Begins the first item.
+priv fn Air.open(mut a: Air, at: u64) -> Begins {
+    a.begun = true
+    let none: Vec<f32> = []
+    let _ = a.blender.next(.Overlap(0), a.gain_of(0), mut none)
+    if !a.parts[0].is_clip { a.blender.keep_silence() }
+    a.blender.goes_on_until(a.calm())
+    Begins { number: a.parts[0].number, at: at / 2, skipped: 0.0, shared: 0.0 }
+}
+
+priv fn Air.gain_of(a: Air, i: u64) -> f32 { if a.parts[i].is_clip && a.manner.level { a.parts[i].meter.gain(a.level ?? SPOTIFY_POWER) } else { a.parts[i].gain } }
+
+/// Gives the next piece of the first item to the blender. False when none is there.
+priv fn Air.pour(mut a: Air, mut out: Vec<f32>) -> bool {
+    let .Some(s) = a.parts[0].waiting.pop_front() else { return false }
+    let stereo = match move s {
+        .Exact(x) => x
+        .Small(x) => [v.to_f32() / 32_768.0 for v in x]
+    }
+    a.parts[0].held -= stereo.len() / 2
+    if a.manner.blend || a.parts[0].is_clip { a.blender.push(stereo, mut out) } else {
+        a.blender.let_go(mut out)
+        let gain = a.parts[0].gain
+        for v in stereo { out.push(v * gain) }
+    }
+    true
+}
+
+/// Decides how the first item goes over into the next, as soon as enough of both is known.
+priv fn Air.settle_join(mut a: Air, given: u64) {
+    if a.parts.len() < 2 || !a.parts[0].whole || a.parts[0].join.is_some() { return }
+    let now = a.given + given / 2
+    let ready = a.is_known(1)
+    if !ready && a.parts[0].looked != 0 && now < a.parts[0].looked + LOOK_AGAIN { return }
+    a.parts[0].looked = std.num.max(now, 1)
+    let position = a.blender.position()
+    let .Some(old) = a.parts[0].end else { return }
+    // Far from the end there is no hurry.
+    if !ready && position + 26.0 < old.last { return }
+    let (new, meeting) = a.next_known()
+    let join = if ready { Option.Some(best_join(old, new, meeting, position)) } else { decide(old, new, meeting, position) }
+    if join is .Some(j) {
+        a.blender.expect(j)
+        a.parts[0].join = .Some(j)
+    }
+}
+
+/// What is known of the start of the next item, and what meets there.
+priv fn Air.next_known(a: Air) -> (music.beat.Ends, Meeting) {
+    let p = a.parts[1]
+    let e = if p.start is .Some(s) { s.clone() } else if p.ear is .Some(ear) { ear.ends() } else { nothing_known() }
+    // After its end, nobody sings.
+    if p.whole { e.heard = std.f64.INFINITY }
+    (e, if a.parts[1].is_clip { .IntoClip } else if a.parts[0].is_clip { .OutOfClip } else { .TwoSongs })
+}
+
+priv fn nothing_known() -> music.beat.Ends { music.beat.Ends { start: 0.0, end: 0.0, last: 0.0, heard: 0.0, intro: .None, outro: .None, first_voices: [], last_voices: [] } }
+
+/// The first item has been mixed to its end, and the next one takes over.
+priv fn Air.go_over(mut a: Air, before: u64, mut out: Vec<f32>) -> Begins {
+    if !a.parts[0].is_clip { a.level = if a.parts[0].level.is_some() { a.parts[0].level } else if a.parts[0].meter.power() is .Some(p) { .Some(p * (a.parts[0].gain * a.parts[0].gain).to_f64()) } else { a.level } }
+    a.hurry = false
+    let gain = a.gain_of(1)
+    let (new, meeting) = a.next_known()
+    let join = Join.Overlap(0)
+    if a.manner.blend {
+        join = a.parts[0].join ?? (if a.parts[0].end is .Some(old) { best_join(old, new, meeting, a.blender.position()) } else { Join.Overlap(400) })
+    }
+    let from_start = a.manner.blend || a.parts[1].is_clip
+    let matched = a.blender.next(join, gain, mut out)
+    if !from_start { a.blender.keep_silence() }
+    let (skipped, shared) = match join {
+        .Beats(m) if matched => (m.new_from, m.length())
+        .Beats(_) => (new.start, FALLBACK_MS.to_f64() / 1000.0)
+        .Overlap(ms) | .TalkIn(ms) | .TalkOut(ms) => (if from_start { new.start } else { 0.0 }, ms.to_f64() / 1000.0)
+    }
+    let _ = a.parts.remove(0) catch { _ => return Begins { number: 0, at: 0, skipped: 0.0, shared: 0.0 } }
+    a.blender.goes_on_until(a.calm())
+    Begins { number: a.parts[0].number, at: (out.len() - before) / 2, skipped, shared }
+}

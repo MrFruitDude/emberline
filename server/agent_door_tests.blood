@@ -67,7 +67,7 @@ priv fn modern(method: str, more: str, name: str) -> http.TestReq {
 }
 
 test "the present protocol: discover, list, call, and its errors" {
-    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
         let desk = new_agent_server(Actions.things(), Actions.all())?
         provide { AgentDesk(move desk, .None, PASS), AtOnce } {
             publish([core.Report { id: "hue.l1.on", name: .Some("Desk"), value: .Switch(true) }], 1)
@@ -105,7 +105,7 @@ test "the present protocol: discover, list, call, and its errors" {
 }
 
 test "the protocol before it: a session from hello to goodbye" {
-    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
+    provide { std.sys.Host, State.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), Actions.Nothing, Actions.Home("/nonexistent") } {
         let desk = new_agent_server(Actions.things(), Actions.all())?
         provide { AgentDesk(move desk, .None, PASS), AtOnce } {
             let web = http.TestServer.new()?
@@ -126,7 +126,7 @@ test "the protocol before it: a session from hello to goodbye" {
 }
 
 test "strangers are turned away before their message is read" {
-    provide { std.sys.Host, State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), TvInbox.Queue, SpotifyInbox.Queue, Tuner.Memory } {
+    provide { std.sys.Host, State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, http.SseHub.None, Rooms.Memory([]), Groups.Memory([]), TvInbox.Queue, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Tuner.Memory } {
         let access = Access { owner: .None }
         let page_files = Page.empty()
         provide { Web("", "", "", access, page_files), AgentDoor(.None, PASS) } {

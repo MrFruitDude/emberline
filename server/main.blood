@@ -44,6 +44,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
         let home = std.sys.Env.var("HOME") ?? "/"
         let library = open_library(dir)?
         let music = load_music()?
+        let radio_settings = load_radio_settings()?
         let account = open_spotify_account(spotify, dir)?
         let sources = music.sources(std.sys.Process.self_path()?)
         let ring_dir = dir.clone()
@@ -51,7 +52,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
         let backups = backup_dir(dir)?
         let wanted = load_shopping()?
         let plans = load_rules(place, dir, unix_ms())?
-        provide { Keyring.File(move ring, move ring_dir), Rooms.Memory(left_out), Groups.Memory(groups), Library.File(move library), History.Files(past), Shopping.File(wanted, dir), Rules.Book(move plans), Actions.Nothing, Actions.Home(dir), Actions.Records, Actions.Music(music.clone()), Actions.Timing(dir), Actions.House(dir, backups), Actions.Displays } {
+        provide { Keyring.File(move ring, move ring_dir), Rooms.Memory(left_out), Groups.Memory(groups), Library.File(move library), Radio.Desk(radio_settings), History.Files(past), Shopping.File(wanted, dir), Rules.Book(move plans), Actions.Nothing, Actions.Home(dir), Actions.Records, Actions.Music(music.clone()), Actions.Timing(dir), Actions.House(dir, backups), Actions.Displays } {
         // Runs last, when nothing changes anymore.
         defer History.catch_up(unix_ms(), true)
         Rooms.set_delays(delays)
@@ -90,6 +91,10 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, BadConfig } {
             defer std.tasks.Task.cancel(move worker)
             let player = fork { keep_music(music.crossfade_ms) }
             defer std.tasks.Task.cancel(move player)
+            // It writes down what it learned when it stops.
+            defer { let _ = Radio.tell(.Stop) }
+            let host = fork { keep_radio(music.stations, dir) }
+            defer std.tasks.Task.cancel(move host)
             let errands = fork { run_errands(account, .Internet) }
             defer std.tasks.Task.cancel(move errands)
             let memory = fork { keep_records(dir, backups) }

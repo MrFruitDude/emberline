@@ -388,3 +388,22 @@ test "a radio builds on the songs that somebody picked" {
     }
     assert related > 20 && unrelated < related / 4
 }
+
+test "what another player learned is added once, with the names that songs have here" {
+    let there = Memory.new()
+    let words = Lexicon.new()
+    for i in 0..3u64 { there.kept(Song { id: "there$i", title: "T$i", artist: "A$i", artist_id: "x", year: 2000, genres: [], seconds: 200.0, popularity: 1, preview: "p" }) }
+    there.artist(words, "A1", ["rock"])
+    there.move_to({ id => if id == "there2" { Option<str>.None } else { .Some("here ${id}") } })
+    let m = Memory.new()
+    m.kept(Song { id: "own", title: "T0", artist: "A0", artist_id: "", year: 0, genres: [], seconds: 0.0, popularity: 0, preview: "" })
+    for _ in 0..2u64 {
+        m.merge(there)
+        // The song that both know is there once, and what cannot be played still counts for the taste.
+        assert m.kept_songs() == 2 && m.find("own").is_some() && m.find("here there1").is_some()
+        assert m.knows_artist("a1") && m.fondness("A2") > 0.0 && m.taste().known()
+    }
+    assert m.first_artist("A1, Guest") == "A1" && m.first_artist("Who, Else") == "Who"
+    m.kept(Song { id: "comma", title: "C", artist: "One, Two", artist_id: "", year: 0, genres: [], seconds: 0.0, popularity: 0, preview: "" })
+    assert m.first_artist("One, Two, Three") == "One, Two"
+}

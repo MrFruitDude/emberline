@@ -65,7 +65,7 @@ test "rooms are measured, corrected, measured again and put back, and no sound i
     let temp = std.r#test.TempDir.with_prefix("tune")?
     let dir = temp.path()
     defer std.r#test.TempDir.close_quiet(move temp)
-    provide { std.sys.Clock = Hurry(zero), State.Memory, Programme.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Web("", "", dir, access, page_files) } {
+    provide { std.sys.Clock = Hurry(zero), State.Memory, Programme.Memory, Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.None, SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 0, items: [] }, "/nonexistent"), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Web("", "", dir, access, page_files) } {
         for h in HOUSE { publish([room_switch(h.0, "chosen", true), room_switch(h.0, "connected", true)], 1) }
         let page = http.TestServer.new()?
         scope {

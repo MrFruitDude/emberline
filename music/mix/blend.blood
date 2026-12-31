@@ -51,6 +51,8 @@ pub struct Blender {
     priv longest: u64
     /// Frame of the current item from which everything is held back.
     priv stop: Option<u64>
+    /// Before this frame the end is still far away, and nothing is held back.
+    priv far: u64
 }
 
 /// `longest_ms` is the longest plain overlap, and how much is always held back for it. Beat-matched
@@ -58,7 +60,7 @@ pub struct Blender {
 pub fn Blender.new(longest_ms: u64) -> Blender {
     Blender {
         fading: [], faded: 0, curve: .Even, together: .None, held: Blender.room(samples(longest_ms)), sent: 0, seen: 0, clean: 0,
-        waiting: true, gain: 1.0, longest: samples(longest_ms), stop: .None,
+        waiting: true, gain: 1.0, longest: samples(longest_ms), stop: .None, far: 0,
     }
 }
 
@@ -78,6 +80,16 @@ pub fn Blender.position(b: Blender) -> f64 {
     let held = std.num.min((b.held.len() - b.sent) / 2, b.seen)
     (b.seen - held).to_f64() / SAMPLE_RATE.to_f64()
 }
+
+/// Says that the current item goes on until at least `seconds` from its start. Until then its sound
+/// is given out at once, so that a first song starts without delay.
+pub fn Blender.goes_on_until(mut b: Blender, seconds: f64) { b.far = frame_at(std.f64.max(seconds, 0.0)).to_u64() }
+
+/// Keeps the silence at the start of the current item. For one that follows nothing.
+pub fn Blender.keep_silence(mut b: Blender) { b.waiting = false }
+
+/// Gives out what is held back, because nothing else is there to be heard.
+pub fn Blender.let_go(mut b: Blender, mut out: Vec<f32>) { b.release(0, mut out) }
 
 /// Forgets what was expected, for when the queue changes.
 pub fn Blender.expect_nothing(mut b: Blender) { b.stop = .None }
@@ -106,6 +118,7 @@ pub fn Blender.next(mut b: Blender, join: Join, gain: f32, mut out: Vec<f32>) ->
     b.clean = 0
     b.waiting = !matched
     b.stop = .None
+    b.far = 0
     b.gain = gain
     matched
 }
@@ -144,7 +157,7 @@ pub fn Blender.push(mut b: Blender, stereo: [f32], mut out: Vec<f32>) requires s
         b.overlap(stereo)
     }
     let keep = b.longest + SLACK
-    if b.stop is .Some(from) && b.seen > from { keep = std.num.max(keep, (b.seen - from) * 2) }
+    if b.stop is .Some(from) && b.seen > from { keep = std.num.max(keep, (b.seen - from) * 2) } else if b.seen < b.far { keep = 0 }
     b.release(keep, mut out)
 }
 

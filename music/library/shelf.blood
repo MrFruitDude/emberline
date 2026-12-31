@@ -1,7 +1,14 @@
 namespace music.library
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Track, Station, Ambient, Recording }
+pub enum Kind {
+    Track
+    Station
+    Ambient
+    Recording
+    /// A few words, a jingle or a commercial of a radio station, played between songs.
+    Clip
+}
 
 pub fn Kind.word(k: Kind) -> str {
     match k {
@@ -9,6 +16,7 @@ pub fn Kind.word(k: Kind) -> str {
         .Station => "station"
         .Ambient => "ambient"
         .Recording => "recording"
+        .Clip => "clip"
     }
 }
 
@@ -17,6 +25,7 @@ pub fn Kind.from_word(w: str) -> Kind {
         "station" => .Station
         "ambient" => .Ambient
         "recording" => .Recording
+        "clip" => .Clip
         _ => .Track
     }
 }
@@ -160,7 +169,7 @@ pub fn Shelf.apply(mut s: Shelf, r: Record) {
         "drop_list" => s.playlists.retain { p => p.id != id }
         "queue" => {
             let rows = s.all_places(r.uris)
-            s.queue = Queue.saved(rows, r.places, at, on, Repeat.from_word(r.title))
+            s.queue = Queue.saved(rows, r.places, at, on, Repeat.from_word(r.title), r.radio, r.station)
         }
         "at" => s.queue.set_now(at)
         _ => {}
@@ -231,7 +240,8 @@ pub fn Shelf.queue_record(s: Shelf) -> Record {
     let rows = s.queue.rows().to_vec()
     Record {
         op: "queue", uris: rows.map { r => s.items[r.item.to_u64()].uri.clone() }, places: rows.map { r => r.place },
-        at: .Some(s.queue.now_index()), on: yes(s.queue.shuffled()), title: s.queue.repeat().word(),
+        at: .Some(s.queue.now_index()), on: yes(s.queue.shuffled()), title: s.queue.repeat().word(), station: s.queue.station.clone(),
+        radio: [i.to_u32() for i in 0..rows.len() if rows[i].radio],
     }
 }
 

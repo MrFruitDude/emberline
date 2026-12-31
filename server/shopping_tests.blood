@@ -18,7 +18,7 @@ test "the list is changed by page, kept on disk, and every page hears of it" {
         let dir = tmp.path()
         defer std.r#test.TempDir.close_quiet(move tmp)
         let zeros: [u8; 16] = [0; 16]
-        provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 4, items: [] }, dir), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes(zeros), http.SseHubConfig {}), SpotifyInbox.Queue, Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("", "", "", access, page_files) } {
+        provide { State.Memory, History.Files("/nonexistent"), Shopping.File(ShoppingList { version: 4, items: [] }, dir), Rules.Book(new_rules([], [], .None, "/nonexistent", 0)), Forecast.Memory, Commands.Queue, HeatOrders.Queue, TvInbox.Queue, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes(zeros), http.SseHubConfig {}), SpotifyInbox.Queue, Radio.Desk(RadioSettings {}), Rooms.Memory([]), Groups.Memory([]), Tuner.Memory, Web("", "", "", access, page_files) } {
             announce_list()
             let page = http.TestServer.new()?
             let _ = page.call(http.TestReq.get("/api/changes/1").host("localhost"))

@@ -44,6 +44,9 @@ pub enum News {
     /// Nothing more comes.
     Finished
     Trouble { problem: Problem, title: str }
+    /// What these songs are, as asked with `look_up` or `find_similar`. Then `seed` is the song that
+    /// they are like, and empty otherwise.
+    Facts { seed: str, songs: Vec<(str, Song)> }
 }
 
 /// What `pull` found.
@@ -57,7 +60,14 @@ pub enum Pulled {
 
 /// A song whose sound has begun to come. Give it back to `heard` once it is heard.
 @derive(Eq, Show)
-pub struct Begun { pub serial: u64, pub song: Song, pub uri: str, pub ms: u64 }
+pub struct Begun {
+    pub serial: u64
+    pub song: Song
+    pub uri: str
+    pub ms: u64
+    /// See `Track.gain`.
+    pub gain: Option<f32> = .None
+}
 
 /// When each step to a song's first sound was done, for measuring.
 @derive(Copy, Eq, Show)
@@ -137,6 +147,9 @@ priv enum Why {
     List { uri: str, first: bool }
     More
     State { seat: u64, reason: Reason }
+    /// Songs like this one, and then what they are.
+    Similar { seed: str }
+    Facts { seed: str, uris: Vec<str> }
     Nothing
 }
 
@@ -501,6 +514,7 @@ pub fn Engine.answered(mut e: Engine, id: u64, status: u16, headers: str, move b
         .List { uri, .. } => "list:$uri"
         .More => "more"
         .State { seat, .. } => "state:$seat"
+        .Similar { .. } | .Facts { .. } => "facts"
         _ => return
     }
     let tries = e.went_wrong(what)
@@ -594,6 +608,19 @@ priv fn Engine.on_answer(mut e: Engine, w: Why, body: Vec<u8>) fails { Problem }
             for r in mut l.rows { r.source = .More }
             if e.more_asked == e.rows.uri { e.rows.extend(l.rows, e.random()) }
             e.changed()
+        }
+        .Similar(seed) => {
+            let l = read_list(body)?
+            e.went_well("facts")
+            let uris: Vec<str> = []
+            for r in l.rows { if uris.len() < MOST_AT_ONCE && r.uri != seed && (try song_id(r.uri)).is_ok() { uris.push(r.uri.clone()) } }
+            if !uris.is_empty() { e.ask_facts(seed, uris) }
+        }
+        .Facts { seed, uris } => {
+            let songs: Vec<(str, Song)> = []
+            for s in read_songs(body)? { if uris.contains(s.0) { songs.push(s.clone()) } }
+            e.went_well("facts")
+            e.news.push_back(.Facts { seed: seed.clone(), songs })
         }
         .State { seat, reason } => {
             e.went_well("state:$seat")
@@ -936,6 +963,54 @@ pub fn Engine.wish(mut e: Engine, uris: Vec<str>, likely: bool) {
     for u in uris { if e.wishes.len() < MOST_WISHED { e.wishes.push_back(u.clone()) } }
     while e.wishes.len() < MOST_WISHED && before.pop_front() is .Some(u) { e.wishes.push_back(u) }
 }
+
+/// Asks what these songs are. The answer comes as `Facts`, or never.
+pub fn Engine.look_up(mut e: Engine, uris: Vec<str>) {
+    let good = [u.clone() for u in uris if (try song_id(u)).is_ok()]
+    good.truncate(MOST_AT_ONCE)
+    if !good.is_empty() && e.pass.is_some() && e.may_ask_facts() { e.ask_facts("", good) }
+}
+
+/// Asks for songs that are like this one, as a radio of Spotify's would play them.
+pub fn Engine.find_similar(mut e: Engine, uri: str) {
+    if (try song_id(uri)).is_err() || !e.may_ask_facts() { return }
+    if e.pass is .Some(p) {
+        let ask = p.ask_more(uri, [])
+        let _ = e.ask(ask, .Similar(uri.clone()), false)
+    }
+}
+
+/// Songs that play come first, so these questions pause for a while after a refusal.
+priv fn Engine.may_ask_facts(e: Engine) -> bool { if e.later.get_view("facts") is .Some(l) { l.until <= e.now } else { true } }
+
+priv fn Engine.ask_facts(mut e: Engine, seed: str, uris: Vec<str>) {
+    let .Some(p) = e.pass.clone() else { return }
+    let _ = e.ask(p.ask_songs(uris, e.random() % 4_294_967_296), .Facts { seed: seed.clone(), uris: uris.clone() }, false)
+}
+
+/// What is known of a song already.
+pub fn Engine.known(e: Engine, uri: str) -> Option<Song> { if e.songs.get_view(uri) is .Some(s) { .Some(s.to_owned()) } else { .None } }
+
+/// The song that follows by itself has begun to come, but nobody has heard it. Forgets it, because
+/// the order may have changed. `go_on_again` then takes the one whose turn it is.
+pub fn Engine.forget_next(mut e: Engine) {
+    let .Some(s) = std.mem.take(mut e.slot) else { return }
+    if !s.follows { e.slot = .Some(s); return }
+    let kept: std.VecDeque<Begun> = std.VecDeque.new()
+    while e.unheard.pop_front() is .Some(b) { if b.serial != s.serial { kept.push_back(b) } }
+    e.unheard = kept
+    e.park(s)
+}
+
+/// Whether the song that has begun to come is still the one that follows in the list.
+pub fn Engine.is_next_right(e: Engine) -> bool {
+    let .Some(s) = e.slot else { return true }
+    if !s.follows || e.shown.ours { return true }
+    // Without a next one, the list has come to its end meanwhile.
+    if e.rows.next() is .Some(n) { n.uri == s.uri } else { false }
+}
+
+pub fn Engine.go_on_again(mut e: Engine) { if !e.shown.ours { e.go_on() } }
 
 pub fn Engine.is_active(e: Engine) -> bool { e.active.is_some() }
 pub fn Engine.is_ours(e: Engine) -> bool { e.shown.ours }
@@ -1372,6 +1447,7 @@ pub fn Engine.pull(mut e: Engine, mut pcm: Vec<f32>) -> Pulled {
     let place = t.place_ms()
     let made = try t.sound(mut pcm)
     let song = t.song.clone()
+    let gain = t.gain
     s.track = .Some(t)
     match made {
         .Err(p) => {
@@ -1387,7 +1463,7 @@ pub fn Engine.pull(mut e: Engine, mut pcm: Vec<f32>) -> Pulled {
             s.times.ready = std.num.max(e.now, 1)
             e.times = s.times
             e.failed = 0
-            let b = Begun { serial: s.serial, song, uri: s.uri.clone(), ms: place }
+            let b = Begun { serial: s.serial, song, uri: s.uri.clone(), ms: place, gain }
             e.unheard.push_back(b.clone())
             e.slot = .Some(s)
             .Begins(b)
@@ -1417,16 +1493,19 @@ pub fn Engine.is_spent(e: Engine) -> bool { if e.slot is .Some(s) { s.over && e.
 /// The first sound of this song is heard now.
 pub fn Engine.heard(mut e: Engine, b: Begun) {
     while e.unheard.front() is .Some(f) && f.serial <= b.serial { let _ = e.unheard.pop_front() }
-    let .Some(s) = e.slot.clone() else { return }
-    if s.serial == b.serial && s.follows {
-        if e.shown.ours {
-            // The rows after it move up.
-            if !e.rows.advance_to(b.uri, "") { e.rows.now = .Some(Row { uri: b.uri.clone(), uid: "here" }) }
-        } else {
-            let there = e.rows.advance(false) && (if e.rows.now is .Some(n) { n.uri == b.uri } else { false })
-            if !there { e.rows.now = .Some(Row { uri: b.uri.clone(), uid: s.uid.clone() }) }
-        }
+    // Of our own queue, more than one song may have begun to come by now.
+    if e.shown.ours && !(e.rows.now is .Some(n) && n.uri == b.uri) {
+        // The rows after it move up.
+        if !e.rows.advance_to(b.uri, "") { e.rows.now = .Some(Row { uri: b.uri.clone(), uid: "here" }) }
         e.shown.playback = e.random_name()
+    }
+    if e.slot.clone() is .Some(s) && s.serial == b.serial && s.follows {
+        if !e.shown.ours {
+            let right = if e.rows.next() is .Some(n) { n.uri == b.uri } else { false }
+            let there = if right { e.rows.advance(false) } else { e.rows.pass_to(b.uri) }
+            if !there { e.rows.now = .Some(Row { uri: b.uri.clone(), uid: s.uid.clone() }) }
+            e.shown.playback = e.random_name()
+        }
         let y = s
         y.follows = false
         e.slot = .Some(y)

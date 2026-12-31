@@ -377,17 +377,24 @@ fn Pretend.length_ms(p: Pretend) -> u64 {
 /// A song that has files only under another number.
 priv fn fill_track(mut t: link.spotify.Writer, uri: str, empty: bool, length_ms: u64) {
     t.text(2, "Song ${uri[31..uri.len()]}")
-    t.part(3, { mut a => a.part(17, { mut g =>
+    t.part(3, { mut a =>
+        a.part(6, { mut d => d.number(1, 2 * (1_960 + uri.byte(35).to_u64() % 60)) })
+        a.part(17, { mut g =>
         for (id, width) in [(1u8, 64u64), (2, 640), (3, 300)] {
             g.part(1, { mut i =>
                 i.bytes(1, [id; 20])
                 i.number(3, width * 2)
             })
         }
-    }) })
-    t.part(4, { mut a => a.text(2, "Nobody") })
+        })
+    })
+    t.part(4, { mut a =>
+        a.bytes(1, [9; 16])
+        a.text(2, "Nobody")
+    })
     t.part(4, { mut a => a.text(2, "Someone Else") })
     t.number(7, length_ms * 2)
+    t.number(8, 2 * 55)
     if empty { return }
     let file = file_of(uri)
     t.part(13, { mut other =>

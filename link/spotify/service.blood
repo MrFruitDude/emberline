@@ -214,6 +214,13 @@ pub struct Song {
     pub quality: u64
     /// The number of its album's picture, or empty.
     pub picture: str = ""
+    /// The first of its artists, and Spotify's 22 letters for them.
+    pub artist: str = ""
+    pub artist_id: str = ""
+    /// When its album came out, or 0.
+    pub year: u64 = 0
+    /// From 0 to 100.
+    pub popularity: u64 = 0
 }
 
 /// The 16 bytes behind `spotify:track:` and 22 letters and digits.
@@ -233,7 +240,10 @@ pub fn song_id(uri: str) -> [u8; 16] fails { Problem } {
 }
 
 /// The other way around.
-pub fn song_uri(id: [u8]) -> str requires id.len() == 16 {
+pub fn song_uri(id: [u8]) -> str requires id.len() == 16 { "spotify:track:${short_id(id)}" }
+
+/// 16 bytes as Spotify writes them in addresses.
+priv fn short_id(id: [u8]) -> str {
     let letters = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
     let rest = id.to_vec()
     let out: Vec<u8> = Vec.filled(22, '0')
@@ -246,7 +256,7 @@ pub fn song_uri(id: [u8]) -> str requires id.len() == 16 {
         }
         out[21 - k] = letters.byte(r)
     }
-    "spotify:track:${std.text.from_utf8(out) ?? ""}"
+    std.text.from_utf8(out) ?? ""
 }
 
 pub fn Pass.ask_songs(p: Pass, uris: Vec<str>, salt: u64) -> link.web.Ask {
@@ -294,7 +304,11 @@ priv fn song_of(data: Message, uri: str) -> Song fails { Problem } {
     }
     let .Some(found) = file else { fail .NoFile }
     let artists: Vec<str> = []
-    for a in track.parts(4)? { artists.push(a.text(2)?) }
+    let artist_id = ""
+    for a in track.parts(4)? {
+        if artists.is_empty() && a.bytes(1).len() == 16 { artist_id = short_id(a.bytes(1)) }
+        artists.push(a.text(2)?)
+    }
     let picture = ""
     let size: u64 = 0
     for i in track.part(3)?.part(17)?.parts(1)? {
@@ -309,7 +323,12 @@ priv fn song_of(data: Message, uri: str) -> Song fails { Problem } {
     let length_ms = (track.number(7) ?? 0) >> 1
     // Longer than a day is a mistake.
     if length_ms > LONGEST_MS { fail .Garbled }
-    Song { id, title: track.text(2)?, artists: std.text.join(artists, ", "), length_ms, file: found.0, quality: found.1, picture }
+    let year = (track.part(3)?.part(6)?.number(1) ?? 0) >> 1
+    Song {
+        id, title: track.text(2)?, artists: std.text.join(artists, ", "), length_ms, file: found.0, quality: found.1, picture
+        artist: if artists.is_empty() { "" } else { artists[0].clone() }, artist_id
+        year: if year > 1_000 && year < 3_000 { year } else { 0 }, popularity: std.num.min((track.number(8) ?? 0) >> 1, 100)
+    }
 }
 
 /// The address of a song's picture.
