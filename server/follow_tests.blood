@@ -92,6 +92,8 @@ fn listen(kind: server.fake_speaker.Kind, seconds: u64, slower: f64, late_us: f6
             // It forgets the old stream at once, and fetches the new one after a moment.
             old_stops += s.stops
             s = server.fake_speaker.Fake.new(kind, now.to_f64(), slower, seed + r.renewals)
+            // Here its sound arrives up to 60 ms after the fetch, which the measured time includes.
+            s.wait = std.f64.max(s.wait - 40_000.0, 0.0)
             on_way = []
             was_playing = false
             fetch_at = now + 160_000
@@ -138,7 +140,8 @@ test "an old speaker keeps time for minutes, whatever its kind, clock and delay"
             assert h.typical < 12.0 && std.f64.abs(h.mean) < 6.0 && h.near < 9.0
             // A few loads at the start at most, until it starts as expected. Then never again.
             assert h.renewals <= 3 && h.places <= h.renewals + 2
-            assert h.first < if c.0 == .Lite { 6_000.0 } else { 11_000.0 }
+            // Four loads at worst.
+            assert h.first < 7_500.0
         }
     }
 }
@@ -228,4 +231,32 @@ test "a small lasting shift is noticed, and one late answer is not" {
     let began = now
     while !h.heard(now - 5_000.0, now + 5_000.0, in_steps(now - 70_000.0)) { now += h.ask_again_us().to_f64() }
     assert now - began < 40_000_000.0
+}
+
+/// How often a speaker that starts so many milliseconds after each fetch has to load once more.
+fn count_misses(starts: Vec<i64>) -> u64 {
+    let r = Relay.new("", "", "")
+    let misses: u64 = 0
+    let now: i64 = 1_000_000
+    // The first stream only wakes the speaker.
+    r.fetched(now)
+    for late in starts {
+        now += 20_000_000
+        r.fetched(now)
+        for n in 1..13i64 {
+            let at = now + late * 1_000 + n * 120_000
+            r.heard((at - 5_000).to_f64(), (at + 5_000).to_f64(), n.to_f64() * 120_000.0)
+        }
+        if r.missed { misses += 1 }
+    }
+    misses
+}
+
+test "one odd start does not make the next ordinary one look odd" {
+    // What the real speaker did, one after the other. Five of them are far from the usual, and one is at the limit.
+    assert count_misses([278, 258, 276, 261, 258, 283, 188, 279, 243, 323, 274, 322, 328, 283, 260, 237, 245, 324]) <= 6
+}
+
+test "another kind of speaker is known after one stream" {
+    assert count_misses([600, 610, 590, 605]) == 1
 }
